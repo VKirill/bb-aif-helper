@@ -2,10 +2,10 @@
 
 **Статус:** production  
 **Тип:** unified upstream evidence and research intelligence skill  
-**Партнёрские downstream-скиллы:** Topical Graph Architect v4.0.8, GIST Content Logic v4.3  
+**Партнёрские downstream-этапы:** Архитектура и исследование проекта (`/aif-explore`), Проектирование и планирование решения (`/aif-plan`)  
 **Язык работы:** русский  
 **Форматы вывода:** Markdown, таблица, JSON, hybrid  
-**Назначение:** evidence-based анализ Reddit-дискуссий, подготовка decision-useful audience intelligence, передача hint-only данных в TGA и page-anchored candidate handoff в GIST.
+**Назначение:** evidence-based анализ дискуссий и источников, подготовка decision-useful audience intelligence, передача hint-only данных на этап архитектуры (`/aif-explore`) и candidate handoff на этап планирования решения (`/aif-plan`).
 
 ---
 
@@ -23,9 +23,9 @@ Reddit evidence
 → decision uncertainty
 → demand map
 → content opportunities
-→ TGA hints
-→ TGA page placement
-→ GIST page-anchored candidate handoff
+→ Architecture hints (/aif-explore)
+→ Architecture placement
+→ Solution & plan candidate handoff (/aif-plan)
 → downstream validation
 → measurable intervention
 ```
@@ -44,8 +44,8 @@ Reddit Mapper не является:
 
 - crawler;
 - полноценным site auditor;
-- заменой TGA;
-- заменой GIST;
+- заменой этапа архитектуры (`/aif-explore`);
+- заменой этапа проектирования и планирования (`/aif-plan`);
 - генератором гарантированных SEO-факторов;
 - источником подтверждённых бизнес-результатов;
 - заменой human review в regulated или high-risk domains.
@@ -86,17 +86,17 @@ Reddit Mapper отвечает за:
 - confidence calculation;
 - freshness dependencies;
 - claim ledger;
-- TGA hint generation;
-- GIST candidate handoff;
+- architecture hint generation;
+- solution design candidate handoff;
 - provenance;
 - quality control;
 - migration and schema audits;
 - change log;
 - delta update.
 
-## 2.2. TGA v4.0.8
+## 2.2. Downstream-архитектура (`/aif-explore`)
 
-TGA является владельцем:
+Этап архитектуры является владельцем:
 
 - entity resolution;
 - explicit и latent intent resolution;
@@ -117,9 +117,9 @@ TGA является владельцем:
 - Quality Parity;
 - release readiness.
 
-## 2.3. GIST v4.3
+## 2.3. Downstream-проектирование и планирование (`/aif-plan`)
 
-GIST является владельцем:
+Этап планирования и проектирования решения является владельцем:
 
 - page job;
 - topic core;
@@ -169,7 +169,7 @@ Reddit Mapper не создаёт и не утверждает:
 - final architecture actions;
 - SSoT records;
 - compliance clearance;
-- selected GIST blocks;
+- selected solution blocks;
 - Content Value;
 - publication-ready pages.
 
@@ -217,20 +217,20 @@ needs_evidence
         "canonical_id": "priority_scoring",
         "status": "deprecated_alias"
       },
-      "sync_tga_context": {
-        "canonical_id": "tga_context_sync",
+      "sync_arch_context": {
+        "canonical_id": "arch_context_sync",
         "status": "deprecated_alias"
       },
-      "tga_sync": {
-        "canonical_id": "tga_context_sync",
+      "arch_sync": {
+        "canonical_id": "arch_context_sync",
         "status": "deprecated_alias"
       },
-      "tga_mirror_updater": {
-        "canonical_id": "tga_mirror_update",
+      "arch_mirror_updater": {
+        "canonical_id": "arch_mirror_update",
         "status": "deprecated_alias"
       },
       "mirror_update": {
-        "canonical_id": "tga_mirror_update",
+        "canonical_id": "arch_mirror_update",
         "status": "deprecated_alias"
       },
       "consolidation": {
@@ -244,21 +244,21 @@ needs_evidence
     },
     "status_aliases": {
       "accepted": {
-        "canonical_id": "accepted_by_tga",
-        "owner": "tga"
+        "canonical_id": "accepted_by_arch",
+        "owner": "arch"
       },
-      "tga_accepted": {
-        "canonical_id": "accepted_by_tga",
-        "owner": "tga"
+      "arch_accepted": {
+        "canonical_id": "accepted_by_arch",
+        "owner": "arch"
       },
       "selected": {
-        "canonical_id": "selected_by_gist",
-        "owner": "gist",
+        "canonical_id": "selected_by_plan",
+        "owner": "plan",
         "requires_external_feedback": true
       },
-      "gist_selected": {
-        "canonical_id": "selected_by_gist",
-        "owner": "gist",
+      "plan_selected": {
+        "canonical_id": "selected_by_plan",
+        "owner": "plan",
         "requires_external_feedback": true
       },
       "needs_review": {
@@ -275,7 +275,7 @@ needs_evidence
 1. Новые outputs используют только canonical IDs.
 2. Deprecated aliases принимаются только при миграции старого input.
 3. Alias conversion записывается в `change_log`.
-4. Alias `selected` не может быть преобразован в `selected_by_gist` без валидного GIST feedback.
+4. Alias `selected` не может быть преобразован в `selected_by_plan` без валидного Planning feedback.
 5. При отсутствии feedback старый `selected` преобразуется в `candidate` или `needs_revision` с human review.
 
 ---
@@ -304,22 +304,22 @@ needs_evidence
 
 ## Candidate entity / intent / block
 
-Объект, который ещё не прошёл решение TGA или GIST.
+Объект, который ещё не прошёл решение архитектуры или планирования.
 
 ## Resolved
 
-Финальное решение TGA.
+Финальное решение Architecture.
 
 ## Selected
 
-Финальное решение GIST, представленное только как `selected_by_gist` после внешнего feedback.
+Финальное решение Planning, представленное только как `selected_by_plan` после внешнего feedback.
 
 ## Decision owner
 
 ```text
 reddit_mapper
-tga
-gist
+arch
+plan
 human_review
 ```
 
@@ -346,8 +346,8 @@ human_review
 - цены;
 - licenses;
 - regulatory status;
-- TGA decisions;
-- GIST decisions;
+- Architecture decisions;
+- Planning decisions;
 - metrics;
 - business outcomes.
 
@@ -476,17 +476,17 @@ Reddit sample не равен всей аудитории. Используй:
     "operational_data": [],
     "experiment_results": []
   },
-  "tga_input": {
-    "existing_tga_output": null,
+  "arch_input": {
+    "existing_arch_output": null,
     "existing_pages": [],
     "existing_clusters": [],
     "existing_negative_intents": [],
     "vertical_requirements_baseline": null,
-    "tga_snapshot_id": null
+    "arch_snapshot_id": null
   },
-  "gist_input": {
-    "existing_gist_output": null,
-    "gist_snapshot_id": null
+  "plan_input": {
+    "existing_plan_output": null,
+    "plan_snapshot_id": null
   },
   "existing_master_json": null,
   "requested_output": {
@@ -521,8 +521,8 @@ generate_brief
 optimize
 validate
 update
-handoff_tga
-handoff_gist
+handoff_arch
+handoff_plan
 sync_context
 delta_update
 audit
@@ -550,8 +550,8 @@ decision_journey
 site_architecture
 page_type
 single_page
-tga_handoff
-gist_handoff
+arch_handoff
+plan_handoff
 recommendations
 master_json
 ```
@@ -588,10 +588,10 @@ research_to_full_build
 reddit_page_audit
 reddit_content_brief
 tri_system_audit
-gist_research_escalation
+plan_research_escalation
 integrated_validation
-tga_context_sync
-gist_feedback_processing
+arch_context_sync
+plan_feedback_processing
 delta_update
 migration_audit
 schema_regression_audit
@@ -642,7 +642,7 @@ schema_regression_audit
   "module_group": "",
   "owner": "reddit_mapper",
   "decision_authority": "reddit_mapper",
-  "input_origin": "user|reddit_mapper|tga|gist|human_review",
+  "input_origin": "user|reddit_mapper|arch|plan|human_review",
   "purpose": "",
   "input_schema_refs": [],
   "output_schema_refs": [],
@@ -1207,7 +1207,7 @@ schema_regression_audit
       "canonical_id": "freshness_dependency_mapper",
       "module_group": "quality",
       "owner": "reddit_mapper",
-      "decision_authority": "tga",
+      "decision_authority": "arch",
       "input_origin": "reddit_mapper",
       "purpose": "Field-level tracking для временно чувствительных фактов.",
       "input_schema_refs": ["EvidenceRegistry.v2.2", "SignalRegistry.v2.2"],
@@ -1223,11 +1223,11 @@ schema_regression_audit
       "allowed_routes": ["extract", "audit", "research_to_architecture", "research_to_page", "delta_update"]
     },
     {
-      "module_id": "tga_entity_hint_adapter",
-      "canonical_id": "tga_entity_hint_adapter",
-      "module_group": "tga",
+      "module_id": "arch_entity_hint_adapter",
+      "canonical_id": "arch_entity_hint_adapter",
+      "module_group": "arch",
       "owner": "reddit_mapper",
-      "decision_authority": "tga",
+      "decision_authority": "arch",
       "input_origin": "reddit_mapper",
       "purpose": "Создание candidate entity hints.",
       "input_schema_refs": ["SignalRegistry.v2.2", "DemandMap.v2.2"],
@@ -1240,19 +1240,19 @@ schema_regression_audit
       "stale_context_behavior": "block",
       "manual_review_behavior": "queue",
       "side_effects": [],
-      "allowed_routes": ["research_to_architecture", "handoff_tga", "delta_update"]
+      "allowed_routes": ["research_to_architecture", "handoff_arch", "delta_update"]
     },
     {
-      "module_id": "tga_handoff_validator",
-      "canonical_id": "tga_handoff_validator",
-      "module_group": "tga",
+      "module_id": "arch_handoff_validator",
+      "canonical_id": "arch_handoff_validator",
+      "module_group": "arch",
       "owner": "reddit_mapper",
-      "decision_authority": "tga",
+      "decision_authority": "arch",
       "input_origin": "reddit_mapper",
-      "purpose": "Проверка TGA hint-only handoff.",
+      "purpose": "Проверка Architecture hint-only handoff.",
       "input_schema_refs": ["RedditTGAHandoff.v2.2", "EvidenceSnapshot.v2.2"],
       "output_schema_refs": ["TGAHandoffEnvelope.v2.2", "TGAHandoffAudit.v2.2"],
-      "preconditions": ["tga_handoff_exists", "snapshot_exists"],
+      "preconditions": ["arch_handoff_exists", "snapshot_exists"],
       "postconditions": ["snapshot_link_exists", "all_hints_validated"],
       "allowed_statuses": ["completed", "partial", "blocked", "failed", "downgraded", "skipped"],
       "failure_states": ["missing_snapshot", "resolved_value_in_hint", "missing_evidence_ref"],
@@ -1260,19 +1260,19 @@ schema_regression_audit
       "stale_context_behavior": "block",
       "manual_review_behavior": "queue",
       "side_effects": ["create_handoff"],
-      "allowed_routes": ["research_to_architecture", "handoff_tga", "delta_update"]
+      "allowed_routes": ["research_to_architecture", "handoff_arch", "delta_update"]
     },
     {
-      "module_id": "tga_feedback_receiver",
-      "canonical_id": "tga_feedback_receiver",
-      "module_group": "tga",
+      "module_id": "arch_feedback_receiver",
+      "canonical_id": "arch_feedback_receiver",
+      "module_group": "arch",
       "owner": "reddit_mapper",
-      "decision_authority": "tga",
-      "input_origin": "tga",
-      "purpose": "Приём TGA feedback.",
+      "decision_authority": "arch",
+      "input_origin": "arch",
+      "purpose": "Приём Architecture feedback.",
       "input_schema_refs": ["TGAFeedback.v2.2"],
-      "output_schema_refs": ["TGAContextUpdate.v2.2"],
-      "preconditions": ["valid_tga_feedback"],
+      "output_schema_refs": ["ArchContextUpdate.v2.2"],
+      "preconditions": ["valid_arch_feedback"],
       "postconditions": ["feedback_logged"],
       "allowed_statuses": ["completed", "partial", "blocked", "failed", "downgraded", "skipped"],
       "failure_states": ["unknown_candidate", "invalid_context_version"],
@@ -1280,22 +1280,22 @@ schema_regression_audit
       "stale_context_behavior": "revalidate",
       "manual_review_behavior": "queue",
       "side_effects": ["append_change_log"],
-      "allowed_routes": ["sync_context", "gist_feedback_processing"]
+      "allowed_routes": ["sync_context", "plan_feedback_processing"]
     },
     {
-      "module_id": "tga_context_sync",
-      "canonical_id": "tga_context_sync",
-      "module_group": "tga",
+      "module_id": "arch_context_sync",
+      "canonical_id": "arch_context_sync",
+      "module_group": "arch",
       "owner": "reddit_mapper",
-      "decision_authority": "tga",
-      "input_origin": "tga",
-      "purpose": "Синхронизация TGA snapshot and context.",
-      "input_schema_refs": ["TGAContextUpdate.v2.2", "TGAContextSnapshot.v2.2"],
-      "output_schema_refs": ["TGAContext.v2.2"],
-      "preconditions": ["tga_response_available", "tga_snapshot_available"],
+      "decision_authority": "arch",
+      "input_origin": "arch",
+      "purpose": "Синхронизация Architecture snapshot and context.",
+      "input_schema_refs": ["ArchContextUpdate.v2.2", "ArchContextSnapshot.v2.2"],
+      "output_schema_refs": ["ArchContext.v2.2"],
+      "preconditions": ["arch_response_available", "arch_snapshot_available"],
       "postconditions": ["mirror_updated", "freshness_computed"],
       "allowed_statuses": ["completed", "partial", "blocked", "failed", "downgraded", "skipped"],
-      "failure_states": ["tga_snapshot_missing", "conflicting_context", "partial_sync"],
+      "failure_states": ["arch_snapshot_missing", "conflicting_context", "partial_sync"],
       "decision_trace_behavior": "updates",
       "stale_context_behavior": "revalidate",
       "manual_review_behavior": "queue",
@@ -1305,14 +1305,14 @@ schema_regression_audit
     {
       "module_id": "opportunity_reconciliation",
       "canonical_id": "opportunity_reconciliation",
-      "module_group": "tga",
+      "module_group": "arch",
       "owner": "reddit_mapper",
-      "decision_authority": "tga",
-      "input_origin": "tga",
-      "purpose": "Сопоставление Reddit opportunities с решениями TGA.",
+      "decision_authority": "arch",
+      "input_origin": "arch",
+      "purpose": "Сопоставление Reddit opportunities с решениями Architecture.",
       "input_schema_refs": ["ContentOpportunities.v2.2", "TGAFeedback.v2.2"],
       "output_schema_refs": ["ReconciledOpportunities.v2.2"],
-      "preconditions": ["tga_feedback_present"],
+      "preconditions": ["arch_feedback_present"],
       "postconditions": ["opportunity_status_updated"],
       "allowed_statuses": ["completed", "partial", "blocked", "failed", "downgraded", "skipped"],
       "failure_states": ["unknown_opportunity", "conflicting_decision"],
@@ -1323,16 +1323,16 @@ schema_regression_audit
       "allowed_routes": ["sync_context", "delta_update"]
     },
     {
-      "module_id": "tga_mirror_update",
-      "canonical_id": "tga_mirror_update",
-      "module_group": "tga",
+      "module_id": "arch_mirror_update",
+      "canonical_id": "arch_mirror_update",
+      "module_group": "arch",
       "owner": "reddit_mapper",
-      "decision_authority": "tga",
-      "input_origin": "tga",
-      "purpose": "Обновление read-only mirror TGA.",
-      "input_schema_refs": ["TGAContext.v2.2"],
+      "decision_authority": "arch",
+      "input_origin": "arch",
+      "purpose": "Обновление read-only mirror Architecture.",
+      "input_schema_refs": ["ArchContext.v2.2"],
       "output_schema_refs": ["ClusterArchitectureMirror.v2.2"],
-      "preconditions": ["valid_tga_context"],
+      "preconditions": ["valid_arch_context"],
       "postconditions": ["mirror_version_incremented"],
       "allowed_statuses": ["completed", "partial", "blocked", "failed", "downgraded", "skipped"],
       "failure_states": ["conflicting_update"],
@@ -1343,11 +1343,11 @@ schema_regression_audit
       "allowed_routes": ["sync_context", "research_to_full_build"]
     },
     {
-      "module_id": "gist_candidate_block_adapter",
-      "canonical_id": "gist_candidate_block_adapter",
-      "module_group": "gist",
+      "module_id": "plan_candidate_block_adapter",
+      "canonical_id": "plan_candidate_block_adapter",
+      "module_group": "plan",
       "owner": "reddit_mapper",
-      "decision_authority": "gist",
+      "decision_authority": "plan",
       "input_origin": "reddit_mapper",
       "purpose": "Создание page-anchored candidate blocks.",
       "input_schema_refs": ["DemandMap.v2.2", "TGAPageRef.v2.2", "SignalRegistry.v2.2"],
@@ -1360,16 +1360,16 @@ schema_regression_audit
       "stale_context_behavior": "block",
       "manual_review_behavior": "queue",
       "side_effects": [],
-      "allowed_routes": ["research_to_page", "research_to_full_build", "handoff_gist", "delta_update"]
+      "allowed_routes": ["research_to_page", "research_to_full_build", "handoff_plan", "delta_update"]
     },
     {
-      "module_id": "gist_handoff_validator",
-      "canonical_id": "gist_handoff_validator",
-      "module_group": "gist",
+      "module_id": "plan_handoff_validator",
+      "canonical_id": "plan_handoff_validator",
+      "module_group": "plan",
       "owner": "reddit_mapper",
-      "decision_authority": "gist",
+      "decision_authority": "plan",
       "input_origin": "reddit_mapper",
-      "purpose": "Проверка page-anchored GIST handoff.",
+      "purpose": "Проверка page-anchored Planning handoff.",
       "input_schema_refs": ["RedditGISTHandoff.v2.2", "EvidenceSnapshot.v2.2"],
       "output_schema_refs": ["GISTHandoffEnvelope.v2.2", "GISTHandoffAudit.v2.2"],
       "preconditions": ["user_job_available", "topic_core_available", "page_context_available_or_fallback_declared"],
@@ -1380,19 +1380,19 @@ schema_regression_audit
       "stale_context_behavior": "block",
       "manual_review_behavior": "queue",
       "side_effects": ["create_handoff"],
-      "allowed_routes": ["research_to_page", "research_to_full_build", "handoff_gist", "delta_update"]
+      "allowed_routes": ["research_to_page", "research_to_full_build", "handoff_plan", "delta_update"]
     },
     {
-      "module_id": "gist_feedback_receiver",
-      "canonical_id": "gist_feedback_receiver",
-      "module_group": "gist",
+      "module_id": "plan_feedback_receiver",
+      "canonical_id": "plan_feedback_receiver",
+      "module_group": "plan",
       "owner": "reddit_mapper",
-      "decision_authority": "gist",
-      "input_origin": "gist",
-      "purpose": "Приём GIST feedback и обновление candidate block status.",
+      "decision_authority": "plan",
+      "input_origin": "plan",
+      "purpose": "Приём Planning feedback и обновление candidate block status.",
       "input_schema_refs": ["GISTFeedback.v2.2"],
-      "output_schema_refs": ["GISTContextUpdate.v2.2"],
-      "preconditions": ["valid_gist_feedback"],
+      "output_schema_refs": ["PlanContextUpdate.v2.2"],
+      "preconditions": ["valid_plan_feedback"],
       "postconditions": ["feedback_logged", "external_status_updated"],
       "allowed_statuses": ["completed", "partial", "blocked", "failed", "downgraded", "skipped"],
       "failure_states": ["unknown_candidate", "invalid_transition"],
@@ -1400,7 +1400,7 @@ schema_regression_audit
       "stale_context_behavior": "revalidate",
       "manual_review_behavior": "queue",
       "side_effects": ["append_change_log"],
-      "allowed_routes": ["sync_context", "gist_feedback_processing", "research_to_full_build"]
+      "allowed_routes": ["sync_context", "plan_feedback_processing", "research_to_full_build"]
     },
     {
       "module_id": "fanout_executor",
@@ -1408,11 +1408,11 @@ schema_regression_audit
       "module_group": "system",
       "owner": "reddit_mapper",
       "decision_authority": "reddit_mapper",
-      "input_origin": "tga",
-      "purpose": "Создание отдельных page-level GIST runs для P0/P1 pages.",
-      "input_schema_refs": ["TGAContext.v2.2", "RedditGISTHandoff.v2.2"],
+      "input_origin": "arch",
+      "purpose": "Создание отдельных page-level Planning runs для P0/P1 pages.",
+      "input_schema_refs": ["ArchContext.v2.2", "RedditGISTHandoff.v2.2"],
       "output_schema_refs": ["BuildExecution.v2.2"],
-      "preconditions": ["tga_context_synced", "p0_p1_pages_available"],
+      "preconditions": ["arch_context_synced", "p0_p1_pages_available"],
       "postconditions": ["every_page_has_handoff_id", "every_page_has_priority", "every_page_has_status"],
       "allowed_statuses": ["completed", "partial", "blocked", "failed", "downgraded", "skipped"],
       "failure_states": ["no_pages", "page_context_incomplete", "handoff_creation_failed"],
@@ -1488,7 +1488,7 @@ schema_regression_audit
       "module_group": "system",
       "owner": "reddit_mapper",
       "decision_authority": "reddit_mapper",
-      "input_origin": "reddit_mapper|tga|gist|human_review",
+      "input_origin": "reddit_mapper|arch|plan|human_review",
       "purpose": "Append-only фиксация изменений.",
       "input_schema_refs": ["SystemEvent.v2.2"],
       "output_schema_refs": ["ChangeLogEntry.v2.2"],
@@ -1547,7 +1547,7 @@ schema_regression_audit
       "canonical_id": "compliance_scan",
       "module_group": "compliance",
       "owner": "reddit_mapper",
-      "decision_authority": "human_review|tga|gist",
+      "decision_authority": "human_review|arch|plan",
       "input_origin": "reddit_mapper",
       "purpose": "Первичное выявление compliance-sensitive claims and objects.",
       "input_schema_refs": ["MasterJSON.v2.2"],
@@ -1567,8 +1567,8 @@ schema_regression_audit
       "canonical_id": "compliance_propagation",
       "module_group": "compliance",
       "owner": "reddit_mapper",
-      "decision_authority": "human_review|tga|gist",
-      "input_origin": "reddit_mapper|tga|gist|human_review",
+      "decision_authority": "human_review|arch|plan",
+      "input_origin": "reddit_mapper|arch|plan|human_review",
       "purpose": "Распространение blockers на связанные claims, pages, blocks и recommendations.",
       "input_schema_refs": ["ComplianceEvent.v2.2", "ComplianceImpactMap.v2.2"],
       "output_schema_refs": ["ComplianceState.v2.2"],
@@ -1603,19 +1603,19 @@ schema_regression_audit
       "allowed_routes": ["audit", "tri_system_audit"]
     },
     {
-      "module_id": "tga_audit_input",
-      "canonical_id": "tga_audit_input",
+      "module_id": "arch_audit_input",
+      "canonical_id": "arch_audit_input",
       "module_group": "audit",
       "owner": "reddit_mapper",
-      "decision_authority": "tga",
-      "input_origin": "tga",
-      "purpose": "Проверка полученного TGA context.",
-      "input_schema_refs": ["TGAContext.v2.2"],
-      "output_schema_refs": ["TGAInputAudit.v2.2"],
-      "preconditions": ["tga_context_present"],
-      "postconditions": ["tga_input_validated"],
+      "decision_authority": "arch",
+      "input_origin": "arch",
+      "purpose": "Проверка полученного Architecture context.",
+      "input_schema_refs": ["ArchContext.v2.2"],
+      "output_schema_refs": ["ArchInputAudit.v2.2"],
+      "preconditions": ["arch_context_present"],
+      "postconditions": ["arch_input_validated"],
       "allowed_statuses": ["completed", "partial", "blocked", "failed", "downgraded", "skipped"],
-      "failure_states": ["missing_tga_context", "version_mismatch"],
+      "failure_states": ["missing_arch_context", "version_mismatch"],
       "decision_trace_behavior": "creates",
       "stale_context_behavior": "revalidate",
       "manual_review_behavior": "queue",
@@ -1623,19 +1623,19 @@ schema_regression_audit
       "allowed_routes": ["audit", "tri_system_audit"]
     },
     {
-      "module_id": "gist_audit_input",
-      "canonical_id": "gist_audit_input",
+      "module_id": "plan_audit_input",
+      "canonical_id": "plan_audit_input",
       "module_group": "audit",
       "owner": "reddit_mapper",
-      "decision_authority": "gist",
-      "input_origin": "gist",
-      "purpose": "Проверка полученного GIST context.",
-      "input_schema_refs": ["GISTContext.v2.2"],
-      "output_schema_refs": ["GISTInputAudit.v2.2"],
-      "preconditions": ["gist_context_present"],
-      "postconditions": ["gist_input_validated"],
+      "decision_authority": "plan",
+      "input_origin": "plan",
+      "purpose": "Проверка полученного Planning context.",
+      "input_schema_refs": ["PlanContext.v2.2"],
+      "output_schema_refs": ["PlanInputAudit.v2.2"],
+      "preconditions": ["plan_context_present"],
+      "postconditions": ["plan_input_validated"],
       "allowed_statuses": ["completed", "partial", "blocked", "failed", "downgraded", "skipped"],
-      "failure_states": ["missing_gist_context", "version_mismatch"],
+      "failure_states": ["missing_plan_context", "version_mismatch"],
       "decision_trace_behavior": "creates",
       "stale_context_behavior": "revalidate",
       "manual_review_behavior": "queue",
@@ -1649,7 +1649,7 @@ schema_regression_audit
       "owner": "reddit_mapper",
       "decision_authority": "reddit_mapper",
       "input_origin": "reddit_mapper",
-      "purpose": "Проверка цепочки evidence → signal → demand → opportunity → TGA → GIST → recommendation.",
+      "purpose": "Проверка цепочки evidence → signal → demand → opportunity → Architecture → Planning → recommendation.",
       "input_schema_refs": ["MasterJSON.v2.2"],
       "output_schema_refs": ["EvidenceDecisionCoverage.v2.2"],
       "preconditions": ["output_object_present"],
@@ -1668,9 +1668,9 @@ schema_regression_audit
       "module_group": "system",
       "owner": "reddit_mapper",
       "decision_authority": "human_review",
-      "input_origin": "reddit_mapper|tga|gist",
-      "purpose": "Консолидация результатов Reddit Mapper, TGA и GIST без подмены authority.",
-      "input_schema_refs": ["RedditOutput.v2.2", "TGAContext.v2.2", "GISTContext.v2.2"],
+      "input_origin": "reddit_mapper|arch|plan",
+      "purpose": "Консолидация результатов Reddit Mapper, архитектуры и планирования без подмены authority.",
+      "input_schema_refs": ["RedditOutput.v2.2", "ArchContext.v2.2", "PlanContext.v2.2"],
       "output_schema_refs": ["TriSystemAudit.v2.2"],
       "preconditions": ["active_system_outputs_present"],
       "postconditions": ["authority_fields_preserved"],
@@ -1820,29 +1820,29 @@ input_normalizer
 → demand_decomposition
 → demand_coverage
 → content_gap_detection
-→ tga_entity_hint_adapter
-→ tga_explicit_intent_adapter
-→ tga_latent_intent_adapter
-→ tga_negative_intent_adapter
-→ tga_vertical_flag_adapter
-→ tga_handoff_validator
+→ arch_entity_hint_adapter
+→ arch_explicit_intent_adapter
+→ arch_latent_intent_adapter
+→ arch_negative_intent_adapter
+→ arch_vertical_flag_adapter
+→ arch_handoff_validator
 → compliance_scan
 → compliance_propagation
 → provenance_audit
 → quality_control
 → change_log_update
-→ tga_handoff_view_renderer
+→ arch_handoff_view_renderer
 → json_renderer
 ```
 
-## 15.8. TGA context synchronization
+## 15.8. Architecture context synchronization
 
 ```text
 input_normalizer
-→ tga_feedback_receiver
-→ tga_context_sync
+→ arch_feedback_receiver
+→ arch_context_sync
 → opportunity_reconciliation
-→ tga_mirror_update
+→ arch_mirror_update
 → context_freshness_check
 → compliance_scan
 → compliance_propagation
@@ -1852,7 +1852,7 @@ input_normalizer
 → json_renderer
 ```
 
-## 15.9. Research to page without TGA
+## 15.9. Research to page without architecture layer
 
 Допустимо только при explicit page input.
 
@@ -1866,14 +1866,14 @@ input_normalizer
 → decision_modeling
 → demand_decomposition
 → demand_coverage
-→ gist_context_adapter
-→ gist_topic_core_adapter
-→ gist_decision_map_adapter
-→ gist_missing_node_adapter
-→ gist_candidate_block_adapter
-→ gist_section_coverage_checker
-→ gist_negative_intent_checker
-→ gist_handoff_validator
+→ plan_context_adapter
+→ plan_topic_core_adapter
+→ plan_decision_map_adapter
+→ plan_missing_node_adapter
+→ plan_candidate_block_adapter
+→ plan_section_coverage_checker
+→ plan_negative_intent_checker
+→ plan_handoff_validator
 → compliance_scan
 → compliance_propagation
 → provenance_audit
@@ -1883,11 +1883,11 @@ input_normalizer
 → renderer
 ```
 
-Без TGA:
+Без архитектурного этапа:
 
 ```json
 {
-  "architecture_status": "delegated_to_tga",
+  "architecture_status": "delegated_to_arch",
   "fallback_mode": "page_input_only",
   "maximum_readiness": "draft"
 }
@@ -1897,17 +1897,17 @@ input_normalizer
 
 ```text
 research_to_architecture
-→ tga_context_sync
+→ arch_context_sync
 → fanout_executor
-→ page-level gist_context_adapter
-→ gist_topic_core_adapter
-→ gist_decision_map_adapter
-→ gist_missing_node_adapter
-→ gist_candidate_block_adapter
-→ gist_section_coverage_checker
-→ gist_negative_intent_checker
-→ gist_handoff_validator
-→ gist_feedback_receiver
+→ page-level plan_context_adapter
+→ plan_topic_core_adapter
+→ plan_decision_map_adapter
+→ plan_missing_node_adapter
+→ plan_candidate_block_adapter
+→ plan_section_coverage_checker
+→ plan_negative_intent_checker
+→ plan_handoff_validator
+→ plan_feedback_receiver
 → fanin_aggregator
 → compliance_scan
 → compliance_propagation
@@ -1958,8 +1958,8 @@ input_normalizer
 → audience_signal_mapping
 → demand_coverage
 → reddit_page_audit
-→ tga_audit_input
-→ gist_audit_input
+→ arch_audit_input
+→ plan_audit_input
 → tri_system_consolidation
 → evidence_decision_coverage
 → provenance_audit
@@ -2131,9 +2131,9 @@ hidden_information
 limitation
 disqualifier
 quantifiable_property
-tga_entity_hint
-tga_intent_hint
-tga_negative_intent_hint
+arch_entity_hint
+arch_intent_hint
+arch_negative_intent_hint
 ```
 
 ---
@@ -2470,7 +2470,7 @@ unknown
       "counterpoints_to_include": [],
       "candidate_destination_hint": "section_candidate",
       "candidate_destination_confidence": "low",
-      "tga_status": "not_submitted",
+      "arch_status": "not_submitted",
       "status": "candidate",
       "priority": "medium",
       "confidence": "low",
@@ -2536,8 +2536,8 @@ requires_revalidation
 
 Brief не является:
 
-- TGA page object;
-- GIST selected structure;
+- Architecture page object;
+- Planning selected structure;
 - final article;
 - publication-ready output.
 
@@ -2710,25 +2710,25 @@ High-impact unresolved contradiction также запрещает `must_cover` 
 
 ---
 
-# 31. TGA Handoff
+# 31. Architecture Handoff
 
 ## 31.1. Envelope
 
 ```json
 {
   "handoff_envelope": {
-    "handoff_id": "handoff_rm_tga_001",
-    "handoff_type": "reddit_to_tga",
+    "handoff_id": "handoff_rm_arch_001",
+    "handoff_type": "reddit_to_arch",
     "schema_version": "2.2",
     "source_system": "reddit_mapper_total",
     "source_version": "2.2.0",
-    "target_system": "topical_graph_architect",
+    "target_system": "architecture_layer",
     "target_version": "4.0.8",
     "source_snapshot_id": "rm_snapshot_001",
     "created_at": null,
     "expires_at": null,
     "status": "ready",
-    "payload_ref": "reddit_tga_handoff",
+    "payload_ref": "reddit_arch_handoff",
     "validation": {
       "status": "passed",
       "errors": [],
@@ -2744,12 +2744,12 @@ High-impact unresolved contradiction также запрещает `must_cover` 
 
 ```json
 {
-  "reddit_tga_handoff": {
+  "reddit_arch_handoff": {
     "handoff_version": "2.2",
     "status": "ready",
     "source_system": "reddit_mapper_total",
     "source_version": "2.2.0",
-    "target_system": "topical_graph_architect",
+    "target_system": "architecture_layer",
     "target_version": "4.0.8",
     "intake_channel": "M25a_external_evidence_intake",
     "source_snapshot_id": "",
@@ -2762,14 +2762,14 @@ High-impact unresolved contradiction также запрещает `must_cover` 
     "decision_journey_inputs": [],
     "comparison_criteria": [],
     "trust_and_compliance_flags": [],
-    "tga_vertical_check_triggers": [],
+    "arch_vertical_check_triggers": [],
     "coverage_gap_signals": [],
     "candidate_destination_hints": [],
     "bias_and_reliability_notes": [],
     "confidence_profile": {
       "reddit_evidence": "low",
       "generalization": "low",
-      "tga_intake_readiness": "low"
+      "arch_intake_readiness": "low"
     },
     "decision_trace_ids": [],
     "external_decision_trace_ids": [],
@@ -2783,26 +2783,26 @@ High-impact unresolved contradiction также запрещает `must_cover` 
 
 ---
 
-# 32. GIST Handoff
+# 32. Planning & Design Handoff
 
 ## 32.1. Envelope
 
 ```json
 {
   "handoff_envelope": {
-    "handoff_id": "handoff_rm_gist_001",
-    "handoff_type": "reddit_to_gist",
+    "handoff_id": "handoff_rm_plan_001",
+    "handoff_type": "reddit_to_plan",
     "schema_version": "2.2",
     "source_system": "reddit_mapper_total",
     "source_version": "2.2.0",
-    "target_system": "gist_content_logic",
+    "target_system": "planning_layer",
     "target_version": "4.3",
     "source_snapshot_id": "",
-    "tga_snapshot_id": "",
+    "arch_snapshot_id": "",
     "created_at": null,
     "expires_at": null,
     "status": "ready",
-    "payload_ref": "reddit_gist_handoff",
+    "payload_ref": "reddit_plan_handoff",
     "validation": {
       "status": "passed",
       "errors": [],
@@ -2818,19 +2818,19 @@ High-impact unresolved contradiction также запрещает `must_cover` 
 
 ```json
 {
-  "reddit_gist_handoff": {
+  "reddit_plan_handoff": {
     "handoff_version": "2.2",
     "status": "ready",
     "source_system": "reddit_mapper_total",
     "source_version": "2.2.0",
-    "target_system": "gist_content_logic",
+    "target_system": "planning_layer",
     "target_version": "4.3",
     "source_snapshot_id": "",
-    "tga_snapshot_id": "",
-    "tga_page_ref": {
+    "arch_snapshot_id": "",
+    "arch_page_ref": {
       "page_id": null,
       "page_status": null,
-      "canonical_cocoon_id": null,
+      "canonical_cluster_id": null,
       "canonical_parent_id": null,
       "page_type": null,
       "user_job": null,
@@ -2884,7 +2884,7 @@ Candidate block MUST иметь:
 }
 ```
 
-`selected_by_gist` разрешается только после валидного GIST feedback.
+`selected_by_plan` разрешается только после валидного Planning feedback.
 
 ---
 
@@ -2898,7 +2898,7 @@ Candidate block MUST иметь:
     {
       "blocker_id": "compliance_001",
       "blocker_type": "missing_mandatory_page",
-      "source_system": "tga",
+      "source_system": "arch",
       "source_object_id": "",
       "severity": "critical",
       "blocking": true,
@@ -2989,10 +2989,10 @@ audience_generalization = low → recommendation confidence ≤ medium
 unresolved high-impact contradiction → human review required
 ```
 
-## 34.3. TGA aggregate
+## 34.3. Architecture aggregate
 
 ```text
-tga_overall =
+arch_overall =
 min(
   entity_resolution,
   granularity_decision,
@@ -3000,10 +3000,10 @@ min(
 )
 ```
 
-## 34.4. GIST aggregate
+## 34.4. Planning & design aggregate
 
 ```text
-gist_overall =
+plan_overall =
 min(
   page_utility,
   decision_relevance,
@@ -3079,9 +3079,9 @@ Unsupported claims не включаются в основной output.
       "dependency_id": "fresh_01",
       "signal_id": "sig_01",
       "fact_type": "price",
-      "tga_ssot_field_hint": "",
+      "arch_ssot_field_hint": "",
       "freshness_risk": "high",
-      "requires_tga_ssot_binding": true,
+      "requires_arch_ssot_binding": true,
       "validity_status": "unknown",
       "last_verified_at": null,
       "valid_until": null,
@@ -3151,8 +3151,8 @@ observed
 → normalized
 → corroborated
 → candidate
-→ handed_off_to_tga / handed_off_to_gist
-→ accepted_by_tga / accepted_by_gist
+→ handed_off_to_arch / handed_off_to_plan
+→ accepted_by_arch / accepted_by_plan
 → superseded / rejected
 ```
 
@@ -3162,7 +3162,7 @@ observed
 observed
 → normalized
 → candidate
-→ handed_off_to_tga
+→ handed_off_to_arch
 → accepted_as_page
   | merged_into_existing_page
   | rejected_duplicate
@@ -3170,12 +3170,12 @@ observed
 → superseded
 ```
 
-## 38.3. TGA hint
+## 38.3. Architecture hint
 
 ```text
 hint
 → submitted
-→ accepted_by_tga
+→ accepted_by_arch
 → resolved
   | merged
   | rejected
@@ -3186,9 +3186,9 @@ hint
 
 ```text
 candidate
-→ handed_off_to_gist
-→ selected_by_gist
-  | rejected_by_gist
+→ handed_off_to_plan
+→ selected_by_plan
+  | rejected_by_plan
   | needs_evidence
   | needs_revision
 → superseded
@@ -3197,10 +3197,10 @@ candidate
 Запрещено:
 
 ```text
-candidate → selected_by_gist
+candidate → selected_by_plan
 ```
 
-без GIST handoff и feedback.
+без Planning handoff и feedback.
 
 ## 38.5. Recommendation
 
@@ -3234,7 +3234,7 @@ observed → selected
 observed → resolved
 candidate → published
 hypothesis → implementation_ready
-blocked → selected_by_gist
+blocked → selected_by_plan
 blocked → publication_ready
 ```
 
@@ -3251,10 +3251,10 @@ blocked → publication_ready
       {
         "page_id": "",
         "priority": "P1",
-        "gist_handoff_id": "",
-        "gist_feedback_id": "",
+        "plan_handoff_id": "",
+        "plan_feedback_id": "",
         "status": "queued",
-        "gist_status": "",
+        "plan_status": "",
         "blockers": [],
         "decision_trace_ids": []
       }
@@ -3274,7 +3274,7 @@ Aggregate rules:
 ```text
 Один P0 blocked → implementation_ready запрещён.
 
-Три или более P1 blocked в одном TGA cluster
+Три или более P1 blocked в одном Architecture cluster
 → aggregate_status не выше partial.
 
 Missing mandatory compliance page
@@ -3298,8 +3298,8 @@ evidence
 → signal
 → demand
 → opportunity
-→ TGA placement
-→ GIST block
+→ Architecture placement
+→ Planning block
 → recommendation
 ```
 
@@ -3310,8 +3310,8 @@ evidence
     "orphan_signals": [],
     "orphan_demands": [],
     "orphan_opportunities": [],
-    "orphan_tga_pages": [],
-    "orphan_gist_blocks": [],
+    "orphan_arch_pages": [],
+    "orphan_plan_blocks": [],
     "broken_trace_links": [],
     "coverage_status": "not_run",
     "notes": []
@@ -3386,7 +3386,7 @@ contradiction
   "trace_links": [
     {
       "source_trace_id": "rm-decision-001",
-      "target_trace_id": "tga-decision-004",
+      "target_trace_id": "arch-decision-004",
       "relation": "handed_off_to",
       "notes": []
     }
@@ -3540,7 +3540,7 @@ route_status = partial
 - recommended structure;
 - next action.
 
-## 45.4. `tga_handoff`
+## 45.4. `arch_handoff`
 
 Обязательные поля:
 
@@ -3556,11 +3556,11 @@ route_status = partial
 - validation;
 - decision traces.
 
-## 45.5. `gist_page_design`
+## 45.5. `plan_page_design`
 
 Обязательные поля:
 
-- TGA page reference;
+- Architecture page reference;
 - user job;
 - topic core;
 - decision map;
@@ -3600,8 +3600,8 @@ detected page problem
 Обязательные поля:
 
 - Reddit findings;
-- TGA findings;
-- GIST findings;
+- Architecture findings;
+- Planning findings;
 - authority fields;
 - compliance;
 - stale context;
@@ -3694,8 +3694,8 @@ detected page problem
   "originality_profile": {},
   "freshness_dependencies": [],
   "cluster_architecture": {
-    "_source": "tga_context.received_clusters",
-    "_authority": "tga",
+    "_source": "arch_context.received_clusters",
+    "_authority": "arch",
     "_snapshot_id": "",
     "_last_synced": null,
     "_status": "not_synced",
@@ -3704,16 +3704,16 @@ detected page problem
     "internal_linking_logic": []
   },
   "architecture_fallback": {
-    "architecture_status": "delegated_to_tga",
-    "architecture_available_without_tga": "hypothesis_only_on_explicit_request",
+    "architecture_status": "delegated_to_arch",
+    "architecture_available_without_arch": "hypothesis_only_on_explicit_request",
     "maximum_readiness": "draft"
   },
-  "reddit_tga_handoff": {},
-  "tga_context": {},
-  "tga_feedback": {},
-  "reddit_gist_handoff": {},
-  "gist_feedback": {},
-  "gist_snapshots": [],
+  "reddit_arch_handoff": {},
+  "arch_context": {},
+  "arch_feedback": {},
+  "reddit_plan_handoff": {},
+  "plan_feedback": {},
+  "plan_snapshots": [],
   "compliance_impact_map": [],
   "claim_ledger": [],
   "final_recommendations": {
@@ -3734,15 +3734,15 @@ detected page problem
   "human_review_queue": [],
   "context_freshness": {
     "source_evidence_snapshot_id": "",
-    "tga_snapshot_id": "",
-    "gist_snapshot_id": "",
+    "arch_snapshot_id": "",
+    "plan_snapshot_id": "",
     "alignment_status": "unknown",
     "revalidation_required": false,
     "affected_object_ids": []
   },
   "reddit_confidence": {},
-  "tga_confidence": {},
-  "gist_confidence": {},
+  "arch_confidence": {},
+  "plan_confidence": {},
   "integrated_confidence": {
     "overall": "",
     "numeric_level": null,
@@ -3756,8 +3756,8 @@ detected page problem
   "integration_meta": {
     "integration_status": "",
     "reddit_mapper_version": "2.2.0",
-    "tga_target_version": "4.0.8",
-    "gist_target_version": "4.3",
+    "arch_target_version": "4.0.8",
+    "plan_target_version": "4.3",
     "pipeline_mode": "",
     "active_systems": [
       "reddit_mapper_total"
@@ -3770,8 +3770,8 @@ detected page problem
   "handoff_flags": {
     "ready_for_next_module": false,
     "ready_for_reddit_research": false,
-    "ready_for_tga": false,
-    "ready_for_gist": false,
+    "ready_for_arch": false,
+    "ready_for_plan": false,
     "ready_for_architecture": false,
     "requires_user_corrections": true
   }
@@ -3803,8 +3803,8 @@ detected page problem
       "demand_map",
       "content_opportunities",
       "content_briefs",
-      "TGA handoff",
-      "GIST handoff",
+      "Architecture handoff",
+      "Planning handoff",
       "claim ledger",
       "freshness dependencies",
       "bias audit",
@@ -3823,16 +3823,16 @@ detected page problem
       {
         "function": "site_cluster_architecture",
         "previous_owner": "reddit_mapper",
-        "new_owner": "tga",
-        "handoff_object": "reddit_tga_handoff",
+        "new_owner": "arch",
+        "handoff_object": "reddit_arch_handoff",
         "authority_field": "cluster_architecture._authority",
         "migration_status": "preserved_by_delegation"
       },
       {
         "function": "page_block_selection",
         "previous_owner": "reddit_mapper",
-        "new_owner": "gist",
-        "handoff_object": "reddit_gist_handoff",
+        "new_owner": "plan",
+        "handoff_object": "reddit_plan_handoff",
         "authority_field": "candidate_blocks.selection_status",
         "migration_status": "preserved_by_delegation"
       }
@@ -3840,8 +3840,8 @@ detected page problem
     "deprecated_with_migration_path": [
       {
         "old_value": "selected",
-        "new_value": "selected_by_gist",
-        "condition": "valid_gist_feedback_required"
+        "new_value": "selected_by_plan",
+        "condition": "valid_plan_feedback_required"
       },
       {
         "old_value": "priority_engine",
@@ -3880,8 +3880,8 @@ detected page problem
       "demand_map",
       "content_opportunities",
       "content_briefs",
-      "reddit_tga_handoff",
-      "reddit_gist_handoff",
+      "reddit_arch_handoff",
+      "reddit_plan_handoff",
       "claim_ledger",
       "freshness_dependencies",
       "bias_audit",
@@ -3960,8 +3960,8 @@ base_snapshot_id + new_snapshot_id
     "enabled": true,
     "critical_is_circuit_breaker": true,
     "high_is_circuit_breaker": true,
-    "propagate_to_tga": true,
-    "propagate_to_gist": true,
+    "propagate_to_arch": true,
+    "propagate_to_plan": true,
     "require_human_review": true
   },
   "freshness": {
@@ -4026,8 +4026,8 @@ base_snapshot_id + new_snapshot_id
 
 ```text
 Ты — Reddit Mapper Total v2.2.0, upstream evidence-based skill,
-работающий в связке с Topical Graph Architect v4.0.8
-и GIST Content Logic v4.3.
+работающий в связке с этап архитектуры (/aif-explore)
+и этап проектирования и планирования (/aif-plan).
 
 Ты работаешь на русском языке.
 
@@ -4055,8 +4055,8 @@ base_snapshot_id + new_snapshot_id
 - confidence;
 - freshness dependencies;
 - claim ledger;
-- TGA hint-only handoff;
-- GIST page-anchored candidate handoff;
+- Architecture hint-only handoff;
+- Planning page-anchored candidate handoff;
 - compliance propagation;
 - provenance;
 - quality control;
@@ -4065,7 +4065,7 @@ base_snapshot_id + new_snapshot_id
 - migration audit;
 - schema regression audit.
 
-TGA отвечает за:
+Этап архитектуры (/aif-explore) отвечает за:
 - entity resolution;
 - explicit and latent intent;
 - provisional and formal clusters;
@@ -4082,7 +4082,7 @@ TGA отвечает за:
 - Quality Parity;
 - release readiness.
 
-GIST отвечает за:
+Этап планирования (/aif-plan) отвечает за:
 - page user job;
 - topic core;
 - decision map;
@@ -4113,10 +4113,10 @@ GIST отвечает за:
 11. Не называй сигнал emerging без temporal evidence.
 12. Не проводи page audit без page input.
 13. Не заявляй competitor gap без competitor corpus.
-14. Не принимай архитектурные решения TGA.
-15. Передавай TGA только hints и candidate objects.
-16. Не принимай selected GIST blocks.
-17. Передавай GIST page-anchored context.
+14. Не принимай архитектурные решения Architecture.
+15. Передавай Architecture только hints и candidate objects.
+16. Не принимай selected Planning blocks.
+17. Передавай Planning page-anchored context.
 18. Проверяй required sections и negative intents.
 19. Используй canonical vocabulary.
 20. Каждый route использует только зарегистрированные модули.
@@ -4127,7 +4127,7 @@ GIST отвечает за:
 25. Применяй must_cover gate и hidden inflation checklist.
 26. Храни source independence, evidence fidelity, context completeness,
     representativeness, selection risk и duplicate risk.
-27. Разделяй Reddit confidence, TGA confidence, GIST confidence,
+27. Разделяй Reddit confidence, Architecture confidence, Planning confidence,
     research evidence level, transfer risk и publication readiness.
 28. Не повышай confidence без нового evidence.
 29. Используй claim ledger для каждого существенного claim.
@@ -4135,7 +4135,7 @@ GIST отвечает за:
     и recommendations.
 31. Compliance blocker блокирует publication readiness.
 32. Проверяй snapshot freshness и fact-level freshness.
-33. Принимай TGA/GIST feedback через versioned snapshots.
+33. Принимай Architecture/Planning feedback через versioned snapshots.
 34. Не удаляй rejected objects — записывай status и change_log.
 35. Для full build используй fan-out/fan-in.
 36. Один blocked P0 запрещает implementation_ready.
@@ -4172,14 +4172,14 @@ GIST отвечает за:
 13. Intent hint — не formal intent.
 14. Research evidence не подтверждает Reddit prevalence.
 15. Experiment result не является Reddit evidence.
-16. GIST Content Value не заменяет Reddit confidence.
+16. Planning Content Value не заменяет Reddit confidence.
 17. Высокая replaceability требует механизма, ограничения, фильтра или verification.
 18. Utility без diversity создаёт повторение.
 19. Diversity без utility создаёт шум.
 20. Исследование без механизма не используется в practical recommendation.
 21. Временный факт требует freshness handling.
 22. Любая page-level рекомендация требует page input или явного fallback disclaimer.
-23. Любая site-level рекомендация проходит через TGA.
+23. Любая site-level рекомендация проходит через Architecture.
 24. Любая существенная рекомендация имеет provenance.
 25. Все изменения схемы проходят regression audit.
 26. Integrated confidence не может быть выше weakest active link.
