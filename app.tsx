@@ -32,7 +32,7 @@ const checkIcons = { notrun: 'Minus', 'reported-pass': 'CircleCheck', warn: 'Ale
 const actionIcons: Record<string, string> = {
   commit: 'GitBranch', fix: 'ToolCase', 'fix-new': 'ToolCase', 'fix-findings': 'ToolCase', 'execute-fix': 'ToolCase',
   verify: 'CircleCheck', 'check-verify': 'ListTodo', implement: 'Play', 'implement-proposed': 'Play',
-  explore: 'Search', plan: 'ListTodo', improve: 'Edit', 'apply-improvements': 'Check',
+  explore: 'Search', scout: 'Search', plan: 'ListTodo', improve: 'Edit', 'apply-improvements': 'Check',
   done: 'Archive', 'ultra-receipt': 'FileText', sync: 'FolderSync', 'context-sync': 'FolderSync', 'rules-sync': 'FolderSync',
   'context-compile': 'FileText', 'setup-context': 'Settings', analyze: 'Search', init: 'Download',
   install: 'Download', 'install-factory': 'Download', 'update-factory': 'PackageReceive', 'update-extensions': 'Puzzle',
@@ -202,6 +202,9 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const [researchOpen, setResearchOpen] = useState(false);
   const [researchTask, setResearchTask] = useState('');
   const [researchError, setResearchError] = useState('');
+  const [scoutOpen, setScoutOpen] = useState(false);
+  const [scoutTask, setScoutTask] = useState('');
+  const [scoutError, setScoutError] = useState('');
   const [actionError, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [sending, setSending] = useState(false);
@@ -223,7 +226,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const mounted = useRef(true);
   const sendingRef = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  useEffect(() => { setTarget(initialTarget); setNewTask(false); setShowCompleted(false); setResearchOpen(false); setResearchTask(''); setResearchError(''); setLocalPreparationVisible(null); }, [initialTarget, threadId]);
+  useEffect(() => { setTarget(initialTarget); setNewTask(false); setShowCompleted(false); setResearchOpen(false); setResearchTask(''); setResearchError(''); setScoutOpen(false); setScoutTask(''); setScoutError(''); setLocalPreparationVisible(null); }, [initialTarget, threadId]);
   // BB's shared query cache: cards with the same input share one read; tag invalidation refreshes it, nothing polls.
   // A new task reads without the finished plan and phase; the server answers selectionReset for a plan that is gone.
   const statusInput = newTask ? { threadId, target: '', phase: 'unknown' as Phase, newTask: true } : { threadId, target, phase };
@@ -268,6 +271,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     if (!snapshot || sendingRef.current) return;
     sendingRef.current = true; setSending(true); setError(''); setNotice('');
     if (action.id === 'basic-explore') setResearchError('');
+    if (action.id === 'scout') setScoutError('');
     let stale = false;
     try {
       const result = await rpc.call('run', { threadId, target: snapshot.target?.path ?? target, phase: snapshot.phase,
@@ -277,12 +281,15 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       if (mounted.current) {
         setNotice(result.message);
         if (result.sent && action.id === 'basic-explore') { setResearchOpen(false); setResearchTask(''); }
+        if (result.sent && action.id === 'scout') { setScoutOpen(false); setScoutTask(''); }
         if (result.sent && result.newTask) { setTarget(''); setNewTask(true); }
       }
     } catch (e) { if (mounted.current) {
       const message = e instanceof Error ? e.message : String(e);
       // A failed research dispatch keeps the form and its draft; the error stays next to it.
-      if (action.id === 'basic-explore') setResearchError(message); else setError(message);
+      if (action.id === 'basic-explore') setResearchError(message);
+      else if (action.id === 'scout') setScoutError(message);
+      else setError(message);
     } }
     finally {
       if (stale && mounted.current) await refresh(false, true);
@@ -301,6 +308,11 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const hiddenPlans = snapshot?.candidates.filter(isCompletedPlan) ?? [];
   const visiblePlans = snapshot?.candidates.filter(c => showCompleted || !isCompletedPlan(c)) ?? [];
   const researchAction = snapshot?.actions.find(a => a.id === 'basic-explore');
+  const scoutPrefix = snapshot && ['codex', 'codex-app'].includes(snapshot.runtime) ? '$' : '/';
+  const scoutAction: Action | null = snapshot && snapshot.profile !== 'invalid' ? {
+    id: 'scout', label: 'Внешняя разведка', command: `${scoutPrefix}aif-scout`, group: 'next',
+    reason: 'Собрать мнения, опыт, противоречия и факты из интернета параллельными разведчиками', available: true,
+  } : null;
   // After a finished plan the research button stands apart: it starts a new task instead of continuing this one.
   const newResearch = !!researchAction && (snapshot?.target?.kind === 'basic' && tasks.length > 0 && completed === tasks.length
     || !!snapshot?.chatPlan?.accepted && snapshot.phase === 'done');
@@ -312,7 +324,9 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     ?? snapshot.actions.find(a => a.group === 'maintenance' && a.available && a.id !== 'update-factory' && a.id !== 'update-extensions' && !contextSetupInDetails(snapshot, a.id) && !(delegation && readinessActionIds.has(a.id))))?.id;
   const renderAction = (a: Action) => <Hint key={a.id} text={`${a.reason}\n${a.command}`}><Button type="button" size="sm" variant={a.id === primaryId ? 'default' : 'outline'}
     className="h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left" disabled={sending || busy || !a.available} onClick={() => {
-      if (a.id === 'basic-explore') { setResearchOpen(true); setError(''); setNotice(''); } else void run(a);
+      if (a.id === 'basic-explore') { setResearchOpen(true); setScoutOpen(false); setError(''); setNotice(''); }
+      else if (a.id === 'scout') { setScoutOpen(true); setResearchOpen(false); setError(''); setNotice(''); }
+      else void run(a);
     }}>
     <ActionIcon id={a.id} command={a.command} />{a.label}{!a.available && unavailableSuffix(a)}</Button></Hint>;
   const renderActions = (actions: Action[]) => actions.length ? <div className="flex flex-wrap gap-2">{actions.map(renderAction)}</div> : null;
@@ -460,7 +474,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
           <strong className="font-medium">{snapshot.chatPlan.title}</strong>
           <p className="m-0 text-xs text-muted-foreground">{snapshot.chatPlan.accepted ? 'Выполнение плана запрошено' : 'План предложен · ожидает запуска'} · сообщение #{snapshot.chatPlan.seq}. Прогресс задач и результаты проверок не подтверждены.</p>
         </div>}
-        {renderActions(snapshot.actions.filter(a => a.group === 'next' && !(newResearch && a.id === 'basic-explore')).slice(0, 3))}
+        {renderActions([...snapshot.actions.filter(a => a.group === 'next' && !(newResearch && a.id === 'basic-explore')).slice(0, 3), ...(scoutAction ? [scoutAction] : [])])}
         {newResearch && <div role="group" aria-label="Новая задача">{renderActions([researchAction!])}</div>}
         {researchOpen && researchAction && <form aria-label="Описание исследования" className="flex flex-col gap-2" onSubmit={event => {
           event.preventDefault();
@@ -477,6 +491,23 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
           <div className="flex flex-wrap gap-2">
             <Button type="submit" size="sm" disabled={!researchTask.trim() || sending || busy || !researchAction.available}><ActionIcon id="explore" />Начать исследование</Button>
             <Button type="button" size="sm" variant="outline" disabled={sending} onClick={() => { setResearchOpen(false); setResearchTask(''); setResearchError(''); }}>Отмена</Button>
+          </div>
+        </form>}
+        {scoutOpen && scoutAction && <form aria-label="Вопрос для внешней разведки" className="flex flex-col gap-2" onSubmit={event => {
+          event.preventDefault();
+          if (!scoutTask.trim() || busy || sending || !scoutAction.available) return;
+          void run(scoutAction, scoutTask.trim());
+        }}>
+          <label className="flex flex-col gap-1 text-xs text-muted-foreground">Что выяснить в интернете?
+            <textarea autoFocus required maxLength={RESEARCH_TASK_MAX_LENGTH} rows={4} value={scoutTask} disabled={sending || busy}
+              placeholder="Опишите вопрос, спорный выбор или тему, по которой нужно собрать мнения, опыт и факты" onChange={event => setScoutTask(event.target.value)}
+              className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50" />
+          </label>
+          <p className="m-0 text-xs text-muted-foreground">До {RESEARCH_TASK_MAX_LENGTH} символов. Разведчики соберут мнения, опыт, противоречия и критерии выбора в .ai-factory/scout/.</p>
+          {scoutError && <Callout tone="error" role="alert">{scoutError}</Callout>}
+          <div className="flex flex-wrap gap-2">
+            <Button type="submit" size="sm" disabled={!scoutTask.trim() || sending || busy || !scoutAction.available}><ActionIcon id="scout" />Запустить разведку</Button>
+            <Button type="button" size="sm" variant="outline" disabled={sending} onClick={() => { setScoutOpen(false); setScoutTask(''); setScoutError(''); }}>Отмена</Button>
           </div>
         </form>}
         {(() => { const items = snapshot.actions.filter(a => a.group === 'maintenance' && !updates.includes(a) && !contextSetupInDetails(snapshot, a.id) && !(hasPreparation && (a.id === 'setup-context' || a.id === 'basic-install')) && !(delegation && a.id === 'setup-context'));

@@ -1408,6 +1408,21 @@ test('a broken project AI Factory config keeps the plugin-shipped scout chip ava
     assert.equal(item.available, true, item.reason);
   } finally { await h.harness.lifecycle.dispose(); }
 });
+test('run with actionId scout dispatches /aif-scout or $aif-scout with the user question and requires researchTask', async () => {
+  const h = await setup(); try {
+    await assert.rejects(h.harness.behavior.callRpc('run', { ...runInput(), actionId: 'scout' }), /Опишите вопрос или тему для внешней разведки/);
+    const res = await h.harness.behavior.callRpc('run', {
+      ...runInput(),
+      actionId: 'scout',
+      researchTask: 'Что думают разработчики про SQLite в продакшене?',
+    }) as any;
+    assert.equal(res.sent, true);
+    assert.equal(h.sends, 1);
+    const sent = h.harness.inspection.sdk.callsTo('threads.send')[0][0] as any;
+    assert.equal(sent.input[0].text, '$aif-scout "Что думают разработчики про SQLite в продакшене?"');
+    assert.match(sent.input[1].text, /Вопрос для внешней разведки:/);
+  } finally { await h.harness.lifecycle.dispose(); }
+});
 test('a blocking last-answer gate also stops advancing from a workflow card without blocking re-verification', async () => {
   const h = await setup(); try {
     h.value = { ...h.value, target: { ...h.value.target!, tasks: h.value.target!.tasks.map(t => ({ ...t, done: true })) } };

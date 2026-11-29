@@ -1460,3 +1460,31 @@ test('the message card keeps bordered sections while the panel groups sections w
     assert(!panelBlock.classList.contains('border'));
   } finally { panel.lifecycle.unmount(); }
 });
+
+test('«Внешняя разведка» button opens the question form, dispatches scout with researchTask, and hides on invalid profile', async () => {
+  const s = data();
+  const calls: any[] = [];
+  const card = renderSlot(app.messageDirectives[0], props, { rpc: {
+    status: () => s,
+    run: (input: any) => { calls.push(input); return { sent: true, message: 'Команда отправлена в этот чат.' }; },
+  } });
+  try {
+    const btn = await card.findByRole('button', { name: 'Внешняя разведка' });
+    fireEvent.click(btn);
+    const input = await card.findByLabelText('Что выяснить в интернете?');
+    fireEvent.change(input, { target: { value: '  Что люди говорят про Bun vs Node в продакшене?  ' } });
+    fireEvent.click(card.getByRole('button', { name: 'Запустить разведку' }));
+    await waitFor(() => assert.equal(calls.length, 1));
+    assert.equal(calls[0].actionId, 'scout');
+    assert.equal(calls[0].researchTask, 'Что люди говорят про Bun vs Node в продакшене?');
+    await waitFor(() => assert.equal(card.queryByLabelText('Что выяснить в интернете?'), null));
+  } finally { card.lifecycle.unmount(); }
+
+  const invalid = snapshot({ profile: 'invalid', target: null });
+  invalid.actions = workflowActions(invalid);
+  const brokenCard = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => invalid } });
+  try {
+    await brokenCard.findByRole('button', { name: 'Обновить AI Factory' });
+    assert.equal(brokenCard.queryByRole('button', { name: 'Внешняя разведка' }), null);
+  } finally { brokenCard.lifecycle.unmount(); }
+});

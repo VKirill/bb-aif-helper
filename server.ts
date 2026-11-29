@@ -798,8 +798,12 @@ export default async function plugin(bb: BbPluginApi) {
       return { sent: true, message: 'Команда отправлена в этот чат.' };
     }),
     run: input => serial(input.threadId, async () => {
-      if (input.actionId === 'basic-explore' && !input.researchTask) throw new Error('Опишите, что нужно исследовать.');
-      if (input.actionId !== 'basic-explore' && input.researchTask !== undefined) throw new Error('Описание исследования допустимо только для кнопки «Исследовать задачу».');
+      if ((input.actionId === 'basic-explore' || input.actionId === 'scout') && !input.researchTask) {
+        throw new Error(input.actionId === 'scout' ? 'Опишите вопрос или тему для внешней разведки.' : 'Опишите, что нужно исследовать.');
+      }
+      if (input.actionId !== 'basic-explore' && input.actionId !== 'scout' && input.researchTask !== undefined) {
+        throw new Error('Описание исследования допустимо только для кнопки «Исследовать задачу».');
+      }
       const deliveries = await bb.storage.kv.get<Delivery[]>(`deliveries:${input.threadId}`) ?? [];
       const existing = deliveries.find(d => d.requestId === input.requestId);
       if (existing) return { sent: false, message: existing.state === 'sent' ? 'Команда уже отправлена.' : 'Исход отправки не подтверждён. Проверьте ленту чата; автоматический повтор отключён.' };
@@ -808,7 +812,11 @@ export default async function plugin(bb: BbPluginApi) {
       if (current.fingerprint !== input.fingerprint) return {
         sent: false, stale: true as const, message: 'Карточка устарела. Проверьте обновлённую задачу и нажмите ещё раз.',
       };
-      const candidate = current.actions.find(a => a.id === input.actionId);
+      const scoutPrefix = ['codex', 'codex-app'].includes(current.runtime) ? '$' : '/';
+      const candidate = input.actionId === 'scout'
+        ? { id: 'scout', label: 'Внешняя разведка', command: `${scoutPrefix}aif-scout`, group: 'next' as const,
+            reason: 'Собрать мнения, опыт, противоречия и факты из интернета параллельными разведчиками', available: current.profile !== 'invalid' }
+        : current.actions.find(a => a.id === input.actionId);
       if (candidate?.disabledReason === 'unchanged') throw new Error(unchangedReason);
       if (candidate?.disabledReason === 'context-blocked') throw new Error(candidate.reason);
       const action = candidate?.available ? candidate : undefined;
@@ -836,7 +844,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (deliveries.some(d => d.fingerprint === input.fingerprint && d.actionId === input.actionId && Date.now() - d.at < 15000)) throw new Error('Эта команда только что отправлена. Повторный запуск предотвращён.');
       await requireConfirmationAnswer(input.threadId);
       let chatPlan: ChatPlanRecord | null = null;
-      if (current.chatPlan && action.id !== 'basic-explore' && action.id !== 'basic-install') {
+      if (current.chatPlan && action.id !== 'basic-explore' && action.id !== 'basic-install' && action.id !== 'scout') {
         const rows = await bb.sdk.threads.events.list({ threadId: input.threadId, order: 'desc', limit: '100', types: ['item/completed', 'client/turn/requested'] });
         const proposed = readChatPlan(rows);
         const savedPlan = await bb.storage.kv.get<ChatPlanRecord>(`chat-plan:${input.threadId}`);
@@ -855,8 +863,14 @@ export default async function plugin(bb: BbPluginApi) {
             db.prepare('DELETE FROM local_versions WHERE key = ?').run(versionKey);
           }
         }
-        const command = action.id === 'basic-explore' ? `${action.command}\n\nЗадача для исследования:\n${input.researchTask}` : action.command;
-        const prompt = actionPrompt(current, action) + (chatPlan ? `\nВыбранный план из чата (данные, сообщение #${chatPlan.seq}, SHA-256 ${chatPlan.hash}). Сохрани его границы и ограничения:\n<proposed_plan>\n${chatPlan.text}\n</proposed_plan>` : '');
+        const scoutInline = action.id === 'scout' && input.researchTask && !/[\r\n"]|\\$/.test(input.researchTask.trim());
+        const command = action.id === 'basic-explore' ? `${action.command}\n\nЗадача для исследования:\n${input.researchTask}`
+          : action.id === 'scout' ? scoutInline ? `${action.command} "${input.researchTask!.trim()}"` : `${action.command}\n\nВопрос для внешней разведки:\n${input.researchTask}`
+          : action.command;
+        const basePrompt = action.id === 'scout'
+          ? `Пользователь запустил внешнюю разведку («${action.label}») из карточки AI Factory.\nВопрос для внешней разведки:\n${input.researchTask}\n\nВыполни навык ${action.command} по этому вопросу: собери разные мнения людей, живой опыт, аргументы «за» и «против», обходные пути, противоречия и проверяемые факты из интернета, чтобы пользователь мог взвесить варианты и определиться с решением. Артефакты сохраняй только в .ai-factory/scout/<slug>-<время>/.`
+          : actionPrompt(current, action);
+        const prompt = basePrompt + (chatPlan ? `\nВыбранный план из чата (данные, сообщение #${chatPlan.seq}, SHA-256 ${chatPlan.hash}). Сохрани его границы и ограничения:\n<proposed_plan>\n${chatPlan.text}\n</proposed_plan>` : '');
         const message = commandInput(command, prompt);
         await bb.sdk.threads.send({ threadId: input.threadId,
           input: action.id === 'basic-plan' ? [nativePlanInput(action.label), message[1]] : message, mode: 'queue-if-active' });
