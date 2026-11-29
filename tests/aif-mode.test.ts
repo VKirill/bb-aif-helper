@@ -134,3 +134,12 @@ test('aif mention search matches term prefixes in both languages and nothing els
   for (const q of ['', ' AIF ', 'fac', 'фаб', 'реж', 'ai f']) assert.equal(aifMentionItems(q).length, 1, q);
   for (const q of ['xyz', 'aifx', 'plan']) assert.deepEqual(aifMentionItems(q), [], q);
 });
+
+test('aif-scout skill ties waiting to the launch method: wait-worker for BB threads, provider mechanism for native subagents, immediate save for sequential runs', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const skill = await readFile(join(import.meta.dirname, '..', 'skills', 'aif-scout', 'SKILL.md'), 'utf8');
+  assert.match(skill, /дочерний BB-тред жди через `bb plugin run aif-chat wait-worker --worker <id> --json`/);
+  assert.match(skill, /нативного субагента жди механизмом провайдера/);
+  assert.match(skill, /при последовательном выполнении сразу сохраняй результат ветви в `corpus\/<angle-id>\.md`/);
+});

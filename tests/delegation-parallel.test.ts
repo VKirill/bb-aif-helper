@@ -261,41 +261,61 @@ test('a linked SKILL.md: a read keeps the link and the shared text, a save gives
   assert.equal(await readFile(shared, 'utf8'), stale);
 });
 
-test('a linked SKILL.md stays linked while it carries this project\'s settings; any other model, tier or parallel mode gives the project its own file', async t => {
+test('a shared folder or file link: reading A -> B -> A with different models keeps the link and the shared file; a removed command is reported; a save detaches the folder link', async t => {
   const { symlink, lstat: lstatFile, rm: remove } = await import('node:fs/promises');
-  const base = { mode: 'bb' as const, providerId: 'codex', model: 'gpt-6.2-sol' };
-  const cases = [
-    { name: 'model', a: { ...base, model: 'gpt-6.2-terra' }, check: "--model 'gpt-6.2-sol'" },
-    { name: 'tier', a: { ...base, tier: 'fast' }, check: 'codex/gpt-6.2-sol`' },
-    { name: 'parallel', a: { ...base, parallel: 2 }, check: 'codex/gpt-6.2-sol`' },
-  ];
-  for (const c of cases) {
-    const a = await project(), b = await project();
-    await writeDelegation(a, c.a); await writeDelegation(b, base);
-    const fileA = join(a, CONTEXT_PATH), fileB = join(b, CONTEXT_PATH);
-    const sharedText = await readFile(fileA, 'utf8');
-    await remove(fileB);
-    try { await symlink(fileA, fileB, 'file'); } catch (e: any) {
-      if (process.platform === 'win32' && e.code === 'EPERM') return t.skip('symbolic links need Developer Mode on this Windows runner');
-      throw e;
-    }
-    // B's own settings in the shared file, worded by an older version: the link stays.
-    if (c.name === 'model') {
-      const sameRoot = await project(), same = join(sameRoot, CONTEXT_PATH);
-      await writeDelegation(sameRoot, base);
-      const stale = (await readFile(same, 'utf8')).replace('You stay the coordinator', 'OLD: you stay the coordinator');
-      assert.notEqual(stale, await readFile(same, 'utf8'));
-      await writeFile(same, stale); await remove(fileB); await symlink(same, fileB, 'file');
-      await readDelegation(b);
-      assert.ok((await lstatFile(fileB)).isSymbolicLink(), 'same settings, older wording: the link stays');
-      assert.equal(await readFile(same, 'utf8'), stale);
-      await remove(fileB); await symlink(fileA, fileB, 'file');
-    }
-    await readDelegation(b);
-    assert.ok(!(await lstatFile(fileB)).isSymbolicLink(), `another ${c.name}: B gets its own file`);
-    const own = await readFile(fileB, 'utf8');
-    assert.ok(own.includes(c.check), `B's block carries B's ${c.name}`);
-    assert.ok(!own.includes('spawn-worker') && !own.includes("--service-tier 'fast'"), 'neither parallel workers nor a fast tier B did not choose');
-    assert.equal(await readFile(fileA, 'utf8'), sharedText, 'the shared file is untouched');
+  const modelA = { mode: 'bb' as const, providerId: 'codex', model: 'model-a', parallel: 2 };
+  const modelB = { mode: 'bb' as const, providerId: 'codex', model: 'model-b', tier: 'fast' };
+
+  // 1. Directory junction on `aif-implement` (works on Windows without Developer Mode, macOS and Linux alike).
+  const a = await project(), b = await project();
+  await writeDelegation(a, modelA);
+  await writeDelegation(b, modelB);
+  const dirA = join(a, '.ai-factory/skill-context/aif-implement');
+  const dirB = join(b, '.ai-factory/skill-context/aif-implement');
+  const fileA = join(a, CONTEXT_PATH), fileB = join(b, CONTEXT_PATH);
+  await writeFile(join(dirA, 'notes.md'), 'shared sibling note\n');
+  const sharedText = await readFile(fileA, 'utf8');
+  await remove(dirB, { recursive: true, force: true });
+  await symlink(dirA, dirB, 'junction');
+
+  await readDelegation(a);
+  assert.equal(await readFile(fileA, 'utf8'), sharedText, 'after read(A) the shared file still has model-a');
+  const stateB = await readDelegation(b);
+  assert.equal(stateB.error, null);
+  assert.ok((await lstatFile(dirB)).isSymbolicLink(), 'read(B) keeps the folder link');
+  assert.equal(await readFile(fileA, 'utf8'), sharedText, 'after read(B) the shared file is not overwritten with model-b');
+  await readDelegation(a);
+  assert.equal(await readFile(fileA, 'utf8'), sharedText, 'after read(A -> B -> A) the shared file is unchanged');
+
+  // 2. If the shared block requires a removed command, the link stays and the panel reports which shared file to update.
+  const withRemoved = sharedText.replace('bb plugin run aif-chat spawn-worker', 'bb plugin run aif-chat checkpoint --group 1 --json\nbb plugin run aif-chat spawn-worker');
+  await writeFile(fileA, withRemoved);
+  const staleState = await readDelegation(b);
+  assert.ok((await lstatFile(dirB)).isSymbolicLink(), 'a stale block with a removed command still keeps the link on read');
+  assert.equal(await readFile(fileA, 'utf8'), withRemoved, 'the stale shared file is not rewritten on read');
+  assert.match(staleState.error ?? '', /SKILL\.md/);
+  assert.match(staleState.error ?? '', /checkpoint/);
+
+  // 3. An explicit save in B detaches the folder link, keeps sibling files and leaves A's shared file untouched.
+  await writeDelegation(b, { ...modelB, model: 'model-b-saved' });
+  assert.ok(!(await lstatFile(dirB)).isSymbolicLink(), 'saving in B replaces B\'s folder link with its own folder');
+  assert.ok((await readFile(fileB, 'utf8')).includes('model-b-saved'), 'B\'s own file has B\'s saved model');
+  assert.equal(await readFile(join(dirB, 'notes.md'), 'utf8'), 'shared sibling note\n', 'sibling files in the detached folder are preserved');
+  assert.equal(await readFile(fileA, 'utf8'), withRemoved, 'A\'s shared file is untouched by B\'s save');
+
+  // 4. Direct file symlink with different models also stays untouched across read(A -> B -> A).
+  const c = await project();
+  await writeDelegation(c, modelB);
+  const fileC = join(c, CONTEXT_PATH);
+  await writeFile(fileA, sharedText);
+  await remove(fileC);
+  try { await symlink(fileA, fileC, 'file'); } catch (e: any) {
+    if (process.platform === 'win32' && e.code === 'EPERM') return t.skip('file symbolic links need Developer Mode on this Windows runner');
+    throw e;
   }
+  await readDelegation(a);
+  await readDelegation(c);
+  await readDelegation(a);
+  assert.ok((await lstatFile(fileC)).isSymbolicLink(), 'direct file link stays a link on read even when models differ');
+  assert.equal(await readFile(fileA, 'utf8'), sharedText, 'shared file stays unchanged after read(A -> C -> A)');
 });

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { chmod, cp, lstat, mkdir, readFile, realpath, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { RESEARCH_ROLES } from './model.ts';
 import { insideWorktrees } from './worktree.ts';
 import type { DelegationChoice, DelegationRole, DelegationState, ResearchRole } from './model.ts';
@@ -120,8 +120,8 @@ async function readDelegationNow(root: string): Promise<DelegationState> {
   const base = await readImplement(root);
   // Best effort: a folder that cannot be written (read-only checkout, permissions) still answers the read.
   // A parallel worker's copy is left alone: its patch must carry the worker's edits, not a refreshed block.
-  if (!insideWorktrees(root)) await refreshBlocks(root, base.choice, research).catch(() => undefined);
-  return { ...base, ...research };
+  const linkedError = !insideWorktrees(root) ? await refreshBlocks(root, base.choice, research).catch(() => null) : null;
+  return { ...base, ...(base.error ? {} : { error: linkedError }), ...research };
 }
 
 /**
@@ -129,37 +129,88 @@ async function readDelegationNow(root: string): Promise<DelegationState> {
  * they would keep the old commands (for example `git apply --3way`) until the next save, so every read rewrites a
  * block that differs from what this version generates. Text outside the markers is never touched.
  */
-async function refreshBlocks(root: string, choice: DelegationChoice, research: ResearchSlots) {
+async function refreshBlocks(root: string, choice: DelegationChoice, research: ResearchSlots): Promise<string | null> {
+  const errors: (string | null)[] = [];
   if (choice.mode === 'bb') {
-    await replaceBetweenMarkers(join(root, CONTEXT_PATH), contextBlock(choice), START, END, codeSettings);
-    if (choice.parallel) await replaceBetweenMarkers(join(root, PLAN_CONTEXT_PATH), planRuleBlock(), PLAN_START, PLAN_END, () => '');
+    errors.push(await replaceBetweenMarkers(root, join(root, CONTEXT_PATH), contextBlock(choice), START, END));
+    if (choice.parallel) errors.push(await replaceBetweenMarkers(root, join(root, PLAN_CONTEXT_PATH), planRuleBlock(), PLAN_START, PLAN_END));
   }
   const researchText = researchBlock(research);
-  if (researchText) await replaceBetweenMarkers(join(root, RESEARCH_PATH), researchText, RESEARCH_START, RESEARCH_END, researchSettings);
+  if (researchText) errors.push(await replaceBetweenMarkers(root, join(root, RESEARCH_PATH), researchText, RESEARCH_START, RESEARCH_END));
+  return errors.find((e): e is string => !!e) ?? null;
 }
 
-// The owner's settings a block carries, all of them (provider, model, reasoning, tier, parallel), as modelSpec writes them.
-const codeSettings = (text: string) => /The project owner chose `([^`]*)`/.exec(text)?.[1] ?? '';
-const researchSettings = (text: string) => (text.match(/<!-- research-model[\w-]*: [^>]* -->/g) ?? []).join('\n');
+const CURRENT_PLUGIN_COMMANDS = new Set([
+  'status', 'show', 'save-plan', 'mark-verified', 'check-updates',
+  'reset', 'reset-dispatch', 'spawn-worker', 'bring-back', 'wait-worker',
+]);
+
+function findRemovedCommand(blockText: string): string | null {
+  for (const m of blockText.matchAll(/\bbb plugin run aif-chat\s+([A-Za-z0-9_-]+)/g)) {
+    if (!CURRENT_PLUGIN_COMMANDS.has(m[1])) return m[1];
+  }
+  for (const legacy of ['git apply --3way', 'aif-chat-worktree', 'bb-aif-run.mjs', 'aif_delegate_task', 'bb thread wait']) {
+    if (blockText.includes(legacy)) return legacy;
+  }
+  return null;
+}
+
+/** True when `file` or any parent folder between `root` and `file` is a symbolic link or Windows junction. */
+async function isLinkedPath(root: string, file: string): Promise<boolean> {
+  const base = resolve(root), target = resolve(file);
+  const rel = relative(base, target);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false;
+  let cur = base;
+  for (const part of rel.split(/[\\/]+/)) {
+    cur = join(cur, part);
+    if ((await lstat(cur).catch(() => null))?.isSymbolicLink()) return true;
+  }
+  return false;
+}
+
+/**
+ * Replaces any linked parent folder between `root` and `file` with a local folder copy before an owner's save,
+ * so writing or removing `file` never mutates a folder shared with another project.
+ */
+async function detachLinkedDirs(root: string, file: string) {
+  const base = resolve(root), dir = dirname(resolve(file));
+  const rel = relative(base, dir);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return;
+  let cur = base;
+  for (const part of rel.split(/[\\/]+/)) {
+    cur = join(cur, part);
+    if (!((await lstat(cur).catch(() => null))?.isSymbolicLink())) continue;
+    const target = await realpath(cur).catch(() => null);
+    const tmp = `${cur}.${process.pid}.${randomUUID()}.tmp`;
+    if (target) await cp(target, tmp, { recursive: true, dereference: true });
+    else await mkdir(tmp, { recursive: true });
+    await unlink(cur).catch(() => rmdir(cur));
+    await rename(tmp, cur);
+  }
+}
 
 /**
  * Only the text between existing markers changes: a BOM, indentation and everything else of the owner stay byte for byte.
- * `settings` reads the owner's settings a block carries.
+ * A linked file or a file inside a linked folder is never modified or unlinked on read; if its block requires a removed
+ * command, the returned message tells the panel which shared file needs to be updated.
  */
-async function replaceBetweenMarkers(file: string, block: string, start_: string, end_: string, settings: (text: string) => string) {
-  const linked = (await lstat(file).catch(() => null))?.isSymbolicLink() ?? false;
+async function replaceBetweenMarkers(root: string, file: string, block: string, start_: string, end_: string): Promise<string | null> {
+  const linked = await isLinkedPath(root, file);
   const text = await readText(file);
   const start = text.indexOf(start_);
   const end = text.indexOf(end_, start);
-  if (start < 0 || end < 0) return;
-  // A linked file may be shared by projects: a read never writes through the link. While its block carries this
-  // project's settings the link stays, older wording and all; once its model, tier, reasoning or parallel mode differ,
-  // this project gets its own file (writeAtomic replaces the link), so it never runs on settings it does not show.
-  if (linked && settings(text.slice(start, end)) === settings(block)) return;
+  if (start < 0 || end < 0) return null;
+  if (linked) {
+    const removed = findRemovedCommand(text.slice(start, end));
+    if (!removed) return null;
+    const target = await realpath(file).catch(() => file);
+    return `Общий файл ${target} содержит удалённую команду «${removed}»: обновите его.`;
+  }
   // A file checked out with CRLF (core.autocrlf on Windows) gets the block in CRLF too, so git sees no change.
   const eol = text.slice(start, end).includes('\r\n') ? '\r\n' : '\n';
   const next = `${text.slice(0, start)}${start_}${eol}${block.trim().replace(/\r?\n/g, eol)}${eol}${text.slice(end)}`;
-  if (next !== text) await writeAtomic(file, next);
+  if (next !== text) await writeAtomic(file, next).catch(() => undefined);
+  return null;
 }
 
 async function readImplement(root: string): Promise<Omit<DelegationState, ResearchRole>> {
@@ -360,6 +411,16 @@ export function writeDelegation(root: string, choice: DelegationChoice, role: De
   return serialByRoot(root, () => writeDelegationNow(root, choice, role));
 }
 
+async function saveContextFile(root: string, file: string, current: string, next: string) {
+  if (next) {
+    await detachLinkedDirs(root, file);
+    await writeAtomic(file, next);
+  } else if (current || await lstat(file).catch(() => null)) {
+    await detachLinkedDirs(root, file);
+    await rm(file, { force: true });
+  }
+}
+
 async function writeDelegationNow(root: string, choice: DelegationChoice, role: DelegationRole): Promise<DelegationState> {
   const config = await readConfig(root);
   if (!config) throw new Error('В проекте нет .ai-factory.json: сначала установите AI Factory.');
@@ -368,7 +429,7 @@ async function writeDelegationNow(root: string, choice: DelegationChoice, role: 
     const text = await readText(file);
     const picked = choice.mode === 'bb' ? stripParallel(choice) : choice;
     const next = mergeContextBlock(text, researchBlock({ ...parseResearch(text), [role]: picked }), RESEARCH_START, RESEARCH_END);
-    if (next) await writeAtomic(file, next); else await rm(file, { force: true });
+    await saveContextFile(root, file, text, next);
     return readDelegationNow(root);
   }
   const phases: Json = isObject(config.phases) ? { ...config.phases } : {};
@@ -387,11 +448,11 @@ async function writeDelegationNow(root: string, choice: DelegationChoice, role: 
   let context = '';
   try { context = await readFile(contextFile, 'utf8'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
   const nextContext = mergeContextBlock(context, choice.mode === 'bb' ? contextBlock(choice) : null);
-  if (nextContext) await writeAtomic(contextFile, nextContext); else await rm(contextFile, { force: true });
+  await saveContextFile(root, contextFile, context, nextContext);
   const planFile = join(root, PLAN_CONTEXT_PATH);
   const planText = await readText(planFile);
   const nextPlan = mergeContextBlock(planText, choice.mode === 'bb' && choice.parallel ? planRuleBlock() : null, PLAN_START, PLAN_END);
-  if (nextPlan) await writeAtomic(planFile, nextPlan); else await rm(planFile, { force: true });
+  await saveContextFile(root, planFile, planText, nextPlan);
   let removedLegacy = false;
   try { await rm(join(root, '.ai-factory/bin/bb-aif-run.mjs')); removedLegacy = true; }
   catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
