@@ -283,3 +283,38 @@ test('withTopic gives a bare topic command the gate reason, then the chip sends 
   assert.equal(withTopic('/aif-fix login fails', 'aif-fix', 'other'), '/aif-fix login fails');
   assert.equal(withTopic('/aif-verify', 'aif-verify', 'some reason'), '/aif-verify');
 });
+
+test('commas inside code spans and fenced code blocks stay in the command arguments while prose commas terminate', () => {
+  assert.deepEqual(extractAifInvocations('Следующий шаг:\n> `/aif-fix поправить кнопку, обновить тест`'), [
+    { id: 'aif-fix', command: 'aif-fix поправить кнопку, обновить тест' },
+  ]);
+  assert.deepEqual(extractAifInvocations('`aif-plan шаг 1, шаг 2`'), [
+    { id: 'aif-plan', command: 'aif-plan шаг 1, шаг 2' },
+  ]);
+  assert.deepEqual(extractAifInvocations('`  /aif-fix шаг 1, шаг 2  `'), [
+    { id: 'aif-fix', command: 'aif-fix шаг 1, шаг 2' },
+  ]);
+  assert.deepEqual(extractAifInvocations('`/aif-fix шаг 1 , шаг 2`'), [
+    { id: 'aif-fix', command: 'aif-fix шаг 1 , шаг 2' },
+  ]);
+  assert.deepEqual(extractAifInvocations('`/aif-fix a,b`'), [
+    { id: 'aif-fix', command: 'aif-fix a,b' },
+  ]);
+  assert.deepEqual(extractAifInvocations('```text\n$aif-fix шаг 1, шаг 2\n```'), [
+    { id: 'aif-fix', command: 'aif-fix шаг 1, шаг 2' },
+  ]);
+  assert.deepEqual(extractAifInvocations('Далее /aif-scout "тема 1, тема 2", затем /aif-commit.'), [
+    { id: 'aif-scout', command: 'aif-scout "тема 1, тема 2"' }, { id: 'aif-commit', command: 'aif-commit' },
+  ]);
+  const full = analyzeReply('`/aif-fix шаг 1, шаг 2, шаг 3`').commands.get('aif-fix')!;
+  assert.equal(full, 'aif-fix шаг 1, шаг 2, шаг 3');
+  assert.deepEqual(chipDraft({ text: '', mentions: [] }, `/${full}`, 'aif-fix'), {
+    text: '/aif-fix шаг 1, шаг 2, шаг 3', mentions: [], submit: true,
+  });
+  assert.deepEqual(chipDraft({ text: 'уточнение', mentions: [] }, `/${full}`, 'aif-fix'), {
+    text: '/aif-fix шаг 1, шаг 2, шаг 3\nуточнение', mentions: [], submit: false,
+  });
+  assert.deepEqual(extractAifInvocations('Далее /aif-mode sync, затем /aif-commit.'), [
+    { id: 'aif-mode', command: 'aif-mode sync' }, { id: 'aif-commit', command: 'aif-commit' },
+  ]);
+});
