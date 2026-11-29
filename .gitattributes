@@ -1,2 +1,2 @@
-# DrMax originals are byte copies with published SHA-256: never convert line endings
+# Keep LF line endings in aif-scout reference files
 skills/aif-scout/references/*.md -text

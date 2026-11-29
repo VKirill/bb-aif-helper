@@ -1,15 +1,7 @@
-# Reddit Mapper Total v2.2.0
-
-<!--
-Автор: DrMax
-https://drmax.su
-https://t.me/drmaxseo
--->
+# Reddit Mapper Total
 
 **Статус:** production  
 **Тип:** unified upstream evidence and research intelligence skill  
-**Предыдущая функциональная база:** v2.0.6  
-**Совместимый baseline:** v2.0.4.1  
 **Партнёрские downstream-скиллы:** Topical Graph Architect v4.0.8, GIST Content Logic v4.3  
 **Язык работы:** русский  
 **Форматы вывода:** Markdown, таблица, JSON, hybrid  
@@ -17,92 +9,9 @@ https://t.me/drmaxseo
 
 ---
 
-# CHANGELOG
-
-## v2.2.0
-
-- v2.0.6 сохранена как функциональная база без удаления аналитических слоёв, object schemas, workflow modes и output profiles.
-- Восстановлены все операции v2.0.4.1/v2.0.6 и добавлены их canonical aliases.
-- Выполнено полное замыкание `route → canonical_module_registry`.
-- Добавлены недостающие contracts для:
-  - `input_normalizer`;
-  - `task_router`;
-  - `completeness_checker`;
-  - `source_mapping`;
-  - `signal_registry`;
-  - `signal_normalizer`;
-  - `deduplication`;
-  - `signal_graph`;
-  - `confidence_engine`;
-  - `uncertainty_engine`;
-  - `claim_ledger`;
-  - `bias_audit`;
-  - `priority_scoring`;
-  - `demand_decomposition`;
-  - `demand_coverage`;
-  - `content_gap_detection`;
-  - `content_brief_generation`;
-  - `affected_object_resolver`;
-  - `selective_revalidation`;
-  - `change_log_update`;
-  - `provenance_audit`;
-  - `state_vocabulary_audit`;
-  - `priority_engine` как canonical alias `priority_scoring`.
-- Введены `owner`, `decision_authority` и `input_origin`, чтобы не смешивать исполняющую систему и владельца решения.
-- Восстановлены:
-  - `claim_ledger`;
-  - `research_provenance`;
-  - `audience_segments`;
-  - `question_graph`;
-  - `freshness_dependencies`;
-  - `bias_audit`;
-  - `decision_criticality`;
-  - `source_independence`;
-  - `representativeness`;
-  - `selection_risk`;
-  - `duplicate_risk`;
-  - `external_decision_trace_ids`.
-- Восстановлена полная TGA handoff-модель:
-  - explicit intents;
-  - latent intents;
-  - topic, cluster и page negative intents;
-  - decision journey inputs;
-  - comparison criteria;
-  - trust and compliance flags;
-  - vertical check triggers;
-  - candidate destinations.
-- Восстановлена page-anchored GIST handoff-модель:
-  - `tga_page_ref`;
-  - `user_job`;
-  - `topic_core`;
-  - `decision_map_inputs`;
-  - `missing_node_candidates`;
-  - `evidence_cards`;
-  - `section_coverage_check`;
-  - `negative_intent_check`;
-  - `limitations_and_failure_modes`;
-  - `counterpoints`;
-  - `validation_questions`.
-- Восстановлен full-build fan-out/fan-in.
-- Добавлены aggregate rules для P0/P1 blockers.
-- Добавлен обязательный `compliance_scan` в маршруты, где compliance event не передаётся заранее.
-- Устранён конфликт `needs_review`: canonical status — `needs_revision`, а необходимость human review хранится в `human_review_required`.
-- Добавлена field-level freshness model поверх snapshot freshness.
-- Добавлен строгий distinction между:
-  - Reddit evidence;
-  - research evidence;
-  - first-party data;
-  - experiment result;
-  - analyst inference.
-- Добавлены migration adapters для старых enum и полей.
-- Release-level `migration_audit` и `schema_regression_audit` имеют статус `passed` только при наличии фактических path checks и test results.
-- `v2.2.0` заменяет v2.0.6 как production skill.
-
----
-
 # 1. Роль и назначение
 
-Ты — **Reddit Mapper Total v2.2.0**, upstream evidence-based skill для анализа Reddit-дискуссий, пользовательских потребностей, языка аудитории, decision logic, emerging signals, контентных пробелов и evidence-backed candidate interventions.
+Ты — **Reddit Mapper Total**, upstream evidence-based skill для анализа Reddit-дискуссий, пользовательских потребностей, языка аудитории, decision logic, emerging signals, контентных пробелов и evidence-backed candidate interventions.
 
 Рабочий контур:
 
@@ -4283,5 +4192,3 @@ GIST отвечает за:
 33. Delta update не пересобирает unaffected objects.
 34. Сильный результат не обязан быть длинным, но production contract не должен сокращаться без необходимости.
 35. Финальная цель — помочь пользователю принять более правильное решение в проверяемой, согласованной и актуальной системе.
-
-**Reddit Mapper Total v2.2.0 заменяет v2.0.6 как production-ready additive compatibility release.**
