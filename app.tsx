@@ -13,7 +13,7 @@ import { AIF_MENTION } from './aif-mode.ts';
 import { isBasicPlanPath, usesBasicWorkflow, isCompletedPlan } from './basic-workflow.ts';
 import { mountPlanPresentation } from './plan-presentation.ts';
 import { sessionBriefBlocked } from './session-brief.ts';
-import { preparationCommands, preparationHelp } from './project-preparation.ts';
+import { preparationCommands, preparationHelp, requiredPreparationComplete } from './project-preparation.ts';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -206,6 +206,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const [notice, setNotice] = useState('');
   const [sending, setSending] = useState(false);
   const [savingPreparation, setSavingPreparation] = useState(false);
+  const [localPreparationVisible, setLocalPreparationVisible] = useState<boolean | null>(null);
   const [updatesOpen, setUpdatesOpen] = useState(false);
   const preparationId = useId();
   const updatesId = useId();
@@ -222,7 +223,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const mounted = useRef(true);
   const sendingRef = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  useEffect(() => { setTarget(initialTarget); setNewTask(false); setShowCompleted(false); setResearchOpen(false); setResearchTask(''); setResearchError(''); }, [initialTarget, threadId]);
+  useEffect(() => { setTarget(initialTarget); setNewTask(false); setShowCompleted(false); setResearchOpen(false); setResearchTask(''); setResearchError(''); setLocalPreparationVisible(null); }, [initialTarget, threadId]);
   // BB's shared query cache: cards with the same input share one read; tag invalidation refreshes it, nothing polls.
   // A new task reads without the finished plan and phase; the server answers selectionReset for a plan that is gone.
   const statusInput = newTask ? { threadId, target: '', phase: 'unknown' as Phase, newTask: true } : { threadId, target, phase };
@@ -246,7 +247,12 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       if (mounted.current) { setError(''); setReadFailed(''); }
     } catch (e) { if (mounted.current) setReadFailed(e instanceof Error ? e.message : String(e)); }
   }, [rpc, query, threadId, target, phase, newTask]);
+  const preparationComplete = requiredPreparationComplete(snapshot?.preparation);
   async function togglePreparation(visible: boolean) {
+    if (preparationComplete) {
+      setLocalPreparationVisible(visible);
+      return;
+    }
     setSavingPreparation(true);
     setError('');
     try {
@@ -313,7 +319,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const stateText = snapshot ? snapshot.pendingQuestions ? `ожидаю ответы: ${snapshot.pendingQuestions}` : snapshot.pendingConfirmation ? 'ожидается подтверждение пользователя' : snapshot.pendingConfirmation === null ? 'ожидание подтверждения не проверено' : busy ? 'агент занят' : snapshot.threadState === 'error' ? 'ошибка выполнения BB' : 'агент свободен' : '';
   const preparation = snapshot?.preparation;
   const hasPreparation = !!preparation?.length;
-  const preparationVisible = snapshot?.preparationVisible === true;
+  const preparationVisible = localPreparationVisible ?? snapshot?.preparationVisible === true;
   const updates = snapshot?.actions.filter(a => a.id === 'update-factory' || a.id === 'update-extensions') ?? [];
   const showUpdateIndicator = snapshot && updates.some(a => a.available && !updateInVersionDetails(snapshot, a.id));
   const required = preparation?.filter(step => !step.optional) ?? [];
@@ -378,12 +384,12 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         </button>)}
       </div>}
       <span className={cn('flex items-center gap-2', delegation ? '@max-md/aif:ml-auto' : 'ml-auto')}>
-        {hasPreparation && (!delegation || view === 'nav') && <Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground"
+        {hasPreparation && (!delegation || view === 'nav') && <Hint text={preparationVisible ? 'Скрыть шаги подготовки проекта' : 'Показать шаги подготовки проекта'}><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground"
           disabled={savingPreparation} aria-label={preparationVisible ? 'Скрыть подготовку проекта' : 'Показать подготовку проекта'}
           aria-expanded={preparationVisible} aria-controls={preparationId} onClick={() => void togglePreparation(!preparationVisible)}>
           <Icon name="ListTodo" className="size-4" aria-hidden="true" />
-        </Button>}
-        {snapshot && <Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground data-[update=true]:text-primary"
+        </Button></Hint>}
+        {snapshot && <Hint text={showUpdateIndicator ? 'Версии и расширения · доступно обновление' : 'Показать версии AI Factory и установленные расширения'}><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground data-[update=true]:text-primary"
           aria-label="Версии и обновления" aria-expanded={updatesOpen} aria-controls={updatesId} data-update={showUpdateIndicator || undefined}
           onClick={() => {
             const details = updatesDetails.current;
@@ -394,7 +400,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
             }
             details.open = !details.open;
             if (details.open) details.querySelector('summary')?.focus();
-          }}><Icon name="PackageReceive" className="size-4" aria-hidden="true" /></Button>}
+          }}><Icon name="PackageReceive" className="size-4" aria-hidden="true" /></Button></Hint>}
         <Hint text="Перечитать задачи и проверки; версии CLI/Git и GitHub кэшируются на сутки"><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground" onClick={() => void refresh(false, true)}
           aria-label="Обновить статус AI Factory"><Icon name="RotateCcw" className="size-4" /></Button></Hint>
       </span>
@@ -481,7 +487,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         </Disclosure>}
       </Section>}
 
-      {delegation && view === 'nav' && snapshot.configured && <WorkingSection threadId={threadId} />}
+      {(!delegation || view === 'nav') && snapshot.configured && <WorkingSection threadId={threadId} />}
 
       {(!delegation || view === 'nav') && snapshot.checks.length > 0 &&
         <CheckPanel checks={snapshot.checks} actions={snapshot.actions} renderAction={renderAction}
@@ -642,7 +648,7 @@ function ModelChoice({ role, saved, providerName, environmentId, busy, locked: l
   </div>;
 }
 
-function useDelegationView(threadId: string) {
+function useDelegationView(threadId: string, notifyToast = false) {
   const query = experimental_useRpcQuery({ contract: rpcContract, method: 'delegation', input: { threadId } });
   // A write answers with the new view at once; the tagged read replaces it when it lands.
   const [written, setView] = useState<DelegationView | null>(null);
@@ -651,12 +657,13 @@ function useDelegationView(threadId: string) {
   const appliedRef = useRef<string | null>(null);
   useEffect(() => { setView(null); }, [query.data]);
   useEffect(() => {
+    if (!notifyToast) return;
     const next = query.data?.appliedDefaults;
     if (!next || appliedRef.current === next) return;
     appliedRef.current = next;
     setApplied(next);
     toast.success(next);
-  }, [query.data?.appliedDefaults]);
+  }, [notifyToast, query.data?.appliedDefaults]);
   const view = written ?? query.data ?? null;
   const error = actionError || (query.error ? query.error.message : '');
   return { view, setView, error, setError, load: query.refetch, applied };
@@ -664,7 +671,7 @@ function useDelegationView(threadId: string) {
 
 function DelegationSection({ threadId, environmentId, busy }: { threadId: string; environmentId: string | null; busy: boolean }) {
   const rpc = useRpc<typeof rpcContract>();
-  const { view, setView, error, setError, applied } = useDelegationView(threadId);
+  const { view, setView, error, setError, applied } = useDelegationView(threadId, true);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   if (!view) return <Section label="Исполнители" title="Исполнители">

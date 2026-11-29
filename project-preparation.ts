@@ -1,3 +1,5 @@
+import type { Snapshot } from './model.ts';
+
 export const preparationCommands: Record<string, { skill: string; args?: string; icon: string }> = {
   architecture: { skill: 'aif-architecture', icon: 'Layers' },
   roadmap: { skill: 'aif-roadmap', icon: 'ListEnd' },
@@ -22,3 +24,9 @@ export const preparationHelp: Readonly<Record<string, string>> = {
   build: 'Собирает команды сборки и разработки в одном месте.',
   docker: 'Готовит конфигурацию для запуска проекта в контейнерах.',
 };
+
+/** Returns true when required preparation steps exist and every required step is found. */
+export function requiredPreparationComplete(steps: Snapshot['preparation']): boolean {
+  const required = steps?.filter(step => !step.optional) ?? [];
+  return required.length > 0 && required.every(step => step.state === 'found');
+}

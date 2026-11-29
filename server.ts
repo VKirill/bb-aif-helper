@@ -24,6 +24,7 @@ import { IMPROVE_APPROVAL, pendingImproveProposal } from './improve-approval.ts'
 import { readSessionBrief, sessionBriefBlocked, sessionBriefCommandAvailable, briefCommands, SESSION_BRIEF_COMMAND, type SessionBriefReport } from './session-brief.ts';
 import { GATE_EVIDENCE_COMMAND, gateEvidenceCommandAvailable } from './gate-evidence-command.ts';
 import { registerWorktreeProvider, WORKTREE_PROVIDER_ID } from './worktree-provider.ts';
+import { requiredPreparationComplete } from './project-preparation.ts';
 import { waitWorker } from './worker-wait.ts';
 export { rpcContract } from './contract.ts';
 type Selection = { environmentId: string; target: string; phase: Phase; newTask?: boolean };
@@ -335,7 +336,16 @@ export default async function plugin(bb: BbPluginApi) {
     await chatChecks(input.threadId, environment.id, environment.hostId, snapshot, fresh);
     lockUnchangedChecks(snapshot);
     if (snapshot.preparation?.length) {
-      snapshot.preparationVisible = await bb.storage.kv.get<boolean>(preparationKey(environment)) === true;
+      const key = preparationKey(environment);
+      if (requiredPreparationComplete(snapshot.preparation)) {
+        snapshot.preparationVisible = false;
+        if (await bb.storage.kv.get<boolean>(key)) {
+          await bb.storage.kv.delete(key);
+          bb.log.debug(`aif-chat: cleared completed preparation visibility key=${key}`);
+        }
+      } else {
+        snapshot.preparationVisible = await bb.storage.kv.get<boolean>(key) === true;
+      }
     }
     return snapshot;
   }

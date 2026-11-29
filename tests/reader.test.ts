@@ -95,6 +95,40 @@ test('archived OpenSpec selections release scope without invalidating the projec
   } finally { await f.cleanup(); }
 });
 
+test('deleted and archived AI Factory plans reset selection while unknown files stay invalid', async () => {
+  const f = await fixture();
+  try {
+    await f.write('.ai-factory/plans/other.md', '# Other\n## Tasks\n- [ ] Work\n');
+    await f.write('.ai-factory/archive/plans/done.md', '# Done\n## Tasks\n- [x] Done\n');
+    await f.write('.ai-factory/plans/not-ultra/notes.md', '# Notes\n');
+    await f.write('README.md', '# Readme\n');
+    for (const target of [
+      '.ai-factory/FIX_PLAN.md',
+      'FIX_PLAN.md',
+      '.ai-factory/PLAN.md',
+      '.ai-factory/plans/deleted.md',
+      '.ai-factory/plans/deleted-ultra/index.md',
+    ]) {
+      const s = await collectSnapshot(input(f.root, target));
+      assert.equal(s.profile, 'upstream', target);
+      assert.equal(s.selectionReset, true, target);
+      assert.equal(s.target, null, target);
+    }
+    for (const target of ['.ai-factory/archive/plans/done.md', '.ai-factory/plans/done.md']) {
+      const s = await collectSnapshot(input(f.root, target));
+      assert.equal(s.profile, 'upstream', target);
+      assert.equal(s.selectionReset, true, target);
+      assert.equal(s.target, null, target);
+      assert(s.diagnostics.some(value => value.includes('найден в архиве')), target);
+    }
+    for (const target of ['README.md', '.ai-factory/plans/not-ultra', '.ai-factory/plans/not-ultra/index.md']) {
+      const s = await collectSnapshot(input(f.root, target));
+      assert.equal(s.profile, 'invalid', target);
+      assert(!s.selectionReset, target);
+    }
+  } finally { await f.cleanup(); }
+});
+
 test('completed plans stay on disk and only unfinished plans are auto-selected, independent of verification', async () => {
   const f = await fixture(); try {
     await fs.unlink(path.join(f.root, '.ai-factory.json'));

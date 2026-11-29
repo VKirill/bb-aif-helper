@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin, { cardDirective } from '../server.ts';
-import { snapshot } from './fixtures.ts';
+import { collectSnapshot } from '../reader.ts';
+import { fixture, snapshot } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
 import { VERSION_TTL } from '../versions.ts';
 import { readinessSteps } from '../readiness.ts';
@@ -21,7 +22,7 @@ async function setup() {
   let collections = 0;
   let collectBlock: Promise<void> | null = null;
   let collectFailure = false;
-  let collectHook: ((input: any) => ReturnType<typeof snapshot>) | null = null;
+  let collectHook: ((input: any) => ReturnType<typeof snapshot> | Promise<ReturnType<typeof snapshot>>) | null = null;
   let planSupported = true;
   const savedPlans: any[] = [];
   const verifiedPlans: any[] = [];
@@ -46,12 +47,12 @@ async function setup() {
       collections++; hostInputs.push(structuredClone(input));
       if (collectBlock) await collectBlock;
       if (collectFailure) throw new Error('host unavailable');
-      return structuredClone(collectHook ? collectHook(input) : value);
+      return structuredClone(collectHook ? await collectHook(input) : value);
     },
   });
   await plugin(h.bb);
   return { ...h, get value() { return value; }, set value(v) { value = v; }, get sends() { return sends; },
-    get collections() { return collections; }, setCollectBlock(block: Promise<void> | null) { collectBlock = block; }, setCollectHook(hook: (input: any) => ReturnType<typeof snapshot>) { collectHook = hook; },
+    get collections() { return collections; }, setCollectBlock(block: Promise<void> | null) { collectBlock = block; }, setCollectHook(hook: (input: any) => ReturnType<typeof snapshot> | Promise<ReturnType<typeof snapshot>>) { collectHook = hook; },
     get hostInputs() { return hostInputs; }, get hostCalls() { return hostCalls; }, get savedPlans() { return savedPlans; }, get verifiedPlans() { return verifiedPlans; },
     setSaveFailure(value: boolean) { saveFailure = value; }, setCollectFailure(fails: boolean) { collectFailure = fails; }, setPlanSupported(value: boolean) { planSupported = value; },
     setEvents(rows: any[]) { events = rows; }, setEventsFailure(fails: boolean) { eventsFailure = fails; }, setEventsHook(hook: () => void) { eventsHook = hook; }, setOutput(text: string | null) { output = text; }, setQueued(count: number) { thread = { ...thread, queuedMessageCount: count }; },
@@ -88,6 +89,30 @@ test('preparation visibility is shared within a project and scoped by folder in 
     assert.equal((await status('personal_one')).preparationVisible, true);
     assert.equal((await status('personal_two')).preparationVisible, false);
     assert.equal(h.sends, 0);
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('completed required preparation steps hide preparation and clear stored visibility', async () => {
+  const h = await setup();
+  try {
+    h.value.preparation = [
+      { id: 'install', label: 'Установить AI Factory', optional: false, state: 'found', paths: ['.ai-factory.json'] },
+      { id: 'describe', label: 'Описать проект', optional: false, state: 'found', paths: ['.ai-factory/DESCRIPTION.md'] },
+      { id: 'architecture', label: 'Описать архитектуру', optional: false, state: 'missing', paths: ['.ai-factory/ARCHITECTURE.md'] },
+      { id: 'ci', label: 'Настроить CI', optional: true, state: 'missing', paths: ['.github/workflows/ci.yml'] },
+    ];
+    const status = (force = false) =>
+      h.harness.behavior.callRpc('status', { threadId: 'thr_test', force }) as Promise<typeof h.value>;
+    await h.harness.behavior.callRpc('setPreparationVisibility', { threadId: 'thr_test', visible: true });
+    assert.equal((await status(true)).preparationVisible, true);
+    assert.equal(await h.bb.storage.kv.get<boolean>('preparation-visible:proj_test'), true);
+
+    h.value.preparation = h.value.preparation.map(step => step.id === 'architecture' ? { ...step, state: 'found' } : step);
+    assert.equal((await status(true)).preparationVisible, false);
+    assert.equal(await h.bb.storage.kv.get<boolean>('preparation-visible:proj_test'), undefined);
+
+    h.value.preparation = h.value.preparation.map(step => step.id === 'architecture' ? { ...step, state: 'missing' } : step);
+    assert.equal((await status(true)).preparationVisible, false);
   } finally { await h.harness.lifecycle.dispose(); }
 });
 
@@ -405,6 +430,38 @@ test('an archived native selection clears persistently, enables sync and retains
     assert.equal(h.sends, 0);
     assert.equal(live.inspection.sdk.callsTo('threads.send').length, 0);
   } finally { await live.lifecycle.dispose(); }
+});
+
+test('deleted AI Factory plans clear selection via status while non-plan and invalid targets stay invalid', async () => {
+  const f = await fixture();
+  const h = await setup();
+  const live = h.harness;
+  try {
+    await f.write('.ai-factory/plans/other.md', '# Other\n## Tasks\n- [ ] Work\n');
+    h.harness.sdk.stub('environments.get', async () => ({
+      id: 'env_test', projectId: 'proj_test', path: f.root, hostId: 'host_test', status: 'ready', lifecycle: { phase: 'active' },
+    }) as any);
+    h.setCollectHook(input => collectSnapshot(input));
+
+    for (const deletedTarget of ['.ai-factory/FIX_PLAN.md', '.ai-factory/PLAN.md', '.ai-factory/plans/deleted.md']) {
+      await h.bb.storage.kv.set('selection:thr_test', { environmentId: 'env_test', target: deletedTarget, phase: 'plan' });
+      const recovered = await live.behavior.callRpc('status', { threadId: 'thr_test', force: true }) as any;
+      assert.equal(recovered.profile, 'upstream', deletedTarget);
+      assert.equal(recovered.selectionReset, true, deletedTarget);
+      assert.equal(recovered.target, null, deletedTarget);
+      assert.equal((await h.bb.storage.kv.get<any>('selection:thr_test'))!.target, '', deletedTarget);
+    }
+
+    await f.write('README.md', '# Readme\n');
+    for (const invalidTarget of ['README.md', '../secret.md']) {
+      const invalid = await live.behavior.callRpc('status', { threadId: 'thr_test', target: invalidTarget, force: true }) as any;
+      assert.equal(invalid.profile, 'invalid', invalidTarget);
+      assert(!invalid.selectionReset, invalidTarget);
+    }
+  } finally {
+    await live.lifecycle.dispose();
+    await f.cleanup();
+  }
 });
 
 test('mark-verified writes only the selected completed basic plan and never starts an agent', async () => {
