@@ -698,7 +698,9 @@ test('workflow panel reads its owning thread and exposes maintenance without a t
 test('panel uses the BB provider/model picker and saves exactly its selection', async () => {
   const tab = app.tabs.find(t => t.id === 'workflow')!;
   const saved: unknown[] = [];
-  const view = (choice: unknown, research: unknown = { mode: 'self' }) => ({ choice, research, research2: { mode: 'self' }, research3: { mode: 'self' }, configured: true, foreign: null, error: null, providers: [{ id: 'codex', name: 'Codex' }],
+  const view = (choice: unknown, research: unknown = { mode: 'self' }) => ({ choice, research, research2: { mode: 'self' }, research3: { mode: 'self' },
+    verify: { mode: 'self' }, review: { mode: 'self' }, checkersEnabled: { verify: true, review: true },
+    configured: true, foreign: null, error: null, providers: [{ id: 'codex', name: 'Codex' }],
     defaults: null, appliedDefaults: null,
     children: [{ id: 'thr_child', title: 'Задача 1', status: 'active', providerId: 'codex', updatedAt: '2026-11-17T00:00:00Z', worktree: false, execution: null, fallback: null, mismatch: null }] });
   const slot = renderSlot(tab as any, { threadId: 'thr_panel', environment: { id: 'env_panel' } }, { rpc: {
@@ -1220,8 +1222,12 @@ test('«Другие команды» in the tab offers roadmap and archive with
   } finally { slot.lifecycle.unmount(); }
 });
 
-function delegView(patch: { children?: any[]; defaults?: any; appliedDefaults?: string | null } = {}) {
+function delegView(patch: {
+  children?: any[]; defaults?: any; appliedDefaults?: string | null;
+  verify?: any; review?: any; checkersEnabled?: { verify: boolean; review: boolean };
+} = {}) {
   return { choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' },
+    verify: { mode: 'self' }, review: { mode: 'self' }, checkersEnabled: { verify: true, review: true },
     configured: true, foreign: null, error: null, providers: [{ id: 'codex', name: 'Codex' }],
     children: [], defaults: null, appliedDefaults: null, ...patch };
 }
@@ -1564,4 +1570,128 @@ test('«Внешняя разведка» button opens the question form, dispat
     await brokenCard.findByRole('button', { name: 'Обновить AI Factory' });
     assert.equal(brokenCard.queryByRole('button', { name: 'Внешняя разведка' }), null);
   } finally { brokenCard.lifecycle.unmount(); }
+});
+
+test('«Проверка» and «Ревью» rows render in «Настройки → Исполнители» and save via setDelegation', async () => {
+  const tab = app.tabs.find(t => t.id === 'workflow')!;
+  const saved: any[] = [];
+  let current = delegView();
+  const slot = renderSlot(tab as any, { threadId: 'thr_checkers_cfg', environment: { id: 'env_checkers_cfg' } }, { rpc: {
+    status: () => data(),
+    delegation: () => current,
+    setDelegation: (input: any) => {
+      saved.push(input);
+      current = { ...current, [input.role]: input.choice };
+      return current;
+    },
+  } });
+  try {
+    fireEvent.click(await slot.findByRole('tab', { name: /Настройки/ }));
+    await slot.findByRole('button', { name: 'Изменить: Проверка' });
+    await slot.findByRole('button', { name: 'Изменить: Ревью' });
+
+    fireEvent.click(slot.getByRole('button', { name: 'Изменить: Проверка' }));
+    const verifyGroup = await slot.findByRole('radiogroup', { name: 'Кто проверяет реализацию' });
+    fireEvent.click(within(verifyGroup).getByRole('radio', { name: 'Другая модель' }));
+    const verifyPicker = within(await slot.findByTestId('bb-provider-model-picker'));
+    fireEvent.change(verifyPicker.getByLabelText('Provider ID'), { target: { value: 'codex' } });
+    fireEvent.change(verifyPicker.getByLabelText('Model'), { target: { value: 'gpt-6.2-sol' } });
+    fireEvent.change(verifyPicker.getByLabelText('Reasoning level'), { target: { value: 'high' } });
+    fireEvent.click(verifyPicker.getByRole('button', { name: 'Apply execution selection' }));
+    fireEvent.click(await slot.findByRole('button', { name: 'Сохранить' }));
+    await waitFor(() => assert.equal(saved.length, 1));
+    assert.deepEqual(saved[0], { threadId: 'thr_checkers_cfg', role: 'verify', choice: { mode: 'bb', providerId: 'codex', model: 'gpt-6.2-sol', reasoning: 'high' } });
+    await slot.findByText('Codex · gpt-6.2-sol · high');
+
+    fireEvent.click(slot.getByRole('button', { name: 'Изменить: Ревью' }));
+    const reviewGroup = await slot.findByRole('radiogroup', { name: 'Кто делает code review' });
+    fireEvent.click(within(reviewGroup).getByRole('radio', { name: 'Другая модель' }));
+    const reviewPicker = within(await slot.findByTestId('bb-provider-model-picker'));
+    fireEvent.change(reviewPicker.getByLabelText('Provider ID'), { target: { value: 'codex' } });
+    fireEvent.change(reviewPicker.getByLabelText('Model'), { target: { value: 'gpt-6.2-luna' } });
+    fireEvent.click(reviewPicker.getByRole('button', { name: 'Apply execution selection' }));
+    fireEvent.click(await slot.findByRole('button', { name: 'Сохранить' }));
+    await waitFor(() => assert.equal(saved.length, 2));
+    assert.deepEqual(saved[1], { threadId: 'thr_checkers_cfg', role: 'review', choice: { mode: 'bb', providerId: 'codex', model: 'gpt-6.2-luna', reasoning: 'high' } });
+    await slot.findByText(/Codex · gpt-6\.2-luna/);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('«Независимые проверки» hides when both checkers use self and appears when at least one uses a BB model, even without an active plan', async () => {
+  const tab = app.tabs.find(t => t.id === 'workflow')!;
+  const selfSlot = renderSlot(tab as any, { threadId: 'thr_chk_self', environment: { id: 'env_chk_self' } }, { rpc: {
+    status: () => data(),
+    delegation: () => delegView(),
+  } });
+  try {
+    await selfSlot.findByText('Сейчас');
+    await waitFor(() => assert(selfSlot.inspection.rpcCalls.some(c => c.method === 'delegation')));
+    assert.equal(selfSlot.queryByRole('region', { name: 'Независимые проверки' }), null);
+  } finally { selfSlot.lifecycle.unmount(); }
+
+  const noPlan = snapshot({ target: null, checks: [], phase: 'unknown' });
+  noPlan.actions = workflowActions(noPlan);
+  const reviewSlot = renderSlot(tab as any, { threadId: 'thr_chk_noplan', environment: { id: 'env_chk_noplan' } }, { rpc: {
+    status: () => noPlan,
+    delegation: () => delegView({ review: { mode: 'bb', providerId: 'codex', model: 'gpt-6.2-luna' } }),
+  } });
+  try {
+    const section = within(await reviewSlot.findByRole('region', { name: 'Независимые проверки' }));
+    section.getByText('Ревью');
+    section.getByText('Codex · gpt-6.2-luna');
+    assert.equal(section.queryByText('Проверка'), null);
+    fireEvent.click(reviewSlot.getByRole('tab', { name: /Настройки/ }));
+    await reviewSlot.findByRole('button', { name: 'Изменить: Код' });
+    assert.equal(reviewSlot.queryByRole('region', { name: 'Независимые проверки' }), null);
+  } finally { reviewSlot.lifecycle.unmount(); }
+});
+
+test('quick checker toggle switches via setCheckerEnabled, updates aria-pressed, preserves model text, and works while busy', async () => {
+  const tab = app.tabs.find(t => t.id === 'workflow')!;
+  const busySnap = snapshot({ threadState: 'active' });
+  busySnap.actions = workflowActions(busySnap);
+  const calls: any[] = [];
+  let failNext = false;
+  let current = delegView({
+    verify: { mode: 'bb', providerId: 'codex', model: 'gpt-6.2-sol', reasoning: 'high' },
+    review: { mode: 'bb', providerId: 'codex', model: 'gpt-6.2-luna' },
+    checkersEnabled: { verify: true, review: false },
+  });
+  const slot = renderSlot(tab as any, { threadId: 'thr_toggle', environment: { id: 'env_toggle' } }, { rpc: {
+    status: () => busySnap,
+    delegation: () => current,
+    setCheckerEnabled: (input: any) => {
+      calls.push(input);
+      if (failNext) throw new Error('Не удалось переключить');
+      current = { ...current, checkersEnabled: { ...current.checkersEnabled, [input.role]: input.enabled } };
+      return current;
+    },
+  } });
+  try {
+    const section = within(await slot.findByRole('region', { name: 'Независимые проверки' }));
+    const verifyBtn = section.getByRole('button', { name: 'Делегирование: Проверка' }) as HTMLButtonElement;
+    const reviewBtn = section.getByRole('button', { name: 'Делегирование: Ревью' }) as HTMLButtonElement;
+    assert.equal(verifyBtn.disabled, false);
+    assert.equal(reviewBtn.disabled, false);
+    assert.equal(verifyBtn.textContent, 'Вкл');
+    assert.equal(verifyBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(reviewBtn.textContent, 'Выкл');
+    assert.equal(reviewBtn.getAttribute('aria-pressed'), 'false');
+
+    fireEvent.click(verifyBtn);
+    await waitFor(() => assert.deepEqual(calls[0], { threadId: 'thr_toggle', role: 'verify', enabled: false }));
+    await waitFor(() => assert.equal(verifyBtn.getAttribute('aria-pressed'), 'false'));
+    assert.equal(verifyBtn.textContent, 'Выкл');
+    section.getByText('Codex · gpt-6.2-sol · high');
+
+    fireEvent.click(reviewBtn);
+    await waitFor(() => assert.deepEqual(calls[1], { threadId: 'thr_toggle', role: 'review', enabled: true }));
+    await waitFor(() => assert.equal(reviewBtn.getAttribute('aria-pressed'), 'true'));
+    assert.equal(reviewBtn.textContent, 'Вкл');
+    section.getByText('Codex · gpt-6.2-luna');
+
+    failNext = true;
+    fireEvent.click(verifyBtn);
+    await section.findByText('Не удалось переключить');
+  } finally { slot.lifecycle.unmount(); }
 });

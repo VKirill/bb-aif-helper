@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { definePluginApp, useRpc, experimental_useRpcQuery, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView } from './contract.ts';
-import type { DelegationChoice, DelegationRole } from './delegation.ts';
-import { phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
+import { CHECKER_ROLES, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
 import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessHelp, type SkippableStepId } from './readiness.ts';
 import { parseReplyGate } from './gate.ts';
 import { checkHelp, rowActions, supplementaryChecks, toolHelp } from './check-actions.ts';
@@ -520,6 +519,8 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
 
       {(!delegation || view === 'nav') && snapshot.configured && <WorkingSection threadId={threadId} />}
 
+      {delegation && view === 'nav' && snapshot.configured && <CheckerToggleSection threadId={threadId} />}
+
       {(!delegation || view === 'nav') && snapshot.checks.length > 0 &&
         <CheckPanel checks={snapshot.checks} actions={snapshot.actions} renderAction={renderAction}
           openReport={openFile ? path => { if (!openFile(path)) setError('???????? ????? ?????????? ? ???? ???????????.'); } : undefined} />}
@@ -597,6 +598,12 @@ const roleText = {
   research3: { title: 'Разведчик 3', group: 'Кто ищет связи',
     saved: 'Разведчик 3 будет работать на выбранной модели.', self: 'Разведчик 3 снова работает как разведчик 1.',
     selfLabel: 'Как разведчик 1', selfBadge: 'как разведчик 1', note: 'Ищет зависимости и связи. Разведчик 3 берёт и всех следующих, если навык просит больше трёх.' },
+  verify: { title: 'Проверка', group: 'Кто проверяет реализацию',
+    saved: '/aif-verify будет запускаться в чистом субтреде на выбранной модели.', self: 'Проверку /aif-verify снова делает агент этого чата.',
+    note: 'Независимая проверка полноты реализации по плану (/aif-verify). Запускается в чистом субтреде в той же рабочей папке (без отдельной копии), затем отчёт и aif-gate-result возвращаются в этот чат. Хранится в .ai-factory/skill-context/aif-verify/SKILL.md.' },
+  review: { title: 'Ревью', group: 'Кто делает code review',
+    saved: '/aif-review будет запускаться в чистом субтреде на выбранной модели.', self: 'Code review (/aif-review) снова делает агент этого чата.',
+    note: 'Независимое ревью коммита, ветки, PR или текущих изменений (/aif-review). Работает из кнопок панели и при ручном вводе команды в чате. Запускается в чистом субтреде в той же рабочей папке, затем отчёт и aif-gate-result возвращаются в этот чат. Хранится в .ai-factory/skill-context/aif-review/SKILL.md.' },
 } as const satisfies Record<DelegationRole, { title: string; group: string; saved: string; self: string; note: string; selfLabel?: string; selfBadge?: string }>;
 
 const PARALLEL_HELP = 'Независимые задачи плана идут одновременно, каждая в своей копии проекта на этой модели. Между группами координатор делает локальный коммит без push. Задачи, которые правят один и тот же файл, всё равно идут по очереди, поэтому план ускоряется не всегда.';
@@ -733,6 +740,8 @@ function DelegationSection({ threadId, environmentId, busy }: { threadId: string
       <ModelChoice role="research" saved={view.research} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} onSave={save('research')} />
       <ModelChoice role="research2" saved={view.research2} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} onSave={save('research2')} />
       <ModelChoice role="research3" saved={view.research3} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} onSave={save('research3')} />
+      <ModelChoice role="verify" saved={view.verify} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} onSave={save('verify')} />
+      <ModelChoice role="review" saved={view.review} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} onSave={save('review')} />
     </div>
     <DefaultsSection view={view} busy={busy} onChange={changeDefaults} />
     {error && <Callout tone="error" role="status">{error}</Callout>}
@@ -926,6 +935,52 @@ function WorkingSection({ threadId }: { threadId: string }) {
           Открыть<Icon name="ExternalLink" className="size-3.5" /></Button>
       </li>;
     })}</ul>
+  </Section>;
+}
+
+/** Quick toggle on Navigation for configured independent checker roles (/aif-verify, /aif-review); flips only the server flag without clearing the saved model. */
+function CheckerToggleSection({ threadId }: { threadId: string }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const { view, setView, error, setError } = useDelegationView(threadId);
+  const [savingRole, setSavingRole] = useState<CheckerRole | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  if (!view) return null;
+  const activeRoles = CHECKER_ROLES.filter(role => view[role].mode === 'bb');
+  if (activeRoles.length === 0) return null;
+  const providerName = (id: string | null) => view.providers.find(p => p.id === id)?.name ?? id;
+  async function toggle(role: CheckerRole, enabled: boolean) {
+    if (savingRole) return;
+    setSavingRole(role);
+    setError('');
+    try {
+      const next = await rpc.call('setCheckerEnabled', { threadId, role, enabled });
+      if (mounted.current) setView(next);
+    } catch (e) {
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (mounted.current) setSavingRole(null);
+    }
+  }
+  return <Section label="Независимые проверки" title="Независимые проверки">
+    <div className="flex min-w-0 flex-col divide-y divide-border">
+      {activeRoles.map(role => {
+        const c = view[role];
+        if (c.mode !== 'bb') return null;
+        const on = view.checkersEnabled[role];
+        const modelLabel = [providerName(c.providerId), c.model, c.reasoning].filter(Boolean).join(' · ');
+        return <div key={role} className="flex min-h-11 items-center gap-2 py-2 first:pt-0 last:pb-0">
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="text-sm font-medium">{roleText[role].title}</span>
+            <span className={cn('block truncate text-xs text-muted-foreground', !on && 'opacity-60')}>{modelLabel}</span>
+          </span>
+          <Button type="button" size="sm" variant={on ? 'default' : 'outline'} aria-pressed={on}
+            aria-label={`Делегирование: ${roleText[role].title}`} disabled={savingRole === role}
+            onClick={() => void toggle(role, !on)}>{on ? 'Вкл' : 'Выкл'}</Button>
+        </div>;
+      })}
+    </div>
+    {error && <Callout tone="error" role="status">{error}</Callout>}
   </Section>;
 }
 

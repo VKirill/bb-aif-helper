@@ -109,6 +109,7 @@ test('«В работе» shows the requested model and warns on fallback and mi
   const child = (patch: Record<string, unknown>) => ({ id: 'thr_x', title: 'Тред', status: 'idle', providerId: 'codex',
     updatedAt: '2026-11-17T00:00:00Z', execution: null, fallback: null, mismatch: null, ...patch });
   const delegation = () => ({ choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' },
+    verify: { mode: 'self' }, review: { mode: 'self' }, checkersEnabled: { verify: true, review: true },
     configured: true, foreign: null, error: null, providers: [{ id: 'codex', name: 'Codex' }], defaults: null, appliedDefaults: null,
     children: [
       child({ id: 'thr_aif', title: 'AIF · demo · 1', status: 'active',
