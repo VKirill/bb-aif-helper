@@ -110,12 +110,14 @@ test('fallback suggestions offer next actions only while the project mode is on'
 
 test('childModel reports the requested model, a later provider fallback and choice mismatches', () => {
   const bb = { mode: 'bb' as const, providerId: 'codex', model: 'gpt-6.2-sol', reasoning: 'high' };
-  const state = { choice: bb, research: { mode: 'self' as const }, research2: bb, research3: { mode: 'self' as const } };
-  const self = { choice: { mode: 'self' as const }, research: { mode: 'self' as const }, research2: { mode: 'self' as const }, research3: { mode: 'self' as const } };
+  const bbVerify = { mode: 'bb' as const, providerId: 'anthropic', model: 'claude-opus-4-5', reasoning: 'medium' };
+  const bbReview = { mode: 'bb' as const, providerId: 'openai', model: 'gpt-6.2-pro', reasoning: 'high' };
+  const state = { choice: bb, research: { mode: 'self' as const }, research2: bb, research3: { mode: 'self' as const }, verify: bbVerify, review: bbReview };
+  const self = { choice: { mode: 'self' as const }, research: { mode: 'self' as const }, research2: { mode: 'self' as const }, research3: { mode: 'self' as const }, verify: { mode: 'self' as const }, review: { mode: 'self' as const } };
   const request = (seq: number, model = 'gpt-6.2-sol', reasoningLevel: string | null = 'high') =>
     ({ seq, type: 'client/turn/requested', data: { execution: { model, ...(reasoningLevel ? { reasoningLevel } : {}) } } });
-  const fallback = (seq: number) => ({ seq, type: 'provider/modelFallback',
-    data: { originalModel: 'gpt-6.2-sol', fallbackModel: 'gpt-6.2-mini', reason: 'refusal' } });
+  const fallback = (seq: number, originalModel = 'gpt-6.2-sol', fallbackModel = 'gpt-6.2-mini') => ({ seq, type: 'provider/modelFallback',
+    data: { originalModel, fallbackModel, reason: 'refusal' } });
 
   assert.deepEqual(childModel([request(1)], { title: 'AIF · demo · 1', providerId: 'codex' }, state),
     { execution: { model: 'gpt-6.2-sol', reasoning: 'high' }, fallback: null, mismatch: null });
@@ -128,6 +130,31 @@ test('childModel reports the requested model, a later provider fallback and choi
   assert.equal(childModel([request(1, 'anything')], { title: 'AIF · demo · 1', providerId: 'codex' }, self).mismatch, null);
   assert.equal(childModel([request(1, 'anything')], { title: 'Обычный тред', providerId: 'codex' }, state).mismatch, null);
   assert.equal(childModel([], { title: 'AIF · demo · 1', providerId: 'codex' }, state).execution, null);
+
+  // Checker child threads: AIF verify · and AIF review ·
+  assert.deepEqual(childModel([request(1, 'claude-opus-4-5', 'medium')], { title: 'AIF verify · plan', providerId: 'anthropic' }, state),
+    { execution: { model: 'claude-opus-4-5', reasoning: 'medium' }, fallback: null, mismatch: null });
+  assert.deepEqual(childModel([request(1, 'gpt-6.2-pro', 'high')], { title: 'AIF review · 3554a6451', providerId: 'openai' }, state),
+    { execution: { model: 'gpt-6.2-pro', reasoning: 'high' }, fallback: null, mismatch: null });
+
+  assert.equal(childModel([request(1, 'gpt-6.2-sol')], { title: 'AIF verify · plan', providerId: 'anthropic' }, state).mismatch,
+    'Ожидалась модель anthropic · claude-opus-4-5');
+  assert.equal(childModel([request(1, 'claude-opus-4-5')], { title: 'AIF verify · plan', providerId: 'codex' }, state).mismatch,
+    'Ожидалась модель anthropic · claude-opus-4-5');
+  assert.equal(childModel([request(1, 'gpt-6.2-sol')], { title: 'AIF review · 3554a6451', providerId: 'openai' }, state).mismatch,
+    'Ожидалась модель openai · gpt-6.2-pro');
+  assert.equal(childModel([request(1, 'gpt-6.2-pro')], { title: 'AIF review · 3554a6451', providerId: 'codex' }, state).mismatch,
+    'Ожидалась модель openai · gpt-6.2-pro');
+
+  assert.equal(childModel([request(1, 'anything')], { title: 'AIF verify · plan', providerId: 'codex' }, self).mismatch, null);
+  assert.equal(childModel([request(1, 'anything')], { title: 'AIF review · 3554a6451', providerId: 'codex' }, self).mismatch, null);
+
+  assert.deepEqual(
+    childModel([fallback(2, 'claude-opus-4-5', 'claude-sonnet-4-5'), request(1, 'claude-opus-4-5', 'medium')], { title: 'AIF verify · plan', providerId: 'anthropic' }, state).fallback,
+    { from: 'claude-opus-4-5', to: 'claude-sonnet-4-5', reason: 'refusal' });
+  assert.deepEqual(
+    childModel([fallback(2, 'gpt-6.2-pro', 'gpt-6.2-mini'), request(1, 'gpt-6.2-pro', 'high')], { title: 'AIF review · 3554a6451', providerId: 'openai' }, state).fallback,
+    { from: 'gpt-6.2-pro', to: 'gpt-6.2-mini', reason: 'refusal' });
 });
 
 test('aif mention search matches term prefixes in both languages and nothing else', () => {

@@ -1,6 +1,6 @@
 import type { defineRpcContract as DefineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { delegationChoiceSchema, delegationDefaultsSchema, delegationRoleSchema, delegationStateSchema, systemOneConnectionSchema } from './model.ts';
+import { CHECKER_ROLES, checkerToggleSchema, delegationChoiceSchema, delegationDefaultsSchema, delegationRoleSchema, delegationStateSchema, systemOneConnectionSchema } from './model.ts';
 import { requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
 import { SKIPPABLE_STEPS } from './readiness.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './live-updates.ts';
@@ -14,6 +14,7 @@ export const delegationViewSchema = delegationStateSchema.extend({
     mismatch: z.string().nullable() })),
   defaults: delegationDefaultsSchema.nullable(),
   appliedDefaults: z.string().nullable(),
+  checkersEnabled: checkerToggleSchema,
 });
 export const aifModeViewSchema = z.object({ projectId: z.string(), on: z.boolean(), configured: z.boolean().nullable() });
 export type DelegationView = z.infer<typeof delegationViewSchema>;
@@ -74,6 +75,10 @@ export const rpcContract = defineRpcContract({
     tags: input => [threadTag(input.threadId)] },
   setDelegation: { input: z.object({ threadId: z.string().min(1).max(200), choice: delegationChoiceSchema, role: delegationRoleSchema.optional() }).strict(), output: delegationViewSchema },
   setDelegationDefaults: { input: z.object({ threadId: z.string().min(1).max(200), action: z.enum(['from-project', 'apply', 'clear']) }).strict(), output: delegationViewSchema },
+  setCheckerEnabled: {
+    input: z.object({ threadId: z.string().min(1).max(200), role: z.enum(CHECKER_ROLES), enabled: z.boolean() }).strict(),
+    output: delegationViewSchema,
+  },
   chipScoring: { input: z.object({}).strict(), output: chipScoringViewSchema,
     tags: () => [CHIP_SCORING_TAG] },
   setChipScoring: { input: chipScoringInput, output: chipScoringViewSchema },
