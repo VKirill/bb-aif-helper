@@ -2,9 +2,9 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { hostContract, hostSignals, rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView } from './contract.ts';
-import { DELEGATION_ROLES, delegationDefaultsSchema, modelSpec } from './delegation.ts';
+import { CHECKER_ROLES, DELEGATION_ROLES, checkerToggleSchema, delegationDefaultsSchema, modelSpec } from './delegation.ts';
 import { childModel, type ChildModel } from './child-model.ts';
-import type { DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from './delegation.ts';
+import type { CheckerRole, CheckerToggle, DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from './delegation.ts';
 import { PLUGIN_SKILLS, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, type CardRequest, type ChipScoringState, type Snapshot, type Phase, type Suggestions } from './model.ts';
 import { actionPrompt, workflowActions, commitNavigationDeferred } from './workflow.ts';
 import { applyRan, applySkipped, RUN_CONFIRMED_STEPS } from './readiness.ts';
@@ -479,7 +479,7 @@ export default async function plugin(bb: BbPluginApi) {
   // Requested model per child thread, cached by id + updatedAt so panel refreshes do not re-read events.
   const childModels = new Map<string, ChildModel>();
   async function childModelFor(c: { id: string; title?: string | null; providerId?: string | null; updatedAt: unknown }, state: DelegationState): Promise<ChildModel> {
-    const key = `${c.id}:${String(c.updatedAt)}:${JSON.stringify([state.choice, state.research, state.research2, state.research3])}`;
+    const key = `${c.id}:${String(c.updatedAt)}:${JSON.stringify([state.choice, state.research, state.research2, state.research3, state.verify, state.review])}`;
     const hit = childModels.get(key);
     if (hit) return hit;
     try {
@@ -493,24 +493,52 @@ export default async function plugin(bb: BbPluginApi) {
       return { execution: null, fallback: null, mismatch: null };
     }
   }
+  const checkerToggleKey = (environment: { hostId: string; path: string | null }) =>
+    `checker-delegation:${environment.hostId}:${environment.path!}`;
+  async function readCheckerToggle(environment: { hostId: string; path: string | null }): Promise<CheckerToggle> {
+    const parsed = checkerToggleSchema.safeParse(await bb.storage.kv.get(checkerToggleKey(environment)));
+    return parsed.success ? parsed.data : { verify: true, review: true };
+  }
+  async function setCheckerEnabled(threadId: string, role: CheckerRole, enabled: boolean): Promise<DelegationView> {
+    const { environment } = await context(threadId);
+    const key = checkerToggleKey(environment);
+    await serial(key, async () => {
+      const current = await readCheckerToggle(environment);
+      await bb.storage.kv.set(key, { ...current, [role]: enabled });
+    });
+    bb.log.info(`aif-chat: checker toggle set threadId=${threadId} role=${role} enabled=${enabled}`);
+    invalidateRoot(environment.hostId, environment.path!);
+    bb.rpc.experimental_invalidate([threadTag(threadId)]);
+    return delegationView(threadId);
+  }
   async function delegationView(threadId: string): Promise<DelegationView> {
     const { environment } = await context(threadId);
     const defaults = delegationDefaultsSchema.safeParse(await bb.storage.kv.get<DelegationDefaults>('delegation-defaults'));
-    const [state, providers, children] = await Promise.all([
+    const [state, providers, children, checkersEnabled] = await Promise.all([
       host.call('delegation', { root: environment.path! }, { hostId: environment.hostId }),
       bb.sdk.providers.list({ environmentId: environment.id }).catch(() => []),
       bb.sdk.threads.list({ parentThreadId: threadId, limit: 20 }).catch(() => []),
+      readCheckerToggle(environment),
     ]);
     return { ...state,
       providers: providers.filter(p => p.available).map(p => ({ id: p.id, name: p.displayName })),
       children: await Promise.all(children.map(async c => ({ id: c.id, title: c.title ?? null, status: c.status, providerId: c.providerId ?? null, updatedAt: String(c.updatedAt), worktree: c.environmentIsWorktree === true,
         ...await childModelFor(c, state) }))),
       defaults: defaults.success ? defaults.data : null,
-      appliedDefaults: null };
+      appliedDefaults: null,
+      checkersEnabled };
   }
   async function setDelegation(threadId: string, choice: DelegationChoice, role: DelegationRole = 'implement') {
     const { environment } = await context(threadId);
     const state = await host.call('setDelegation', { root: environment.path!, choice, role }, { hostId: environment.hostId });
+    if (choice.mode === 'bb' && (CHECKER_ROLES as readonly string[]).includes(role)) {
+      const checkerRole = role as CheckerRole;
+      const key = checkerToggleKey(environment);
+      await serial(key, async () => {
+        const current = await readCheckerToggle(environment);
+        await bb.storage.kv.set(key, { ...current, [checkerRole]: true });
+      });
+    }
     await markApplied(environment);
     bb.log.info(`aif-chat: delegation saved threadId=${threadId} role=${role} mode=${choice.mode}`);
     if (state.removedLegacy) bb.log.info(`aif-chat: removed legacy runner root=${environment.path}`);
@@ -526,7 +554,7 @@ export default async function plugin(bb: BbPluginApi) {
       await bb.storage.kv.delete('delegation-defaults');
     } else if (action === 'from-project') {
       const state = await host.call('delegation', { root }, { hostId });
-      const defaults: DelegationDefaults = { implement: state.choice, research: state.research, research2: state.research2, research3: state.research3 };
+      const defaults: DelegationDefaults = { implement: state.choice, research: state.research, research2: state.research2, research3: state.research3, verify: state.verify, review: state.review };
       if (DELEGATION_ROLES.every(role => defaults[role].mode === 'self')) throw new Error('В этом проекте у всех ролей «Этот агент» — брать нечего.');
       await bb.storage.kv.set('delegation-defaults', defaults);
     } else {
@@ -554,7 +582,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function markApplied(environment: { hostId: string; path: string | null }) {
     await bb.storage.kv.set(appliedDefaultsKey(environment), new Date().toISOString());
   }
-  const ROLE_NAMES: Record<DelegationRole, string> = { implement: 'Код', research: 'Разведчик 1', research2: 'Разведчик 2', research3: 'Разведчик 3' };
+  const ROLE_NAMES: Record<DelegationRole, string> = { implement: 'Код', research: 'Разведчик 1', research2: 'Разведчик 2', research3: 'Разведчик 3', verify: 'Проверка', review: 'Ревью' };
   async function autoApplyDefaults(threadId: string): Promise<string | null> {
     const { environment } = await context(threadId);
     const root = environment.path!;
@@ -565,7 +593,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (await bb.storage.kv.get(appliedDefaultsKey(environment))) return null;
       const state = await host.call('delegation', { root }, { hostId });
       if (!state.configured || state.error !== null
-        || state.choice.mode !== 'self' || state.research.mode !== 'self' || state.research2.mode !== 'self' || state.research3.mode !== 'self') return null;
+        || !DELEGATION_ROLES.every(role => (role === 'implement' ? state.choice : state[role]).mode === 'self')) return null;
       let roles: DelegationRole[];
       try {
         roles = await applyDefaults(root, hostId, parsed.data, state.foreign);
@@ -807,6 +835,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     setDelegation: input => serial(`delegation:${input.threadId}`, () => setDelegation(input.threadId, input.choice, input.role)),
     setDelegationDefaults: input => serial(`delegation:${input.threadId}`, () => setDelegationDefaults(input.threadId, input.action)),
+    setCheckerEnabled: input => setCheckerEnabled(input.threadId, input.role, input.enabled),
     chipScoring: () => chipScoringView(),
     checkChipScoring: async () => {
       await evaluateChips('Implementation is complete. Verify the changes against the plan.', [
@@ -959,7 +988,19 @@ export default async function plugin(bb: BbPluginApi) {
         const basePrompt = action.id === 'scout'
           ? `Пользователь запустил внешнюю разведку («${action.label}») из карточки AI Factory.\nВопрос для внешней разведки:\n${input.researchTask}\n\nВыполни навык ${action.command} по этому вопросу: собери разные мнения людей, живой опыт, аргументы «за» и «против», обходные пути, противоречия и проверяемые факты из интернета, чтобы пользователь мог взвесить варианты и определиться с решением. Артефакты сохраняй только в .ai-factory/scout/<slug>-<время>/.`
           : actionPrompt(current, action);
-        const prompt = basePrompt + (chatPlan ? `\nВыбранный план из чата (данные, сообщение #${chatPlan.seq}, SHA-256 ${chatPlan.hash}). Сохрани его границы и ограничения:\n<proposed_plan>\n${chatPlan.text}\n</proposed_plan>` : '');
+        const checkerRole: CheckerRole | null = action.id === 'verify' || action.id === 'check-verify' ? 'verify'
+          : action.id === 'check-review' ? 'review' : null;
+        let checkerNote = '';
+        if (checkerRole) {
+          const toggle = await readCheckerToggle(environment).catch(() => null);
+          if (toggle && !toggle[checkerRole]) {
+            const state = await host.call('delegation', { root: environment.path! }, { hostId: environment.hostId }).catch(() => null);
+            if (state?.[checkerRole].mode === 'bb') {
+              checkerNote = '\nДелегирование этой проверки временно выключено переключателем в панели — выполни команду напрямую в текущем чате без вызова spawn-checker.';
+            }
+          }
+        }
+        const prompt = basePrompt + (chatPlan ? `\nВыбранный план из чата (данные, сообщение #${chatPlan.seq}, SHA-256 ${chatPlan.hash}). Сохрани его границы и ограничения:\n<proposed_plan>\n${chatPlan.text}\n</proposed_plan>` : '') + checkerNote;
         const message = commandInput(command, prompt);
         await bb.sdk.threads.send({ threadId: input.threadId,
           input: action.id === 'basic-plan' ? [nativePlanInput(action.label), message[1]] : message, mode: 'queue-if-active' });
@@ -1138,7 +1179,7 @@ export default async function plugin(bb: BbPluginApi) {
       // BB's own record, not a list kept here: every unarchived child this plugin spawned under the chat counts — renamed,
       // restored from the archive or started by an older version — and a failed write can never lose a live worker.
       const running = (await bb.sdk.threads.list({ parentThreadId: threadId, originPluginId: 'aif-chat', archived: false, includeHidden: true, limit: 200 }))
-        .filter(t => !t.archivedAt);
+        .filter(t => !t.archivedAt && t.environmentId !== thread.environmentId);
       if (running.length >= choice.parallel) throw new Error(`Уже запущено исполнителей: ${running.length} из ${choice.parallel}. Дождитесь их, перенесите результат и архивируйте (bb thread archive <id>), затем запускайте следующих.`);
       const { text } = await host.call('readBrief', { path: brief }, { hostId });
       const { sha } = await host.call('headCommit', { root }, { hostId });
@@ -1176,20 +1217,58 @@ export default async function plugin(bb: BbPluginApi) {
       : `Патч не ложится, рабочая папка не изменена:\n${result.error}`;
     return { ok: result.applied || !!result.empty, data: result, text };
   }
+  async function spawnChecker(threadId: string, roleRaw: string | undefined, target: string, brief: string | undefined) {
+    if (roleRaw !== 'verify' && roleRaw !== 'review') throw new Error('Укажите роль проверки: --role verify или --role review.');
+    const role: CheckerRole = roleRaw;
+    if (!brief?.trim()) throw new Error('Укажите файл задания: --brief <файл>.');
+    const { thread, environment } = await context(threadId);
+    const root = environment.path!, hostId = environment.hostId;
+    const state = await host.call('delegation', { root }, { hostId });
+    const choice = state[role];
+    if (choice.mode !== 'bb') {
+      const reason = 'Делегирование роли не настроено: выполните проверку в этом чате.';
+      return { exitCode: 0, data: { delegated: false as const, role, reason }, text: reason };
+    }
+    const toggle = await readCheckerToggle(environment);
+    if (!toggle[role]) {
+      const reason = 'Делегирование роли временно выключено переключателем: выполните проверку в этом чате.';
+      return { exitCode: 0, data: { delegated: false as const, role, reason }, text: reason };
+    }
+    const { text } = await host.call('readBrief', { path: brief }, { hostId });
+    const label = target.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 60).trim() || (role === 'verify' ? 'plan' : 'changes');
+    const title = `AIF ${role} · ${label}`;
+    const prompt = `${text.trim()}\n\nYou are the delegated read-only ${role} worker in the shared workspace. Do NOT edit, create or delete files, do NOT commit, push or switch branches, and do NOT call spawn-checker or spawn child threads to delegate again. Execute the full /aif-${role} check directly and end with the complete report followed by the single final aif-gate-result fenced JSON block.`;
+    const spawned = await bb.sdk.threads.spawn({
+      projectId: thread.projectId, origin: 'plugin', title, prompt,
+      environment: { type: 'reuse', environmentId: environment.id },
+      parentThreadId: threadId, lifecycleOwnerThreadId: threadId, parentNotifications: 'off',
+      providerId: choice.providerId, model: choice.model,
+      ...(choice.reasoning ? { reasoningLevel: choice.reasoning } : {}),
+      serviceTier: choice.tier || 'default',
+      executionInputSources: {
+        providerId: 'explicit', model: 'explicit',
+        ...(choice.reasoning ? { reasoningLevel: 'explicit' as const } : {}),
+        serviceTier: 'explicit',
+      },
+    });
+    bb.log.info(`aif-chat: checker spawned threadId=${threadId} checker=${spawned.id} role=${role}`);
+    return { exitCode: 0, data: { delegated: true as const, id: spawned.id, role, title }, text: `Проверяющий (${role}): ${spawned.id}` };
+  }
   bb.cli.register({
     name: 'aif-chat', summary: 'AI Factory versions, live workflow card and read-only plan/check progress',
     commands: [...['status', 'show', 'save-plan', 'mark-verified', 'check-updates', 'reset', 'reset-dispatch'].map(name => ({ name, summary: name === 'show' ? 'Show a live chat card' : name, usage: `bb plugin run aif-chat ${name} [--thread <id>] [--target <path>] [--phase <phase>] [--json]` })),
       { name: 'spawn-worker', summary: 'Start a parallel worker on its own copy of the project', usage: 'bb plugin run aif-chat spawn-worker --target <plan> --task <id> --brief <file> [--json]' },
+      { name: 'spawn-checker', summary: 'Start an independent read-only verify or review subthread in this workspace', usage: 'bb plugin run aif-chat spawn-checker --role verify|review --brief <file> [--target <label>] [--json]' },
       { name: 'bring-back', summary: 'Apply a parallel worker\'s changes to this workspace', usage: 'bb plugin run aif-chat bring-back --worker <thread id> [--json]' },
       { name: 'wait-worker', summary: 'Wait up to 90 s for a worker of this chat, with no gap between calls', usage: 'bb plugin run aif-chat wait-worker --worker <thread id> [--after <seq>] [--json]' }],
     async run(argv, ctx) {
       try {
         const [command = 'help', ...args] = argv;
-        if (command === 'help' || command === '--help') return { exitCode: 0, stdout: 'bb plugin run aif-chat status|show|save-plan|mark-verified|check-updates|reset|reset-dispatch|spawn-worker|bring-back|wait-worker [--thread ID] [--target PATH] [--phase explore|plan|improve|implement|verify|fix|done] [--json]' };
+        if (command === 'help' || command === '--help') return { exitCode: 0, stdout: 'bb plugin run aif-chat status|show|save-plan|mark-verified|check-updates|reset|reset-dispatch|spawn-worker|spawn-checker|bring-back|wait-worker [--thread ID] [--target PATH] [--phase explore|plan|improve|implement|verify|fix|done] [--json]' };
         const options: Record<string, string> = {}; let json = false;
         for (let i = 0; i < args.length; i++) {
           if (args[i] === '--json') { json = true; continue; }
-          if (!['--thread', '--target', '--phase', '--max', '--group', '--token', '--task', '--brief', '--worker', '--after'].includes(args[i]) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error('Неизвестный аргумент или отсутствует значение.');
+          if (!['--thread', '--target', '--phase', '--max', '--group', '--token', '--task', '--brief', '--worker', '--after', '--role'].includes(args[i]) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error('Неизвестный аргумент или отсутствует значение.');
           if (args[i] in options) throw new Error('Повторяющийся аргумент.');
           const name = args[i]; options[name] = args[++i];
         }
@@ -1245,6 +1324,10 @@ export default async function plugin(bb: BbPluginApi) {
           const result = await waitWorker(bb.sdk.threads, workerId, Number(after));
           const text = `${result.state} seq=${result.seq} quietForMs=${result.quietForMs}\n${result.output ?? ''}`;
           return { exitCode: 0, stdout: json ? JSON.stringify(result) : text };
+        }
+        if (command === 'spawn-checker') {
+          const result = await spawnChecker(input.threadId, options['--role'], input.target, options['--brief']);
+          return { exitCode: result.exitCode, stdout: json ? JSON.stringify(result.data) : result.text };
         }
         if (command === 'spawn-worker' || command === 'bring-back') {
           // Launches of one chat run one by one, so two at once cannot both pass the worker limit.
