@@ -94,15 +94,28 @@ export const suggestionsSchema = z.object({
   // 'plan' when the reply had no commands and chips come from the plan's next steps.
   origin: z.enum(['reply', 'plan']).default('reply'),
   items: z.array(z.object({ id: z.string(), command: z.string(), available: z.boolean(), reason: z.string(), probability: z.number().min(0).max(1).nullable().default(null),
-    label: z.string().optional(), kind: z.literal('improve-approval').optional() })),
+    fromContext: z.boolean().optional(), label: z.string().optional(), kind: z.literal('improve-approval').optional() })),
 });
 export type Suggestions = z.infer<typeof suggestionsSchema>;
+export const systemOneConnectionSchema = z.object({
+  endpoint: z.string().trim().max(4096).refine(value => {
+    try {
+      const url = new URL(value);
+      return /^https?:\/\//i.test(value) && url.pathname !== '/' && !url.username && !url.password && !url.hash;
+    } catch { return false; }
+  }, 'Укажите полный HTTP(S) URL с путём к API.'),
+  model: z.string().trim().min(1).max(300),
+}).strict();
 export const chipScoringStateSchema = z.object({
   enabled: z.boolean().default(false),
+  suggestFromContext: z.boolean().default(false),
+  connection: systemOneConnectionSchema.nullable().default(null),
+  revision: z.string().default(''),
   source: z.enum(['catalog', 'manual']).default('catalog'),
   catalogName: z.string().nullable().default(null),
   lastError: z.string().nullable().default(null),
   lastScoredAt: z.number().nullable().default(null),
+  lastRequestAt: z.number().nullable().default(null),
 });
 export type ChipScoringState = z.infer<typeof chipScoringStateSchema>;
 export const RESEARCH_ROLES = ['research', 'research2', 'research3'] as const;

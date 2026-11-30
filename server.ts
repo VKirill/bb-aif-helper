@@ -1,21 +1,21 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { hostContract, hostSignals, rpcContract, type ChipScoringView, type DelegationView } from './contract.ts';
+import { hostContract, hostSignals, rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView } from './contract.ts';
 import { DELEGATION_ROLES, delegationDefaultsSchema, modelSpec } from './delegation.ts';
 import { childModel, type ChildModel } from './child-model.ts';
 import type { DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from './delegation.ts';
 import { PLUGIN_SKILLS, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, type CardRequest, type ChipScoringState, type Snapshot, type Phase, type Suggestions } from './model.ts';
 import { actionPrompt, workflowActions, commitNavigationDeferred } from './workflow.ts';
 import { applyRan, applySkipped, RUN_CONFIRMED_STEPS } from './readiness.ts';
-import { analyzeReply, nextStepItems, withTopic, rulesSyncCommand } from './suggestions.ts';
+import { analyzeReply, contextCandidates, nextStepItems, withTopic, rulesSyncCommand } from './suggestions.ts';
 import { blockedByGate } from './gate.ts';
-import { attachChatChecks, readChatChecks, type ChatCheck } from './check-history.ts';
+import { attachChatChecks, readChatChecks, type ChatCheck, type HistoryRow } from './check-history.ts';
 import { lockUnchangedChecks, unchangedCheck, unchangedReason } from './check-actions.ts';
 import { SnapshotCache } from './snapshot-cache.ts';
 import { AIF_MENTION, aifMentionItems, aifModeInstructions, shouldContribute } from './aif-mode.ts';
 import { versionSampleFresh } from './versions.ts';
-import { DECISIONS_URL, decisionsRequest, decisionsResponseSchema, probabilitiesFor, scoringKey } from './chip-scoring.ts';
+import { DECISIONS_URL, chipContext, decisionsRequest, decisionsResponseSchema, probabilitiesFor, scoringErrorMessage, scoringKey } from './chip-scoring.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './live-updates.ts';
 import { isBasicPlanPath, nativePlanInput } from './basic-workflow.ts';
 import { readChatPlan, type ChatPlanRecord } from './chat-plan.ts';
@@ -33,12 +33,6 @@ type DismissedSuggestions = { sourceKey: string; ids: string[] };
 const suggestionSource = (root: string, output: string | null, proposalSeq?: number) => createHash('sha256')
   .update(JSON.stringify(proposalSeq === undefined ? [root, output] : [root, output, proposalSeq])).digest('hex');
 const CHIP_SCORE_CACHE_LIMIT = 200;
-const chipScoreCache = new Map<string, Record<string, number>>();
-const chipScoreInflight = new Set<string>();
-const rememberChipScore = (key: string, value: Record<string, number>) => {
-  if (!chipScoreCache.has(key) && chipScoreCache.size >= CHIP_SCORE_CACHE_LIMIT) chipScoreCache.delete(chipScoreCache.keys().next().value!);
-  chipScoreCache.set(key, value);
-};
 const chatStorageKey = (threadId: string, environmentId: string, hostId: string, root: string) =>
   `chat-checks:${threadId}:${environmentId}:${createHash('sha256').update(JSON.stringify([hostId, root])).digest('hex')}`;
 const commandInput = (command: string, context: string) => [
@@ -59,6 +53,7 @@ export default async function plugin(bb: BbPluginApi) {
     upstreamRepo: { type: 'string', label: 'GitHub upstream AI Factory', default: 'lee-to/ai-factory', experimental_schema: z.string().regex(/^[\w.-]+\/[\w.-]+$/) },
     upstreamRef: { type: 'string', label: 'Upstream ref (пусто — последний стабильный release)', default: '', experimental_schema: z.string().max(200) },
     decisionsKey: { type: 'string', label: 'Ключ Gemini Decisions (ручной ввод)', secret: true, default: '' },
+    systemOneCredential: { type: 'string', label: 'Подключение System One (из раздела «Оценка кнопок»)', secret: true, default: '' },
   });
   const host = bb.hosts.experimental_client({ contract: hostContract, experimental_signals: hostSignals });
   registerWorktreeProvider(bb, host);
@@ -119,7 +114,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function chatChecks(threadId: string, environmentId: string, hostId: string, snapshot: Snapshot, fresh: boolean) {
     if (!snapshot.candidates.length) return;
     const epoch = historyEpochs.get(threadId) ?? 0;
-    const key = JSON.stringify([threadId, environmentId, hostId, snapshot.root, snapshot.candidates.map(c => c.path), epoch]);
+    const key = JSON.stringify([threadId, environmentId, hostId, snapshot.root, snapshot.candidates.map(c => [c.path, c.kind]), epoch]);
     const storageKey = chatStorageKey(threadId, environmentId, hostId, snapshot.root);
     if (!histories.has(key)) histories.set(key, { at: 0, records: await bb.storage.kv.get<ChatCheck[]>(storageKey) ?? [] });
     const load = async () => {
@@ -137,7 +132,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (disposed) return;
         const history = await serial(`history:${storageKey}`, async () => {
           const saved = await bb.storage.kv.get<ChatCheck[]>(storageKey) ?? [];
-          const records = [...saved, ...readChatChecks(rows, snapshot.candidates.map(c => c.path))];
+          const records = [...saved, ...readChatChecks(rows, snapshot.candidates)];
           const latest = new Map<string, ChatCheck>();
           for (const record of records) {
             const id = `${record.target}:${record.result.gate}`;
@@ -212,7 +207,7 @@ export default async function plugin(bb: BbPluginApi) {
         { scope, reports: [...reports.filter(r => r.target !== report.target).slice(-79), report] });
     });
   }
-  async function status(input: CardRequest, checkUpdates = false, fresh = false): Promise<Snapshot> {
+  async function status(input: CardRequest, checkUpdates = false, fresh = false, history?: HistoryRow[]): Promise<Snapshot> {
     const config = await settings.get();
     if (!config.enabled) throw new Error('Карточки отключены в настройках плагина.');
     const { thread, environment } = await context(input.threadId);
@@ -272,12 +267,12 @@ export default async function plugin(bb: BbPluginApi) {
     // Release only our managed selection, never reinterpret it as a native plan.
     if (snapshot.configured && isBasicPlanPath(target)) {
       if (selection?.target === target) await bb.storage.kv.delete(`selection:${input.threadId}`);
-      return status({ ...input, target: '', phase: 'unknown' }, false, true);
+      return status({ ...input, target: '', phase: 'unknown' }, false, true, history);
     }
     if (snapshot.selectionReset && snapshot.profile !== 'invalid' && target) {
       await bb.storage.kv.set(`selection:${input.threadId}`, { environmentId: environment.id, target: '', phase, newTask: true } satisfies Selection);
       await bb.storage.kv.delete(`chat-plan:${input.threadId}`);
-      const recovered = await status({ ...input, target: '', newTask: true }, false, true);
+      const recovered = await status({ ...input, target: '', newTask: true }, false, true, history);
       recovered.selectionReset = true;
       recovered.diagnostics = [...new Set([...snapshot.diagnostics, ...recovered.diagnostics])];
       return recovered;
@@ -305,6 +300,7 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       const rows = await bb.sdk.threads.events.list({ threadId: input.threadId,
         order: 'desc', limit: '100', types: ['item/completed', 'client/turn/requested'] });
+      history?.push(...rows);
       snapshot.pendingConfirmation = pendingConfirmation(rows);
       await contextReport(input.threadId, environment, snapshot, rows);
       if (snapshot.profile === 'aifhub-openspec' && snapshot.target?.kind === 'openspec') {
@@ -416,7 +412,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (!getMode(projectId)) return { view: empty, ids, hidden: [] as string[], snapshot: null, proposal: null };
       return fallbackSuggestions(threadId, output, fresh);
     }
-    const snapshot = await status({ threadId, target: '', phase: 'unknown' }, false, fresh);
+    const history: HistoryRow[] = [];
+    const snapshot = await status({ threadId, target: '', phase: 'unknown' }, false, fresh, history);
     let proposal: ReturnType<typeof pendingImproveProposal> = null;
     if (applyQuestion && !reply.warning && snapshot.configured && snapshot.profile !== 'invalid') {
       try { proposal = pendingImproveProposal(await bb.sdk.threads.events.list({ threadId,
@@ -462,19 +459,20 @@ export default async function plugin(bb: BbPluginApi) {
       probability: null,
     }));
     if (offered.length > items.length) bb.log.debug(`aif-chat: suggestions threadId=${threadId} shown=${items.length} hiddenUnknown=${offered.length - items.length}`);
-    await chipScoringFor(threadId, sourceKey, reply.prose, items);
+    await chipScoringFor(threadId, sourceKey, reply.prose, items, snapshot, history, [...reply.commands.keys(), ...ids], hidden, reply);
     const view: Suggestions = { sourceKey, fingerprint: snapshot.fingerprint, threadState: snapshot.threadState, gate: reply.gate, gateError: reply.error, gateWarning: reply.warning, origin: 'reply', items };
-    return { view, ids, hidden, snapshot, proposal };
+    return { view, ids: items.map(item => item.id), hidden, snapshot, proposal };
   }
   async function fallbackSuggestions(threadId: string, output: string | null, fresh: boolean) {
-    const snapshot = await status({ threadId, target: '', phase: 'unknown' }, false, fresh);
+    const history: HistoryRow[] = [];
+    const snapshot = await status({ threadId, target: '', phase: 'unknown' }, false, fresh, history);
     const sourceKey = suggestionSource(snapshot.root, output);
     const dismissed = await bb.storage.kv.get<DismissedSuggestions>(`suggestions-dismissed:${threadId}`);
     const hidden = dismissed?.sourceKey === sourceKey ? dismissed.ids : [];
     const items = nextStepItems(snapshot.actions, { skills: snapshot.skills, invalid: snapshot.profile === 'invalid',
       prefix: ['codex', 'codex-app'].includes(snapshot.runtime) ? '$' : '/', hidden });
     bb.log.debug(`aif-chat: fallback suggestions threadId=${threadId} count=${items.length}`);
-    await chipScoringFor(threadId, sourceKey, output ?? '', items);
+    await chipScoringFor(threadId, sourceKey, output ?? '', items, snapshot, history, items.map(i => i.id), hidden);
     const view: Suggestions = { sourceKey, fingerprint: snapshot.fingerprint, threadState: snapshot.threadState, gate: null, gateError: null, origin: 'plan', items };
     return { view, ids: items.map(i => i.id), hidden, snapshot, proposal: null };
   }
@@ -594,6 +592,12 @@ export default async function plugin(bb: BbPluginApi) {
     const configured = threadId ? await status({ threadId, target: '', phase: 'unknown' }).then(s => s.configured).catch(() => null) : null;
     return { projectId, on, configured };
   }
+  const chipScoreCache = new Map<string, Record<string, number>>();
+  const chipScoreInflight = new Set<string>();
+  const rememberChipScore = (key: string, value: Record<string, number>) => {
+    if (!chipScoreCache.has(key) && chipScoreCache.size >= CHIP_SCORE_CACHE_LIMIT) chipScoreCache.delete(chipScoreCache.keys().next().value!);
+    chipScoreCache.set(key, value);
+  };
   const CHIP_SCORING_KV = 'chip-scoring';
   const scoringState = async (): Promise<ChipScoringState> => {
     const parsed = chipScoringStateSchema.safeParse(await bb.storage.kv.get(CHIP_SCORING_KV) ?? {});
@@ -613,19 +617,45 @@ export default async function plugin(bb: BbPluginApi) {
   }
   async function chipScoringView(): Promise<ChipScoringView> {
     const [state, catalog, config] = await Promise.all([scoringState(), catalogSecrets(), settings.get()]);
-    return { ...state, catalogAvailable: catalog.available, catalogNames: catalog.names, manualKeySet: config.decisionsKey !== '' };
+    const { revision, ...view } = state;
+    const manualKeySet = state.connection ? !!systemOneKey(config.systemOneCredential, state.connection.endpoint) : !!config.decisionsKey;
+    return { ...view, catalogAvailable: catalog.available, catalogNames: catalog.names, manualKeySet };
   }
-  async function setChipScoring(input: { enabled?: boolean; source?: 'catalog' | 'manual'; catalogName?: string | null; manualKey?: string | null }) {
+  function systemOneKey(credential: string, endpoint: string): string | null {
+    if (!credential) return null;
+    try {
+      const stored = JSON.parse(credential);
+      return stored?.endpoint === endpoint && typeof stored.key === 'string' ? stored.key : null;
+    } catch { return null; }
+  }
+  async function setChipScoring(input: ChipScoringInput) {
     const state = await scoringState();
-    const next: ChipScoringState = { ...state, enabled: input.enabled ?? state.enabled, source: input.source ?? state.source,
+    const connection = input.connection === undefined ? state.connection : input.connection;
+    const changingConnection = input.connection !== undefined || input.source !== undefined || input.catalogName !== undefined ||
+      input.manualKey !== undefined || input.customKey !== undefined;
+    const next: ChipScoringState = { ...state, connection, revision: randomUUID(),
+      ...(changingConnection ? { lastError: null, lastScoredAt: null, lastRequestAt: null } : {}),
+      enabled: input.enabled ?? state.enabled, suggestFromContext: input.suggestFromContext ?? state.suggestFromContext, source: input.source ?? state.source,
       catalogName: input.catalogName === undefined ? state.catalogName : input.catalogName };
+    if (input.customKey && !input.connection) throw new Error('Укажите адрес для ключа System One.');
+    if (input.connection && !input.customKey && !systemOneKey((await settings.get()).systemOneCredential, input.connection.endpoint)) {
+      throw new Error('Введите ключ API для этого адреса.');
+    }
+    if (input.customKey && input.connection) {
+      await settings.experimental_set({ systemOneCredential: JSON.stringify({ endpoint: input.connection.endpoint, key: input.customKey }) });
+    } else if (input.connection === null) {
+      await settings.experimental_set({ systemOneCredential: null });
+    }
     if (input.manualKey !== undefined) await settings.experimental_set({ decisionsKey: input.manualKey });
     await bb.storage.kv.set(CHIP_SCORING_KV, next);
     bb.log.info(`aif-chat: chip scoring settings enabled=${next.enabled} source=${next.source}`);
     return chipScoringView();
   }
-  async function resolveDecisionsKey(): Promise<{ key: string } | { error: string }> {
-    const state = await scoringState();
+  async function resolveDecisionsKey(state: ChipScoringState): Promise<{ key: string } | { error: string }> {
+    if (state.connection) {
+      const key = systemOneKey((await settings.get()).systemOneCredential, state.connection.endpoint);
+      return key ? { key } : { error: 'Введите ключ API для этого адреса.' };
+    }
     if (state.source === 'manual') {
       const key = (await settings.get()).decisionsKey;
       return key ? { key } : { error: 'Ключ не задан' };
@@ -642,60 +672,113 @@ export default async function plugin(bb: BbPluginApi) {
       return { error: 'ключ не найден в каталоге' };
     }
   }
-  async function scoreChips(threadId: string, key: string, reply: string, options: { id: string; command: string }[]) {
-    const started = Date.now();
-    const fail = async (lastError: string, detail: string) => {
-      rememberChipScore(key, {});
-      bb.log.warn(`aif-chat: chip scoring failed threadId=${threadId}: ${detail}`);
-      await serial(CHIP_SCORING_KV, async () => {
-        const state = await scoringState();
-        await bb.storage.kv.set(CHIP_SCORING_KV, { ...state, lastError });
-      });
-      bb.rpc.experimental_invalidate([CHIP_SCORING_TAG]);
-    };
-    const resolved = await resolveDecisionsKey();
-    if ('error' in resolved) return fail(resolved.error, resolved.error);
-    let probabilities: Record<string, number>;
+  type ScoreOptions = { id: string; command: string }[];
+  type ScoreResult = { probabilities: Record<string, number> } | { error: string; detail: string };
+  async function requestScores(reply: string, options: ScoreOptions, profile: ChipScoringState, discover: boolean): Promise<ScoreResult> {
+    const resolved = await resolveDecisionsKey(profile);
+    if ('error' in resolved) return { error: resolved.error, detail: resolved.error };
+    const connection = profile.connection;
+    const provider = connection ? 'System One' : 'Gemini';
     try {
-      const response = await fetch(DECISIONS_URL, { method: 'POST', headers: { 'x-goog-api-key': resolved.key, 'content-type': 'application/json' },
-        body: JSON.stringify(decisionsRequest(reply, options)), signal: AbortSignal.timeout(15000) });
-      if (!response.ok) return fail(`Gemini ответил HTTP ${response.status}`, `HTTP ${response.status}`);
+      const request = decisionsRequest(reply, options, discover);
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      if (connection) headers.Authorization = `Bearer ${resolved.key}`;
+      else headers['x-goog-api-key'] = resolved.key;
+      const body = connection ? { model: connection.model, state: request.input, questions: request.questions } : request;
+      const response = await fetch(connection?.endpoint ?? DECISIONS_URL, { method: 'POST', headers, redirect: 'error',
+        body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+      if (!response.ok) {
+        const detail = `HTTP ${response.status}`;
+        const message = await scoringErrorMessage(response, resolved.key);
+        return { error: `${provider} ответил ${detail}${message ? ' — ' + message : ''}`, detail };
+      }
       const text = await response.text();
-      if (text.length > 1_048_576) return fail('Неверный ответ Gemini', 'response too large');
+      if (text.length > 1_048_576) return { error: `Неверный ответ ${provider}`, detail: 'response too large' };
       const parsed = decisionsResponseSchema.safeParse(JSON.parse(text));
-      if (!parsed.success) return fail('Неверный ответ Gemini', 'invalid response');
-      probabilities = probabilitiesFor(parsed.data, options.map(o => o.id));
+      const scores = parsed.success && parsed.data.answers?.next?.probabilities;
+      if (!scores || !options.some(o => scores[o.id] !== undefined) || (connection && !options.every(o => scores[o.id] !== undefined))) {
+        return { error: `Неверный ответ ${provider}: ожидались вероятности для кнопок`, detail: 'invalid response' };
+      }
+      return { probabilities: probabilitiesFor(parsed.data, options.map(o => o.id)) };
     } catch (error) {
       const name = error instanceof Error ? error.name : 'error';
-      const lastError = name === 'TimeoutError' || name === 'AbortError' ? 'Таймаут Gemini' : name === 'SyntaxError' ? 'Неверный ответ Gemini' : 'Gemini недоступен';
-      return fail(lastError, name);
+      const lastError = name === 'TimeoutError' || name === 'AbortError' ? `Таймаут ${provider}` : name === 'SyntaxError' ? `Неверный ответ ${provider}` : `${provider} недоступен`;
+      return { error: lastError, detail: name };
     }
-    rememberChipScore(key, probabilities);
-    bb.rpc.experimental_invalidate([threadTag(threadId), CHIP_SCORING_TAG]);
-    const top = options.reduce((a, b) => (probabilities[b.id] ?? 0) > (probabilities[a.id] ?? 0) ? b : a).id;
-    bb.log.info(`aif-chat: chips scored threadId=${threadId} options=${options.length} top=${top} ms=${Date.now() - started}`);
+  }
+  let lastStart = 0;
+  async function evaluateChips(reply: string, options: ScoreOptions, profile: ChipScoringState, discover = false) {
+    lastStart = Math.max(Date.now(), lastStart + 1);
+    const started = lastStart;
+    const result = await requestScores(reply, options, profile, discover);
     await serial(CHIP_SCORING_KV, async () => {
       const state = await scoringState();
-      await bb.storage.kv.set(CHIP_SCORING_KV, { ...state, lastError: null, lastScoredAt: Date.now() });
+      if (state.revision !== profile.revision || (state.lastRequestAt ?? 0) > started) return;
+      await bb.storage.kv.set(CHIP_SCORING_KV, { ...state, lastRequestAt: started,
+        lastError: 'error' in result ? result.error : null, lastScoredAt: 'error' in result ? state.lastScoredAt : Math.max(started, Date.now()) });
     });
+    bb.rpc.experimental_invalidate([CHIP_SCORING_TAG]);
+    return result;
   }
-  async function chipScoringFor(threadId: string, sourceKey: string, reply: string, items: Suggestions['items']) {
-    const options = items.filter(item => item.available);
-    if (options.length < 2) return;
-    if (!(await scoringState()).enabled) return;
-    const key = scoringKey(sourceKey, options.map(item => item.id));
-    const cached = chipScoreCache.get(key);
-    if (cached) {
-      for (const item of items) {
-        const p = cached[item.id];
-        if (p !== undefined) item.probability = p;
-      }
+  async function scoreChips(threadId: string, key: string, reply: string, options: ScoreOptions, profile: ChipScoringState) {
+    const started = Date.now();
+    const result = await evaluateChips(reply, options, profile);
+    if ('error' in result) {
+      rememberChipScore(key, {});
+      bb.log.warn(`aif-chat: chip scoring failed threadId=${threadId}: ${result.detail}`);
       return;
     }
-    if (chipScoreInflight.has(key)) return;
+    const { probabilities } = result;
+    rememberChipScore(key, probabilities);
+    bb.rpc.experimental_invalidate([threadTag(threadId)]);
+    const top = options.reduce((a, b) => (probabilities[b.id] ?? 0) > (probabilities[a.id] ?? 0) ? b : a).id;
+    bb.log.info(`aif-chat: chips scored threadId=${threadId} options=${options.length} top=${top} ms=${Date.now() - started}`);
+  }
+  function rankChips(threadId: string, scope: string, input: string, combined: Suggestions['items'], profile: ChipScoringState) {
+    const options = combined.filter(item => item.available);
+    if (options.length < 2) return;
+    const key = scoringKey(scope, options.map(item => item.command));
+    const cached = chipScoreCache.get(key);
+    if (cached) {
+      for (const item of options) item.probability = cached[item.id] ?? null;
+    } else if (!chipScoreInflight.has(key)) {
+      chipScoreInflight.add(key);
+      void scoreChips(threadId, key, input, options, profile)
+        .catch(() => {}).finally(() => chipScoreInflight.delete(key));
+    }
+  }
+  async function chipScoringFor(threadId: string, sourceKey: string, reply: string, items: Suggestions['items'],
+    snapshot: Snapshot, history: HistoryRow[], offered: string[], hidden: string[], gate?: ReturnType<typeof analyzeReply>) {
+    if (!items.some(item => item.available) && !hidden.length) return;
+    const profile = await scoringState();
+    if (!profile.enabled) return;
+    const scope = threadId + ':' + profile.revision + ':' + sourceKey;
+    if (!profile.suggestFromContext || gate?.error || snapshot.profile === 'invalid' || snapshot.pendingConfirmation !== false
+      || snapshot.pendingQuestions !== 0 || !['idle', 'error'].includes(snapshot.threadState)) {
+      return rankChips(threadId, scope, reply, items, profile);
+    }
+    const candidates = contextCandidates(snapshot, offered, gate);
+    if (!candidates.length) return rankChips(threadId, scope, reply, items, profile);
+    const input = chipContext(snapshot, history, reply);
+    const contextScope = scope + ':' + createHash('sha256').update(JSON.stringify([input, candidates])).digest('hex');
+    const key = 'discover:' + contextScope;
+    const selected = (scores: Record<string, number>) => candidates.filter(c => scores[c.id] > (scores.none ?? 0))
+      .sort((a, b) => scores[b.id] - scores[a.id]).slice(0, 2).filter(c => !hidden.includes(c.id));
+    const cached = chipScoreCache.get(key);
+    if (cached) {
+      items.push(...selected(cached));
+      return rankChips(threadId, contextScope, input, items, profile);
+    }
+    if (chipScoreInflight.has(key) || !items.some(item => item.available)) return;
     chipScoreInflight.add(key);
-    void scoreChips(threadId, key, reply, options.map(item => ({ id: item.id, command: item.command })))
-      .catch(() => {}).finally(() => { chipScoreInflight.delete(key); });
+    const options = [...candidates, { id: 'none', command: 'No useful addition' }];
+    void evaluateChips(input, options, profile, true).then(async result => {
+      if (disposed || (await scoringState()).revision !== profile.revision) return;
+      const scores = 'probabilities' in result ? result.probabilities : {};
+      rememberChipScore(key, scores);
+      rankChips(threadId, contextScope, input, [...items, ...selected(scores)], profile);
+      bb.rpc.experimental_invalidate([threadTag(threadId)]);
+    }).catch(() => {}).finally(() => chipScoreInflight.delete(key));
   }
   bb.rpc.register(rpcContract, {
     cardVisibility: async input => {
@@ -725,6 +808,12 @@ export default async function plugin(bb: BbPluginApi) {
     setDelegation: input => serial(`delegation:${input.threadId}`, () => setDelegation(input.threadId, input.choice, input.role)),
     setDelegationDefaults: input => serial(`delegation:${input.threadId}`, () => setDelegationDefaults(input.threadId, input.action)),
     chipScoring: () => chipScoringView(),
+    checkChipScoring: async () => {
+      await evaluateChips('Implementation is complete. Verify the changes against the plan.', [
+        { id: 'aif-plan', command: '$aif-plan' }, { id: 'aif-verify', command: '$aif-verify' },
+      ], await scoringState());
+      return chipScoringView();
+    },
     setChipScoring: input => serial('chip-scoring', async () => {
       const view = await setChipScoring(input);
       bb.rpc.experimental_invalidateAll();
@@ -746,7 +835,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     dismissSuggestion: input => serial(input.threadId, async () => {
       const current = await suggested(input.threadId);
-      if (current.view.sourceKey !== input.sourceKey || !current.ids.includes(input.commandId)) throw new Error('Предложения изменились. Обновите их.');
+      if (current.view.sourceKey !== input.sourceKey || !(current.ids.includes(input.commandId) || current.hidden.includes(input.commandId))) throw new Error('Предложения изменились. Обновите их.');
       await bb.storage.kv.set(`suggestions-dismissed:${input.threadId}`, { sourceKey: input.sourceKey, ids: [...new Set([...current.hidden, input.commandId])] } satisfies DismissedSuggestions);
       bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
       return { dismissed: true as const };
