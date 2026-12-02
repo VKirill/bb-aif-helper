@@ -74,6 +74,9 @@ test('preparation is hidden until requested and its help and visibility never di
     const refreshStatus = slot.getByRole('button', { name: 'Обновить статус AI Factory' });
     assert.deepEqual([show, updates, refreshStatus].map(button => button.querySelector('[data-icon]')?.getAttribute('data-icon')),
       ['ListTodo', 'PackageReceive', 'RotateCcw']);
+    for (const button of [show, updates, refreshStatus]) {
+      assert.equal(button.parentElement?.getAttribute('data-state'), 'closed');
+    }
     assert.equal(show.getAttribute('aria-expanded'), 'false');
     assert.equal(slot.queryByRole('region', { name: 'Подготовка проекта' }), null);
     fireEvent.click(show);
@@ -94,6 +97,37 @@ test('preparation is hidden until requested and its help and visibility never di
     fireEvent.click(slot.getByRole('button', { name: 'Скрыть подготовку проекта' }));
     await waitFor(() => assert.equal(Boolean(slot.queryByRole('region', { name: 'Подготовка проекта' })), false));
     assert.equal(runs, 0);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('completed required preparation toggles locally without calling setPreparationVisibility', async () => {
+  const s = snapshot({
+    preparationVisible: false,
+    preparation: [
+      { id: 'install', label: 'Установить AI Factory', optional: false, state: 'found', paths: ['.ai-factory.json'] },
+      { id: 'describe', label: 'Описать проект', optional: false, state: 'found', paths: ['.ai-factory/DESCRIPTION.md'] },
+      { id: 'architecture', label: 'Описать архитектуру', optional: false, state: 'found', paths: ['.ai-factory/ARCHITECTURE.md'] },
+      { id: 'ci', label: 'Настроить CI', optional: true, state: 'missing', paths: ['.github/workflows/ci.yml'] },
+    ],
+  });
+  s.actions = workflowActions(s);
+  let visibilityCalls = 0;
+  const slot = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_prep_local' } as any, { rpc: {
+    status: () => s,
+    setPreparationVisibility: () => { visibilityCalls++; return { visible: true }; },
+  } });
+  try {
+    const show = await slot.findByRole('button', { name: 'Показать подготовку проекта' });
+    assert.equal(slot.queryByRole('region', { name: 'Подготовка проекта' }), null);
+    fireEvent.click(show);
+    const preparation = await slot.findByRole('region', { name: 'Подготовка проекта' });
+    assert.equal(preparation.hidden, false);
+    const hide = slot.getByRole('button', { name: 'Скрыть подготовку проекта' });
+    assert.equal(hide.getAttribute('aria-expanded'), 'true');
+    fireEvent.click(hide);
+    await waitFor(() => assert.equal(slot.queryByRole('region', { name: 'Подготовка проекта' }), null));
+    assert.equal(visibilityCalls, 0);
+    assert.equal(slot.inspection.rpcCalls.some(c => c.method === 'setPreparationVisibility'), false);
   } finally { slot.lifecycle.unmount(); }
 });
 
@@ -1236,6 +1270,32 @@ test('«В работе» lists child threads on navigation and hides when there
   } finally { idle.lifecycle.unmount(); }
 });
 
+test('«В работе» renders active and completed child threads in inline and context cards', async () => {
+  const s = data();
+  const children = [
+    { id: 'thr_active', title: 'Активная задача', status: 'active', providerId: 'codex', updatedAt: '2026-11-17T00:00:00Z', worktree: false, execution: null, fallback: null, mismatch: null },
+    { id: 'thr_done', title: 'Завершённая задача', status: 'idle', providerId: 'codex', updatedAt: '2026-11-17T00:00:01Z', worktree: false, execution: null, fallback: null, mismatch: null },
+  ];
+  const rpc = { status: () => s, delegation: () => delegView({ children }) };
+  const inlineCard = renderSlot(app.messageDirectives[0], props, { rpc });
+  try {
+    const section = within(await inlineCard.findByRole('region', { name: 'В работе' }));
+    assert(section.getByText('Активная задача'));
+    assert(section.getByText('Завершённая задача'));
+    assert(section.getByText(/работает/));
+    assert(section.getByText(/готово/));
+  } finally { inlineCard.lifecycle.unmount(); }
+
+  const contextCard = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_ctx_working' } as any, { rpc });
+  try {
+    const section = within(await contextCard.findByRole('region', { name: 'В работе' }));
+    assert(section.getByText('Активная задача'));
+    assert(section.getByText('Завершённая задача'));
+    assert(section.getByText(/работает/));
+    assert(section.getByText(/готово/));
+  } finally { contextCard.lifecycle.unmount(); }
+});
+
 test('defaults block disables apply without defaults and takes roles from this project', async () => {
   const tab = app.tabs.find(t => t.id === 'workflow')!;
   const s = data();
@@ -1476,4 +1536,32 @@ test('the message card keeps bordered sections while the panel groups sections w
     assert(panelBlock?.classList.contains('bg-card'));
     assert(!panelBlock.classList.contains('border'));
   } finally { panel.lifecycle.unmount(); }
+});
+
+test('«Внешняя разведка» button opens the question form, dispatches scout with researchTask, and hides on invalid profile', async () => {
+  const s = data();
+  const calls: any[] = [];
+  const card = renderSlot(app.messageDirectives[0], props, { rpc: {
+    status: () => s,
+    run: (input: any) => { calls.push(input); return { sent: true, message: 'Команда отправлена в этот чат.' }; },
+  } });
+  try {
+    const btn = await card.findByRole('button', { name: 'Внешняя разведка' });
+    fireEvent.click(btn);
+    const input = await card.findByLabelText('Что выяснить в интернете?');
+    fireEvent.change(input, { target: { value: '  Что люди говорят про Bun vs Node в продакшене?  ' } });
+    fireEvent.click(card.getByRole('button', { name: 'Запустить разведку' }));
+    await waitFor(() => assert.equal(calls.length, 1));
+    assert.equal(calls[0].actionId, 'scout');
+    assert.equal(calls[0].researchTask, 'Что люди говорят про Bun vs Node в продакшене?');
+    await waitFor(() => assert.equal(card.queryByLabelText('Что выяснить в интернете?'), null));
+  } finally { card.lifecycle.unmount(); }
+
+  const invalid = snapshot({ profile: 'invalid', target: null });
+  invalid.actions = workflowActions(invalid);
+  const brokenCard = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => invalid } });
+  try {
+    await brokenCard.findByRole('button', { name: 'Обновить AI Factory' });
+    assert.equal(brokenCard.queryByRole('button', { name: 'Внешняя разведка' }), null);
+  } finally { brokenCard.lifecycle.unmount(); }
 });

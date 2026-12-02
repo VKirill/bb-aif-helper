@@ -66,7 +66,8 @@ export function taskList(text: string): NonNullable<Snapshot['target']>['tasks']
       }
     }
     if (sectionLevel && new RegExp(`^#{1,${sectionLevel}}\\s`).test(raw)) break;
-    const m = raw.match(/^( *)[-*+] \[([ xX])\]\s+(.+)$/);
+    // `[~]` (in progress) and `[!]` (failed) are implement-coordinator's marks: still open tasks.
+    const m = raw.match(/^( *)[-*+] \[([ xX~!])\]\s+(.+)$/);
     if (m) {
       if (m[1].length >= 4 && !listActive) continue;
       listActive = true;
@@ -153,14 +154,6 @@ class Reader {
       return items.filter(e => !e.isSymbolicLink()).map(e => ({ name: e.name, directory: e.isDirectory() })).sort((a, b) => a.name.localeCompare(b.name));
     } catch (e: any) { if (e.code === 'ENOENT') return []; throw e; }
   }
-}
-
-export async function readPlanText(root: string, target: string): Promise<{ path: string; text: string }> {
-  const rel = safeRelative(target.replace(/^@/, ''));
-  if (!rel.endsWith('.md')) throw new Error('План должен быть файлом .md.');
-  const text = await new Reader(root).read(rel);
-  if (text === null) throw new Error(`План не найден: ${rel}`);
-  return { path: rel, text };
 }
 
 async function git(root: string, args: string[], signal?: AbortSignal, trim = true): Promise<string | null> {
@@ -471,6 +464,7 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
       selected = s.candidates.find(v => v.path === rel || v.path === `${rel}/index.md` || v.path === `${rel}/tasks.md`);
       if (!selected) {
         let archived = false;
+        let missingPlan = false;
         const changeRoot = native ? `${safeRelative(openRoot)}/changes/` : '';
         if (native && s.profile !== 'invalid' && rel.startsWith(changeRoot)) {
           const entry = rel.slice(changeRoot.length);
@@ -485,11 +479,50 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
               if (matches.length === 1) archived = await readPlan(`${changeRoot}archive/${matches[0].name}/tasks.md`) !== null;
             }
           }
+        } else if (!native && !usesBasicWorkflow(s) && s.profile !== 'invalid') {
+          const fastPlan = safeRelative(str(paths.plan) ?? '.ai-factory/PLAN.md');
+          const fixPlan = safeRelative(str(paths.fix_plan) ?? '.ai-factory/FIX_PLAN.md');
+          const activePlanRoot = safeRelative(planRoot);
+          const archivePlans = safeRelative(`${dir(paths.archive, '.ai-factory/archive')}/plans`);
+          const planSub = rel.startsWith(`${activePlanRoot}/`) ? rel.slice(activePlanRoot.length + 1) : null;
+          const singleSlug = planSub !== null && !planSub.includes('/')
+            ? (planSub.endsWith('.md') ? (planSub.length > 3 ? planSub.slice(0, -3) : null) : planSub)
+            : null;
+          const ultraSlug = planSub !== null && planSub.endsWith('/index.md') && planSub.indexOf('/') === planSub.length - '/index.md'.length
+            ? (planSub.length > '/index.md'.length ? planSub.slice(0, -'/index.md'.length) : null)
+            : null;
+          const planSlug = singleSlug ?? ultraSlug ?? (!rel.includes('/') ? rel : null);
+          if (rel.startsWith(`${archivePlans}/`)) {
+            if (rel.endsWith('.md')) archived = await readPlan(rel) !== null;
+            else if ((await read.list(path.posix.dirname(rel))).some(item => item.directory && item.name === path.posix.basename(rel))) {
+              archived = await readPlan(`${rel}/index.md`) !== null;
+            }
+          } else if (planSlug) {
+            if (await readPlan(`${archivePlans}/${planSlug}.md`) !== null) archived = true;
+            else if ((await read.list(archivePlans)).some(item => item.directory && item.name === planSlug)) {
+              archived = await readPlan(`${archivePlans}/${planSlug}/index.md`) !== null;
+            }
+          }
+          if (!archived) {
+            if (rel === fastPlan || rel === path.posix.basename(fastPlan)) missingPlan = await readPlan(fastPlan) === null;
+            else if (rel === fixPlan || rel === path.posix.basename(fixPlan)) missingPlan = await readPlan(fixPlan) === null;
+            else if (planSub !== null) {
+              if (!planSub.includes('/') && planSub.endsWith('.md') && planSub.length > 3) missingPlan = await readPlan(rel) === null;
+              else {
+                const bundleSlug = !planSub.includes('/') ? planSub : ultraSlug;
+                if (bundleSlug) {
+                  const bundleDir = `${activePlanRoot}/${bundleSlug}`;
+                  const existsInRoot = (await read.list(activePlanRoot)).some(item => item.name === bundleSlug);
+                  missingPlan = !existsInRoot && await readPlan(`${bundleDir}/index.md`) === null && (await read.list(bundleDir)).length === 0;
+                }
+              }
+            }
+          }
         }
-        if (!archived && !usesBasicWorkflow(s)) throw new Error('Выбранный план/change не найден в допустимых артефактах.');
+        if (!archived && !missingPlan && !usesBasicWorkflow(s)) throw new Error('Выбранный план/change не найден в допустимых артефактах.');
         s.selectionReset = true;
         s.diagnostics.push(archived
-          ? 'Выбранный change найден в архиве; выбор сброшен. Архив не подтверждает актуальный PASS.'
+          ? 'Выбранный план/change найден в архиве; выбор сброшен. Архив не подтверждает актуальный PASS.'
           : 'Ранее выбранный план не найден; выбор сброшен. Доступно исследование и составление нового плана.');
       }
     }

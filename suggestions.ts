@@ -4,7 +4,7 @@ import { blockedByGate, parseReplyGate } from './gate.ts';
 import { briefCommands } from './session-brief.ts';
 import { gateEvidenceCommands } from './gate-evidence-command.ts';
 import { confirmationProse } from './confirmation.ts';
-import type { Action, Snapshot, Suggestions } from './model.ts';
+import { PLUGIN_SKILLS, type Action, type Snapshot, type Suggestions } from './model.ts';
 
 function argumentsAfter(tail: string, code: boolean): string | null {
   const tokens: string[] = [];
@@ -12,7 +12,7 @@ function argumentsAfter(tail: string, code: boolean): string | null {
   while (/^[ \t]/.test(tail.slice(offset, offset + 1))) {
     while (/[ \t]/.test(tail[offset] ?? '') && offset < tail.length) offset++;
     const start = offset;
-    if (!tail[offset] || /[\r\n`;,|&<>\x00-\x1f]/.test(tail[offset]) || /^[/$]aif\b/.test(tail.slice(offset))) break;
+    if (!tail[offset] || (code ? /[\r\n`;|&<>\x00-\x1f]/ : /[\r\n`;,|&<>\x00-\x1f]/).test(tail[offset]) || /^[/$]aif\b/.test(tail.slice(offset))) break;
     let quote = '';
     while (offset < tail.length) {
       const char = tail[offset];
@@ -23,7 +23,7 @@ function argumentsAfter(tail: string, code: boolean): string | null {
         if (char === quote) quote = '';
       } else {
         if (char === '"' || char === "'") quote = char;
-        else if (/[ \t`;,|&<>]/.test(char) || (char === '$' && tail[offset + 1] === '(')) break;
+        else if ((code ? /[ \t`;|&<>]/ : /[ \t`;,|&<>]/).test(char) || (char === '$' && tail[offset + 1] === '(')) break;
       }
       offset++;
     }
@@ -82,8 +82,13 @@ export function rulesSyncCommand(text: string, change: string): string | undefin
 export function extractAifInvocations(text: string): { id: string; command: string }[] {
   const result: { id: string; command: string }[] = [];
   const bounded = text.slice(0, 1024 * 1024);
+  const codeRanges = readCodeItems(bounded, (body, index) => {
+    const ticks = bounded.slice(index, index + body.length) === body ? 0 : bounded.slice(index).match(/^`*/)?.[0].length ?? 0;
+    return [index + ticks, index + ticks + body.length] as const;
+  });
   const matches = [...bounded.matchAll(/(?<![\w$\\/.-])[/$](aif(?:-[a-z0-9]+)*)(?![\w/-])/g)].map(match => ({
-    name: match[1], tail: bounded.slice(match.index! + match[0].length), index: match.index!, code: bounded[match.index! - 1] === '`',
+    name: match[1], tail: bounded.slice(match.index! + match[0].length), index: match.index!,
+    code: bounded[match.index! - 1] === '`' || codeRanges.some(([from, to]) => match.index! >= from && match.index! < to),
   }));
   const bare = readCodeItems(bounded, (body, index) => {
     const match = body.match(/^[ \t]*(aif(?:-[a-z0-9]+)*)(?=$|[ \t])/);
@@ -118,7 +123,7 @@ export function analyzeReply(text: string) {
 // Chips write into the composer draft: bare commands that need the user's
 // topic wait for text; a command that already carries arguments submits an
 // empty draft right away and only edits a non-empty one.
-export const TOPIC_COMMANDS = new Set(['aif-explore', 'aif-plan', 'aif-fix']);
+export const TOPIC_COMMANDS = new Set(['aif-explore', 'aif-plan', 'aif-fix', 'aif-scout']);
 
 /** A bare topic command takes the gate's reason as its topic, so its chip can send at once. */
 export function withTopic(command: string, id: string, topic: string | null | undefined): string {
@@ -135,6 +140,13 @@ const stripRanges = (text: string, ranges: readonly { from: number; to: number }
 
 const isModePill = (m: { kind?: string; provider?: string; id?: string }) =>
   m.kind === 'plugin' && m.provider === 'aif-mode' && m.id === 'aif-mode';
+
+/** True when the draft text, ignoring the AI Factory pill, starts with a `/aif-…` or `$aif-…` command. */
+export function isCommandDraft(draft: { text: string; mentions: readonly { from: number; to: number; kind?: string; provider?: string; id?: string }[] }): boolean {
+  const pills = draft.mentions.filter(isModePill).sort((a, b) => a.from - b.from);
+  // Only an AI Factory command takes the rest of the draft as its arguments; `/tmp contains …` and `$20` are plain text.
+  return /^[/$]aif[\w-]*(\s|$)/i.test(stripRanges(draft.text, pills).trimStart());
+}
 
 export function chipDraft<M extends { from: number; to: number; kind?: string; provider?: string; id?: string }>(
   draft: { text: string; mentions: readonly M[] },
@@ -204,7 +216,7 @@ export function nextStepItems(actions: readonly Action[], o: { skills: readonly 
   return actions.filter(a => a.group === 'next' && a.available).flatMap(a => {
     const body = a.command.replace(/^[/$]/, '');
     const id = body.split(/\s/, 1)[0];
-    if (seen.has(id) || !(o.skills.includes(id) || id === 'aif-chat')) return [];
+    if (seen.has(id) || !(o.skills.includes(id) || (PLUGIN_SKILLS as readonly string[]).includes(id))) return [];
     seen.add(id);
     return [{ id, command: `${o.prefix}${body}`, available: true, reason: 'Следующий шаг', probability: null }];
   }).filter(item => !o.hidden.includes(item.id)).slice(0, 3);

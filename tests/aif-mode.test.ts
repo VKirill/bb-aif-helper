@@ -12,7 +12,7 @@ async function setup() {
   let output: string | null = null;
   let eventRows: any[] = [];
   const thread = makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: { displayStatus: 'idle' } });
-  const h = createFakePluginHost({ pluginId: 'aif-chat', agentSkillIds: ['aif-chat'], experimental_hostEntry: true,
+  const h = createFakePluginHost({ pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
     sdk: {
       threads: { get: async () => thread,
         events: { list: async (args: any) => {
@@ -39,13 +39,20 @@ test('mode instructions reach only top-level threads of an enabled project', asy
   try {
     const provider = h.harness.inspection.registrations.agentConfigurationProvider!;
     assert(provider, 'configure provider registered');
+    assert.deepEqual(provider(agentContext()).skills, ['aif-chat', 'aif-scout']);
     assert(!provider(agentContext()).instructions?.includes('## AI Factory mode'));
     await h.harness.behavior.callRpc('setAifMode', { projectId: 'proj_test', on: true });
-    assert(provider(agentContext()).instructions?.includes('## AI Factory mode'));
+    const enabled = provider(agentContext());
+    assert.deepEqual(enabled.skills, ['aif-chat', 'aif-scout']);
+    assert(enabled.instructions?.includes('## AI Factory mode'));
+    assert(enabled.instructions?.includes('/aif-scout'));
+    assert(enabled.instructions?.includes('offer `/aif-scout "<topic>"` as a next step'));
+    assert(!provider(agentContext('thr_parent')).instructions?.includes('/aif-scout "<topic>"'));
     assert(!provider(agentContext('thr_parent')).instructions?.includes('## AI Factory mode'));
     assert(!provider(agentContext(null, 'proj_other')).instructions?.includes('## AI Factory mode'));
     await h.harness.behavior.setSettings({ enabled: false });
     assert.equal(provider(agentContext()).instructions, '');
+    assert.deepEqual(provider(agentContext()).skills, []);
   } finally { await h.harness.lifecycle.dispose(); }
 });
 
@@ -126,4 +133,13 @@ test('childModel reports the requested model, a later provider fallback and choi
 test('aif mention search matches term prefixes in both languages and nothing else', () => {
   for (const q of ['', ' AIF ', 'fac', 'фаб', 'реж', 'ai f']) assert.equal(aifMentionItems(q).length, 1, q);
   for (const q of ['xyz', 'aifx', 'plan']) assert.deepEqual(aifMentionItems(q), [], q);
+});
+
+test('aif-scout skill ties waiting to the launch method: wait-worker for BB threads, provider mechanism for native subagents, immediate save for sequential runs', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const skill = await readFile(join(import.meta.dirname, '..', 'skills', 'aif-scout', 'SKILL.md'), 'utf8');
+  assert.match(skill, /дочерний BB-тред жди через `bb plugin run aif-chat wait-worker --worker <id> --json`/);
+  assert.match(skill, /нативного субагента жди механизмом провайдера/);
+  assert.match(skill, /при последовательном выполнении сразу сохраняй результат ветви в `corpus\/<angle-id>\.md`/);
 });

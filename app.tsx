@@ -8,12 +8,12 @@ import { parseReplyGate } from './gate.ts';
 import { checkHelp, rowActions, supplementaryChecks, toolHelp } from './check-actions.ts';
 import { updateInVersionDetails, VERSION_TTL } from './versions.ts';
 import { contextSetupInDetails } from './workflow.ts';
-import { chipDraft } from './suggestions.ts';
+import { chipDraft, isCommandDraft } from './suggestions.ts';
 import { AIF_MENTION } from './aif-mode.ts';
 import { isBasicPlanPath, usesBasicWorkflow, isCompletedPlan } from './basic-workflow.ts';
 import { mountPlanPresentation } from './plan-presentation.ts';
 import { sessionBriefBlocked } from './session-brief.ts';
-import { preparationCommands, preparationHelp } from './project-preparation.ts';
+import { preparationCommands, preparationHelp, requiredPreparationComplete } from './project-preparation.ts';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -32,7 +32,7 @@ const checkIcons = { notrun: 'Minus', 'reported-pass': 'CircleCheck', warn: 'Ale
 const actionIcons: Record<string, string> = {
   commit: 'GitBranch', fix: 'ToolCase', 'fix-new': 'ToolCase', 'fix-findings': 'ToolCase', 'execute-fix': 'ToolCase',
   verify: 'CircleCheck', 'check-verify': 'ListTodo', implement: 'Play', 'implement-proposed': 'Play',
-  explore: 'Search', plan: 'ListTodo', improve: 'Edit', 'apply-improvements': 'Check',
+  explore: 'Search', scout: 'Search', plan: 'ListTodo', improve: 'Edit', 'apply-improvements': 'Check',
   done: 'Archive', 'ultra-receipt': 'FileText', sync: 'FolderSync', 'context-sync': 'FolderSync', 'rules-sync': 'FolderSync',
   'context-compile': 'FileText', 'setup-context': 'Settings', analyze: 'Search', init: 'Download',
   install: 'Download', 'install-factory': 'Download', 'update-factory': 'PackageReceive', 'update-extensions': 'Puzzle',
@@ -202,10 +202,14 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const [researchOpen, setResearchOpen] = useState(false);
   const [researchTask, setResearchTask] = useState('');
   const [researchError, setResearchError] = useState('');
+  const [scoutOpen, setScoutOpen] = useState(false);
+  const [scoutTask, setScoutTask] = useState('');
+  const [scoutError, setScoutError] = useState('');
   const [actionError, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [sending, setSending] = useState(false);
   const [savingPreparation, setSavingPreparation] = useState(false);
+  const [localPreparationVisible, setLocalPreparationVisible] = useState<boolean | null>(null);
   const [updatesOpen, setUpdatesOpen] = useState(false);
   const preparationId = useId();
   const updatesId = useId();
@@ -222,7 +226,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const mounted = useRef(true);
   const sendingRef = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  useEffect(() => { setTarget(initialTarget); setNewTask(false); setShowCompleted(false); setResearchOpen(false); setResearchTask(''); setResearchError(''); }, [initialTarget, threadId]);
+  useEffect(() => { setTarget(initialTarget); setNewTask(false); setShowCompleted(false); setResearchOpen(false); setResearchTask(''); setResearchError(''); setScoutOpen(false); setScoutTask(''); setScoutError(''); setLocalPreparationVisible(null); }, [initialTarget, threadId]);
   // BB's shared query cache: cards with the same input share one read; tag invalidation refreshes it, nothing polls.
   // A new task reads without the finished plan and phase; the server answers selectionReset for a plan that is gone.
   const statusInput = newTask ? { threadId, target: '', phase: 'unknown' as Phase, newTask: true } : { threadId, target, phase };
@@ -246,7 +250,12 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       if (mounted.current) { setError(''); setReadFailed(''); }
     } catch (e) { if (mounted.current) setReadFailed(e instanceof Error ? e.message : String(e)); }
   }, [rpc, query, threadId, target, phase, newTask]);
+  const preparationComplete = requiredPreparationComplete(snapshot?.preparation);
   async function togglePreparation(visible: boolean) {
+    if (preparationComplete) {
+      setLocalPreparationVisible(visible);
+      return;
+    }
     setSavingPreparation(true);
     setError('');
     try {
@@ -262,6 +271,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     if (!snapshot || sendingRef.current) return;
     sendingRef.current = true; setSending(true); setError(''); setNotice('');
     if (action.id === 'basic-explore') setResearchError('');
+    if (action.id === 'scout') setScoutError('');
     let stale = false;
     try {
       const result = await rpc.call('run', { threadId, target: snapshot.target?.path ?? target, phase: snapshot.phase,
@@ -271,12 +281,15 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       if (mounted.current) {
         setNotice(result.message);
         if (result.sent && action.id === 'basic-explore') { setResearchOpen(false); setResearchTask(''); }
+        if (result.sent && action.id === 'scout') { setScoutOpen(false); setScoutTask(''); }
         if (result.sent && result.newTask) { setTarget(''); setNewTask(true); }
       }
     } catch (e) { if (mounted.current) {
       const message = e instanceof Error ? e.message : String(e);
       // A failed research dispatch keeps the form and its draft; the error stays next to it.
-      if (action.id === 'basic-explore') setResearchError(message); else setError(message);
+      if (action.id === 'basic-explore') setResearchError(message);
+      else if (action.id === 'scout') setScoutError(message);
+      else setError(message);
     } }
     finally {
       if (stale && mounted.current) await refresh(false, true);
@@ -295,6 +308,11 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const hiddenPlans = snapshot?.candidates.filter(isCompletedPlan) ?? [];
   const visiblePlans = snapshot?.candidates.filter(c => showCompleted || !isCompletedPlan(c)) ?? [];
   const researchAction = snapshot?.actions.find(a => a.id === 'basic-explore');
+  const scoutPrefix = snapshot && ['codex', 'codex-app'].includes(snapshot.runtime) ? '$' : '/';
+  const scoutAction: Action | null = snapshot && snapshot.profile !== 'invalid' ? {
+    id: 'scout', label: 'Внешняя разведка', command: `${scoutPrefix}aif-scout`, group: 'next',
+    reason: 'Собрать мнения, опыт, противоречия и факты из интернета параллельными разведчиками', available: true,
+  } : null;
   // After a finished plan the research button stands apart: it starts a new task instead of continuing this one.
   const newResearch = !!researchAction && (snapshot?.target?.kind === 'basic' && tasks.length > 0 && completed === tasks.length
     || !!snapshot?.chatPlan?.accepted && snapshot.phase === 'done');
@@ -306,14 +324,16 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     ?? snapshot.actions.find(a => a.group === 'maintenance' && a.available && a.id !== 'update-factory' && a.id !== 'update-extensions' && !contextSetupInDetails(snapshot, a.id) && !(delegation && readinessActionIds.has(a.id))))?.id;
   const renderAction = (a: Action) => <Hint key={a.id} text={`${a.reason}\n${a.command}`}><Button type="button" size="sm" variant={a.id === primaryId ? 'default' : 'outline'}
     className="h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left" disabled={sending || busy || !a.available} onClick={() => {
-      if (a.id === 'basic-explore') { setResearchOpen(true); setError(''); setNotice(''); } else void run(a);
+      if (a.id === 'basic-explore') { setResearchOpen(true); setScoutOpen(false); setError(''); setNotice(''); }
+      else if (a.id === 'scout') { setScoutOpen(true); setResearchOpen(false); setError(''); setNotice(''); }
+      else void run(a);
     }}>
     <ActionIcon id={a.id} command={a.command} />{a.label}{!a.available && unavailableSuffix(a)}</Button></Hint>;
   const renderActions = (actions: Action[]) => actions.length ? <div className="flex flex-wrap gap-2">{actions.map(renderAction)}</div> : null;
   const stateText = snapshot ? snapshot.pendingQuestions ? `ожидаю ответы: ${snapshot.pendingQuestions}` : snapshot.pendingConfirmation ? 'ожидается подтверждение пользователя' : snapshot.pendingConfirmation === null ? 'ожидание подтверждения не проверено' : busy ? 'агент занят' : snapshot.threadState === 'error' ? 'ошибка выполнения BB' : 'агент свободен' : '';
   const preparation = snapshot?.preparation;
   const hasPreparation = !!preparation?.length;
-  const preparationVisible = snapshot?.preparationVisible === true;
+  const preparationVisible = localPreparationVisible ?? snapshot?.preparationVisible === true;
   const updates = snapshot?.actions.filter(a => a.id === 'update-factory' || a.id === 'update-extensions') ?? [];
   const showUpdateIndicator = snapshot && updates.some(a => a.available && !updateInVersionDetails(snapshot, a.id));
   const required = preparation?.filter(step => !step.optional) ?? [];
@@ -378,12 +398,12 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         </button>)}
       </div>}
       <span className={cn('flex items-center gap-2', delegation ? '@max-md/aif:ml-auto' : 'ml-auto')}>
-        {hasPreparation && (!delegation || view === 'nav') && <Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground"
+        {hasPreparation && (!delegation || view === 'nav') && <Hint text={preparationVisible ? 'Скрыть шаги подготовки проекта' : 'Показать шаги подготовки проекта'}><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground"
           disabled={savingPreparation} aria-label={preparationVisible ? 'Скрыть подготовку проекта' : 'Показать подготовку проекта'}
           aria-expanded={preparationVisible} aria-controls={preparationId} onClick={() => void togglePreparation(!preparationVisible)}>
           <Icon name="ListTodo" className="size-4" aria-hidden="true" />
-        </Button>}
-        {snapshot && <Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground data-[update=true]:text-primary"
+        </Button></Hint>}
+        {snapshot && <Hint text={showUpdateIndicator ? 'Версии и расширения · доступно обновление' : 'Показать версии AI Factory и установленные расширения'}><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground data-[update=true]:text-primary"
           aria-label="Версии и обновления" aria-expanded={updatesOpen} aria-controls={updatesId} data-update={showUpdateIndicator || undefined}
           onClick={() => {
             const details = updatesDetails.current;
@@ -394,7 +414,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
             }
             details.open = !details.open;
             if (details.open) details.querySelector('summary')?.focus();
-          }}><Icon name="PackageReceive" className="size-4" aria-hidden="true" /></Button>}
+          }}><Icon name="PackageReceive" className="size-4" aria-hidden="true" /></Button></Hint>}
         <Hint text="Перечитать задачи и проверки; версии CLI/Git и GitHub кэшируются на сутки"><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground" onClick={() => void refresh(false, true)}
           aria-label="Обновить статус AI Factory"><Icon name="RotateCcw" className="size-4" /></Button></Hint>
       </span>
@@ -454,7 +474,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
           <strong className="font-medium">{snapshot.chatPlan.title}</strong>
           <p className="m-0 text-xs text-muted-foreground">{snapshot.chatPlan.accepted ? 'Выполнение плана запрошено' : 'План предложен · ожидает запуска'} · сообщение #{snapshot.chatPlan.seq}. Прогресс задач и результаты проверок не подтверждены.</p>
         </div>}
-        {renderActions(snapshot.actions.filter(a => a.group === 'next' && !(newResearch && a.id === 'basic-explore')).slice(0, 3))}
+        {renderActions([...snapshot.actions.filter(a => a.group === 'next' && !(newResearch && a.id === 'basic-explore')).slice(0, 3), ...(scoutAction ? [scoutAction] : [])])}
         {newResearch && <div role="group" aria-label="Новая задача">{renderActions([researchAction!])}</div>}
         {researchOpen && researchAction && <form aria-label="Описание исследования" className="flex flex-col gap-2" onSubmit={event => {
           event.preventDefault();
@@ -473,6 +493,23 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
             <Button type="button" size="sm" variant="outline" disabled={sending} onClick={() => { setResearchOpen(false); setResearchTask(''); setResearchError(''); }}>Отмена</Button>
           </div>
         </form>}
+        {scoutOpen && scoutAction && <form aria-label="Вопрос для внешней разведки" className="flex flex-col gap-2" onSubmit={event => {
+          event.preventDefault();
+          if (!scoutTask.trim() || busy || sending || !scoutAction.available) return;
+          void run(scoutAction, scoutTask.trim());
+        }}>
+          <label className="flex flex-col gap-1 text-xs text-muted-foreground">Что выяснить в интернете?
+            <textarea autoFocus required maxLength={RESEARCH_TASK_MAX_LENGTH} rows={4} value={scoutTask} disabled={sending || busy}
+              placeholder="Опишите вопрос, спорный выбор или тему, по которой нужно собрать мнения, опыт и факты" onChange={event => setScoutTask(event.target.value)}
+              className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50" />
+          </label>
+          <p className="m-0 text-xs text-muted-foreground">До {RESEARCH_TASK_MAX_LENGTH} символов. Разведчики соберут мнения, опыт, противоречия и критерии выбора в .ai-factory/scout/.</p>
+          {scoutError && <Callout tone="error" role="alert">{scoutError}</Callout>}
+          <div className="flex flex-wrap gap-2">
+            <Button type="submit" size="sm" disabled={!scoutTask.trim() || sending || busy || !scoutAction.available}><ActionIcon id="scout" />Запустить разведку</Button>
+            <Button type="button" size="sm" variant="outline" disabled={sending} onClick={() => { setScoutOpen(false); setScoutTask(''); setScoutError(''); }}>Отмена</Button>
+          </div>
+        </form>}
         {(() => { const items = snapshot.actions.filter(a => a.group === 'maintenance' && !updates.includes(a) && !contextSetupInDetails(snapshot, a.id) && !(hasPreparation && (a.id === 'setup-context' || a.id === 'basic-install')) && !(delegation && a.id === 'setup-context'));
           return items.length ? <div className="aif-maintenance" role="group" aria-label="Обновление и настройка AI Factory">{renderActions(items)}</div> : null; })()}
         {!delegation && !hasPreparation && snapshot.actions.some(a => contextSetupInDetails(snapshot, a.id)) && <Disclosure className="aif-context-setup" summary="Настройка контекста проекта">
@@ -481,7 +518,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         </Disclosure>}
       </Section>}
 
-      {delegation && view === 'nav' && snapshot.configured && <WorkingSection threadId={threadId} />}
+      {(!delegation || view === 'nav') && snapshot.configured && <WorkingSection threadId={threadId} />}
 
       {(!delegation || view === 'nav') && snapshot.checks.length > 0 &&
         <CheckPanel checks={snapshot.checks} actions={snapshot.actions} renderAction={renderAction}
@@ -642,7 +679,7 @@ function ModelChoice({ role, saved, providerName, environmentId, busy, locked: l
   </div>;
 }
 
-function useDelegationView(threadId: string) {
+function useDelegationView(threadId: string, notifyToast = false) {
   const query = experimental_useRpcQuery({ contract: rpcContract, method: 'delegation', input: { threadId } });
   // A write answers with the new view at once; the tagged read replaces it when it lands.
   const [written, setView] = useState<DelegationView | null>(null);
@@ -651,12 +688,13 @@ function useDelegationView(threadId: string) {
   const appliedRef = useRef<string | null>(null);
   useEffect(() => { setView(null); }, [query.data]);
   useEffect(() => {
+    if (!notifyToast) return;
     const next = query.data?.appliedDefaults;
     if (!next || appliedRef.current === next) return;
     appliedRef.current = next;
     setApplied(next);
     toast.success(next);
-  }, [query.data?.appliedDefaults]);
+  }, [notifyToast, query.data?.appliedDefaults]);
   const view = written ?? query.data ?? null;
   const error = actionError || (query.error ? query.error.message : '');
   return { view, setView, error, setError, load: query.refetch, applied };
@@ -664,7 +702,7 @@ function useDelegationView(threadId: string) {
 
 function DelegationSection({ threadId, environmentId, busy }: { threadId: string; environmentId: string | null; busy: boolean }) {
   const rpc = useRpc<typeof rpcContract>();
-  const { view, setView, error, setError, applied } = useDelegationView(threadId);
+  const { view, setView, error, setError, applied } = useDelegationView(threadId, true);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   if (!view) return <Section label="Исполнители" title="Исполнители">
@@ -1141,12 +1179,21 @@ function AifModeAction() {
   </button>;
 }
 
+/** Composer banner (invisible): a typed `@AI Factory` never stays in a `/aif-…` command, where its text would become arguments. */
+function AifPillStripper() {
+  const composer = useComposer();
+  const strip = isCommandDraft(composer.draft) && composer.draft.mentions.some(isAifPill);
+  useEffect(() => { if (strip) removeAifPill(composer); }, [composer, strip]);
+  return null;
+}
+
 export default definePluginApp(app => {
   app.slots.experimental_codeFenceRenderer({ id: 'gate-data', languages: ['aif-gate-result'], component: GateData });
   app.slots.experimental_codeFenceRenderer({ id: 'plan-document', languages: ['aif-plan'], component: PlanDocument });
   app.contentScripts.register({ id: 'plan-presentation', mount: mountPlanPresentation });
   app.composer.customize({ id: 'suggested-commands', scopes: ['thread'], banners: [{ id: 'commands', chrome: 'bare', component: SuggestedCommands }] });
   app.composer.customize({ id: 'aif-mode', scopes: ['new-thread', 'thread'], actions: [{ id: 'aif-mode', component: AifModeAction }] });
+  app.composer.customize({ id: 'aif-mode-pill', scopes: ['new-thread', 'thread'], banners: [{ id: 'aif-pill', chrome: 'bare', component: AifPillStripper }] });
   app.slots.messageDirective({ id: 'aif-chat', component: Directive });
   app.slots.experimental_threadContextCardSection({ id: 'workflow', title: 'AI Factory', group: '9_aif', order: 10, component: ContextCard });
   app.experimental_icons.register({ name: 'aif-factory', component: FactoryIcon });
