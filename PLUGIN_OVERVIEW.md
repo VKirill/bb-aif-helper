@@ -14,7 +14,7 @@ Opening a panel reads status. Each action sends one scoped request to the agent 
 
 Gate results show PASS, WARN or FAIL, blockers and the suggested next action. Historical results and report files remain distinct from current verification. The helper does not manufacture evidence, mark tasks complete or run the next stage automatically.
 
-Without AI Factory, planning uses native BB Plan mode. Completed plans render as styled Markdown documents and are saved under `.bb/aif-helper/plans/`; their workflow form appears after the document and successful saving. Interrupted drafts do not save, and retries preserve task edits. Legacy `.bb-aif-helper/plans/` remains readable. Installation reuses an existing CLI where available and preserves these files; it does not automatically migrate plans or add extensions.
+Without AI Factory, planning uses native BB Plan mode. Completed plans render as styled Markdown documents and are saved under `.bb/aif-helper/plans/`; the saved document links to the file. Workflow controls appear in the thread context card, or beneath the saved document in panes without that card. Interrupted drafts do not save, and retries preserve task edits. Legacy `.bb-aif-helper/plans/` remains readable. Installation reuses an existing CLI where available and preserves these files; it does not automatically migrate plans or add extensions.
 
 ## Requirements
 

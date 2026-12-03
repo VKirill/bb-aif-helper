@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { definePluginApp, useRpc, experimental_useRpcQuery, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_useThreadContextKind, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView } from './contract.ts';
 import type { DelegationChoice, DelegationRole } from './delegation.ts';
 import { phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
@@ -163,6 +163,7 @@ function GateData({ code, status, Original }: ExperimentalCodeFenceRendererProps
 }
 
 function PlanDocument({ code, status, message }: ExperimentalCodeFenceRendererProps) {
+  const showWorkflow = experimental_useThreadContextKind() !== 'card';
   const rpc = useRpc<typeof rpcContract>();
   const [saved, setSaved] = useState<{ path: string; seq: number; hash: string; environmentId: string } | null>(null);
   const [error, setError] = useState('');
@@ -187,13 +188,13 @@ function PlanDocument({ code, status, message }: ExperimentalCodeFenceRendererPr
     {status === 'unclosed' && <Callout tone="error">Генерация прервана. Неполный план не сохранён и не запускается.</Callout>}
     {error && <div className="flex flex-col gap-2"><Callout tone="error" role="alert">Не удалось сохранить план: {error}</Callout>
       <Button type="button" size="sm" variant="outline" className="w-fit" onClick={() => void save()}><ActionIcon id="verify" />Повторить сохранение</Button></div>}
-    {status === 'closed' && !saved && !error && <p className="m-0 text-xs text-muted-foreground">Действия появятся после завершения генерации и сохранения файла.</p>}
-    {saved && <div aria-label="Действия после плана"><WorkflowCard key={`${message.threadId}:${saved.path}`} threadId={message.threadId} initialTarget={saved.path} phase="plan" compact /></div>}
+    {showWorkflow && status === 'closed' && !saved && !error && <p className="m-0 text-xs text-muted-foreground">Действия появятся после завершения генерации и сохранения файла.</p>}
+    {showWorkflow && saved && <div aria-label="Действия после плана"><WorkflowCard key={`${message.threadId}:${saved.path}`} threadId={message.threadId} initialTarget={saved.path} phase="plan" compact /></div>}
   </section>;
 }
 
-function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFile, compact = false, delegation = false, environmentId = null, inline = false }: {
-  threadId: string; initialTarget?: string; phase?: Phase; openFile?: ((path: string) => boolean) | null; compact?: boolean; delegation?: boolean; environmentId?: string | null; inline?: boolean;
+function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFile, compact = false, onOpenDetails, delegation = false, environmentId = null, inline = false }: {
+  threadId: string; initialTarget?: string; phase?: Phase; openFile?: ((path: string) => boolean) | null; compact?: boolean; onOpenDetails?: () => void; delegation?: boolean; environmentId?: string | null; inline?: boolean;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [target, setTarget] = useState(initialTarget);
@@ -322,17 +323,78 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const readinessActionIds = new Set(snapshot?.readiness.map(s => s.actionId) ?? []);
   const primaryId = snapshot && (snapshot.actions.find(a => a.group === 'next' && a.available)
     ?? snapshot.actions.find(a => a.group === 'maintenance' && a.available && a.id !== 'update-factory' && a.id !== 'update-extensions' && !contextSetupInDetails(snapshot, a.id) && !(delegation && readinessActionIds.has(a.id))))?.id;
-  const renderAction = (a: Action) => <Hint key={a.id} text={`${a.reason}\n${a.command}`}><Button type="button" size="sm" variant={a.id === primaryId ? 'default' : 'outline'}
-    className="h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left" disabled={sending || busy || !a.available} onClick={() => {
-      if (a.id === 'basic-explore') { setResearchOpen(true); setScoutOpen(false); setError(''); setNotice(''); }
-      else if (a.id === 'scout') { setScoutOpen(true); setResearchOpen(false); setError(''); setNotice(''); }
-      else void run(a);
-    }}>
-    <ActionIcon id={a.id} command={a.command} />{a.label}{!a.available && unavailableSuffix(a)}</Button></Hint>;
-  const renderActions = (actions: Action[]) => actions.length ? <div className="flex flex-wrap gap-2">{actions.map(renderAction)}</div> : null;
   const stateText = snapshot ? snapshot.pendingQuestions ? `ожидаю ответы: ${snapshot.pendingQuestions}` : snapshot.pendingConfirmation ? 'ожидается подтверждение пользователя' : snapshot.pendingConfirmation === null ? 'ожидание подтверждения не проверено' : busy ? 'агент занят' : snapshot.threadState === 'error' ? 'ошибка выполнения BB' : 'агент свободен' : '';
+  const renderAction = (a: Action) => {
+    const disabled = sending || busy || !a.available;
+    const waitReason = sending ? 'Команда отправляется' : busy ? stateText : '';
+    const hint = [onOpenDetails && a.label, a.reason, onOpenDetails && waitReason && `Сейчас: ${waitReason}`, a.command].filter(Boolean).join('\n');
+    return <Hint key={a.id} text={hint} direct={!!onOpenDetails}><Button type="button" size={onOpenDetails ? 'icon' : 'sm'} variant={a.id === primaryId ? 'default' : 'outline'}
+      aria-label={onOpenDetails ? a.label : undefined}
+      className={onOpenDetails ? 'aria-disabled:cursor-default aria-disabled:opacity-50' : 'h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left'}
+      disabled={!onOpenDetails && disabled} aria-disabled={onOpenDetails && disabled ? true : undefined} onClick={() => {
+        if (disabled) return;
+        if (a.id === 'basic-explore') { setResearchOpen(true); setScoutOpen(false); setError(''); setNotice(''); }
+        else if (a.id === 'scout') { setScoutOpen(true); setResearchOpen(false); setError(''); setNotice(''); }
+        else void run(a);
+      }}>
+      <ActionIcon id={a.id} command={a.command} />{!onOpenDetails && <>{a.label}{!a.available && unavailableSuffix(a)}</>}</Button></Hint>;
+  };
+  const renderActions = (actions: Action[]) => actions.length ? <div className="flex flex-wrap gap-2">{actions.map(renderAction)}</div> : null;
+  const stageLine = snapshot && <p className="m-0 flex flex-wrap items-center gap-2" title={snapshot.phaseSource}>
+    <StatusDot tone={busy ? 'live' : snapshot.threadState === 'error' ? 'error' : 'idle'} />
+    <span className="font-medium">{phaseNames[snapshot.phase]} <span className="font-normal text-muted-foreground">· {stateText}</span></span>
+  </p>;
+  const researchForm = researchOpen && researchAction && <form aria-label="Описание исследования" className="flex flex-col gap-2" onSubmit={event => {
+    event.preventDefault();
+    if (!researchTask.trim() || busy || sending || !researchAction.available) return;
+    void run(researchAction, researchTask.trim());
+  }}>
+    <label className="flex flex-col gap-1 text-xs text-muted-foreground">Что исследовать?
+      <textarea autoFocus required maxLength={RESEARCH_TASK_MAX_LENGTH} rows={4} value={researchTask} disabled={sending || busy}
+        placeholder="Опишите вопрос, проблему или укажите ссылку на задачу" onChange={event => setResearchTask(event.target.value)}
+        className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50" />
+    </label>
+    <p className="m-0 text-xs text-muted-foreground">До {RESEARCH_TASK_MAX_LENGTH} символов. Исследование изучает задачу и код, не меняя файлы.</p>
+    {researchError && <Callout tone="error" role="alert">{researchError}</Callout>}
+    <div className="flex flex-wrap gap-2">
+      <Button type="submit" size="sm" disabled={!researchTask.trim() || sending || busy || !researchAction.available}><ActionIcon id="explore" />Начать исследование</Button>
+      <Button type="button" size="sm" variant="outline" disabled={sending} onClick={() => { setResearchOpen(false); setResearchTask(''); setResearchError(''); }}>Отмена</Button>
+    </div>
+  </form>;
+
+  if (onOpenDetails) {
+    const plan = snapshot?.target;
+    const title = plan?.kind === 'openspec' ? plan.id : plan?.title ?? snapshot?.chatPlan?.title;
+    const steps = snapshot?.actions.filter(action => action.group === 'next') ?? [];
+    const shortcuts = [...steps.filter(a => a.available), ...steps.filter(a => !a.available)].slice(0, 3);
+    return <section aria-label="AI Factory workflow" className="flex min-w-0 flex-col items-start gap-1.5 text-sm">
+      {snapshot && <>
+        {stageLine}
+        {title && <div className="flex w-full min-w-0 items-baseline justify-between gap-2 text-xs">
+          <span className="truncate" title={title}>{title}</span>
+          {tasks.length > 0 && <span className="shrink-0 text-muted-foreground tabular-nums">{completed}/{tasks.length} задач</span>}
+        </div>}
+        {!title && snapshot.profile !== 'invalid' && snapshot.candidates.length > 1 &&
+          <p className="m-0 text-xs text-muted-foreground">Выберите план во вкладке AI Factory.</p>}
+        {snapshot.profile === 'invalid' && <p className="m-0 text-xs text-destructive">Проверьте конфигурацию во вкладке AI Factory.</p>}
+        {sessionBriefBlocked(snapshot) && <p className="m-0 text-xs text-destructive">Выполнение заблокировано · SessionBrief {snapshot.sessionBrief!.status}</p>}
+        {!researchOpen && <div role="group" aria-label="Действия AI Factory" className="flex max-w-full flex-wrap gap-1">
+          {shortcuts.map(renderAction)}
+          <Hint direct text="Подробнее — выбор плана, проверки и настройки AI Factory"><Button type="button" size="icon" variant="ghost" aria-label="Подробнее" onClick={onOpenDetails}>
+            <Icon name="ExternalLink" className="size-4" aria-hidden="true" />
+          </Button></Hint>
+        </div>}
+        {researchForm}
+      </>}
+      {loading && !snapshot && <span role="status">Читаю статус…</span>}
+      {error && <Callout tone="error" role="alert">{error}</Callout>}
+      {failure && <Button size="sm" variant="outline" onClick={() => void refresh(false, true)}>Повторить</Button>}
+      {notice && <span role="status" className="text-xs">{notice}</span>}
+    </section>;
+  }
   const preparation = snapshot?.preparation;
   const hasPreparation = !!preparation?.length;
+  const showPreparationControls = hasPreparation && (!delegation || view === 'settings');
   const preparationVisible = localPreparationVisible ?? snapshot?.preparationVisible === true;
   const updates = snapshot?.actions.filter(a => a.id === 'update-factory' || a.id === 'update-extensions') ?? [];
   const showUpdateIndicator = snapshot && updates.some(a => a.available && !updateInVersionDetails(snapshot, a.id));
@@ -365,11 +427,6 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     </details>
   </>;
   const coreReady = !snapshot || !snapshot.readiness.length || readinessCoreComplete(snapshot.readiness);
-  const openReadiness = () => {
-    setView('settings');
-    // Wait for the settings view to render, then bring the highlighted block into view.
-    requestAnimationFrame(() => document.getElementById('aif-readiness')?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }));
-  };
   const settingsAttention = !!snapshot && (snapshot.profile === 'invalid' || !coreReady ||
     snapshot.actions.some(a => a.group === 'maintenance' && a.available && updateInVersionDetails(snapshot, a.id)));
   const versionsLine = snapshot && <dl className="aif-versions" aria-label="Версии AI Factory">
@@ -398,7 +455,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         </button>)}
       </div>}
       <span className={cn('flex items-center gap-2', delegation ? '@max-md/aif:ml-auto' : 'ml-auto')}>
-        {hasPreparation && (!delegation || view === 'nav') && <Hint text={preparationVisible ? 'Скрыть шаги подготовки проекта' : 'Показать шаги подготовки проекта'}><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground"
+        {showPreparationControls && <Hint text={preparationVisible ? 'Скрыть шаги подготовки проекта' : 'Показать шаги подготовки проекта'}><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground"
           disabled={savingPreparation} aria-label={preparationVisible ? 'Скрыть подготовку проекта' : 'Показать подготовку проекта'}
           aria-expanded={preparationVisible} aria-controls={preparationId} onClick={() => void togglePreparation(!preparationVisible)}>
           <Icon name="ListTodo" className="size-4" aria-hidden="true" />
@@ -407,11 +464,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
           aria-label="Версии и обновления" aria-expanded={updatesOpen} aria-controls={updatesId} data-update={showUpdateIndicator || undefined}
           onClick={() => {
             const details = updatesDetails.current;
-            if (!details) {
-              setView('settings');
-              requestAnimationFrame(() => { if (updatesDetails.current) updatesDetails.current.open = true; });
-              return;
-            }
+            if (!details) return;
             details.open = !details.open;
             if (details.open) details.querySelector('summary')?.focus();
           }}><Icon name="PackageReceive" className="size-4" aria-hidden="true" /></Button></Hint>}
@@ -423,27 +476,17 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     {error && <Callout tone="error" role="alert">{error}</Callout>}
     {notice && <Callout role="status">{notice}</Callout>}
     {snapshot && <>
-      {!delegation && versionsLine}
-      {hasPreparation && (!delegation || view === 'nav') && <section id={preparationId} className="aif-preparation" aria-label="Подготовка проекта" hidden={!preparationVisible}>
+      {(!delegation || view === 'nav') && versionsLine}
+      {showPreparationControls && <section id={preparationId} className="aif-preparation" aria-label="Подготовка проекта" hidden={!preparationVisible}>
         {preparationVisible && <><h3>Подготовка проекта</h3>{setupContent}</>}
       </section>}
 
 
-      {delegation && view === 'nav' && !hasPreparation && !coreReady && <Section label="Подготовка проекта" highlight>
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="min-w-0 flex-1">
-            <p className="m-0 text-sm font-medium">Проект не подготовлен к AI Factory</p>
-            <p className="m-0 text-xs text-muted-foreground">Основных шагов осталось: {snapshot.readiness.filter(s => !s.skippable && s.state !== 'done').length} из {snapshot.readiness.filter(s => !s.skippable).length}</p>
-          </div>
-          <Button type="button" size="sm" onClick={openReadiness}>Подготовить</Button>
-        </div>
-      </Section>}
+      {delegation && view === 'settings' && snapshot.readiness.length > 0 && !(hasPreparation && preparationVisible) &&
+        <ReadinessSection snapshot={snapshot} run={run} busy={busy} sending={sending} setReadinessSkip={setReadinessSkip} />}
 
       {(!delegation || view === 'nav') && <Section label="Текущий этап" title="Сейчас">
-        <p className="m-0 flex flex-wrap items-center gap-2" title={snapshot.phaseSource}>
-          <StatusDot tone={busy ? 'live' : snapshot.threadState === 'error' ? 'error' : 'idle'} />
-          <span className="font-medium">{phaseNames[snapshot.phase]} <span className="font-normal text-muted-foreground">· {stateText}</span></span>
-        </p>
+        {stageLine}
         {usesBasicWorkflow(snapshot) && <p aria-label="Базовый workflow" className="m-0 text-xs text-muted-foreground">Без AI Factory доступен встроенный flow: исследование → Plan BB → выполнение → проверка → коммит. «Составить план» включает штатный режим Plan. Установка — отдельная кнопка.</p>}
         {sessionBriefBlocked(snapshot) && <div aria-label="Блокировка SessionBrief"><Callout tone="error" role="status">SessionBrief: {snapshot.sessionBrief!.status.toUpperCase()} · из чата. Выполнение остановлено. Синхронизируйте выбранный change, затем пересоберите SessionBrief. Актуальность контекста проверяет владелец workflow.</Callout></div>}
         {snapshot.fixDefaults && <p className="m-0 text-xs text-muted-foreground">Fix: <code>{snapshot.fixDefaults.mode}</code> · learning patch: {snapshot.fixDefaults.patch ? 'включён' : 'выключен'} · настройки применяет aif-fix</p>}
@@ -476,23 +519,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         </div>}
         {renderActions([...snapshot.actions.filter(a => a.group === 'next' && !(newResearch && a.id === 'basic-explore')).slice(0, 3), ...(scoutAction ? [scoutAction] : [])])}
         {newResearch && <div role="group" aria-label="Новая задача">{renderActions([researchAction!])}</div>}
-        {researchOpen && researchAction && <form aria-label="Описание исследования" className="flex flex-col gap-2" onSubmit={event => {
-          event.preventDefault();
-          if (!researchTask.trim() || busy || sending || !researchAction.available) return;
-          void run(researchAction, researchTask.trim());
-        }}>
-          <label className="flex flex-col gap-1 text-xs text-muted-foreground">Что исследовать?
-            <textarea autoFocus required maxLength={RESEARCH_TASK_MAX_LENGTH} rows={4} value={researchTask} disabled={sending || busy}
-              placeholder="Опишите вопрос, проблему или укажите ссылку на задачу" onChange={event => setResearchTask(event.target.value)}
-              className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50" />
-          </label>
-          <p className="m-0 text-xs text-muted-foreground">До {RESEARCH_TASK_MAX_LENGTH} символов. Исследование изучает задачу и код, не меняя файлы.</p>
-          {researchError && <Callout tone="error" role="alert">{researchError}</Callout>}
-          <div className="flex flex-wrap gap-2">
-            <Button type="submit" size="sm" disabled={!researchTask.trim() || sending || busy || !researchAction.available}><ActionIcon id="explore" />Начать исследование</Button>
-            <Button type="button" size="sm" variant="outline" disabled={sending} onClick={() => { setResearchOpen(false); setResearchTask(''); setResearchError(''); }}>Отмена</Button>
-          </div>
-        </form>}
+        {researchForm}
         {scoutOpen && scoutAction && <form aria-label="Вопрос для внешней разведки" className="flex flex-col gap-2" onSubmit={event => {
           event.preventDefault();
           if (!scoutTask.trim() || busy || sending || !scoutAction.available) return;
@@ -524,18 +551,17 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         <CheckPanel checks={snapshot.checks} actions={snapshot.actions} renderAction={renderAction}
           openReport={openFile ? path => { if (!openFile(path)) setError('???????? ????? ?????????? ? ???? ???????????.'); } : undefined} />}
 
-      {delegation && view === 'settings' && <>
-        {snapshot.readiness.length > 0 && <ReadinessSection snapshot={snapshot} run={run} busy={busy} sending={sending} setReadinessSkip={setReadinessSkip} />}
+      {delegation && <>
         {snapshot.configured && <DelegationSection threadId={threadId} environmentId={environmentId} busy={busy} />}
-        <ChipScoringSection threadId={threadId} />
-        <Disclosure summary="Настройка инструментов">{renderActions(snapshot.actions.filter(a => a.group === 'setup' && (a.id === 'quality-setup' || a.id === 'ci-setup')))}</Disclosure>
+        {view === 'settings' && <ChipScoringSection threadId={threadId} />}
+        {view === 'settings' && <Disclosure summary="Настройка инструментов">{renderActions(snapshot.actions.filter(a => a.group === 'setup' && (a.id === 'quality-setup' || a.id === 'ci-setup')))}</Disclosure>}
         <ToolsSection actions={snapshot.actions.filter(a => a.group === 'setup' && toolHelp[a.id])} renderAction={renderAction} />
       </>}
 
-      {(!delegation || view === 'settings') && <details id={updatesId} ref={updatesDetails} className="aif-details aif-disclosure" onToggle={event => setUpdatesOpen(event.currentTarget.open)}>
+      <details id={updatesId} ref={updatesDetails} className="aif-details aif-disclosure" onToggle={event => setUpdatesOpen(event.currentTarget.open)}>
         <summary>Версии и расширения{snapshot.extensions.length ? ` · ${snapshot.extensions.length}` : ''}</summary>
         <div className="aif-disclosure-body">
-        {delegation && versionsLine}
+        {delegation && view === 'settings' && versionsLine}
         {renderActions(updates)}
         {snapshot.versionsCheckedAt && <p className="m-0 text-xs text-muted-foreground">Версии CLI/Git: снимок от {new Date(snapshot.versionsCheckedAt).toLocaleString('ru')}. Плановая проверка — раз в сутки.</p>}
         <dl className="m-0 grid grid-cols-[minmax(96px,1fr)_minmax(0,2fr)] gap-x-3 gap-y-2 text-xs [&_dd]:m-0 [&_dt]:text-muted-foreground [&_small]:block [&_small]:text-muted-foreground">
@@ -555,7 +581,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
           <small className="block text-muted-foreground">Записано: {e.recordedVersion ?? 'не указано'} · {e.source}</small>{e.contributions.length > 0 && <small className="block text-muted-foreground">Настроенные injections: {e.contributions.join(', ')}. Это не подтверждение загрузки в текущую сессию.</small>}</li>)}</ul>
           : <p className="m-0 text-xs text-muted-foreground">Расширения не зарегистрированы в этом проекте.</p>}
         </div>
-      </details>}
+      </details>
       {snapshot.diagnostics.length > 0 && <Disclosure className="aif-disclosure" summary={`Примечания · ${snapshot.diagnostics.length}`}>
         <ul className="m-0 flex list-none flex-col gap-2 p-0 text-xs text-muted-foreground">{snapshot.diagnostics.map((d, i) => <li key={i}>{d}</li>)}</ul>
       </Disclosure>}
@@ -1003,6 +1029,7 @@ function ReadinessSection({ snapshot, run, busy, sending, setReadinessSkip }: {
 }
 
 function Directive(props: PluginMessageDirectiveProps) {
+  if (experimental_useThreadContextKind() === 'card') return null;
   // Legacy directives have no identity; hide their historical output as well.
   const cardId = cardIdSchema.safeParse(props.attributes.card);
   if (!cardId.success) return null;
@@ -1025,7 +1052,11 @@ function CardVisibility({ cardId, threadId, initialTarget, phase, openFile, onSu
   useEffect(() => { if (state === 'superseded') onSuperseded(); }, [state, onSuperseded]);
   return state === 'current' ? <WorkflowCard threadId={threadId} initialTarget={initialTarget} phase={phase} openFile={openFile} inline /> : null;
 }
-function ContextCard({ threadId }: ExperimentalThreadContextCardProps) { return <WorkflowCard threadId={threadId} compact />; }
+function ContextCard({ threadId }: ExperimentalThreadContextCardProps) {
+  const panel = experimental_useAppPanel();
+  return <WorkflowCard key={threadId} threadId={threadId}
+    onOpenDetails={() => panel.openTab({ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } })} />;
+}
 function WorkflowPanel({ threadId, environment }: ExperimentalThreadTabProps) { return <SurfaceProvider value="panel"><div className="aif-panel h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain bg-muted/40 @container/aif px-3 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))]"><WorkflowCard key={threadId} threadId={threadId} environmentId={environment?.id ?? null} compact delegation /></div></SurfaceProvider>; }
 function SuggestedCommands() {
   const composer = useComposer();

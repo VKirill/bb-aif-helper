@@ -9,7 +9,7 @@ import { parseReplyGate } from '../gate.ts';
 import { rpcContract } from '../contract.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
-for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
+for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle', 'CustomEvent']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 registerHooks({ load(url, context, next) { return url.endsWith('.css') ? { format: 'module', source: '', shortCircuit: true } : next(url, context); } });
 const { loadPluginApp, renderSlot: baseRenderSlot } = await import('@get-bb/plugin-sdk/testing/app');
@@ -59,7 +59,7 @@ test('preparation is hidden until requested and its help and visibility never di
   status.checks = [{ id: 'verify', label: 'Соответствие плану', state: 'notrun', detail: 'Отчёт не найден', path: null, required: false }];
   status.actions = workflowActions(status);
   let runs = 0;
-  const slot = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_test' } as any, { rpc: {
+  const slot = renderSlot(app.messageDirectives[0], props, { rpc: {
     status: () => status,
     setPreparationVisibility: (input: any) => {
       assert.equal(input.threadId, 'thr_test');
@@ -112,7 +112,7 @@ test('completed required preparation toggles locally without calling setPreparat
   });
   s.actions = workflowActions(s);
   let visibilityCalls = 0;
-  const slot = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_prep_local' } as any, { rpc: {
+  const slot = renderSlot(app.messageDirectives[0], props, { rpc: {
     status: () => s,
     setPreparationVisibility: () => { visibilityCalls++; return { visible: true }; },
   } });
@@ -138,7 +138,7 @@ test('2.22 plan controls, skipped tasks and version-gated diagnostics remain exp
   s.target!.tasks = [{ id: '1', title: 'Docs', done: true, outcome: 'skipped' }];
   s.checks = [{ id: 'worktree', label: 'Ресурсы worktree', state: 'unknown', detail: 'Статическая диагностика', path: null, required: false }];
   s.actions = workflowActions(s);
-  const slot = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_test' } as any, { rpc: { status: () => s } });
+  const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s } });
   try {
     assert.match((await slot.findByLabelText('Настройки плана')).textContent!, /incremental-at-end.*tdd.*feature-based/);
     assert(slot.getByLabelText('Пропущена по плану'));
@@ -176,6 +176,43 @@ test('only the latest inline card stays mounted; superseded cards stop reading w
     assert.equal(oldReads, readsAfterHide);
     assert(fresh.getByRole('button', { name: 'Улучшить план' }));
   } finally { slot.lifecycle.unmount(); }
+});
+
+test('a pane with a context card renders the workflow under Changes and skips workflow reads in replies', async () => {
+  const reply = renderSlot(app.messageDirectives[0], props, { threadContextKind: 'card' });
+  try {
+    assert.equal(reply.container.textContent, '');
+    assert.equal(reply.inspection.rpcCalls.length, 0);
+    const opened: unknown[] = [];
+    const card = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_test', projectId: 'proj_test', environment: null },
+      { threadContextKind: 'card', experimental_panel: { openTab: options => { opened.push(options); return true; } }, rpc: { status: () => data(), run: () => ({ sent: true, message: 'Отправлено' }) } });
+    try {
+      const next = await card.findByRole('button', { name: 'Выполнить план' });
+      assert(card.getByText('Demo'));
+      assert(card.getByText('0/1 задач'));
+      const improve = card.getByRole('button', { name: 'Улучшить план' });
+      for (const button of within(card.getByRole('group', { name: 'Действия AI Factory' })).getAllByRole('button')) {
+        assert.equal(button.textContent, '');
+        assert(button.getAttribute('aria-label'));
+        assert(button.querySelector('[data-icon]'));
+      }
+      fireEvent.pointerMove(improve, { pointerType: 'mouse' });
+      const tooltip = await within(document.body).findByRole('tooltip');
+      assert.match(tooltip.textContent!, /^Улучшить план/);
+      assert.match(tooltip.textContent!, /уточнение выбранного плана/i);
+      assert.equal(improve.getAttribute('aria-describedby'), tooltip.id);
+      fireEvent.keyDown(improve, { key: 'Escape' });
+      fireEvent.click(card.getByRole('button', { name: 'Подробнее' }));
+      assert.deepEqual(opened, [{ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } }]);
+      assert.equal(card.inspection.rpcCalls.some(call => call.method === 'run'), false);
+      assert.equal(card.queryByLabelText('Версии AI Factory'), null);
+      assert.equal(card.queryByRole('combobox'), null);
+      assert.equal(card.inspection.rpcCalls.some(call => call.method === 'delegation'), false);
+      fireEvent.click(next);
+      await card.findByText('Отправлено');
+      assert.equal(card.inspection.rpcCalls.filter(call => call.method === 'run').length, 1);
+    } finally { card.lifecycle.unmount(); }
+  } finally { reply.lifecycle.unmount(); }
 });
 
 test('legacy cards without an identity render nothing and perform no workflow reads', async () => {
@@ -273,7 +310,7 @@ test('preparation offers an update for a project with AI Factory installed', asy
   ] });
   s.actions = workflowActions(s);
   const dispatched: string[] = [];
-  const slot = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_test' } as any, { rpc: {
+  const slot = renderSlot(app.messageDirectives[0], props, { rpc: {
     status: () => s,
     run: (input: any) => { dispatched.push(input.actionId); return { sent: true, message: 'Отправлено' }; },
   } });
@@ -310,6 +347,14 @@ test('the document renders before its form and only a completed saved plan expos
     assert(slot.getByText('Открыть файл плана'));
     await slot.findByRole('button', { name: 'Выполнить план' });
   } finally { slot.lifecycle.unmount(); }
+  const withCard = renderSlot(renderer, { ...base, status: 'closed' }, { threadContextKind: 'card', rpc: {
+    planDocument: () => ({ path: s.target!.path, seq: 20, hash: 'a'.repeat(64), environmentId: 'env_test' }),
+  } });
+  try {
+    await withCard.findByText('Открыть файл плана');
+    assert.equal(withCard.queryByLabelText('AI Factory workflow'), null);
+    assert.deepEqual(withCard.inspection.rpcCalls.map(call => call.method), ['planDocument']);
+  } finally { withCard.lifecycle.unmount(); }
   const interrupted = renderSlot(renderer, { ...base, status: 'unclosed' }, { rpc: { planDocument: () => { throw Error('must not save'); } } });
   try { assert.ok(interrupted.queryByLabelText('Действия после плана') === null, 'element should be absent'); assert(interrupted.getByText(/Неполный план/)); }
   finally { interrupted.lifecycle.unmount(); }
@@ -683,17 +728,33 @@ test('workflow panel reads its owning thread and exposes maintenance without a t
     rpc: { status: (input: any) => { readThreads.push(input.threadId); return s; }, run: () => { runs++; return { sent: true, message: 'Отправлено' }; } },
   });
   try {
-    await slot.findByText('Проект не подготовлен к AI Factory');
-    await slot.findByText('Основных шагов осталось: 1 из 2');
-    assert.equal(slot.queryByRole('button', { name: 'Запустить: Описать проект (/aif или aif-analyze)' }), null, 'navigation shows a prompt, not the step list');
+    await slot.findByLabelText('Версии AI Factory');
+    assert.equal(slot.queryByRole('region', { name: 'Подготовка проекта' }), null);
     fireEvent.click(slot.getByRole('button', { name: 'Версии и обновления' }));
     await slot.findByRole('button', { name: 'Обновить AI Factory' });
-    fireEvent.click(slot.getByRole('tab', { name: 'Навигация' }));
-    fireEvent.click(slot.getByRole('button', { name: 'Подготовить' }));
-    assert.equal(slot.getByRole('tab', { name: /Настройки/ }).getAttribute('aria-selected'), 'true');
-    await slot.findByRole('button', { name: 'Запустить: Описать проект (/aif или aif-analyze)' });
+    assert.equal(slot.getByRole('tab', { name: 'Навигация' }).getAttribute('aria-selected'), 'true');
     assert.deepEqual(readThreads, ['thr_panel']); assert.equal(runs, 0);
   } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
+});
+test('unconfigured sidebar shows basic actions in navigation and project preparation only in settings', async () => {
+  const { readinessSteps } = await import('../readiness.ts');
+  const s = snapshot({ configured: false, profile: 'none', phase: 'unknown', target: null, candidates: [], skills: [],
+    preparation: [{ id: 'install', label: 'Установить AI Factory', optional: false, state: 'missing', paths: ['.ai-factory.json'] }],
+    preparationVisible: true });
+  s.readiness = readinessSteps({ configured: false, contextSkill: false, files: {}, paths: {} });
+  s.actions = workflowActions(s);
+  const tab = app.tabs.find(t => t.id === 'workflow')!;
+  const slot = renderSlot(tab, { threadId: 'thr_panel_no_install', environment: null } as any, { rpc: { status: () => s } });
+  try {
+    await slot.findByRole('button', { name: 'Составить план' });
+    assert.equal(slot.queryByRole('region', { name: 'Подготовка проекта' }), null);
+    assert.equal(slot.queryByRole('button', { name: /подготовку проекта/i }), null);
+    slot.getByLabelText('Версии AI Factory');
+    fireEvent.click(slot.getByRole('tab', { name: /Настройки/ }));
+    const preparation = await slot.findByRole('region', { name: 'Подготовка проекта' });
+    within(preparation).getByRole('button', { name: 'Установить AI Factory' });
+    assert.equal(slot.inspection.rpcCalls.some(call => call.method === 'run'), false);
+  } finally { slot.lifecycle.unmount(); }
 });
 test('panel uses the BB provider/model picker and saves exactly its selection', async () => {
   const tab = app.tabs.find(t => t.id === 'workflow')!;
@@ -781,12 +842,21 @@ test('dirty files show commit without an active plan and busy state disables it 
     } finally { slot.lifecycle.unmount(); }
   }
 });
-test('persistent panel keeps native questions visible and disables action buttons', async () => {
+test('compact card explains blocked actions on keyboard focus while waiting for answers', async () => {
   const s = data(); s.threadState = 'awaiting_input'; s.pendingQuestions = 2;
   const slot = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_test' } as any, { rpc: { status: () => s } });
   try {
     await slot.findByText(/ожидаю ответы: 2/);
-    assert.equal((slot.getByRole('button', { name: 'Улучшить план' }) as HTMLButtonElement).disabled, true);
+    const button = slot.getByRole('button', { name: 'Выполнить план' });
+    assert.equal(button.getAttribute('aria-disabled'), 'true');
+    fireEvent.keyDown(document, { key: 'Tab' });
+    fireEvent.focus(button);
+    const tooltip = await within(document.body).findByRole('tooltip');
+    assert.match(tooltip.textContent!, /ожидаю ответы: 2/);
+    assert.match(tooltip.textContent!, /aif-implement/);
+    assert.equal(button.getAttribute('aria-describedby'), tooltip.id);
+    fireEvent.click(button);
+    assert.equal(slot.inspection.rpcCalls.some(call => call.method === 'run'), false);
   } finally { slot.lifecycle.unmount(); }
 });
 
@@ -805,14 +875,14 @@ test('transcript cards hide while confirmation or native answers are pending and
   } finally { slot.lifecycle.unmount(); }
 });
 
-test('persistent panel names a prose confirmation and prevents navigation without hiding progress', async () => {
+test('compact card names a prose confirmation and prevents navigation without hiding progress', async () => {
   const s = data(); s.pendingConfirmation = true;
   const slot = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_test' } as any, { rpc: { status: () => s } });
   try {
     await slot.findByText(/ожидается подтверждение пользователя/);
     await slot.findByText('0/1 задач');
-    assert.equal((slot.getByRole('button', { name: 'Улучшить план' }) as HTMLButtonElement).disabled, true);
-    assert(slot.getByText('Действия доступны после ответа пользователя'));
+    assert.equal(slot.getByRole('button', { name: 'Улучшить план' }).getAttribute('aria-disabled'), 'true');
+    assert.equal(slot.getByRole('button', { name: 'Подробнее' }).hasAttribute('aria-disabled'), false);
   } finally { slot.lifecycle.unmount(); }
 });
 test('metadata failure removes stale actions instead of keeping executable old snapshot', async () => {
@@ -1126,6 +1196,7 @@ test('readiness block in the tab: one run button on the first todo step, skip RP
     setReadinessSkip: (input: any) => { skips.push(input); return { ok: true }; } };
   let slot = renderSlot(tab as any, { threadId: 'thr_panel', environment: { id: 'env_panel' } }, { rpc });
   try {
+    fireEvent.click(await slot.findByRole('tab', { name: /Настройки/ }));
     await slot.findByText('Подготовка проекта', { selector: '*' });
     await slot.findByText('Выполнено · 1', { exact: false });
     const run = await slot.findByRole('button', { name: /^Запустить: Описать проект/ });
@@ -1233,7 +1304,8 @@ test('the panel tab splits navigation and settings between current work and one-
   try {
     slot.getByRole('tablist', { name: 'Раздел панели' });
     await slot.findByText('Сейчас');
-    assert.ok(slot.queryByText('Исполнители') === null, 'element should be absent');
+    await slot.findByRole('button', { name: 'Изменить: Код' });
+    slot.getByText('Другие команды');
     fireEvent.click(slot.getByRole('tab', { name: /Настройки/ }));
     await slot.findByRole('button', { name: 'Изменить: Код' });
     await slot.findByText('Модели по умолчанию для новых проектов');
@@ -1270,7 +1342,7 @@ test('«В работе» lists child threads on navigation and hides when there
   } finally { idle.lifecycle.unmount(); }
 });
 
-test('«В работе» renders active and completed child threads in inline and context cards', async () => {
+test('«В работе» renders active and completed child threads in inline cards and the full panel', async () => {
   const s = data();
   const children = [
     { id: 'thr_active', title: 'Активная задача', status: 'active', providerId: 'codex', updatedAt: '2026-11-17T00:00:00Z', worktree: false, execution: null, fallback: null, mismatch: null },
@@ -1286,14 +1358,14 @@ test('«В работе» renders active and completed child threads in inline a
     assert(section.getByText(/готово/));
   } finally { inlineCard.lifecycle.unmount(); }
 
-  const contextCard = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_ctx_working' } as any, { rpc });
+  const panel = renderSlot(app.tabs.find(tab => tab.id === 'workflow')!, { threadId: 'thr_ctx_working', environment: null } as any, { rpc });
   try {
-    const section = within(await contextCard.findByRole('region', { name: 'В работе' }));
+    const section = within(await panel.findByRole('region', { name: 'В работе' }));
     assert(section.getByText('Активная задача'));
     assert(section.getByText('Завершённая задача'));
     assert(section.getByText(/работает/));
     assert(section.getByText(/готово/));
-  } finally { contextCard.lifecycle.unmount(); }
+  } finally { panel.lifecycle.unmount(); }
 });
 
 test('defaults block disables apply without defaults and takes roles from this project', async () => {
@@ -1345,7 +1417,7 @@ test('readiness rows show «Пропустить» and «Запустить» as
     setReadinessSkip: (input: any) => { skips.push(input); return { ok: true }; },
   } });
   try {
-    fireEvent.click(await slot.findByRole('button', { name: 'Подготовить' }));
+    fireEvent.click(await slot.findByRole('tab', { name: /Настройки/ }));
     await slot.findByText('Подготовка проекта', { selector: 'h3' });
     const skip = await slot.findByRole('button', { name: 'Пропустить: Настроить CI' });
     assert.equal(skip.textContent, 'Пропустить');
