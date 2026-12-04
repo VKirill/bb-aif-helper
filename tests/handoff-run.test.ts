@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
+import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin, { legacyMigrations } from '../server.ts';
 import { HandoffStore } from '../handoff-store.ts';
+import { HandoffRuntime } from '../handoff-runtime.ts';
 import { handoffWorkspace } from '../host.ts';
 
 const origin = { threadId: 'owner', projectId: 'project', hostId: 'host', environmentId: 'env', request: '  Второй\nвариант. ',
@@ -93,4 +94,100 @@ for (const branch of ['main', null]) test(`shared workspace waits across restart
   const retry = store.transition({ ...event, runId: b.id, revision: 2, eventId: 'retry' }, { phase: 'planning' }, undefined,
     await handoffWorkspace({ root: checkout, artifact }));
   assert.match(retry.reason!, /чужой план/);
+});
+
+test('BB transport reconciles a lost spawn reply, binds the accepted turn and stops across reload', async t => {
+  let h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  let store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  let runtime = new HandoffRuntime(store, h.bb);
+  const run = store.start(origin);
+  const role = { ...effect, role: 'planner' as const, taskId: null, resume: 'resume_if_available' as const };
+  const reserve = (id: string, selection = role.selection) => {
+    const current = store.get(run.id);
+    store.transition({ runId: run.id, eventId: id, phase: current.phase, revision: current.revision, decision: 'dispatch', basis: 'brief' }, {}, { ...role, selection });
+  };
+  let spawns = 0, sends = 0, stops = 0;
+  let thread = makeThreadResponse({ id: 'child', providerId: 'codex', projectId: origin.projectId,
+    parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'active' });
+  let seq = 0;
+  const rows: Array<{ type: string; scope: { kind: string; turnId?: string }; seq: number; data: unknown }> = [];
+  function row(type: string, data: unknown, turnId?: string) {
+    rows.push({ type, scope: turnId ? { kind: 'turn', turnId } : { kind: 'thread' }, seq: ++seq, data });
+  }
+  function request(id: string, message: string, model: string, reasoningLevel: string) {
+    row('client/turn/requested', { input: [{ type: 'text', text: message }], requestId: id, execution: { model, reasoningLevel } });
+    row('turn/input/accepted', { clientRequestId: id, providerThreadId: 'provider-session' }, id);
+  }
+  function stubs() {
+    const sdk = h.harness.sdk;
+    sdk.stub('threads.spawn', (input: { input?: { text: string }[]; prompt?: string; projectId: string; parentThreadId: string; environment: unknown; providerId: string; model: string; reasoningLevel: string }) => {
+      spawns++;
+      assert.equal(input.parentThreadId, origin.threadId);
+      assert.equal(input.projectId, origin.projectId);
+      assert.deepEqual(input.environment, { type: 'reuse', environmentId: origin.environmentId });
+      assert.equal(input.providerId, 'codex');
+      request('one', input.prompt ?? input.input![0].text, input.model, input.reasoningLevel);
+      throw new Error('simulated dropped reply');
+    });
+    sdk.stub('threads.send', (input: { threadId: string; input: { text: string }[]; model: string }) => {
+      assert.equal(input.threadId, 'child');
+      sends++;
+      request('two', input.input[0].text, input.model, 'low');
+      return { ok: true, delivery: 'sent' };
+    });
+    sdk.stub('threads.childSummary', () => ({ nonDeletedChildCount: 1 }));
+    sdk.stub('threads.list', ({ archived }: { archived: boolean }) => archived ? [] : [thread]);
+    sdk.stub('threads.events.list', () => rows);
+    sdk.stub('threads.get', () => thread);
+    sdk.stub('threads.queuedMessages.list', () => []);
+    sdk.stub('threads.stop', () => {
+      stops++;
+      thread = makeThreadResponse({ ...thread, status: stops === 1 ? 'stopping' : 'idle', runtime: { displayStatus: stops === 1 ? 'stopping' : 'idle' } });
+      return { ok: true };
+    });
+  }
+  async function restart() {
+    h = await h.harness.lifecycle.reload(plugin);
+    stubs();
+    store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+    runtime = new HandoffRuntime(store, h.bb);
+  }
+  reserve('plan-one');
+  await restart();
+  await runtime.sweep();
+  assert.equal(runtime.attempts(run.id)[0].state, 'uncertain');
+  await restart();
+  await runtime.sweep();
+  const attached = runtime.attempts(run.id)[0];
+  assert.equal(attached.threadId, 'child');
+  assert.equal(attached.sessionId, 'provider-session');
+  assert.equal(attached.turnId, 'one');
+  assert.equal(attached.state, 'sent');
+  assert.equal(attached.reportedModel, null);
+  row('item/completed', { item: { type: 'agentMessage', text: 'first report' } }, 'one');
+  row('turn/completed', { status: 'completed' }, 'one');
+  thread = makeThreadResponse({ ...thread, status: 'idle', runtime: { displayStatus: 'idle' } });
+  await restart();
+  await runtime.sweep();
+  await runtime.sweep();
+  assert.equal(runtime.attempts(run.id)[0].state, 'completed');
+  reserve('plan-two', { ...effect.selection, model: 'next' });
+  await runtime.sweep();
+  await runtime.sweep();
+  const second = runtime.attempts(run.id)[1];
+  assert.match(second.reason!, /reasoning/);
+  assert.equal(JSON.parse(second.effective!).model, 'next');
+  assert.equal(second.turnId, 'two');
+  assert.equal(second.reportedModel, null);
+  assert.equal(spawns, 1);
+  assert.equal(sends, 1);
+  await runtime.stop(run.id);
+  assert.equal(store.get(run.id).stopping, true);
+  await restart();
+  await runtime.sweep();
+  assert.equal(store.get(run.id).phase, 'stopped');
+  assert.equal(runtime.attempts(run.id)[1].state, 'cancelled');
+  assert.equal(store.db.prepare('SELECT * FROM handoff_results').all().length, 1);
 });

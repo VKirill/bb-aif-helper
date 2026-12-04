@@ -1,5 +1,6 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash, randomUUID } from 'node:crypto';
+import { HandoffRuntime } from './handoff-runtime.ts';
 import { HandoffStore, handoffMigration } from './handoff-store.ts';
 import { z } from 'zod';
 import { hostContract, hostSignals, rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView } from './contract.ts';
@@ -98,6 +99,8 @@ export default async function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
   bb.storage.migrate(db, [...legacyMigrations, handoffMigration]);
   const handoff = new HandoffStore(db, bb.log);
+  const runtime = new HandoffRuntime(handoff, bb);
+  bb.background.service('handoff-runtime', { start: signal => runtime.serve(signal) });
   const versionScopes = new Map<string, string>();
   const readLocalVersions = (key: string) => {
     const row = db.prepare('SELECT at, value FROM local_versions WHERE key = ?').get(key) as { at: number; value: string } | undefined;
@@ -736,6 +739,10 @@ export default async function plugin(bb: BbPluginApi) {
       .catch(() => {}).finally(() => { chipScoreInflight.delete(key); });
   }
   bb.rpc.register(rpcContract, {
+    handoffAttempts: async ({ threadId }) => {
+      const run = handoff.latest(threadId);
+      return run ? runtime.attempts(run.id) : [];
+    },
     handoffStatus: async ({ threadId }) => handoff.latest(threadId),
     cardVisibility: async input => {
       if (!enabled) return { state: 'hidden' as const };

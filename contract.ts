@@ -56,6 +56,11 @@ export const hostSignals = {
   watchLost: { payload: z.object({ root: z.string(), reason: z.string().max(500) }) },
 };
 export const rpcContract = defineRpcContract({
+  handoffAttempts: { input: suggestionRequestSchema, output: z.array(z.object({
+    id: z.string(), role: z.string(), taskId: z.string().nullable(), round: z.number(), state: z.string(), reason: z.string().nullable(),
+    threadId: z.string().nullable(), requestId: z.string().nullable(), turnId: z.string().nullable(), sessionId: z.string().nullable(),
+    requested: z.string(), effective: z.string().nullable(), reportedModel: z.string().nullable(), fallback: z.string().nullable(),
+  })), tags: input => [threadTag(input.threadId)] },
   handoffStatus: { input: suggestionRequestSchema, output: handoffRunSchema.nullable(), tags: input => [threadTag(input.threadId)] },
   planDocument: { input: z.object({ threadId: z.string().min(1).max(200), text: z.string().min(1).max(96000) }).strict(),
     output: z.object({ path: z.string(), seq: z.number(), hash: z.string(), environmentId: z.string() }).nullable() },
