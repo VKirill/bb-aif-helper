@@ -245,6 +245,8 @@ test('verify and review choices live in their skill-context blocks, keep owner t
   assert.match(verifyText, /You ARE the delegated verifier worker — do NOT call spawn-checker and do NOT spawn child threads or delegate again/);
   assert.match(verifyText, /--strict/);
   assert.match(verifyText, /bb thread archive <id>/);
+  const step4Verify = verifyText.slice(verifyText.indexOf('\n4. '));
+  assert(step4Verify.indexOf('bb thread archive <id>') < step4Verify.indexOf('aif-gate-result'), 'checker must archive worker before publishing the final gate');
   assert.match(verifyText, /<!-- bb-aif-helper:verify:end -->\n$/);
 
   const reviewText = await readFile(join(root, REVIEW_CONTEXT_PATH), 'utf8');
@@ -255,6 +257,8 @@ test('verify and review choices live in their skill-context blocks, keep owner t
   assert.match(reviewText, /3554a6451/);
   assert.match(reviewText, /\+check/);
   assert.match(reviewText, /\+coupling/);
+  const step4Review = reviewText.slice(reviewText.indexOf('\n4. '));
+  assert(step4Review.indexOf('bb thread archive <id>') < step4Review.indexOf('aif-gate-result'), 'reviewer must archive worker before publishing the final gate');
   assert.match(reviewText, /<!-- bb-aif-helper:review:end -->\n$/);
 
   const reread = await readDelegation(root);
