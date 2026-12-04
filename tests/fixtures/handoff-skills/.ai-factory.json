@@ -1,0 +1,15 @@
+{
+  "version": "2.23.0",
+  "agents": [
+    {
+      "id": "codex",
+      "skillsDir": ".codex/skills",
+      "installedSkills": [
+        "aif-explore",
+        "aif-plan",
+        "aif-review"
+      ]
+    }
+  ],
+  "extensions": []
+}
