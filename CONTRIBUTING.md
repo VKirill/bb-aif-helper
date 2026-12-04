@@ -1,13 +1,13 @@
 # Разработка
 
-[README](README.md) · [Проверенные результаты](VERIFICATION.md)
+[README](README.md) · [Спецификация Handoff](docs/orchestration/bb-aif-orchestration-design.md)
 
 ## Локальная сборка
 
 Нужны Git, Node.js/npm и BB. Проверенная среда: Windows, Node.js 24.13.0, npm 11.18.0, BB 0.49.0, Plugin SDK 0.6.132. Для тестов нужен `node:module.registerHooks`; используйте Node 24. `better-sqlite3` может потребовать подходящий prebuilt binary или инструменты нативной сборки.
 
 ```text
-git clone https://github.com/ichinya/bb-aif-helper.git
+git clone https://github.com/metallalhemist/bb-aif-helper.git
 cd bb-aif-helper
 npm ci --include=dev
 npm run typecheck

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
 import { snapshot } from './fixtures.ts';
@@ -281,7 +281,9 @@ test('a shared folder or file link: reading A -> B -> A with different models ke
   await readDelegation(a);
   assert.equal(await readFile(fileA, 'utf8'), sharedText, 'after read(A) the shared file still has model-a');
   const stateB = await readDelegation(b);
-  assert.equal(stateB.error, null);
+  assert.equal(stateB.choice.mode === 'bb' && stateB.choice.model, 'model-b');
+  assert.match(stateB.error ?? '', /общем файле.*SKILL\.md/);
+  assert.match(await readFile(fileB, 'utf8'), /model-a/);
   assert.ok((await lstatFile(dirB)).isSymbolicLink(), 'read(B) keeps the folder link');
   assert.equal(await readFile(fileA, 'utf8'), sharedText, 'after read(B) the shared file is not overwritten with model-b');
   await readDelegation(a);
@@ -303,6 +305,8 @@ test('a shared folder or file link: reading A -> B -> A with different models ke
   assert.equal(await readFile(join(dirB, 'notes.md'), 'utf8'), 'shared sibling note\n', 'sibling files in the detached folder are preserved');
   assert.equal(await readFile(fileA, 'utf8'), withRemoved, 'A\'s shared file is untouched by B\'s save');
 
+  assert.equal((await readDelegation(b)).error, null);
+
   // 4. Direct file symlink with different models also stays untouched across read(A -> B -> A).
   const c = await project();
   await writeDelegation(c, modelB);
@@ -318,4 +322,25 @@ test('a shared folder or file link: reading A -> B -> A with different models ke
   await readDelegation(a);
   assert.ok((await lstatFile(fileC)).isSymbolicLink(), 'direct file link stays a link on read even when models differ');
   assert.equal(await readFile(fileA, 'utf8'), sharedText, 'shared file stays unchanged after read(A -> C -> A)');
+});
+
+test('saving delegation preserves a dangling relative sibling link in the detached folder', async t => {
+  const { symlink, readlink, rm } = await import('node:fs/promises');
+  const a = await project(), b = await project();
+  const choice = { mode: 'bb' as const, providerId: 'codex', model: 'model-a' };
+  await writeDelegation(a, choice);
+  await writeDelegation(b, choice);
+  const dirA = dirname(join(a, CONTEXT_PATH)), dirB = dirname(join(b, CONTEXT_PATH));
+  try { await symlink('missing-note.md', join(dirA, 'notes.md'), 'file'); }
+  catch (error: any) {
+    if (process.platform === 'win32' && error.code === 'EPERM') return t.skip('file symlink requires Windows Developer Mode');
+    throw error;
+  }
+  await rm(dirB, { recursive: true });
+  await symlink(dirA, dirB, 'junction');
+  const saved = await writeDelegation(b, { ...choice, model: 'model-b' });
+  assert.equal(saved.error, null);
+  assert.match(await readFile(join(b, CONTEXT_PATH), 'utf8'), /model-b/);
+  assert.match(await readFile(join(a, CONTEXT_PATH), 'utf8'), /model-a/);
+  for (const dir of [dirA, dirB]) assert.equal(await readlink(join(dir, 'notes.md')), 'missing-note.md');
 });

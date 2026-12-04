@@ -1,0 +1,305 @@
+import type { WorkerCopy } from './handoff-execution.ts';
+import { WORKTREE_PROVIDER_ID,worktreeInputs } from './worktree-provider.ts';
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { setTimeout as delay } from 'node:timers/promises';
+import { threadTag } from './live-updates.ts';
+import { turnModel } from './child-model.ts';
+import { HandoffStore, type AttemptSpec, type Selection } from './handoff-store.ts';
+import type { HandoffRun } from './model.ts';
+
+type Threads = BbPluginApi['sdk']['threads'];
+type Thread = Awaited<ReturnType<Threads['get']>>;
+type Events = Awaited<ReturnType<Threads['events']['list']>>;
+type Attempt = {
+  id: string; runId: string; role: AttemptSpec['role']; taskId: string | null; round: number;
+  candidate: string | null; planVersion: string | null; environmentId: string; resume: string;
+  state: string; message: string; requested: string; threadId: string | null; reason: string | null;
+};
+const active = "state IN ('reserved','sent','uncertain')";
+const spawnRejected = 'BB отклонил запуск исполнителя до выдачи задания.';
+
+function isSpawnRejected(error: unknown) {
+  if (!(error instanceof Error) || error.name !== 'BbHttpError' || !('status' in error) || !('code' in error)) return false;
+  // Only BB refusals known to precede the first dispatch settle a possibly delivered spawn.
+  if (error.status === 400) {
+    return error.code === 'parent_thread_invalid' || (error.code === 'invalid_request' &&
+      (error.message === 'HTTP 400: unknown environment provider' ||
+        error.message.startsWith(`HTTP 400: The "${WORKTREE_PROVIDER_ID}" environment provider `)));
+  }
+  if (error.status === 404) return error.code === 'project_not_found';
+  return error.status === 409 && (error.code === 'environment_provider_rejected' ||
+    (error.code === 'invalid_request' && error.message === 'HTTP 409: No project source configured for this host'));
+}
+const textMatches = (parts: readonly { type: string; text?: string }[], message: string) =>
+  parts.some(part => part.type === 'text' && part.text === message);
+
+function evidence(rows: Events, message: string) {
+  const requests = rows.filter(row => row.type === 'client/turn/requested' && textMatches(row.data.input, message));
+  if (requests.length > 1) throw new EvidenceError('В истории несколько отправок одного задания.');
+  const request = requests[0];
+  if (request?.type !== 'client/turn/requested') return null;
+  const accepted = rows.find(row => row.type === 'turn/input/accepted' && row.data.clientRequestId === request.data.requestId);
+  const scope = accepted?.scope;
+  const turn = scope?.kind === 'turn' ? rows.filter(row => row.scope.kind === 'turn' && row.scope.turnId === scope.turnId) : [];
+  const completed = turn.find(row => row.type === 'turn/completed');
+  const output = turn.filter(row => row.type === 'item/completed' && row.data.item.type === 'agentMessage' && !row.data.item.parentToolCallId).at(-1);
+  const nextRequest = rows.find(row => row.type === 'client/turn/requested' && row.seq > request.seq);
+  const range = rows.filter(row => row.seq >= request.seq && row.seq < (nextRequest?.seq ?? Infinity) && row.seq <= (completed?.seq ?? Infinity)
+    && (row.scope.kind === 'thread' || row.scope.turnId === (scope?.kind === 'turn' ? scope.turnId : undefined)));
+  return { requestId: request.data.requestId, turnId: scope?.kind === 'turn' ? scope.turnId : null,
+    sessionId: accepted?.type === 'turn/input/accepted' ? accepted.data.providerThreadId : null,
+    ...turnModel(range), latest: !nextRequest, status: completed?.data.status,
+    output: output?.type === 'item/completed' && output.data.item.type === 'agentMessage' ? output.data.item.text : null };
+}
+
+export class HandoffRuntime {
+  private running: Promise<void> | null = null;
+  constructor(private store: HandoffStore, private bb: BbPluginApi) {}
+  private get db() { return this.store.db; }
+  private get threads() { return this.bb.sdk.threads; }
+
+  attempts(runId: string) {
+    return this.db.prepare(`SELECT id,role,taskId,round,state,reason,threadId,requestId,turnId,sessionId,requested,effective,reportedModel,fallback
+      FROM handoff_attempts WHERE runId=? ORDER BY rowid`).all(runId) as Array<Pick<Attempt, 'id' | 'role' | 'taskId' | 'round' | 'state' | 'reason' | 'threadId' | 'requested'> & {
+        requestId: string | null; turnId: string | null; sessionId: string | null; effective: string | null; reportedModel: string | null; fallback: string | null;
+      }>;
+  }
+
+  async serve(signal: AbortSignal) {
+    while (!signal.aborted) {
+      await this.sweep();
+      await delay(1500, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
+    }
+  }
+
+  sweep() {
+    this.running ??= this.reconcileAll().finally(() => { this.running = null; });
+    return this.running;
+  }
+
+  private async reconcileAll() {
+    const changed = new Set<string>();
+    const attempts = this.db.prepare('SELECT * FROM handoff_attempts WHERE role<>\'grilling\' AND ' + active + ' ORDER BY rowid').all() as Attempt[];
+    for (const attempt of attempts) {
+      const before = this.attemptState(attempt.id);
+      try { await this.reconcile(attempt); }
+      catch (error) {
+        this.note(attempt, error instanceof EvidenceError ? error.message : 'Не удалось сверить исполнителя с BB.');
+      }
+      if (before !== this.attemptState(attempt.id)) changed.add(this.store.get(attempt.runId).threadId);
+    }
+    const stopping = this.db.prepare("SELECT id FROM handoff_runs WHERE active=1 AND json_extract(value,'$.stopping')=1").all() as { id: string }[];
+    for (const { id } of stopping) {
+      if (this.db.prepare('SELECT 1 FROM handoff_attempts WHERE runId=? AND ' + active).get(id)) continue;
+      const run = this.store.get(id);
+      changed.add(run.threadId);
+      this.store.transition({ runId: id, phase: run.phase, revision: run.revision, eventId: 'stopped-' + run.revision,
+        decision: 'stopped', basis: 'BB подтвердил остановку исполнителей.' }, { phase: 'stopped', stopping: false, reason: null });
+    }
+    if (changed.size) this.bb.rpc.experimental_invalidate([...changed].map(threadTag));
+  }
+
+  private attemptState(id: string) {
+    return JSON.stringify(this.db.prepare('SELECT state,reason,threadId,turnId,effective,reportedModel FROM handoff_attempts WHERE id=?').get(id));
+  }
+
+  stop(runId: string) {
+    const run = this.store.get(runId);
+    if (!run.stopping && run.phase !== 'stopped') this.store.transition({ runId, phase: run.phase, revision: run.revision,
+      eventId: 'stop-' + run.revision, decision: 'stop', basis: 'Команда владельца.' }, { stopping: true, reason: 'Ожидается остановка исполнителей.' });
+    return this.sweep();
+  }
+
+  private note(a: Attempt, reason: string) {
+    if (a.reason === reason) return;
+    this.db.prepare('UPDATE handoff_attempts SET reason=? WHERE id=? AND ' + active).run(reason, a.id);
+    this.bb.log.warn(`handoff attempt=${a.id} state=${a.state}`);
+  }
+
+  private async history(threadId: string) {
+    const rows: Events = [];
+    let afterSeq: string | undefined;
+    while (true) {
+      const page = await this.threads.events.list({ threadId, order: 'asc', limit: '100', afterSeq,
+        types: ['client/turn/requested', 'turn/input/accepted', 'turn/completed', 'item/completed', 'provider/modelFallback'] });
+      rows.push(...page);
+      if (page.length < 100) return rows;
+      const last = String(page.at(-1)!.seq);
+      if (last === afterSeq) throw new EvidenceError('BB не вернул следующую страницу журнала.');
+      afterSeq = last;
+    }
+  }
+
+  private workerCopy(a: Attempt): WorkerCopy|null {
+    const row=this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='worker_copy' AND version=?").get(a.runId,a.id) as {value:string}|undefined;
+    return row?JSON.parse(row.value):null;
+  }
+  private sequential(a:Attempt, rejected?:string) {
+    this.db.transaction(()=>{
+      this.db.prepare("INSERT OR IGNORE INTO handoff_versions VALUES (?,'execution','sequential',?)").run(a.runId,JSON.stringify('Сбой запуска параллельной группы.'));
+      this.db.prepare("UPDATE handoff_attempts SET state='cancelled',reason='Последовательный остаток плана' WHERE runId=? AND role='coder' AND state='reserved'").run(a.runId);
+      if (rejected) this.db.prepare("UPDATE handoff_attempts SET state='failed',reason=?,environmentId=? WHERE id=? AND state='uncertain'")
+        .run(rejected,a.environmentId,a.id);
+    }).immediate();
+  }
+  private async matchesCopy(id:string,run:HandoffRun,spec:WorkerCopy) {
+    const env=await this.bb.sdk.environments.get({environmentId:id});
+    const inputs=worktreeInputs.safeParse(env.environmentProviderSelection?.inputs);
+    return env.projectId===run.projectId && env.hostId===run.hostId && env.environmentProviderId===WORKTREE_PROVIDER_ID && inputs.success &&
+      inputs.data.ref===spec.ref && inputs.data.basePath===spec.basePath && inputs.data.name===spec.name;
+  }
+  private ownsThread(t: Pick<Thread, 'parentThreadId' | 'projectId' | 'environmentId'>, a: Attempt, run: HandoffRun) {
+    return t.parentThreadId === run.threadId && t.projectId === run.projectId && t.environmentId === a.environmentId;
+  }
+
+  private async target(a: Attempt, run: HandoffRun) {
+    if (a.resume !== 'resume_if_available' || !['planner','improve','coder','task_check'].includes(a.role)) return null;
+    const previous = this.db.prepare(`SELECT threadId FROM handoff_attempts WHERE runId=? AND taskId IS ? AND role=? AND environmentId=?
+      AND state='completed' AND sessionId IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(run.id, a.taskId,a.role==='task_check'?'coder':a.role,a.environmentId) as { threadId: string } | undefined;
+    if (!previous) return null;
+    const t = await this.threads.get({ threadId: previous.threadId });
+    if (!this.ownsThread(t, a, run) || t.archivedAt || t.deletedAt || t.status === 'error') return null;
+    if (t.status !== 'idle' || t.queuedMessageCount) throw new EvidenceError('Сессия ещё занята.');
+    return t;
+  }
+
+  private async dispatch(a: Attempt, run: HandoffRun) {
+    if (this.db.prepare("SELECT 1 FROM handoff_attempts WHERE runId=? AND id<>? AND (state='uncertain' OR (state='sent' AND reason IS NOT NULL))").get(run.id, a.id)) return;
+    const selection = JSON.parse(a.requested) as Selection;
+    const target = await this.target(a, run);
+    if (!selection.model || selection.providerId !== 'codex' || (target && target.providerId !== selection.providerId)) {
+      throw new EvidenceError('Выбор модели Codex недоступен для этой попытки.');
+    }
+    if (this.store.get(run.id).stopping) return;
+    // Commit the uncertain boundary before crossing the process boundary, including the resume destination.
+    if (!this.db.prepare("UPDATE handoff_attempts SET state='uncertain', threadId=?, reason=NULL WHERE id=? AND state='reserved' AND reason IS NOT ?")
+      .run(target?.id ?? null, a.id, spawnRejected).changes) return;
+    const execution = { model: selection.model, reasoningLevel: selection.reasoningLevel ?? undefined };
+    this.bb.log.debug(`handoff dispatch attempt=${a.id} model=${selection.model}`);
+    if (target) {
+      await this.threads.send({ threadId: target.id, input: [{ type: 'text', text: a.message, mentions: [] }], mode: 'start', ...execution });
+    } else {
+      const readOnly = ['peer','review','tests','security','check'].includes(a.role);
+      const submission = readOnly ? { input: [{ type:'text' as const, text:a.message, mentions:[{ start:0,end:5,
+        resource:{ kind:'command' as const, trigger:'/' as const, name:'plan',source:'command' as const, origin:'builtin' as const,label:'plan',argumentHint:null } }] }] } : { prompt:a.message };
+      const copy=this.workerCopy(a);
+      let thread:Thread;
+      try {
+        thread=await this.threads.spawn({projectId:run.projectId,parentThreadId:run.threadId,environment:copy?
+          {type:'provider',environmentProviderId:WORKTREE_PROVIDER_ID,inputs:copy,machine:{type:'existing',hostId:run.hostId}}:
+          {type:'reuse',environmentId:a.environmentId},
+        providerId: selection.providerId, title: 'Handoff · ' + a.role, ...submission, parentNotifications: 'off', ...execution });
+      } catch(error) {
+        const rejected = isSpawnRejected(error);
+        if (copy) this.sequential(a, rejected ? spawnRejected : undefined);
+        if (!rejected) throw error;
+        // A refusal outside parallel dispatch pauses this attempt and leaves Stop able to cancel it.
+        if (!copy) this.db.prepare("UPDATE handoff_attempts SET state='reserved',reason=? WHERE id=? AND state='uncertain'")
+          .run(spawnRejected,a.id);
+        this.bb.log.warn(`handoff spawn rejected attempt=${a.id}`);
+        return;
+      }
+      if(copy) {
+        // BB can acknowledge spawn before provisioning attaches the worktree.
+        // Reconcile the reserved copy by its recorded inputs and first request.
+        if (!thread.environmentId) return;
+        if(!await this.matchesCopy(thread.environmentId,run,copy)) {
+          this.sequential(a);
+          throw new EvidenceError('BB не подтвердил общую базу и рабочую копию кодера.');
+        }
+        a.environmentId=thread.environmentId;
+      }
+      if (!this.ownsThread(thread, a, run)) throw new EvidenceError('BB вернул исполнителя в другой среде.');
+      a.threadId = thread.id;
+    }
+    this.db.prepare("UPDATE handoff_attempts SET state='sent', threadId=?, environmentId=?, reason=NULL WHERE id=? AND state='uncertain'").run(target?.id ?? a.threadId,a.environmentId,a.id);
+  }
+
+  private async locate(a: Attempt, run: HandoffRun) {
+    if (a.threadId) {
+      const t = await this.threads.get({ threadId: a.threadId });
+      if (!this.ownsThread(t, a, run)) throw new EvidenceError('Родитель или среда треда изменились.');
+      return t;
+    }
+    const copy=this.workerCopy(a);
+    if(copy){
+      const envs=await this.bb.sdk.environments.list({projectId:run.projectId,hostId:run.hostId,environmentProviderId:WORKTREE_PROVIDER_ID});
+      const matches=envs.filter(e=>{
+        const i=worktreeInputs.safeParse(e.environmentProviderSelection?.inputs);
+        return i.success && i.data.name===copy.name && i.data.basePath===copy.basePath && i.data.ref===copy.ref;
+      });
+      if(matches.length!==1)return null;
+      a.environmentId=matches[0].id;
+      if(matches[0].status==='error'){
+        this.sequential(a,'Не удалось создать рабочую копию.');
+        return null;
+      }
+    }
+    const summary = await this.threads.childSummary({ threadId: run.threadId });
+    if (!summary.nonDeletedChildCount) return null;
+    const matches: Thread[] = [];
+    for (const archived of [false, true]) {
+      for (let offset = 0; ; offset += 100) {
+        const children = await this.threads.list({ parentThreadId: run.threadId, projectId: run.projectId, includeHidden: true, archived, offset, limit: 100 });
+        for (const t of children) {
+          if (!this.ownsThread(t, a, run)) continue;
+          const rows = await this.history(t.id);
+          const first = rows.find(row => row.type === 'client/turn/requested');
+          if (first?.type === 'client/turn/requested' && textMatches(first.data.input, a.message)) matches.push(await this.threads.get({ threadId: t.id }));
+        }
+        if (children.length < 100) break;
+      }
+    }
+    if (matches.length > 1) throw new EvidenceError('Несколько тредов содержат маркер попытки.');
+    return matches[0] ?? null;
+  }
+
+  private async reconcile(a: Attempt) {
+    const run = this.store.get(a.runId);
+    if (a.state === 'reserved') {
+      if (run.stopping) this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE id=? AND state='reserved'").run(a.id);
+      else if (a.reason !== spawnRejected) await this.dispatch(a, run);
+      return;
+    }
+    const t = await this.locate(a, run);
+    if (!t) throw new EvidenceError('Исход запуска не подтверждён журналом BB.');
+    const rows=await this.history(t.id);
+    const trace=evidence(rows,a.message);
+    if(a.role==='task_check' && trace && !trace.output && trace.status==='completed' && rows.some(r=>r.type==='item/completed'&&r.scope.kind==='turn'&&r.scope.turnId===trace.turnId&&r.data.item.type==='commandExecution'))
+      trace.output='Команды записаны в журнал BB.';
+    const queue = await this.threads.queuedMessages.list({ threadId: t.id });
+    const owned = queue.filter(entry => textMatches(entry.content, a.message));
+    if (this.store.get(run.id).stopping) {
+      if (!trace && !owned.length && a.state !== 'sent') throw new EvidenceError('Остановка ждёт подтверждения отправки.');
+      for (const item of owned) await this.threads.queuedMessages.delete({ threadId: t.id, queuedMessageId: item.id });
+      await this.threads.stop({ threadId: t.id });
+      const stopped = await this.threads.get({ threadId: t.id });
+      if (stopped.runtime.displayStatus !== 'idle' || stopped.status !== 'idle') throw new EvidenceError('BB ещё не подтвердил остановку.');
+      if ((await this.threads.queuedMessages.list({ threadId: t.id })).some(item => textMatches(item.content, a.message))) throw new EvidenceError('Задание остаётся в очереди.');
+      this.db.prepare("UPDATE handoff_attempts SET state='cancelled',threadId=?,reason=NULL WHERE id=?").run(t.id, a.id);
+      return;
+    }
+    if (!trace) throw new EvidenceError(owned.length ? 'Задание ожидает в очереди BB.' : 'В журнале ещё нет подтверждённой заявки.');
+    const selected = JSON.parse(a.requested) as Selection;
+    const mismatch = selected.providerId !== t.providerId || (trace.execution && (selected.model !== trace.execution.model ||
+      (selected.reasoningLevel !== null && selected.reasoningLevel !== trace.execution.reasoning))) || (trace.fallback && trace.fallback.to !== selected.model);
+    const reason = mismatch ? 'Отправленный выбор модели или reasoning расходится со снимком роли.' :
+      trace.status && trace.status !== 'completed' ? 'Попытка прервана. Требуется возобновление.' :
+      trace.status === 'completed' && !trace.output ? 'Завершённый turn не содержит отчёта.' :
+      !trace.status && t.status === 'idle' && !owned.length ? 'BB ожидает. Завершение этой попытки не подтверждено.' : null;
+    this.db.prepare(`UPDATE handoff_attempts SET state='sent',threadId=?,environmentId=?,turnId=?,requestId=?,sessionId=?,effective=?,reportedModel=?,fallback=?,reason=? WHERE id=?`)
+      .run(t.id,a.environmentId, trace.turnId, trace.requestId, trace.sessionId, trace.execution ? JSON.stringify({ ...trace.execution, providerId: t.providerId }) : null,
+        trace.fallback?.to ?? null, trace.fallback ? JSON.stringify(trace.fallback) : null, reason, a.id);
+    if(reason && a.role==='verify' && trace.turnId && trace.status && !mismatch){
+      this.db.prepare("UPDATE handoff_attempts SET state='failed' WHERE id=? AND state='sent'").run(a.id);
+      return;
+    }
+    if (reason) {
+      if (reason !== a.reason) this.bb.log.warn(`handoff paused attempt=${a.id}`);
+      if (mismatch && trace.latest && trace.turnId && !trace.status && t.status === 'active') await this.threads.stop({ threadId: t.id });
+      return;
+    }
+    if (trace.status === 'completed' && trace.output) this.store.recordResult({ ...a, attemptId: a.id }, trace.output);
+  }
+}
+class EvidenceError extends Error {}

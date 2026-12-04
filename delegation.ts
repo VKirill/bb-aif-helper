@@ -255,10 +255,15 @@ async function detachLinkedDirs(root: string, file: string) {
     if (!((await lstat(cur).catch(() => null))?.isSymbolicLink())) continue;
     const target = await realpath(cur).catch(() => null);
     const tmp = `${cur}.${process.pid}.${randomUUID()}.tmp`;
-    if (target) await cp(target, tmp, { recursive: true, dereference: true });
-    else await mkdir(tmp, { recursive: true });
-    await unlink(cur).catch(() => rmdir(cur));
-    await rename(tmp, cur);
+    const backup = tmp + '.link';
+    try {
+      if (target) await cp(target, tmp, { recursive: true, verbatimSymlinks: true });
+      else await mkdir(tmp);
+      await rename(cur, backup);
+      try { await rename(tmp, cur); }
+      catch (error) { await rename(backup, cur); throw error; }
+      await unlink(backup).catch(() => rmdir(backup));
+    } finally { await rm(tmp, { recursive: true, force: true }); }
   }
 }
 
@@ -274,9 +279,11 @@ async function replaceBetweenMarkers(root: string, file: string, block: string, 
   const end = text.indexOf(end_, start);
   if (start < 0 || end < 0) return null;
   if (linked) {
-    const removed = findRemovedCommand(text.slice(start, end));
-    if (!removed) return null;
+    const current = text.slice(start + start_.length, end).trim().replace(/\r\n/g, '\n');
+    if (current === block.trim()) return null;
+    const removed = findRemovedCommand(current);
     const target = await realpath(file).catch(() => file);
+    if (!removed) return `Инструкции в общем файле ${target} отличаются от инструкций для настроек этого проекта. Проверьте параметры запуска исполнителей. Сохраните настройки, чтобы использовать локальные инструкции проекта.`;
     return `Общий файл ${target} содержит удалённую команду «${removed}»: обновите его.`;
   }
   // A file checked out with CRLF (core.autocrlf on Windows) gets the block in CRLF too, so git sees no change.

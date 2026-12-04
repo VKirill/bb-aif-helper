@@ -4,9 +4,10 @@ import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
 import { snapshot } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
+import type { PluginComposerApi } from '@get-bb/plugin-sdk/app';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
-for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
+for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle', 'CustomEvent', 'Event', 'NodeFilter', 'HTMLInputElement']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 registerHooks({ load(url, context, next) { return url.endsWith('.css') ? { format: 'module', source: '', shortCircuit: true } : next(url, context); } });
 const { loadPluginApp, renderSlot } = await import('@get-bb/plugin-sdk/testing/app');
@@ -85,6 +86,65 @@ test('the app never inserts the AI Factory tag by itself; a typed one leaves a c
   } finally { typed.lifecycle.unmount(); }
 });
 
+test('touching either mode keeps the composer focused and one click toggles once while working', async () => {
+  const prior = { providerId: 'codex', model: 'prior', reasoningLevel: 'high' };
+  const slot = renderSlot(modeAction, {}, {
+    composer: { scope: { kind: 'thread', threadId: 'owner' }, isRunning: true, selection: prior },
+    rpc: {
+      aifMode: () => modeView(false),
+      setAifMode: () => modeView(true),
+      handoffMode: () => ({ mode: 'off' }),
+      enableHandoff: () => ({ mode: 'armed' }),
+    },
+  });
+  const editor = document.createElement('textarea');
+  document.body.append(editor);
+  try {
+    editor.focus();
+    for (const [label, method] of [['Режим AI Factory', 'setAifMode'], ['Режим Handoff', 'enableHandoff']]) {
+      const button = await slot.findByRole('button', { name: label }) as HTMLButtonElement;
+      await waitFor(() => assert.equal(button.disabled, false));
+      const down = new dom.window.MouseEvent('pointerdown', { bubbles: true, cancelable: true });
+      Object.defineProperty(down, 'pointerType', { value: 'touch' });
+      assert.equal(fireEvent(button, down), false, 'keep focus on the editor during touch');
+      assert.equal(slot.inspection.rpcCalls.filter(call => call.method === method).length, 0);
+      fireEvent.click(button);
+      await waitFor(() => assert.equal(slot.inspection.rpcCalls.filter(call => call.method === method).length, 1));
+      assert.equal(document.activeElement, editor);
+    }
+  } finally { editor.remove(); slot.lifecycle.unmount(); }
+});
+
+test('mobile modes stay above the composer in both layouts with a single pair of buttons', async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(window, 'matchMedia');
+  Object.defineProperty(window, 'matchMedia', { configurable: true, value: (query: string) => ({
+    matches: query === '(max-width: 767px)', addEventListener() {}, removeEventListener() {},
+  }) });
+  try {
+    const mobile = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners!.find(b => b.id === 'mobile-modes')!;
+    for (const layout of ['compact', 'expanded'] as const) {
+      const options = { composer: { layout, scope: { kind: 'thread' as const, threadId: 'owner' } },
+        rpc: { aifMode: () => modeView(false), handoffMode: () => ({ mode: 'off' }) } };
+      const banner = renderSlot(mobile, {}, options);
+      const inline = renderSlot(modeAction, {}, options);
+      try {
+        for (const name of ['Режим AI Factory', 'Режим Handoff']) {
+          const button = within(banner.container).getByRole('button', { name }) as HTMLButtonElement;
+          await waitFor(() => assert.equal(button.disabled, false));
+          assert.equal(within(inline.container).queryByRole('button', { name }), null);
+        }
+      } finally { inline.lifecycle.unmount(); banner.lifecycle.unmount(); }
+    }
+  } finally {
+    if (descriptor) Object.defineProperty(window, 'matchMedia', descriptor);
+    else Reflect.deleteProperty(window, 'matchMedia');
+  }
+});
+
+test('the app never inserts the AI Factory tag into the composer by itself', () => {
+  assert.deepEqual(app.composerCustomizations.map(c => c.id).sort(), ['aif-mode', 'aif-mode-pill', 'suggested-commands']);
+});
+
 test('turning the mode off removes the pill from the draft', async () => {
   const pillMention = { from: 0, to: 11, label: 'AI Factory', kind: 'plugin' as const, pluginId: 'test-plugin', provider: 'aif-mode', id: 'aif-mode', icon: null };
   const calls: unknown[] = [];
@@ -141,5 +201,295 @@ test('the enabled mode button uses its own orange fill with a white factory icon
     assert.equal(button.style.color, 'rgb(255, 255, 255)');
     assert.equal(button.style.background.includes('rgb(234, 88, 12)'), true);
     assert.ok(button.querySelector('svg path'), 'factory icon is drawn inline');
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('Handoff activation preserves other mentions and attachments; only switching to Factory requires confirmation', async () => {
+  const prior = { providerId: 'codex' as const, model: 'prior', reasoningLevel: 'high' };
+  const planner = { ...prior, model: 'planner' };
+  let mode = 'off';
+  const stops: unknown[] = [];
+  const read = () => ({ mode, activation: mode === 'off' ? null : 'activation', planner, previous: prior, localAif: null, reason: null });
+  const attachment = { type: 'localFile' as const, path: 'input.txt', name: 'input.txt' };
+  const pill = { from: 0, to: 11, label:'AI Factory',kind:'plugin' as const,pluginId:'test-plugin',provider:'aif-mode',id:'aif-mode',icon:null };
+  const other = { ...pill, from:12,to:17,id:'data',provider:'another',label:'data' };
+  const slot = renderSlot(modeAction, {}, {
+    composer: { scope: { kind:'thread',threadId:'owner' }, text:'@AI Factory @data', mentions:[pill,other], attachments:[attachment], selection:prior },
+    rpc: { aifMode: () => modeView(false), handoffMode: read,
+      enableHandoff: () => { mode = 'armed'; return read(); }, stopHandoff: input => { stops.push(input); mode = 'off'; return read(); } },
+  });
+  const body = within(dom.window.document.body);
+  try {
+    const toggle = await slot.findByRole('button',{ name:'Режим Handoff' }) as HTMLButtonElement;
+    await waitFor(() => assert.equal(toggle.disabled,false));
+    fireEvent.click(toggle);
+    await waitFor(() => assert.equal(slot.inspection.composer.draft.text,' @data'));
+    assert.equal(slot.inspection.composer.draft.mentions[0].from,1);
+    assert.deepEqual(slot.inspection.composer.draft.attachments,[attachment]);
+    const factory = slot.getByRole('button',{ name:'Режим AI Factory' });
+    fireEvent.click(factory);
+    fireEvent.click(await body.findByRole('button',{ name:'Продолжить Handoff' }));
+    assert.deepEqual(stops,[]);
+    fireEvent.click(factory);
+    await body.findByRole('dialog');
+    fireEvent.click(await body.findByRole('button',{ name:'Close' }));
+    await waitFor(() => assert.equal(body.queryByRole('dialog'),null));
+    assert.deepEqual(stops,[]);
+    fireEvent.click(factory);
+    await body.findByRole('dialog');
+    fireEvent.keyDown(dom.window.document,{ key:'Escape' });
+    await waitFor(() => assert.equal(body.queryByRole('dialog'),null));
+    assert.deepEqual(stops,[]);
+    fireEvent.click(factory);
+    fireEvent.click(await body.findByRole('button',{ name:'Остановить Handoff и перейти в AI Factory' }));
+    await waitFor(() => assert.deepEqual(stops,[{threadId:'owner',toAif:true}]));
+    await waitFor(() => assert.equal(toggle.getAttribute('aria-pressed'),'false'));
+    fireEvent.click(toggle);
+    await waitFor(() => assert.equal(toggle.getAttribute('aria-pressed'),'true'));
+    fireEvent.click(toggle);
+    await waitFor(() => assert.equal(toggle.getAttribute('aria-pressed'),'false'));
+    assert.equal(body.queryByRole('dialog'),null);
+    assert.deepEqual(stops,[{threadId:'owner',toAif:true},{threadId:'owner',toAif:false}]);
+  } finally { slot.lifecycle.unmount(); }
+});
+test('a restored Handoff banner attaches interview context to the draft with its other mentions and attachments',async()=>{
+  const banner=app.composerCustomizations.find(c=>c.id==='aif-mode')!.banners![0];
+  const attachment={type:'localFile' as const,path:'diagram.png',name:'diagram.png'};
+  const other={kind:'thread' as const,threadId:'earlier',label:'earlier',from:0,to:8};
+  const slot=renderSlot(banner,{}, {composer:{scope:{kind:'thread',threadId:'owner'},text:'@earlier вариант',mentions:[other],attachments:[attachment]},
+    rpc:{handoffMode:()=>({mode:'active',activation:'saved'}),handoffStatus:()=>({phase:'grilling'}),handoffAttempts:()=>[],handoffOutcome:()=>null}});
+  try{
+    await waitFor(()=>assert.equal(slot.inspection.composer.draft.text,'@Handoff@earlier вариант'));
+    const snapshot=slot.inspection.composer.draft;
+    assert.deepEqual(snapshot.mentions.map(m=>[m.from,m.to]),[[0,8],[8,16]]);
+    assert.ok(snapshot.mentions.some(m=>m.kind==='plugin' && m.provider==='handoff' && m.id==='owner/saved'));
+    assert.deepEqual(snapshot.attachments,[attachment]);
+  }finally{slot.lifecycle.unmount();}
+});
+test('an inactive Handoff hides the banner after stopping or approving a run',async()=>{
+  const banner=app.composerCustomizations.find(c=>c.id==='aif-mode')!.banners![0];
+  for(const phase of ['stopped','verified']){
+    let read=false;
+    const slot=renderSlot(banner,{}, {composer:{scope:{kind:'thread',threadId:'owner'}},rpc:{
+      handoffMode:()=>({mode:'off',previous:null,activation:null,planner:null,reason:null,localAif:null}),
+      handoffStatus:()=>{read=true;return {id:'old',phase,revision:1};},
+    }});
+    try{
+      await waitFor(()=>assert.ok(read));
+      assert.equal(slot.queryByRole('region',{name:'Run Handoff'}),null);
+    }finally{slot.lifecycle.unmount();}
+  }
+});
+test('completed Handoff card shows local result, sessions and explicit owner actions',async()=>{
+  const banner=app.composerCustomizations.find(c=>c.id==='aif-mode')!.banners![0];
+  const calls:unknown[]=[];
+  const slot=renderSlot(banner,{}, {composer:{scope:{kind:'thread',threadId:'owner'}},rpc:{
+    handoffMode:()=>({mode:'off',previous:null,activation:null,planner:null,reason:null,localAif:null}),
+    handoffStatus:()=>({id:'run',phase:'done',revision:42,candidate:'candidate',planVersion:'v'}),
+    handoffAttempts:()=>[],handoffOutcome:()=>({manual:false,summary:'Review принят · Коммит not_required',sources:[{role:'review',threadId:'review-2'}]}),
+    outcomeAction:input=>{calls.push(input);return {};},
+  }});
+  try{
+    await slot.findByText(/Коммит not_required/);await slot.findByText('review · review-2');
+    const metadata=slot.getByText('ID запуска · run').closest('details')!;
+    assert.equal(metadata.open,false);
+    const changes=await slot.findByRole('button',{name:'Запросить изменения'}) as HTMLButtonElement;
+    assert.equal(changes.disabled,true);
+    fireEvent.change(await slot.findByRole('textbox',{name:'Описание исправления'}),{target:{value:'Повторить проверку'}});
+    fireEvent.click(changes);
+    await waitFor(()=>assert.deepEqual(calls,[{threadId:'owner',runId:'run',revision:42,action:'request_changes',comment:'Повторить проверку'}]));
+    assert.ok(await slot.findByRole('button',{name:'Подтвердить результат'}));
+  }finally{slot.lifecycle.unmount();}
+});
+
+test('armed Handoff offers Explore for this thread only when menu research is off',async()=>{
+  const banner = app.composerCustomizations.find(c=>c.id==='aif-mode')!.banners![0];
+  const research = {offered:true,environmentId:'env',explore:false,grilling:false,exploreModel:null};
+  const mode = () => ({mode:'armed',activation:'token',previous:null,planner:null,reason:null,localAif:null,research});
+  const mount = () => renderSlot(banner,{}, {composer:{scope:{kind:'thread',threadId:'owner'}},rpc:{
+    handoffMode:mode,handoffStatus:()=>null,setThreadResearch:(input:any)=>{
+      assert.equal(input.threadId,'owner'); assert.equal(input.activation,'token');
+      Object.assign(research,input.patch); return mode();
+    },
+  }});
+  let slot=mount();
+  try {
+    assert.ok(await slot.findByText('Отправьте задачу для планирования.'));
+    assert.equal(slot.queryByText('Модель исследования'),null);
+    fireEvent.click(await slot.findByLabelText('Исследование для этого треда'));
+    assert.ok(await slot.findByText('Модель исследования'));
+    assert.ok(slot.getByLabelText('Прожарка (Grilling)'));
+    slot.lifecycle.unmount(); research.offered=false; slot=mount();
+    assert.ok(await slot.findByText('Отправьте задачу для исследования.'));
+    assert.ok(slot.getByText('Handoff · Explore'));
+    slot.lifecycle.unmount(); research.grilling=true; slot=mount();
+    assert.ok(await slot.findByText('Handoff · Explore + Grilling'));
+    assert.equal(slot.queryByLabelText('Исследование для этого треда'),null);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('new-thread hands arm and cancel only this draft while keeping its text', async () => {
+  const previous = {providerId:'codex',model:'old',reasoningLevel:'low'} as const;
+  const draft = {id:'12345678-0000-4000-8000-000000000001',projectId:'proj',selected:previous,previous,
+    offered:false,research:{explore:true,grilling:true,exploreModel:previous}};
+  const slot = renderSlot(modeAction,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj'},text:'Моя задача',selection:previous},
+    rpc:{aifMode:()=>modeView(true),prepareHandoffDraft:()=>draft,handoffDraft:()=>draft}});
+  try {
+    const hands = await slot.findByRole('button',{name:'Режим Handoff'});
+    fireEvent.click(hands);
+    await waitFor(()=>assert.equal(hands.getAttribute('aria-pressed'),'true',slot.container.textContent+' '+JSON.stringify(slot.inspection.composer.draft)));
+    assert.equal((slot.inspection.composer.draft.mentions[0] as {id:string}).id,'draft/'+draft.id);
+    assert.equal(slot.getByRole('button',{name:'Режим AI Factory'}).getAttribute('aria-pressed'),'false');
+    fireEvent.click(hands);
+    await waitFor(()=>assert.equal(hands.getAttribute('aria-pressed'),'false'));
+    assert.equal(slot.inspection.composer.draft.text.trim(),'Моя задача');
+    assert.equal(slot.inspection.composer.draft.mentions.length,0);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+
+test('new-thread Handoff switches to Factory for this draft without changing the project', async () => {
+  const previous = {providerId:'codex',model:'old',reasoningLevel:'low'} as const;
+  const draft = {id:'12345678-0000-4000-8000-000000000001',projectId:'proj',selected:{...previous,model:'planner'},previous,
+    offered:false,research:{explore:false,grilling:false,exploreModel:null}};
+  const slot = renderSlot(modeAction,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj'},text:'Моя задача',selection:previous},
+    rpc:{aifMode:()=>modeView(false),prepareHandoffDraft:()=>draft,handoffDraft:()=>draft}});
+  try {
+    const hands = await slot.findByRole('button',{name:'Режим Handoff'});
+    fireEvent.click(hands);
+    await waitFor(()=>assert.equal(hands.getAttribute('aria-pressed'),'true'));
+    const factory = slot.getByRole('button',{name:'Режим AI Factory'});
+    fireEvent.click(factory);
+    const body = within(dom.window.document.body);
+    fireEvent.click(await body.findByRole('button',{name:'Остановить Handoff и перейти в AI Factory'}));
+    await waitFor(()=>assert.equal(factory.getAttribute('aria-pressed'),'true'));
+    assert.equal(hands.getAttribute('aria-pressed'),'false');
+    assert.equal(slot.inspection.rpcCalls.filter(call=>call.method==='setAifMode').length,0);
+    assert.deepEqual(slot.inspection.composer.draft.mentions.map(m=>m.kind==='plugin' ? m.id : null),['factory/'+draft.id]);
+    fireEvent.click(factory);
+    await waitFor(()=>assert.equal(factory.getAttribute('aria-pressed'),'false'));
+    assert.equal(slot.inspection.composer.draft.text.trim(),'Моя задача');
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('an active direct-planning Run uses its Russian stage label', async () => {
+  const banner = app.composerCustomizations.find(c=>c.id==='aif-mode')!.banners![0];
+  const slot = renderSlot(banner,{}, {composer:{scope:{kind:'thread',threadId:'owner'}},rpc:{
+    handoffMode:()=>({mode:'active',activation:'token',previous:null,planner:null,reason:null,localAif:null,
+      research:{offered:true,environmentId:'env',explore:false,grilling:false,exploreModel:null}}),
+    handoffStatus:()=>({id:'run',phase:'planning',revision:1}),handoffAttempts:()=>[],handoffOutcome:()=>null,
+  }});
+  try { assert.ok(await slot.findByText('Handoff · Планирование')); }
+  finally { slot.lifecycle.unmount(); }
+});
+
+
+const priorHandoffSelection = {providerId:'codex',model:'old',reasoningLevel:'low'} as const;
+const initialHandoffDraft = {id:'12345678-0000-4000-8000-000000000001',projectId:'proj',previous:priorHandoffSelection,
+  selected:{...priorHandoffSelection,model:'plan'},offered:true,research:{explore:false,grilling:false,exploreModel:null}};
+
+test('cancelled Handoff ignores a late research update from the other composer slot', async () => {
+  const {createElement,Fragment} = await import('react');
+  const banner = app.composerCustomizations.find(c=>c.id==='aif-mode')!.banners![0];
+  const pair = {component:()=>createElement(Fragment,null,createElement(modeAction.component,{}),createElement(banner.component,{}))};
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve=>{release = resolve;});
+  const slot = renderSlot(pair,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj'},text:'task',selection:priorHandoffSelection},rpc:{
+    aifMode:()=>modeView(false),handoffDraft:()=>initialHandoffDraft,prepareHandoffDraft:async ({research}:any)=>{
+      if (!research) return initialHandoffDraft;
+      await delayed;
+      return {...initialHandoffDraft,id:'12345678-0000-4000-8000-000000000002',selected:{...priorHandoffSelection,model:'explore'}};
+    },
+  }});
+  try {
+    const hands = await slot.findByRole('button',{name:'Режим Handoff'});
+    fireEvent.click(hands);
+    fireEvent.click(await slot.findByLabelText('Исследование для этого треда'));
+    await waitFor(()=>assert.equal(slot.inspection.rpcCalls.filter(call=>call.method==='prepareHandoffDraft').length,2));
+    fireEvent.click(hands);
+    await waitFor(()=>assert.equal(hands.getAttribute('aria-pressed'),'false'));
+    await act(async()=>release());
+    assert.equal(hands.getAttribute('aria-pressed'),'false');
+    assert.equal(slot.inspection.composer.draft.text.trim(),'task');
+    assert.equal(slot.inspection.composer.selection?.model,'old');
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('quick Handoff cancellation restores the prior model before draft RPC resolves', async () => {
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve=>{release = resolve;});
+  const slot = renderSlot(modeAction,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj'},text:'task',selection:priorHandoffSelection},rpc:{
+    aifMode:()=>modeView(false),prepareHandoffDraft:()=>initialHandoffDraft,handoffDraft:async ()=>{
+      await delayed;
+      return initialHandoffDraft;
+    },
+  }});
+  try {
+    const hands = await slot.findByRole('button',{name:'Режим Handoff'});
+    fireEvent.click(hands);
+    await waitFor(()=>assert.equal(hands.getAttribute('aria-pressed'),'true'));
+    assert.equal(slot.inspection.composer.selection?.model,'plan');
+    fireEvent.click(hands);
+    await waitFor(()=>assert.equal(hands.getAttribute('aria-pressed'),'false'));
+    assert.equal(slot.inspection.composer.selection?.model,'old');
+    assert.equal(slot.inspection.composer.selection?.reasoningLevel,'low');
+    await act(async()=>release());
+  } finally { slot.lifecycle.unmount(); }
+});
+
+
+test('new Handoff protects its pending route and applies it after BB restores a refused submission', async () => {
+  const {createElement,Fragment} = await import('react');
+  const {useComposer} = await import('@get-bb/plugin-sdk/app');
+  const banner = app.composerCustomizations.find(c=>c.id==='aif-mode')!.banners![0];
+  let composer: PluginComposerApi;
+  let submitting = false;
+  const pair = {component:()=>{
+    const handle = useComposer();
+    if (composer !== handle) {
+      composer = handle;
+      Object.defineProperty(composer,'isSubmitting',{configurable:true,get:()=>submitting});
+    }
+    return createElement(Fragment,null,createElement(modeAction.component,{}),createElement(banner.component,{}));
+  }};
+  let finishInitial!: () => void;
+  let finishResearch!: () => void;
+  const initial = new Promise<void>(resolve=>{finishInitial = resolve;});
+  const researchUpdate = new Promise<void>(resolve=>{finishResearch = resolve;});
+  const next = {...initialHandoffDraft,id:'12345678-0000-4000-8000-000000000002',
+    research:{...initialHandoffDraft.research,explore:true},selected:{...priorHandoffSelection,model:'explore'}};
+  const slot = renderSlot(pair,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj'},text:'task',selection:priorHandoffSelection},rpc:{
+    aifMode:()=>modeView(false),handoffDraft:({id}:any)=>id===next.id ? next : initialHandoffDraft,
+    prepareHandoffDraft:async ({research}:any)=>{await (research ? researchUpdate : initial); return research ? next : initialHandoffDraft;},
+  }});
+  const markerIds = () => slot.inspection.composer.draft.mentions.map(m=>m.kind==='plugin' ? m.id : '');
+  try {
+    fireEvent.click(await slot.findByRole('button',{name:'Режим Handoff'}));
+    assert.match(markerIds().join(' '),/^preparing\//);
+    await act(async()=>finishInitial());
+    fireEvent.click(await slot.findByLabelText('Исследование для этого треда'));
+    assert.equal(markerIds()[0],'draft/'+initialHandoffDraft.id);
+    assert.match(markerIds()[1],/^preparing\//);
+    const original = slot.inspection.composer.draft;
+    await act(async()=>{submitting = true; composer.replace({text:'',mentions:[]});});
+    await act(async()=>finishResearch());
+    assert.equal(slot.inspection.composer.selection?.model,'plan');
+    await act(async()=>{submitting = false; composer.replace(original);});
+    await waitFor(()=>assert.deepEqual(markerIds(),['draft/'+next.id]));
+    assert.equal(slot.inspection.composer.selection?.model,'explore');
+    assert.match(slot.inspection.composer.draft.text,/^task/);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('a restored draft drops an abandoned Handoff preparation marker', async () => {
+  const text = 'task @Подготовка Handoff';
+  const pending = {kind:'plugin' as const,pluginId:'aif-chat',provider:'handoff',id:'preparing/previous-tab',
+    label:'Подготовка Handoff',from:5,to:text.length};
+  const slot = renderSlot(modeAction,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj'},
+    text,mentions:[pending],selection:priorHandoffSelection},rpc:{aifMode:()=>modeView(false)}});
+  try {
+    await waitFor(()=>assert.equal(slot.inspection.composer.draft.mentions.length,0));
+    assert.equal(slot.inspection.composer.draft.text.trim(),'task');
+    assert.equal(slot.inspection.composer.selection?.model,'old');
   } finally { slot.lifecycle.unmount(); }
 });

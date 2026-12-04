@@ -344,7 +344,7 @@ test('symlinked aif-verify and aif-review SKILL.md stay untouched on read and de
 
     const readA = await readDelegation(a);
     assert.ok(readA[role].mode === 'bb' && readA[role].model === 'model-a');
-    assert.equal(readA.error, null);
+    assert.match(readA.error ?? '', /отличаются от инструкций для настроек этого проекта/);
     assert.ok((await lstat(fileA)).isSymbolicLink(), `${role}: read keeps the symlink`);
     assert.equal(await readFile(shared, 'utf8'), stale, `${role}: read never overwrites the shared file`);
 

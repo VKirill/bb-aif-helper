@@ -1,7 +1,20 @@
+import type { Manifest } from './handoff-plan-model.ts';
+import { HandoffReview,savedCommitOutcome } from './handoff-review.ts';
+import { HandoffVerify } from './handoff-gates.ts';
+import { HandoffResults } from './handoff-results.ts';
+import { HandoffReady } from './handoff-ready.ts';
+import { HandoffImprove } from './handoff-improve.ts';
+import type { HandoffRun } from './model.ts';
+import { HandoffPlanning } from './handoff-planning.ts';
+import { HandoffInput } from './handoff-input.ts';
+import { setTimeout as wait } from 'node:timers/promises';
+import { researchSchema, type Research, profileSchema, resolveSettings, enabledRoles, roleNames, type Scope, type Profile, type Settings } from './handoff-settings.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash, randomUUID } from 'node:crypto';
+import { HandoffRuntime } from './handoff-runtime.ts';
+import { HandoffStore, handoffMigration } from './handoff-store.ts';
 import { z } from 'zod';
-import { hostContract, hostSignals, rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView } from './contract.ts';
+import { hostContract, hostSignals, rpcContract, type HandoffDraft, type ChipScoringInput, type ChipScoringView, type DelegationView } from './contract.ts';
 import { CHECKER_ROLES, DELEGATION_ROLES, checkerToggleSchema, delegationDefaultsSchema, modelSpec } from './delegation.ts';
 import { childModel, type ChildModel } from './child-model.ts';
 import type { CheckerRole, CheckerToggle, DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from './delegation.ts';
@@ -27,6 +40,9 @@ import { registerWorktreeProvider, WORKTREE_PROVIDER_ID } from './worktree-provi
 import { requiredPreparationComplete } from './project-preparation.ts';
 import { waitWorker } from './worker-wait.ts';
 export { rpcContract } from './contract.ts';
+type DraftRoute = 'draft' | 'factory';
+const handoffPreparing = 'Дождитесь подготовки Handoff и отправьте задачу ещё раз.';
+type DraftBinding = { id: string; value: string; threadId: string | null; route: DraftRoute; admitted: number; error: string | null };
 type Selection = { environmentId: string; target: string; phase: Phase; newTask?: boolean };
 type Delivery = { requestId: string; fingerprint: string; actionId: string; state: 'attempting' | 'sent' | 'uncertain'; at: number };
 type DismissedSuggestions = { sourceKey: string; ids: string[] };
@@ -45,6 +61,21 @@ export function cardDirective(request: { target?: string; phase?: Phase; cardId?
 }
 const envListOutputSchema = z.looseObject({ variables: z.array(z.looseObject({ name: z.string() })) });
 const envValueOutputSchema = z.looseObject({ name: z.string(), value: z.string().nullable() });
+export const legacyMigrations = ['CREATE TABLE IF NOT EXISTS status_cache (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS local_versions (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS project_modes (project_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL)',
+    'CREATE TABLE strict_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, base_root TEXT NOT NULL, base_sha TEXT NOT NULL, current_package TEXT)',
+    'CREATE TABLE strict_run_plan_packages (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES strict_runs(id), value TEXT NOT NULL)',
+    'CREATE TABLE strict_run_reviews (id TEXT PRIMARY KEY, package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), value TEXT NOT NULL)',
+    'CREATE TABLE strict_run_acceptances (id TEXT PRIMARY KEY, package_id TEXT NOT NULL UNIQUE REFERENCES strict_run_plan_packages(id), review_id TEXT NOT NULL UNIQUE REFERENCES strict_run_reviews(id), value TEXT NOT NULL)',
+    'CREATE TABLE strict_run_progress (package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), task_id TEXT NOT NULL, PRIMARY KEY (package_id, task_id))',
+    'CREATE TABLE strict_run_change_requests (id TEXT PRIMARY KEY, package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), value TEXT NOT NULL)',
+    'ALTER TABLE strict_runs ADD COLUMN host_id TEXT',
+    'ALTER TABLE strict_runs ADD COLUMN block_reason TEXT',
+    'CREATE TABLE strict_run_baselines (acceptance_id TEXT NOT NULL REFERENCES strict_run_acceptances(id), task_id TEXT NOT NULL, probe TEXT NOT NULL, baseline TEXT NOT NULL, PRIMARY KEY (acceptance_id, task_id))',
+    'CREATE TABLE strict_run_leases (key TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES strict_runs(id), attempt INTEGER NOT NULL, value TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT, reason TEXT, UNIQUE(run_id, attempt))',
+    "CREATE UNIQUE INDEX strict_run_active_lease ON strict_run_leases (run_id) WHERE state <> 'revoked'"];
+
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     enabled: { type: 'boolean', label: 'Карточки AI Factory в чате', default: true },
@@ -75,9 +106,195 @@ export default async function plugin(bb: BbPluginApi) {
   const queues = new Map<string, Promise<unknown>>();
   let disposed = false;
   const db = bb.storage.database();
-  bb.storage.migrate(db, ['CREATE TABLE IF NOT EXISTS status_cache (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value TEXT NOT NULL)',
-    'CREATE TABLE IF NOT EXISTS local_versions (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value TEXT NOT NULL)',
-    'CREATE TABLE IF NOT EXISTS project_modes (project_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL)']);
+  const tableExists = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+  const upgrading = tableExists('handoff_profiles') && !tableExists('handoff_thread_research');
+  const existingProjects = upgrading ? await bb.sdk.projects.list({ includePersonal: true }) : [];
+  db.transaction(() => {
+    // Migration 17 is already shipped. Preserve explicit nulls across its JSON Merge Patch.
+    const originalProfiles = upgrading ? db.prepare("SELECT owner,value FROM handoff_profiles WHERE scope='project'").all() as {owner:string;value:string}[] : [];
+    bb.storage.migrate(db, [...legacyMigrations, handoffMigration,
+    'CREATE TABLE handoff_profiles (scope TEXT NOT NULL, owner TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,owner))',
+    `CREATE TABLE handoff_thread_research (threadId TEXT PRIMARY KEY, value TEXT NOT NULL);
+     INSERT INTO handoff_profiles(scope,owner,value)
+       SELECT 'project',id,'{"explore":true,"grilling":true}' FROM (
+         SELECT project_id AS id FROM project_modes UNION SELECT owner FROM handoff_profiles WHERE scope='project'
+         UNION SELECT json_extract(mode,'$.projectId') FROM handoff_modes
+         UNION SELECT json_extract(value,'$.projectId') FROM handoff_runs
+       ) WHERE id IS NOT NULL ON CONFLICT(scope,owner) DO UPDATE SET value=json_patch(excluded.value,handoff_profiles.value);
+     UPDATE handoff_settings SET value=json_set(value,'$.explore',json('true'),'$.grilling',json('true'),'$.exploreModel',json_extract(value,'$.planner'));
+     UPDATE handoff_modes SET mode=json_set(mode,'$.settings.explore',json('true'),'$.settings.grilling',json('true'),
+       '$.settings.exploreModel',json_extract(mode,'$.settings.planner')) WHERE json_type(mode,'$.settings')='object';`,
+    'CREATE TABLE handoff_drafts(id TEXT PRIMARY KEY, projectId TEXT NOT NULL, value TEXT NOT NULL, threadId TEXT UNIQUE, createdAt INTEGER NOT NULL, error TEXT)',
+    `ALTER TABLE handoff_drafts ADD COLUMN route TEXT NOT NULL DEFAULT 'draft';
+     ALTER TABLE handoff_drafts ADD COLUMN admitted INTEGER NOT NULL DEFAULT 0;
+     UPDATE handoff_drafts SET admitted=1 WHERE error IS NOT NULL OR threadId IN (
+       SELECT threadId FROM handoff_modes UNION SELECT threadId FROM handoff_runs
+     );`
+    ]);
+    const preserve = db.prepare(`INSERT OR IGNORE INTO handoff_profiles VALUES ('project',?,'{"explore":true,"grilling":true}')`);
+    for (const project of existingProjects) preserve.run(project.id);
+    const restoreProfile = db.prepare(`UPDATE handoff_profiles SET value=json_insert(?,'$.explore',json('true'),'$.grilling',json('true')) WHERE scope='project' AND owner=?`);
+    for (const profile of originalProfiles) restoreProfile.run(profile.value,profile.owner);
+  }).immediate();
+  const handoff = new HandoffStore(db, bb.log);
+  const runtime = new HandoffRuntime(handoff, bb);
+  bb.background.service('handoff-runtime', { start: signal => runtime.serve(signal) });
+  async function planHost(run: HandoffRun) {
+    const { environment } = await context(run.threadId);
+    if (environment.id !== run.environmentId || environment.hostId !== run.hostId) throw new Error('Изменилась среда Run.');
+    return { root: environment.path!, hostId: environment.hostId };
+  }
+  const planning = new HandoffPlanning(handoff,bb,{
+    async destination(run,options) { const {root,hostId} = await planHost(run); return host.call('planDestination',{ root,options },{ hostId }); },
+    async prepare(run,options,destination) { const {root,hostId} = await planHost(run); return host.call('preparePlanBranch',{ root,options,destination },{ hostId }); },
+    async load(run,options,d,brief) { const {root,hostId} = await planHost(run); return host.call('loadManifest',{ root,options,entry:d.entry,evidence:{ brief,request:run.request,layout:d.layout } },{ hostId }); },
+  });
+  const entry = new HandoffInput(bb, handoff, runtime, async (threadId, researchPatch) => {
+    const { thread, environment } = await context(threadId);
+    if (thread.providerId !== 'codex') throw new Error('Включите Handoff в треде Codex.');
+    const { effective, issues, offerResearch } = await handoffSettings(threadId, 'task', researchPatch);
+    const plannerIssue = issues.find(issue => issue.startsWith(roleNames.planner) || (effective.explore && issue.startsWith(roleNames.exploreModel)));
+    if (plannerIssue) throw new Error(plannerIssue);
+    const facts = await host.call('handoffEntryFacts', { root: environment.path!, gitEnabled: effective.git, inspectExplore: effective.explore }, { hostId: environment.hostId });
+    if (effective.explore && facts.explore === false) throw new Error('Для исследования установите базовый навык aif-explore в проекте.');
+    return { projectId: thread.projectId, environmentId: environment.id, hostId: environment.hostId, branch: facts.branch, settings: effective, nativeGrilling: facts.grilling,
+      research: { explore: effective.explore, grilling: effective.grilling, exploreModel: effective.exploreModel, offered: offerResearch, environmentId: environment.id } };
+  }, (run,text,seq) => planning.ownerAnswer(run,text,seq));
+  const improve = new HandoffImprove(handoff);
+  const ready = new HandoffReady(handoff);
+  const reviewer=new HandoffReview(handoff,bb);
+  const verifier=new HandoffVerify(handoff,bb);
+  const results=new HandoffResults(handoff,bb);
+  function improveContext(run: HandoffRun) {
+    const context=planning.improveContext(run,async (p,before,after) => {
+      const {root,hostId} = await planHost(run);
+      return host.call('updatePlanBundle',{root,entry:p.destination.entry,options:p.options,evidence:{ brief:p.brief,request:run.request,layout:p.destination.layout },before,after},{hostId});
+    });
+    const scope={root:context.root,runId:run.id};
+    return {...context,
+      terminalCommit:async(base:string,candidate:string)=>{
+        const row=handoff.db.prepare('SELECT value FROM handoff_tasks WHERE runId=? AND taskId=?').get(run.id,run.taskId) as {value:string}|undefined;
+        const task=row?JSON.parse(row.value):null;
+        const saved=savedCommitOutcome(task,context.settings.git);
+        if(saved)return saved;
+        if(!context.branch)throw new Error('Ветка для локального коммита не определена.');
+        return host.call('commitCandidate',{...scope,branch:context.branch,base,candidate,proof:await reviewer.commitProof(run,bb)},{hostId:run.hostId});
+      },
+      helper:async(operation:'prepare'|'finish',payload:unknown)=>JSON.parse(await host.call('reviewHelper',{root:context.root,operation,payload:JSON.stringify(payload)},{hostId:run.hostId})) as unknown,
+      report:(file:string)=>host.call('saveTaskReport',{...scope,file},{hostId:run.hostId}),
+      capture:async(m:Manifest)=>(await host.call('captureCandidate',{...scope,git:context.settings.git,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId})).id,
+      diff:(base:string,candidate:string)=>host.call('candidateDiff',{...scope,base,candidate},{hostId:run.hostId}),
+      patch:(worker:string,attempt:string,sha:string,m:Manifest)=>host.call('preparePatch',{...scope,worker,attempt,sha,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId}),
+      apply:(id:string,recover:boolean)=>host.call('applyPatch',{...scope,id,recover},{hostId:run.hostId}),
+      checkpoint:async(docs: Parameters<typeof context.write>[1])=>{
+      const {root,hostId}=await planHost(run);
+      if(!context.branch)throw new Error('Ветка Run не определена.');
+      return (await host.call('checkpointGroup',{root,docs,branch:context.branch},{hostId})).sha;
+    }};
+  }
+  const refreshEntry = (threadId: string) => serial('handoff:' + threadId, async () => {
+    await entry.refresh(threadId);
+    if (entry.view(threadId).mode !== 'active') return;
+    const run = handoff.latest(threadId);
+    if (!run || run.stopping) return;
+    if (['improving','plan_ready','implementing','verify','review'].includes(run.phase)) {
+      try { await (run.phase === 'improving' ? improve : run.phase==='implementing'?results:run.phase==='verify'?verifier:run.phase==='review'?reviewer:ready).advance(run,improveContext(run)); }
+      catch (e) {
+        const reason = e instanceof Error ? e.message : 'Ожидается результат Improve.';
+        if (handoff.get(run.id).revision === run.revision && run.reason !== reason)
+          handoff.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'phase_wait-'+run.revision,decision:'waiting',basis:reason},{reason});
+      }
+      if (run.revision !== handoff.get(run.id).revision) bb.rpc.experimental_invalidate([threadTag(threadId)]);
+    } else await planning.advance(threadId);
+  });
+  bb.background.service('handoff-input', { async start(signal) {
+    while (!signal.aborted) {
+      for (const { threadId } of entry.pendingThreads()) {
+        try { await refreshEntry(threadId); } catch { bb.log.warn(`handoff reconcile failed thread=${threadId}`); }
+      }
+      await wait(2000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
+    }
+  } });
+  const draftByThread = db.prepare('SELECT * FROM handoff_drafts WHERE threadId=?');
+  const draftById = db.prepare('SELECT * FROM handoff_drafts WHERE id=? AND projectId=?');
+  const admitDraft = db.prepare('UPDATE handoff_drafts SET admitted=1 WHERE id=? AND threadId=?');
+  const bindDraft = db.prepare(`UPDATE handoff_drafts SET threadId=?,route=? WHERE id=? AND admitted=0
+    AND (threadId IS NULL OR threadId=?) AND NOT EXISTS (SELECT 1 FROM handoff_drafts WHERE threadId=?)`);
+  async function activateDraft(threadId: string, ready: boolean) {
+    const row = draftByThread.get(threadId) as DraftBinding | undefined;
+    if (!row || row.error || entry.view(threadId).activation || handoff.latest(threadId)) return;
+    const draft = JSON.parse(row.value) as HandoffDraft;
+    if (row.admitted && !ready && row.route === 'draft') return;
+    // BB records the first request after every dispatch hook has allowed it.
+    const [request] = await bb.sdk.threads.events.list({ threadId, types:['client/turn/requested'], order:'asc', limit:'1' });
+    if (request?.type !== 'client/turn/requested' || request.data.target?.kind !== 'thread-start' || request.data.initiator !== 'user' ||
+      !request.data.input.some(p=>p.type === 'text' && p.mentions?.some(({resource})=>resource.kind === 'plugin' &&
+        resource.pluginId === 'aif-chat' && resource.itemId === `handoff:${row.route}/${draft.id}`))) return;
+    if (!admitDraft.run(draft.id,threadId).changes) return;
+    if (row.route === 'factory') {
+      entry.setLocalAif(threadId,true,draft.id);
+      return;
+    }
+    if (!ready) return;
+    try {
+      await entry.startDraft(threadId,draft);
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      db.prepare('UPDATE handoff_drafts SET error=? WHERE id=?').run(reason,draft.id);
+      bb.rpc.experimental_invalidate([threadTag(threadId)]);
+      throw e;
+    }
+  }
+  bb.events.on('experimental_thread.events', async ({ thread }) => {
+    if (thread.status !== 'pending' && thread.deletedAt === null && draftByThread.get(thread.id))
+      await serial('handoff:'+thread.id,()=>activateDraft(thread.id,!!thread.environmentId && ['active','idle'].includes(thread.status))).catch(()=>{});
+    if (entry.view(thread.id).mode !== 'off') await refreshEntry(thread.id);
+  });
+  bb.experimental_hooks.on('message.dispatch', async ctx => {
+    const markers = ctx.input.blocks.flatMap(p => p.type === 'text' ? p.mentions.map(m => m.resource) : [])
+      .filter(r => r.kind === 'plugin' && r.pluginId === 'aif-chat');
+    if (markers.some(r=>r.kind === 'plugin' && r.itemId.startsWith('handoff:preparing/')))
+      return {action:'reject',message:handoffPreparing};
+    const marker = markers.find(r => r.kind === 'plugin' && /^handoff:(draft|factory)\//.test(r.itemId));
+    if (marker?.kind === 'plugin') {
+      const [route,id] = marker.itemId.slice('handoff:'.length).split('/');
+      const row = draftById.get(id,ctx.project.id) as DraftBinding | undefined;
+      const stale = {action:'reject' as const,message:'Выбор режима устарел. Включите режим заново для этой задачи.'};
+      if (!enabled || !row || row.admitted || marker.itemId !== `handoff:${route}/${id}` ||
+        ctx.parentThreadId || ctx.senderThreadId || ctx.initiator !== 'user' || ctx.thread.status !== 'pending') return stale;
+      const draft = JSON.parse(row.value) as HandoffDraft;
+      if (route === 'draft' && (ctx.requestedExecution.providerId !== 'codex' || ctx.requestedExecution.model !== draft.selected.model ||
+        (draft.selected.reasoningLevel && ctx.requestedExecution.reasoningLevel !== draft.selected.reasoningLevel)))
+        return {action:'reject',message:'Выберите модель и уровень планировщика в композере.'};
+      if (!ctx.input.blocks.some(p => p.type !== 'text' || (p.visibility !== 'agent-only' && p.text.replace(route === 'draft' ? '@Handoff' : '@AI Factory','').trim())))
+        return {action:'reject',message:'Введите задачу.'};
+      if (row.threadId === ctx.thread.id) return row.route === route ? {action:'proceed'} : stale;
+      if (row.threadId) {
+        // Unlike threads.get, this includes soft-deleted threads. Recover a
+        // missed deletion only after BB no longer has the provisional thread.
+        try {
+          const {threads} = await bb.sdk.threads.experimental_listAncestors({threadIds:[row.threadId]});
+          if (threads.length) return stale;
+        } catch {
+          return {action:'reject',message:'BB не подтвердил удаление временного треда. Повторите отправку.'};
+        }
+      }
+      if (!bindDraft.run(ctx.thread.id,route,id,row.threadId,ctx.thread.id).changes) return stale;
+      return {action:'proceed'};
+    }
+    const m = entry.view(ctx.thread.id);
+    if (m.mode === 'arming' || m.mode === 'stopping') return { action: 'reject', message: m.reason ?? 'Дождитесь переключения режима.' };
+    if ((m.mode === 'armed' || (m.mode === 'active' && handoff.latest(ctx.thread.id)?.phase === 'grilling')) && ctx.initiator === 'user' && m.planner &&
+      (ctx.requestedExecution.model !== m.planner.model || (m.planner.reasoningLevel && ctx.requestedExecution.reasoningLevel !== m.planner.reasoningLevel)))
+      return { action: 'reject', message: 'Выберите модель и уровень планировщика в композере.' };
+    if (['armed','active'].includes(m.mode) && ctx.initiator === 'user' && !ctx.senderThreadId && !ctx.originPluginId && !ctx.queuedMessages.length) {
+      const itemId = 'handoff:' + ctx.thread.id + '/' + m.activation;
+      if (!ctx.input.blocks.some(p => p.type === 'text' && p.mentions.some(({resource}) =>
+        resource.kind === 'plugin' && resource.pluginId === 'aif-chat' && resource.itemId === itemId)))
+        return { action: 'reject', message: 'Дождитесь метки Handoff в поле ввода этого чата и отправьте сообщение ещё раз.' };
+    }
+    return { action: 'proceed' };
+  });
   const versionScopes = new Map<string, string>();
   const readLocalVersions = (key: string) => {
     const row = db.prepare('SELECT at, value FROM local_versions WHERE key = ?').get(key) as { at: number; value: string } | undefined;
@@ -413,14 +630,14 @@ export default async function plugin(bb: BbPluginApi) {
   }
   async function suggested(threadId: string, fresh = false) {
     const empty: Suggestions = { sourceKey: '', fingerprint: '', threadState: 'unknown', items: [], gate: null, gateError: null, origin: 'reply' };
-    if (!enabled) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
+    if (!enabled || entry.suppressesAif(threadId)) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
     const { output } = await bb.sdk.threads.output({ threadId });
     const reply = analyzeReply(output ?? '');
     const ids = [...reply.ids];
     const applyQuestion = asksToApplyPlanChanges(output ?? '');
     if (!ids.length && !reply.gate && !reply.error && !applyQuestion) {
       const projectId = (await bb.sdk.threads.get({ threadId })).projectId;
-      if (!getMode(projectId)) return { view: empty, ids, hidden: [] as string[], snapshot: null, proposal: null };
+      if (!(entry.view(threadId).localAif ?? getMode(projectId))) return { view: empty, ids, hidden: [] as string[], snapshot: null, proposal: null };
       return fallbackSuggestions(threadId, output, fresh);
     }
     const history: HistoryRow[] = [];
@@ -521,6 +738,62 @@ export default async function plugin(bb: BbPluginApi) {
     invalidateRoot(environment.hostId, environment.path!);
     bb.rpc.experimental_invalidate([threadTag(threadId)]);
     return delegationView(threadId);
+  }
+  function readProfile(scope: Scope, owner: string): Profile {
+    const row = db.prepare('SELECT value FROM handoff_profiles WHERE scope=? AND owner=?').get(scope, owner) as { value: string } | undefined;
+    return row ? profileSchema.parse(JSON.parse(row.value)) : {};
+  }
+
+  async function handoffSettings(threadId: string, scope: Scope, researchPatch?: Partial<Research>) {
+    const { thread, environment } = await context(threadId);
+    const [catalog, inheritedVerify] = await Promise.all([
+      bb.sdk.providers.models({ providerId: 'codex', environmentId: environment.id }).catch(() => null),
+      host.call('handoffConfig', { root: environment.path! }, { hostId: environment.hostId }),
+    ]);
+    const owners = { global: '', project: thread.projectId, task: threadId };
+    const scopes: Scope[] = scope === 'global' ? ['global'] : scope === 'project' ? ['global','project'] : ['global','project','task'];
+    const layers = scopes.map(level => readProfile(level, owners[level]));
+    const latest = handoff.latest(threadId);
+    const active = latest && !['done','verified','stopped'].includes(latest.phase) ? latest : null;
+    const run = scope === 'task' ? active : null;
+    const stored = run && db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as { value: string } | null;
+    const defaultModel = catalog?.models.find(model => model.isDefault) ?? catalog?.models[0];
+    const seed = defaultModel ? { providerId: 'codex' as const, model: defaultModel.model, reasoningLevel: defaultModel.defaultReasoningEffort || null } : null;
+    const base = resolveSettings(seed,...layers);
+    const offerResearch = scope === 'task' && !base.explore;
+    const threadResearch = offerResearch && db.prepare('SELECT value FROM handoff_thread_research WHERE threadId=?').get(threadId) as {value:string} | undefined;
+    const effective = resolveSettings(seed,...layers,...(threadResearch ? [researchSchema.partial().parse(JSON.parse(threadResearch.value))] : []),
+      ...(offerResearch && researchPatch ? [researchPatch] : []), ...(stored ? [profileSchema.parse(JSON.parse(stored.value))] : []));
+    const issues = enabledRoles(effective).flatMap(role => {
+      const pick = effective[role];
+      const model = catalog?.models.find(m => m.model === pick?.model || m.id === pick?.model);
+      const available = !!pick && catalog?.providers.some(p => p.id === 'codex' && p.available) && model &&
+        (!pick.reasoningLevel || model.supportedReasoningEfforts.some(r => r.reasoningEffort === pick.reasoningLevel));
+      return available ? [] : [roleNames[role] + ' — выбранная модель или уровень рассуждения недоступны в этой среде.'];
+    });
+    return { effective, offerResearch, overrides: layers.at(-1)!, inheritedVerify, issues, locked: !!run && run.phase !== 'grilling', started: !!run };
+  }
+
+  async function saveHandoffSettings(input: { threadId: string; scope: Scope; patch: Profile; inherit?: keyof Settings }) {
+    const { thread } = await context(input.threadId);
+    const owner = input.scope === 'global' ? '' : input.scope === 'project' ? thread.projectId : thread.id;
+    db.transaction(() => {
+      const run = handoff.latest(thread.id);
+      if (run && input.scope === 'task' && !['stopped','done','verified'].includes(run.phase)) {
+        if (run.phase !== 'grilling' || input.inherit || Object.keys(input.patch).length !== 1 || !input.patch.planMode)
+          throw new Error('В текущем Run режим плана можно изменить только до планирования.');
+        db.prepare("UPDATE handoff_settings SET value=json_set(value,'$.planMode',?) WHERE runId=?").run(input.patch.planMode, run.id);
+        handoff.transition({ runId: run.id, phase: run.phase, revision: run.revision, eventId: randomUUID(), decision: 'plan_mode', basis: input.patch.planMode }, {});
+        return;
+      }
+      const updated = { ...readProfile(input.scope, owner), ...input.patch };
+      if (input.inherit) delete updated[input.inherit];
+      db.prepare('INSERT INTO handoff_profiles VALUES (?,?,?) ON CONFLICT(scope,owner) DO UPDATE SET value=excluded.value')
+        .run(input.scope, owner, JSON.stringify(updated));
+    }).immediate();
+    bb.rpc.experimental_invalidate(['handoff-settings', threadTag(thread.id)]);
+    bb.log.debug(`handoff settings scope=${input.scope} fields=${Object.keys(input.patch).join(',')}`);
+    return handoffSettings(input.threadId, input.scope);
   }
   async function delegationView(threadId: string): Promise<DelegationView> {
     const { environment } = await context(threadId);
@@ -820,6 +1093,83 @@ export default async function plugin(bb: BbPluginApi) {
     }).catch(() => {}).finally(() => chipScoreInflight.delete(key));
   }
   bb.rpc.register(rpcContract, {
+    handoffOutcome:async({threadId})=>{
+      const run=handoff.latest(threadId);
+      const out=run?.candidate?reviewer.read<{reason:string;commit:{status:string;sha:string|null};warnings:string[]}>(run,'terminal',run.candidate):null;
+      const task=run?results.pendingCoordinatorTask(run):undefined;
+      const settings=task&&run?improveContext(run).settings:null;
+      return {manual:!!(run && reviewer.read(run,'manual',String(run.revision))),
+        ...(task?{coordinatorTask:{id:task.id,title:task.title,canWaive:task.kind==='commit'&&settings?.git===false}}:{}),summary:out?[out.reason,'Коммит '+out.commit.status+(out.commit.sha?' '+out.commit.sha:''),...out.warnings,...results.coordinatorNotes(run!)].join(' · '):null,
+        sources:run?runtime.attempts(run.id).flatMap(a=>a.threadId&&a.state==='completed'?[{role:a.role,threadId:a.threadId}]:[]):[]};
+    },
+    coordinatorAction:input=>serial('handoff:'+input.threadId,async()=>{
+      const run=handoff.latest(input.threadId);
+      if(!run||run.id!==input.runId||run.revision!==input.revision||run.stopping)throw new Error('Состояние Run изменилось.');
+      await results.confirmCoordinatorTask(run,improveContext(run),input.taskId,input.result,input.waived);
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return handoff.get(run.id);
+    }),
+    outcomeAction:input=>serial('handoff:'+input.threadId,async()=>{
+      const run=handoff.latest(input.threadId);
+      if(!run||run.id!==input.runId||run.revision!==input.revision||run.stopping)throw new Error('Состояние Run изменилось.');
+      await reviewer.owner(run,improveContext(run),input.action,input.comment,()=>entry.reactivate(run));
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return handoff.get(run.id);
+    }),
+    readyAction: input => serial('handoff:' + input.threadId,async () => {
+      const run = handoff.latest(input.threadId);
+      if (!run || run.id!==input.runId || run.revision!==input.revision) throw new Error('План уже изменился.');
+      await ready.action(run,improveContext(run),input.action,input.comment);
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]); return handoff.get(run.id);
+    }),
+    chooseImprovements: input => serial('handoff:' + input.threadId,async () => {
+      const run = handoff.latest(input.threadId);
+      if (!run || run.id!==input.runId || run.revision!==input.revision || run.stopping) throw new Error('Устаревший выбор поправок.');
+      improve.choose(run,input.ids,improveContext(run)); bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return handoff.get(run.id);
+    }),
+    prepareHandoffDraft: async ({ projectId, hostId, environmentId, previous, research }) => {
+      const routing = environmentId ? {environmentId} : hostId ? {projectId,hostId} : {projectId};
+      const catalog = await bb.sdk.providers.models({...routing,providerId:'codex'});
+      const model = catalog.models.find(m=>m.isDefault) ?? catalog.models[0];
+      const seed = model ? {providerId:'codex' as const, model:model.model,reasoningLevel:model.defaultReasoningEffort || null} : null;
+      const base = resolveSettings(seed,readProfile('global',''),readProfile('project',projectId));
+      const choice = researchSchema.parse({explore:base.explore,grilling:base.grilling,exploreModel:base.exploreModel,...(!base.explore ? research : {})});
+      const selected = choice.explore ? choice.exploreModel : base.planner;
+      if (!selected) throw new Error('Выберите модель для Handoff.');
+      const draft = {id:randomUUID(),projectId,research:choice,offered:!base.explore,previous,selected};
+      db.prepare('DELETE FROM handoff_drafts WHERE threadId IS NULL AND createdAt < ?').run(Date.now()-30*86400000);
+      db.prepare('INSERT INTO handoff_drafts(id,projectId,value,createdAt) VALUES (?,?,?,?)').run(draft.id,projectId,JSON.stringify(draft),Date.now());
+      return draft;
+    },
+    handoffDraft: async ({id,projectId}) => {
+      const row = draftById.get(id,projectId) as DraftBinding | undefined;
+      return row ? JSON.parse(row.value) as HandoffDraft : null;
+    },
+    handoffMode: async ({ threadId }) => {
+      const mode = entry.view(threadId);
+      const failure = (mode.mode === 'off' && !mode.activation ? db.prepare('SELECT error FROM handoff_drafts WHERE threadId=?').get(threadId) : undefined) as {error:string}|undefined;
+      return failure?.error ? {...mode,reason:failure.error} : mode;
+    },
+    enableHandoff: ({ threadId, previous }) => serial('handoff:' + threadId, () => entry.enable(threadId, previous)),
+    stopHandoff: ({ threadId, toAif }) => serial('handoff:' + threadId, () => entry.stop(threadId, toAif)),
+    handoffSettings: ({ threadId, scope }) => handoffSettings(threadId, scope),
+    setThreadResearch: input => serial('handoff:' + input.threadId, () => entry.updateResearch(input.threadId,input.activation,input.patch)),
+    setHandoffSettings: async input => {
+      const result = await saveHandoffSettings(input);
+      const projectId = input.scope === 'project' ? (await context(input.threadId)).thread.projectId : undefined;
+      for (const {threadId} of entry.pendingThreads(projectId)) {
+        const mode = entry.view(threadId);
+        if (mode.mode !== 'armed' || (input.scope === 'task' && threadId !== input.threadId)) continue;
+        await serial('handoff:' + threadId, () => entry.updateResearch(threadId,mode.activation!));
+      }
+      return result;
+    },
+    handoffAttempts: async ({ threadId }) => {
+      const run = handoff.latest(threadId);
+      return run ? runtime.attempts(run.id) : [];
+    },
+    handoffStatus: async ({ threadId }) => handoff.latest(threadId),
     cardVisibility: async input => {
       if (!enabled) return { state: 'hidden' as const };
       const latest = await bb.storage.kv.get<{ cardId: string; environmentId: string }>(`inline-card:${input.threadId}`);
@@ -935,6 +1285,7 @@ export default async function plugin(bb: BbPluginApi) {
       return { sent: true, message: 'Команда отправлена в этот чат.' };
     }),
     run: input => serial(input.threadId, async () => {
+      if (entry.suppressesAif(input.threadId)) throw new Error('В треде активен Handoff.');
       if ((input.actionId === 'basic-explore' || input.actionId === 'scout') && !input.researchTask) {
         throw new Error(input.actionId === 'scout' ? 'Опишите вопрос или тему для внешней разведки.' : 'Опишите, что нужно исследовать.');
       }
@@ -1050,13 +1401,26 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     aifMode: async input => {
       const { threadId, projectId } = await aifModeTarget(input);
-      return aifModeView(threadId, projectId, getMode(projectId));
+      const on = threadId ? !entry.suppressesAif(threadId) && (entry.view(threadId).localAif ?? getMode(projectId)) : getMode(projectId);
+      return aifModeView(threadId, projectId, on);
     },
     setAifMode: input => serial(`aif-mode:${input.projectId ?? input.threadId}`, async () => {
       const { threadId, projectId } = await aifModeTarget(input);
-      setMode(projectId, input.on);
-      bb.log.info(`aif-chat: aif-mode set projectId=${projectId} on=${input.on}`);
-      bb.rpc.experimental_invalidate([projectTag(projectId), ...(threadId ? [threadTag(threadId)] : [])]);
+      const changeMode = async () => {
+        if (threadId) {
+          if (entry.suppressesAif(threadId)) throw new Error('Сначала подтвердите остановку Handoff.');
+          const failed = draftByThread.get(threadId) as DraftBinding | undefined;
+          if (entry.view(threadId).localAif !== null || failed?.error) {
+            entry.setLocalAif(threadId,input.on,failed?.id);
+            return;
+          }
+        }
+        setMode(projectId, input.on);
+        bb.log.info(`aif-chat: aif-mode set projectId=${projectId} on=${input.on}`);
+        bb.rpc.experimental_invalidate([projectTag(projectId), ...(threadId ? [threadTag(threadId)] : [])]);
+      };
+      if (threadId) await serial('handoff:'+threadId,changeMode);
+      else await changeMode();
       return aifModeView(threadId, projectId, input.on);
     }),
   });
@@ -1161,18 +1525,64 @@ export default async function plugin(bb: BbPluginApi) {
         checks: result.snapshot.checks, diagnostics: result.snapshot.diagnostics });
     },
   });
+  bb.agents.registerTool({
+    name:'handoff_start', description:'Получить инструкции Handoff для первого сообщения нового треда.',
+    parameters:z.object({}).strict(),
+    async execute(_input,ctx) {
+      // The first dispatch precedes environment provisioning. At tool execution
+      // the actual checkout and its installed Explore instructions are available.
+      return serial('handoff:'+ctx.threadId,async()=>{
+        const row = draftByThread.get(ctx.threadId) as DraftBinding | undefined;
+        if (!row || row.route !== 'draft') throw new Error('В этом треде нет запроса Handoff.');
+        if (row.error) throw new Error(row.error);
+        await activateDraft(ctx.threadId,true);
+        const mode = entry.view(ctx.threadId);
+        if (mode.activation !== row.id || !['armed','active'].includes(mode.mode)) throw new Error('Этот Handoff уже остановлен.');
+        await entry.refresh(ctx.threadId);
+        return entry.instructions(ctx.threadId);
+      });
+    }
+  });
   bb.agents.configure(ctx => {
     if (!enabled) return { tools: [], skills: [], instructions: '' };
+    const binding = draftByThread.get(ctx.thread.id) as DraftBinding | undefined;
+    const active = entry.view(ctx.thread.id);
+    // BB builds agent configuration after admitting the dispatch and before
+    // invoking the provider. Keep that evidence even if it deletes the journal.
+    if (binding && !binding.admitted) admitDraft.run(binding.id,ctx.thread.id);
+    if (binding?.route === 'draft' && ((!active.activation && !handoff.latest(ctx.thread.id)) ||
+      (active.activation === binding.id && entry.suppressesAif(ctx.thread.id))))
+      return {tools:['handoff_start'],skills:[],instructions:'Для метки @Handoff следуй инструкциям этой метки. Ответ владельца на открытый вопрос продолжает текущий этап.'};
+    if (entry.suppressesAif(ctx.thread.id)) {
+      return { tools: [], skills: [], instructions: 'Для сообщения с меткой @Handoff следуй инструкциям текущего этапа из контекста этой метки. Если владелец отвечает на открытый вопрос без метки, продолжай тот же этап по инструкциям последней метки @Handoff в этом треде.' };
+    }
     let modeOn = false;
-    try { modeOn = getMode(ctx.project.id); } catch (error) { bb.log.warn(`aif-chat: aif-mode read failed projectId=${ctx.project.id}: ${error instanceof Error ? error.message : String(error)}`); }
+    try { modeOn = active.localAif ?? (binding?.route === 'factory' || getMode(ctx.project.id)); } catch (error) { bb.log.warn(`aif-chat: aif-mode read failed projectId=${ctx.project.id}: ${error instanceof Error ? error.message : String(error)}`); }
     const mode = shouldContribute({ enabled, modeOn, parentThreadId: ctx.thread.parentThreadId }) ? '\n\n' + aifModeInstructions() : '';
-    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.' + mode };
+    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.' + mode + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.' };
+  });
+  bb.ui.registerMentionProvider({
+    id: 'handoff', label: 'Handoff', search: () => [],
+    resolve(itemId) {
+      if (itemId.startsWith('preparing/')) throw new Error(handoffPreparing);
+      if (itemId.startsWith('draft/') || itemId.startsWith('factory/')) {
+        const [route,id] = itemId.split('/');
+        if (!enabled || !db.prepare('SELECT 1 FROM handoff_drafts WHERE id=?').get(id)) throw new Error('Устаревший черновик Handoff.');
+        return {context:route === 'factory' ? aifModeInstructions() :
+          'Один раз вызови handoff_start и следуй полученным инструкциям текущего этапа Handoff. При ошибке сообщи её владельцу и остановись.'};
+      }
+      const [threadId] = itemId.split('/');
+      const m = entry.view(threadId);
+      if (!enabled || !['armed','active'].includes(m.mode) || itemId !== threadId + '/' + m.activation)
+        throw new Error('Режим Handoff изменился. Откройте актуальную карточку и повторите отправку.');
+      return { context: entry.instructions(threadId) };
+    },
   });
   bb.ui.registerMentionProvider({
     id: AIF_MENTION.provider,
     label: 'AI Factory',
-    search: ({ query }) => {
-      if (!enabled) return [];
+    search: ({ query, threadId }) => {
+      if (!enabled || (threadId && entry.suppressesAif(threadId))) return [];
       return aifMentionItems(query);
     },
     resolve: itemId => {
@@ -1376,6 +1786,7 @@ export default async function plugin(bb: BbPluginApi) {
     bb.rpc.experimental_invalidate([threadTag(thread.id), ...(thread.parentThreadId ? [threadTag(thread.parentThreadId)] : [])]);
   });
   bb.events.on('thread.idle', async ({ thread, lastAssistantText }) => {
+    if (entry.suppressesAif(thread.id)) return;
     try { await saveCompletedPlan(thread.id); }
     catch { bb.log.warn('Could not save the completed plan; its response remains intact and the document view can retry.'); }
     const updating = await bb.storage.kv.get<{ key: string }>(`updating-versions:${thread.id}`);
@@ -1416,6 +1827,8 @@ export default async function plugin(bb: BbPluginApi) {
     } catch { bb.log.warn('Could not bind completed gate to workspace inputs; repeat checks remain available.'); }
   });
   bb.events.on('thread.deleted', async ({ thread }) => {
+    // A later hook can discard the pending thread after our preflight succeeded.
+    if (thread.status === 'pending') db.prepare('UPDATE handoff_drafts SET threadId=NULL WHERE threadId=? AND admitted=0').run(thread.id);
     historyEpochs.delete(thread.id);
     threadEnvironments.delete(thread.id);
     for (const listeners of watchers.values()) listeners.delete(thread.id);
