@@ -219,10 +219,18 @@ test('matching updater buttons are inside version details, with extension versio
   } finally { slot.lifecycle.unmount(); }
 });
 
-test('configuration errors do not hide the installation update button', async () => {
+test('configuration errors show the diagnostic, offer selection reset and do not hide the update button', async () => {
   const s = snapshot({ profile: 'invalid', target: null, diagnostics: ['Выбранный план/change не найден в допустимых артефактах.'] }); s.actions = workflowActions(s);
-  const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s } });
+  let resets = 0;
+  const slot = renderSlot(app.messageDirectives[0], props, { rpc: {
+    status: () => s,
+    resetSelection: () => { resets++; return { reset: true }; },
+  } });
   try {
+    const alert = await slot.findByRole('alert');
+    assert(alert.textContent?.includes('Выбранный план/change не найден в допустимых артефактах.'));
+    fireEvent.click(await slot.findByRole('button', { name: 'Сбросить выбор' }));
+    await waitFor(() => assert.equal(resets, 1));
     fireEvent.click(await slot.findByRole('button', { name: 'Версии и обновления' }));
     assert.equal((await slot.findByRole('button', { name: 'Обновить AI Factory' }) as HTMLButtonElement).disabled, false);
     assert.ok(slot.queryByRole('button', { name: 'Выполнить план' }) === null, 'element should be absent');

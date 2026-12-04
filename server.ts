@@ -348,6 +348,17 @@ export default async function plugin(bb: BbPluginApi) {
   async function show(input: CardRequest) {
     const { environment } = await context(input.threadId);
     const snapshot = await status(input, false, true);
+    if (snapshot.profile === 'invalid' && input.target) {
+      const withoutTarget = await status({ ...input, target: '' }, false, true);
+      if (withoutTarget.profile !== 'invalid') {
+        snapshot.diagnostics = [...new Set([...snapshot.diagnostics, 'Параметр target принимает только путь к активному плану или change; для этапов без плана оставьте target пустым.'])];
+        return { snapshot, previewDirective: '' };
+      }
+      const cardId = randomUUID();
+      await bb.storage.kv.set(`inline-card:${input.threadId}`, { cardId, environmentId: environment.id });
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return { snapshot, previewDirective: cardDirective({ cardId, target: '', phase: input.phase }) };
+    }
     const previous = await bb.storage.kv.get<Selection>(`selection:${input.threadId}`);
     const selectedTarget = snapshot.selectionReset ? '' : input.target;
     await bb.storage.kv.set(`selection:${input.threadId}`, { environmentId: environment.id, target: selectedTarget, phase: input.phase,
@@ -455,7 +466,7 @@ export default async function plugin(bb: BbPluginApi) {
       probability: null,
     } : ({ id, command: withTopic(`${prefix}${reply.commands.get(id) ?? id}`, id, reply.next === id ? reply.gate?.suggested_next?.reason : null),
       available: !reply.error && !blockedByGate(id, reply.gate, reply.warning) && !(id === 'aif-implement' && contextBlock) && !(id === 'aif-commit' && commitNavigationDeferred(snapshot)) && !unchangedCheck(snapshot, id, reply.commands.get(id)) && (snapshot.profile !== 'invalid' || pluginSkill(id)) && skillInstalled(id),
-      reason: reply.error ?? (id === 'aif-implement' && contextBlock ? contextBlock : blockedByGate(id, reply.gate, reply.warning) ? blockedReason! : id === 'aif-commit' && commitNavigationDeferred(snapshot) ? 'Коммиты привязаны к плану; продолжите aif-implement до разрешённого commit-boundary.' : unchangedCheck(snapshot, id, reply.commands.get(id)) ? unchangedReason : snapshot.profile === 'invalid' && !pluginSkill(id) ? 'Проверьте конфигурацию проекта.' : !skillInstalled(id) ? `Команда ${id} не установлена для ${snapshot.runtime}. Добавьте этот skill в установку AI Factory проекта.` : reply.next === id ? reply.gate?.suggested_next?.reason ?? 'Следующий шаг из gate' : 'Команда из последнего ответа агента'),
+      reason: reply.error ?? (id === 'aif-implement' && contextBlock ? contextBlock : blockedByGate(id, reply.gate, reply.warning) ? blockedReason! : id === 'aif-commit' && commitNavigationDeferred(snapshot) ? 'Коммиты привязаны к плану; продолжите aif-implement до разрешённого commit-boundary.' : unchangedCheck(snapshot, id, reply.commands.get(id)) ? unchangedReason : snapshot.profile === 'invalid' && !pluginSkill(id) ? (snapshot.diagnostics[0] ?? 'Проверьте конфигурацию проекта.') : !skillInstalled(id) ? `Команда ${id} не установлена для ${snapshot.runtime}. Добавьте этот skill в установку AI Factory проекта.` : reply.next === id ? reply.gate?.suggested_next?.reason ?? 'Следующий шаг из gate' : 'Команда из последнего ответа агента'),
       probability: null,
     }));
     if (offered.length > items.length) bb.log.debug(`aif-chat: suggestions threadId=${threadId} shown=${items.length} hiddenUnknown=${offered.length - items.length}`);
@@ -819,6 +830,14 @@ export default async function plugin(bb: BbPluginApi) {
       return { state: thread.environmentId === latest.environmentId ? 'current' as const : 'hidden' as const };
     },
     status: input => status(input, input.checkUpdates, input.force),
+    resetSelection: async ({ threadId }) => {
+      await context(threadId);
+      await bb.storage.kv.delete(`selection:${threadId}`);
+      await bb.storage.kv.delete(`chat-plan:${threadId}`);
+      cache.invalidate(key => !!watchers.get(key)?.has(threadId));
+      bb.rpc.experimental_invalidate([threadTag(threadId)]);
+      return { reset: true as const };
+    },
     setPreparationVisibility: async ({ threadId, visible }) => {
       const { environment } = await context(threadId);
       const key = preparationKey(environment);
@@ -1128,7 +1147,10 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: 'aif_chat_status',
     description: 'Read AI Factory versions, installed extensions, selected plan progress and QA reports in this thread. Returns a previewDirective for a live workflow card. Does not run workflow commands, tests or update installations. phase is agent-declared, not a QA verdict.',
-    parameters: z.object({ target: z.string().max(1000).optional(), phase: phaseSchema.optional() }).strict(),
+    parameters: z.object({
+      target: z.string().max(1000).describe('Optional project-relative path to an active plan or OpenSpec change (never a scout or research report like .ai-factory/scout/... or RESEARCH.md). Omit when no plan exists.').optional(),
+      phase: phaseSchema.describe('Current workflow phase reached (agent-declared).').optional(),
+    }).strict(),
     presentation: { label: { pending: 'Читаю статус AI Factory', completed: 'Статус AI Factory' } },
     async execute(input, ctx) {
       const result = await show({ threadId: ctx.threadId, target: input.target ?? '', phase: input.phase ?? 'unknown' });

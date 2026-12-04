@@ -486,6 +486,34 @@ test('deleted AI Factory plans clear selection via status while non-plan and inv
       assert.equal(invalid.profile, 'invalid', invalidTarget);
       assert(!invalid.selectionReset, invalidTarget);
     }
+
+    const toolJson = (res: any) => JSON.parse(typeof res === 'string' ? res : res.content[0].text);
+
+    // Scout/research reports passed to aif_chat_status reset selection cleanly without invalidating the project.
+    await f.write('.ai-factory/scout/seo-2026/report.md', '# Scout report\n');
+    const scoutTool = toolJson(await live.behavior.callAgentTool('aif_chat_status', {
+      target: '.ai-factory/scout/seo-2026/report.md', phase: 'explore',
+    }, { threadId: 'thr_test', projectId: 'proj_test' } as any));
+    assert.equal(scoutTool.profile, 'upstream');
+    assert.equal(scoutTool.target, null);
+    assert(scoutTool.previewDirective.includes('::aif-chat{'));
+    assert(!scoutTool.previewDirective.includes('scout'));
+    assert.equal((await h.bb.storage.kv.get<any>('selection:thr_test'))!.target, '');
+
+    // Arbitrary non-plan targets passed to aif_chat_status never poison thread selection or emit a broken card.
+    const badTool = toolJson(await live.behavior.callAgentTool('aif_chat_status', {
+      target: 'README.md', phase: 'explore',
+    }, { threadId: 'thr_test', projectId: 'proj_test' } as any));
+    assert.equal(badTool.profile, 'invalid');
+    assert.equal(badTool.previewDirective, '');
+    assert(badTool.diagnostics.some((d: string) => d.includes('target')));
+    assert.equal((await h.bb.storage.kv.get<any>('selection:thr_test'))!.target, '');
+
+    // resetSelection RPC clears a previously saved broken selection.
+    await h.bb.storage.kv.set('selection:thr_test', { environmentId: 'env_test', target: 'README.md', phase: 'explore' });
+    const resetResult = await live.behavior.callRpc('resetSelection', { threadId: 'thr_test' }) as any;
+    assert.deepEqual(resetResult, { reset: true });
+    assert.equal(await h.bb.storage.kv.get<any>('selection:thr_test'), undefined);
   } finally {
     await live.lifecycle.dispose();
     await f.cleanup();

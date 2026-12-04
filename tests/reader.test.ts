@@ -126,6 +126,23 @@ test('deleted and archived AI Factory plans reset selection while unknown files 
       assert.equal(s.profile, 'invalid', target);
       assert(!s.selectionReset, target);
     }
+    await f.write('.ai-factory/scout/demo/report.md', '# Scout report\n');
+    await f.write('.ai-factory/RESEARCH.md', '# Research\n');
+    await f.write('.ai-factory/research/seo/report.md', '# Research bundle\n');
+    for (const target of [
+      '.ai-factory/scout/demo/report.md',
+      '.ai-factory/RESEARCH.md',
+      '.ai-factory/research/seo/report.md',
+    ]) {
+      const s = await collectSnapshot(input(f.root, target));
+      assert.equal(s.profile, 'upstream', target);
+      assert.equal(s.selectionReset, true, target);
+      assert.equal(s.target, null, target);
+      assert(s.diagnostics.some(value => value.includes('исследования/разведки')), target);
+    }
+    const unsafeScout = await collectSnapshot(input(f.root, '../.ai-factory/scout/demo/report.md'));
+    assert.equal(unsafeScout.profile, 'invalid');
+    assert(!unsafeScout.selectionReset);
   } finally { await f.cleanup(); }
 });
 

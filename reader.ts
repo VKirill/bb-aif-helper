@@ -465,8 +465,17 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
       if (!selected) {
         let archived = false;
         let missingPlan = false;
+        let researchArtifact = false;
+        if (s.profile !== 'invalid') {
+          const researchFile = safeRelative(str(paths.research) ?? '.ai-factory/RESEARCH.md');
+          const researchParent = path.posix.dirname(researchFile);
+          const researchBundleRoot = researchParent === '.' ? 'research' : `${researchParent}/research`;
+          const scoutRoot = '.ai-factory/scout';
+          researchArtifact = rel === researchFile || rel === researchBundleRoot || rel.startsWith(`${researchBundleRoot}/`)
+            || rel === scoutRoot || rel.startsWith(`${scoutRoot}/`);
+        }
         const changeRoot = native ? `${safeRelative(openRoot)}/changes/` : '';
-        if (native && s.profile !== 'invalid' && rel.startsWith(changeRoot)) {
+        if (!researchArtifact && native && s.profile !== 'invalid' && rel.startsWith(changeRoot)) {
           const entry = rel.slice(changeRoot.length);
           const direct = entry.match(/^archive\/(\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9._-]{0,199})(?:\/tasks\.md)?$/);
           if (direct) archived = await readPlan(`${changeRoot}archive/${direct[1]}/tasks.md`) !== null;
@@ -479,7 +488,7 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
               if (matches.length === 1) archived = await readPlan(`${changeRoot}archive/${matches[0].name}/tasks.md`) !== null;
             }
           }
-        } else if (!native && !usesBasicWorkflow(s) && s.profile !== 'invalid') {
+        } else if (!researchArtifact && !native && !usesBasicWorkflow(s) && s.profile !== 'invalid') {
           const fastPlan = safeRelative(str(paths.plan) ?? '.ai-factory/PLAN.md');
           const fixPlan = safeRelative(str(paths.fix_plan) ?? '.ai-factory/FIX_PLAN.md');
           const activePlanRoot = safeRelative(planRoot);
@@ -519,11 +528,13 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
             }
           }
         }
-        if (!archived && !missingPlan && !usesBasicWorkflow(s)) throw new Error('Выбранный план/change не найден в допустимых артефактах.');
+        if (!archived && !missingPlan && !researchArtifact && !usesBasicWorkflow(s)) throw new Error('Выбранный план/change не найден в допустимых артефактах.');
         s.selectionReset = true;
         s.diagnostics.push(archived
           ? 'Выбранный план/change найден в архиве; выбор сброшен. Архив не подтверждает актуальный PASS.'
-          : 'Ранее выбранный план не найден; выбор сброшен. Доступно исследование и составление нового плана.');
+          : researchArtifact
+            ? 'Передан файл исследования/разведки, а не план; выбор плана сброшен.'
+            : 'Ранее выбранный план не найден; выбор сброшен. Доступно исследование и составление нового плана.');
       }
     }
     if (!selected && !input.target && branch && !usesBasicWorkflow(s)) {

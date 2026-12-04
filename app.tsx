@@ -207,6 +207,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const [actionError, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [sending, setSending] = useState(false);
+  const [resettingSelection, setResettingSelection] = useState(false);
   const [savingPreparation, setSavingPreparation] = useState(false);
   const [localPreparationVisible, setLocalPreparationVisible] = useState<boolean | null>(null);
   const [updatesOpen, setUpdatesOpen] = useState(false);
@@ -264,6 +265,24 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       if (mounted.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
       if (mounted.current) setSavingPreparation(false);
+    }
+  }
+  async function resetSelection() {
+    setResettingSelection(true);
+    setError('');
+    setNotice('');
+    try {
+      await rpc.call('resetSelection', { threadId });
+      if (mounted.current) {
+        setTarget('');
+        setNewTask(true);
+        await rpc.call('status', { threadId, target: '', phase: 'unknown', newTask: true, force: true });
+        await query.refetch();
+      }
+    } catch (e) {
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (mounted.current) setResettingSelection(false);
     }
   }
   async function run(action: Action, task?: string) {
@@ -423,6 +442,14 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     {notice && <Callout role="status">{notice}</Callout>}
     {snapshot && <>
       {!delegation && versionsLine}
+      {snapshot.profile === 'invalid' && (!delegation || view === 'nav') && <Callout tone="error" role="alert">
+        <span className="flex flex-wrap items-center justify-between gap-2">
+          <span>{snapshot.diagnostics[0] ?? 'Проверьте конфигурацию проекта.'}</span>
+          {(!!target || snapshot.diagnostics.some(d => /выбранный план|несколько планов|target|артефакт/i.test(d))) && <Button type="button" size="sm" variant="outline" disabled={resettingSelection} onClick={() => void resetSelection()}>
+            {resettingSelection ? 'Сбрасываю…' : 'Сбросить выбор'}
+          </Button>}
+        </span>
+      </Callout>}
       {hasPreparation && (!delegation || view === 'nav') && <section id={preparationId} className="aif-preparation" aria-label="Подготовка проекта" hidden={!preparationVisible}>
         {preparationVisible && <><h3>Подготовка проекта</h3>{setupContent}</>}
       </section>}

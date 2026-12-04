@@ -75,7 +75,7 @@ The checks table also restores completed gates from thread history, scoped to an
 
 Check buttons are beside their rows. On a live completed verify/rules/security/review, the plugin may bind the declared result to an observed workspace fingerprint. Matching inputs disable repeat buttons with "без изменений"; changed inputs enable them again. Old results and unavailable fingerprints remain unknown and never acquire today's fingerprint just by opening the panel. This comparison is a navigation guard, not proof of fresh PASS. An explicit user request to recheck still authorizes the skill normally; do not infer completion from a disabled button.
 
-Use native tool `aif_chat_status` with the selected project-relative plan/change entrypoint and the phase actually reached (`explore`, `plan`, `improve`, `implement`, `verify`, `fix`, `done`). Emit its `previewDirective` exactly once on its own line, outside code. It renders an interactive card in this chat. Do not repeat unchanged cards. The tool reads files; it never executes workflow commands, tests or installs updates.
+Use native tool `aif_chat_status` with the selected project-relative plan/change entrypoint (omit `target` when no plan exists; never pass a scout/research report such as `.ai-factory/scout/...` or `RESEARCH.md`) and the phase actually reached (`explore`, `plan`, `improve`, `implement`, `verify`, `fix`, `done`). Emit its `previewDirective` exactly once on its own line, outside code. It renders an interactive card in this chat. Do not repeat unchanged cards. The tool reads files; it never executes workflow commands, tests or installs updates.
 
 CLI fallback:
 

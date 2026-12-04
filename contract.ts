@@ -63,6 +63,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({ path: z.string(), seq: z.number(), hash: z.string(), environmentId: z.string() }).nullable() },
   status: { input: requestSchema.extend({ checkUpdates: z.boolean().default(false), force: z.boolean().default(false) }), output: snapshotSchema,
     tags: input => [threadTag(input.threadId)] },
+  resetSelection: { input: z.object({ threadId: z.string().min(1).max(200) }).strict(), output: z.object({ reset: z.literal(true) }) },
   setPreparationVisibility: { input: requestSchema.pick({ threadId: true }).extend({ visible: z.boolean() }),
     output: z.object({ visible: z.boolean() }) },
   cardVisibility: { input: cardVisibilitySchema, output: z.object({ state: z.enum(['current', 'superseded', 'hidden']) }),
