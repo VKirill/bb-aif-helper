@@ -1,5 +1,5 @@
 import type { Manifest } from './handoff-plan-model.ts';
-import { HandoffReview } from './handoff-review.ts';
+import { HandoffReview,savedCommitOutcome } from './handoff-review.ts';
 import { HandoffVerify } from './handoff-gates.ts';
 import { HandoffResults } from './handoff-results.ts';
 import { HandoffReady } from './handoff-ready.ts';
@@ -145,6 +145,14 @@ export default async function plugin(bb: BbPluginApi) {
     });
     const scope={root:context.root,runId:run.id};
     return {...context,
+      terminalCommit:async(base:string,candidate:string)=>{
+        const row=handoff.db.prepare('SELECT value FROM handoff_tasks WHERE runId=? AND taskId=?').get(run.id,run.taskId) as {value:string}|undefined;
+        const task=row?JSON.parse(row.value):null;
+        const saved=savedCommitOutcome(task,context.settings.git);
+        if(saved)return saved;
+        if(!context.branch)throw new Error('Ветка для локального коммита не определена.');
+        return host.call('commitCandidate',{...scope,branch:context.branch,base,candidate,proof:await reviewer.commitProof(run,bb)},{hostId:run.hostId});
+      },
       helper:async(operation:'prepare'|'finish',payload:unknown)=>JSON.parse(await host.call('reviewHelper',{root:context.root,operation,payload:JSON.stringify(payload)},{hostId:run.hostId})) as unknown,
       report:(file:string)=>host.call('saveTaskReport',{...scope,file},{hostId:run.hostId}),
       capture:async(m:Manifest)=>(await host.call('captureCandidate',{...scope,git:context.settings.git,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId})).id,
@@ -882,6 +890,19 @@ export default async function plugin(bb: BbPluginApi) {
       .catch(() => {}).finally(() => { chipScoreInflight.delete(key); });
   }
   bb.rpc.register(rpcContract, {
+    handoffOutcome:async({threadId})=>{
+      const run=handoff.latest(threadId);
+      const out=run?.candidate?reviewer.read<{reason:string;commit:{status:string;sha:string|null};warnings:string[]}>(run,'terminal',run.candidate):null;
+      return {manual:!!(run && reviewer.read(run,'manual',String(run.revision))),summary:out?[out.reason,'Коммит '+out.commit.status+(out.commit.sha?' '+out.commit.sha:''),...out.warnings].join(' · '):null,
+        sources:run?runtime.attempts(run.id).flatMap(a=>a.threadId&&a.state==='completed'?[{role:a.role,threadId:a.threadId}]:[]):[]};
+    },
+    outcomeAction:input=>serial('handoff:'+input.threadId,async()=>{
+      const run=handoff.latest(input.threadId);
+      if(!run||run.id!==input.runId||run.revision!==input.revision||run.stopping)throw new Error('Состояние Run изменилось.');
+      await reviewer.owner(run,improveContext(run),input.action,input.comment,()=>entry.reactivate(run));
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return handoff.get(run.id);
+    }),
     readyAction: input => serial('handoff:' + input.threadId,async () => {
       const run = handoff.latest(input.threadId);
       if (!run || run.id!==input.runId || run.revision!==input.revision) throw new Error('План уже изменился.');

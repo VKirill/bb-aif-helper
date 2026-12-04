@@ -37,6 +37,7 @@ const runFolder = z.object({root:z.string(),runId:z.string().uuid()});
 export const hostContract = defineRpcContract({
   reviewHelper:{input:z.object({root:z.string(),operation:z.enum(['prepare','finish']),payload:z.string()}),output:z.string()},
   saveTaskReport:{input:runFolder.extend({file:z.string()}),output:z.object({file:z.string(),hash:z.string()})},
+  commitCandidate:{input:runFolder.extend({base:z.string(),candidate:z.string(),branch:z.string().min(1),proof:z.array(z.union([z.object({diff:z.string()}),z.object({transfer:z.string()})]))}),output:z.object({status:z.enum(['committed','no_changes']),sha:z.string().nullable()})},
   captureCandidate:{input:runFolder.extend({git:z.boolean(),exclude:z.array(z.string())}),output:z.object({id:z.string(),head:z.string().nullable()})},
   candidateDiff:{input:runFolder.extend({base:z.string(),candidate:z.string()}),output:z.object({files:z.array(z.string()),deleted:z.array(z.string()),diff:z.string(),base:z.string(),candidate:z.string()})},
   preparePatch:{input:runFolder.extend({worker:z.string(),attempt:z.string(),sha:z.string(),exclude:z.array(z.string())}),output:z.object({id:z.string(),files:z.array(z.string())})},
@@ -78,6 +79,8 @@ export const handoffModeView = z.object({
 });
 
 export const rpcContract = defineRpcContract({
+  handoffOutcome:{input:suggestionRequestSchema,output:z.object({manual:z.boolean(),summary:z.string().nullable(),sources:z.array(z.object({role:z.string(),threadId:z.string()}))}),tags:input=>[threadTag(input.threadId)]},
+  outcomeAction:{input:z.object({threadId:z.string(),runId:z.string(),revision:z.number().int(),action:z.enum(['approve_done','request_changes','restart']),comment:z.string()}),output:handoffRunSchema},
   readyAction: { input:z.object({ threadId:z.string(),runId:z.string(),revision:z.number().int(),action:z.enum(['start_implementation','request_replanning','fast_fix']),comment:z.string() }),output:handoffRunSchema },
   chooseImprovements: { input:z.object({ threadId:z.string(),runId:z.string(),revision:z.number().int(),ids:z.union([z.literal('all'),z.array(z.string())]) }),output:handoffRunSchema },
   handoffMode: { input: suggestionRequestSchema, output: handoffModeView, tags: input => [threadTag(input.threadId)] },

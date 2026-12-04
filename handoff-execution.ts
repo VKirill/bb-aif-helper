@@ -49,8 +49,10 @@ export function reserveGroup(store:HandoffStore,run:HandoffRun,m:Manifest,c:Grou
     });
     if(initial) {
       if(group.snapshot)store.db.prepare("INSERT OR IGNORE INTO handoff_versions VALUES (?,'execution','base',?)").run(run.id,JSON.stringify(group.snapshot));
-      for(const task of m.tasks) store.db.prepare('INSERT INTO handoff_tasks VALUES (?,?,?) ON CONFLICT(runId,taskId) DO UPDATE SET value=excluded.value')
-        .run(run.id,String(task.id),JSON.stringify({task,state:task.done?'completed':'pending',planVersion:m.version}));
+      for(const task of m.tasks) store.db.prepare(`INSERT INTO handoff_tasks VALUES (?,?,?) ON CONFLICT(runId,taskId) DO UPDATE SET value=
+          json_set(json_patch(handoff_tasks.value,excluded.value),'$.executionOwner',
+            COALESCE(json_extract(handoff_tasks.value,'$.executionOwner'),json_extract(excluded.value,'$.executionOwner')))`)
+        .run(run.id,String(task.id),JSON.stringify({task,executionOwner:task.kind==='code'?'ai':'coordinator',state:task.done?'completed':'pending',planVersion:m.version}));
       store.db.prepare("INSERT OR IGNORE INTO handoff_versions VALUES (?,'plan',?,?)").run(run.id,m.version,JSON.stringify(m));
     }
     store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','group',?)").run(run.id,JSON.stringify(group));

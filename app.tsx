@@ -1160,6 +1160,7 @@ function FactoryIcon({ className = 'size-4' }: { className?: string }) {
 }
 
 function HandoffRunCard() {
+  const navigate=useBbNavigate();
   const rpc = useRpc<typeof rpcContract>();
   const [ids,setIds] = useState('');
   const [comment,setComment] = useState('');
@@ -1169,6 +1170,7 @@ function HandoffRunCard() {
   const input = { threadId };
   const mode = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input, enabled: !!threadId }).data;
   const run = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffStatus', input, enabled: !!threadId }).data;
+  const outcome = experimental_useRpcQuery({contract:rpcContract,method:'handoffOutcome',input,enabled:!!run}).data;
   const attempts = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffAttempts', input, enabled: !!run }).data;
   const settings = experimental_useRpcQuery({contract:rpcContract,method:'handoffSettings',input:{threadId,scope:'task'},enabled:run?.phase==='plan_ready'}).data;
   if (!mode || (mode.mode === 'off' && !run)) return null;
@@ -1178,10 +1180,23 @@ function HandoffRunCard() {
     {mode.reason && <span>{mode.reason}</span>}
     {mode.mode === 'armed' && <span>Отправьте задачу для интервью.</span>}
     {current && <>
-      <small>Run {current.id}</small>
+      <small>Run {current.id}{current.taskId && ' · Task '+current.taskId}</small>
       {current.planVersion && <span>План · {current.planVersion}</span>}
       {current.candidate && <span>Кандидат · {current.candidate}</span>}
       {current.reason && <span>{current.reason}</span>}{current.question && <p>{current.question}</p>}
+      {['verify','review'].includes(current.phase) && <small>Verify {current.verifyRound}/{current.verifyLimit} · Review {current.reviewRound}/{current.reviewLimit}</small>}
+      {['done','verified'].includes(current.phase) && outcome?.summary && <p>{outcome.summary}</p>}
+      {outcome && (current.phase==='done'||outcome.manual) && <div>
+        <Input aria-label="Описание исправления" value={comment} onChange={event=>setComment(event.target.value)} />
+        {(current.phase==='done'?['approve_done','request_changes'] as const:['restart'] as const).map(action=>
+          <Button key={action} variant="outline" disabled={action!=='approve_done'&&!comment.trim()} onClick={async()=>{
+            try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment});setError('');}
+            catch(e){setError(e instanceof Error?e.message:String(e));}
+          }}>{{approve_done:'Подтвердить результат',request_changes:'Запросить изменения',restart:'Возобновить после разбора'}[action]}</Button>)}
+        {error && <span role="alert">{error}</span>}
+      </div>}
+      {outcome && outcome.sources.length>0 && <details><summary>Отчёты исполнителей</summary>
+        {outcome.sources.map((s,i)=><Button key={i} size="sm" variant="ghost" onClick={()=>navigate.toThread(s.threadId,{split:true})}>{s.role} · {s.threadId}</Button>)}</details>}
       {current.phase==='plan_ready' && settings?.effective.control==='manual' && <div>
         <Input aria-label="Комментарий к плану" value={comment} onChange={event=>setComment(event.target.value)} />
         {([['start_implementation','Начать реализацию'],['request_replanning','Вернуть на планирование'],['fast_fix','Исправить план']] as const).map(([action,label])=>

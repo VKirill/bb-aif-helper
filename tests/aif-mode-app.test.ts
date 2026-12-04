@@ -5,11 +5,11 @@ import { JSDOM } from 'jsdom';
 import { snapshot } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
 
-const { loadPluginApp, renderSlot } = await import('@get-bb/plugin-sdk/testing/app');
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
 for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle', 'CustomEvent', 'Event', 'NodeFilter', 'HTMLInputElement']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 registerHooks({ load(url, context, next) { return url.endsWith('.css') ? { format: 'module', source: '', shortCircuit: true } : next(url, context); } });
+const { loadPluginApp, renderSlot } = await import('@get-bb/plugin-sdk/testing/app');
 const { act, fireEvent, waitFor, within } = await import('@testing-library/react');
 const app = await loadPluginApp(() => import('../app.tsx'));
 
@@ -164,4 +164,23 @@ test('Handoff activation preserves other mentions and attachments; leaving requi
     fireEvent.click(await body.findByRole('button',{ name:'Остановить Handoff и перейти в AI Factory' }));
     await waitFor(() => assert.equal(stopCalls,1));
   } finally { slot.lifecycle.unmount(); }
+});
+test('completed Handoff card shows local result, sessions and explicit owner actions',async()=>{
+  const banner=app.composerCustomizations.find(c=>c.id==='aif-mode')!.banners![0];
+  const calls:unknown[]=[];
+  const slot=renderSlot(banner,{}, {composer:{scope:{kind:'thread',threadId:'owner'}},rpc:{
+    handoffMode:()=>({mode:'off',previous:null,activation:null,planner:null,reason:null,localAif:null}),
+    handoffStatus:()=>({id:'run',phase:'done',revision:42,candidate:'candidate',planVersion:'v'}),
+    handoffAttempts:()=>[],handoffOutcome:()=>({manual:false,summary:'Review принят · Коммит not_required',sources:[{role:'review',threadId:'review-2'}]}),
+    outcomeAction:input=>{calls.push(input);return {};},
+  }});
+  try{
+    await slot.findByText(/Коммит not_required/);await slot.findByText('review · review-2');
+    const changes=await slot.findByRole('button',{name:'Запросить изменения'}) as HTMLButtonElement;
+    assert.equal(changes.disabled,true);
+    fireEvent.change(await slot.findByRole('textbox',{name:'Описание исправления'}),{target:{value:'Повторить проверку'}});
+    fireEvent.click(changes);
+    await waitFor(()=>assert.deepEqual(calls,[{threadId:'owner',runId:'run',revision:42,action:'request_changes',comment:'Повторить проверку'}]));
+    assert.ok(await slot.findByRole('button',{name:'Подтвердить результат'}));
+  }finally{slot.lifecycle.unmount();}
 });

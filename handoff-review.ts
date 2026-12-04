@@ -11,6 +11,7 @@ const finding=z.object({id:z.string().regex(/^[\w.-]{1,100}$/),section:z.enum(['
   files:z.array(z.string()),input:z.string(),expected:z.string(),actual:z.string(),impact:z.string(),evidence:z.string(),
   mandatory:z.boolean(),basisFiles:z.array(z.string())});
 const draft=z.object({candidate:z.string(),round:z.number(),items:z.array(finding),observations:z.string().trim().min(1),
+  resolved:z.array(z.object({id:z.string(),evidence:z.string().trim().min(1),basisFiles:z.array(z.string()).min(1)})).default([]),
   changes:z.array(z.object({file:z.string(),taskId:z.string(),reason:z.string().trim().min(1),behavior:z.boolean()})).default([])});
 export type Finding=z.infer<typeof finding>;
 type Role='review'|'tests'|'security';
@@ -19,6 +20,7 @@ export type ReviewPacket={sources:Source[];items:Finding[];candidate:string;roun
 export function reviewSource(role:Role,a:GateAttempt,run:HandoffRun,files:string[],tasks:string[]):Source{
   const parsed=parseReplyGate(a.value??'');
   if(role!=='tests' && (parsed.error||parsed.warning||parsed.gate?.gate!==role))throw new Error('Нет действительного '+role+' gate: '+(parsed.error??parsed.warning??a.id));
+  if(parsed.gate?.blockers.some(b=>b.id==='review-validation-failed'))throw new Error('Review ожидает технического результата валидации.');
   const result=draft.parse(reportBlock('handoff-review',role==='tests'?a.value??'':parsed.prose));
   if(result.candidate!==run.candidate||result.round!==run.reviewRound)throw new Error('Ответ относится к другой версии Review.');
   if(new Set(result.items.map(f=>f.id)).size!==result.items.length)throw new Error('Повторяющийся ID замечания.');
@@ -32,9 +34,32 @@ export function reviewRoles(files:string[],behavior:boolean,tests:boolean,securi
   const testChanges=files.some(f=>/(^|\/)(__tests__|tests?|spec)(\/|$)|[._-](test|spec)[._-]/i.test(f));
   return ['review',...(tests&&(behavior||testChanges)?['tests' as const]:[]),...(security?['security' as const]:[])];
 }
-const format='Перед итоговым gate верни блок handoff-review JSON {candidate,round,observations,changes,items}. changes: [{file,taskId,reason,behavior}] по каждому изменённому пути. items: [{id,section,text,files,input,expected,actual,impact,evidence,mandatory,basisFiles}]. section critical или suggestion. Сохрани ID прежних замечаний. Перечисли все блокеры gate с их точными ID и материалами. Проверяющий тестов заканчивает блоком handoff-review.';
+const format='Перед итоговым gate верни блок handoff-review JSON {candidate,round,observations,changes,items}. changes: [{file,taskId,reason,behavior}] по каждому изменённому пути. items: [{id,section,text,files,input,expected,actual,impact,evidence,mandatory,basisFiles}]. section critical или suggestion. Для устранённых ранее замечаний передай resolved: [{id,evidence,basisFiles}] со стабильным ID из истории и конкретной проверкой на текущей версии. Для PASS верни suggested_next.command=null. Сохрани ID прежних замечаний. Перечисли все блокеры gate с их точными ID и материалами. Проверяющий тестов заканчивает блоком handoff-review.';
 type Helper=(operation:'prepare'|'finish',value:unknown)=>Promise<unknown>;
-type ReviewContext=ResultContext & {helper?:Helper};
+type CommitOutcome={status:'not_required'|'not_applicable'|'no_changes'|'committed';sha:string|null};
+export function savedCommitOutcome(task:{executionOwner?:string;autoQueueCommitStatus?:string|null;commitSha?:string|null}|null,git:boolean):CommitOutcome|null{
+  if(task?.executionOwner!=='ai')return {status:'not_required',sha:null};
+  const status=task.autoQueueCommitStatus;
+  if(status==='committed'){
+    if(!task.commitSha||!/^([a-f0-9]{40}|[a-f0-9]{64})$/.test(task.commitSha))throw new Error('В сохранённом результате коммита отсутствует SHA.');
+    return {status,sha:task.commitSha};
+  }
+  if(status==='not_applicable'||status==='no_changes')return {status,sha:null};
+  if(status!=='pending')return {status:'not_required',sha:null};
+  return git?null:{status:'not_applicable',sha:null};
+}
+type ReviewContext=ResultContext & {helper?:Helper;terminalCommit?(base:string,candidate:string):Promise<CommitOutcome>};
+type Verdict='accepted'|'rework_requested'|'manual_review_required'|'incomplete';
+export function reviewVerdict(reply:ReturnType<typeof handoffReviewReply>,items:Finding[],decisions:Decisions,round:number,limit:number):{decision:Verdict;reason:string}{
+  const gate=reply.gate;
+  if(reply.error||reply.warning||gate?.gate!=='review'||gate.blockers.some(b=>b.id==='review-validation-failed'))
+    return {decision:'incomplete',reason:reply.error??reply.warning??'Требуется действительное заключение Review и валидатора.'};
+  const missing=decisions.filter(d=>d.assessment==='UNCLEAR'&&items.some(i=>i.id===d.id&&i.mandatory));
+  const open=gate.blockers.map(b=>b.id+' '+b.summary).concat(missing.map(d=>d.id+' '+d.reason));
+  const reason=open.join(' · ') || (gate.status==='warn'?'Замечания Review сохранены.':'Review принят.');
+  if(open.length || gate.status==='warn')return {decision:round<limit?'rework_requested':open.length?'manual_review_required':'accepted',reason};
+  return {decision:'accepted',reason};
+}
 const preparedSchema=z.object({workflow_version:z.literal(3),task:z.object({prompt:z.string(),subagent_type:z.string()}).nullable(),review:z.object({items:z.array(finding)}).passthrough(),boundary_warning:z.string().nullable()}).passthrough();
 const finishedSchema=z.object({output:z.string(),warnings:z.array(z.string()),counters:z.unknown(),review:z.object({items:z.array(finding)}).passthrough()}).passthrough();
 // finishCheck emits its structured gate verbatim as the last fence. Keep the original reply as evidence.
@@ -129,7 +154,17 @@ export class HandoffReview extends GateLedger{
         const old=JSON.parse(row.value) as {finding:Finding;candidate:string;decision:Decisions[number]|null};
         if(seen.has(old.finding.id))continue;
         seen.add(old.finding.id);
-        if(old.candidate===packet.candidate || old.decision?.assessment!=='NOT_REAL')continue;
+        if(old.candidate===packet.candidate)continue;
+        const closed=packet.sources.flatMap(s=>s.draft.resolved.filter(v=>v.id.startsWith(s.role+'.'))).find(v=>v.id===old.finding.id);
+        if(closed){
+          this.save(run,'finding',key+'/'+old.finding.id,{finding:old.finding,candidate:packet.candidate,round:packet.round,decision:{
+            id:closed.id,assessment:'NOT_REAL',verdict:'drop',severity:'unchanged',reason:'Устранено в текущем кандидате.',evidence:closed.evidence,basisFiles:closed.basisFiles}});
+          continue;
+        }
+        if(old.decision?.assessment!=='NOT_REAL'){
+          items.push(old.decision?.assessment==='UNCLEAR'&&old.finding.mandatory?{...old.finding,section:'critical'}:old.finding);
+          continue;
+        }
         const changed=(await c.diff(old.candidate,packet.candidate)).files;
         if(old.decision?.assessment==='NOT_REAL' && old.decision.basisFiles.some(f=>changed.includes(f)))
           items.push({...old.finding,text:old.finding.text+' (confidence: low)'});
@@ -171,8 +206,63 @@ export class HandoffReview extends GateLedger{
     }).immediate();
     return {finished,decisions,items,bbReply};
   }
+  async owner(run:HandoffRun,c:ReviewContext,action:'approve_done'|'request_changes'|'restart',comment:string,reactivate?:()=>void){
+    if(action==='approve_done' && run.phase==='done'){
+      this.move(run,'approve_done','Подтверждение владельца.',{phase:'verified'});return;
+    }
+    const manual=this.read(run,'manual',String(run.revision));
+    if(!comment.trim() || !(action==='request_changes'&&run.phase==='done'||action==='restart'&&manual))throw new Error('Для возврата нужно актуальное состояние и описание исправления.');
+    const m=await c.read();
+    const current=await c.capture(m);
+    const terminal=this.read<{postCandidate?:string}>(run,'terminal',run.candidate!);
+    if(m.version!==run.planVersion||current!==(terminal?.postCandidate??run.candidate))throw new Error('Кандидат изменился после проверки.');
+    this.db.transaction(()=>{
+      if(run.phase==='done'){this.store.reclaim(run);reactivate?.();}
+      this.fix({...run,candidate:current},c,m,'owner',comment);
+    }).immediate();
+  }
+
+  private async finishAccepted(run:HandoffRun,c:ReviewContext,intent:{base:string;candidate:string;key:string;reason:string;warnings:string[];sources:string[]}){
+    if(!c.terminalCommit)throw new Error('Ожидается проверка условия локального коммита.');
+    const m=await c.read();
+    if(m.version!==run.planVersion)throw new Error('План изменился после Review.');
+    const commit=await c.terminalCommit(intent.base,intent.candidate);
+    const postCandidate=await c.capture(m);
+    if(postCandidate!==intent.candidate && (commit.status!=='committed'||(await c.diff(intent.candidate,postCandidate)).files.length))throw new Error('Кандидат изменился после Review.');
+    this.db.transaction(()=>{
+      this.save(run,'terminal',intent.candidate,{...intent,decision:'accepted',commit,postCandidate,plan:run.planVersion,acceptedPlan:run.acceptedVersion,
+        verify:this.attempt(run,'verify',run.verifyRound)?.id,review:intent.key});
+      this.db.prepare("DELETE FROM handoff_versions WHERE runId=? AND kind='accepting' AND version=?").run(run.id,intent.candidate);
+      this.move(run,'accepted',intent.key,{phase:'done',reason:intent.reason});
+    }).immediate();
+  }
   async advance(run:HandoffRun,c:ReviewContext){
+    if(this.read(run,'manual',String(run.revision)))return;
+    const intent=this.read<Parameters<HandoffReview['finishAccepted']>[2]>(run,'accepting',run.candidate!);
+    if(intent){await this.finishAccepted(run,c,intent);return;}
     const packet=await this.collect(run,c);
-    if(packet)await this.validate(run,c,packet);
+    if(!packet)return;
+    const result=await this.validate(run,c,packet);
+    if(!result)return;
+    const verdict=reviewVerdict(result.bbReply,result.items,result.decisions,run.reviewRound,run.reviewLimit);
+    const key=packet.sources[0].attempt;
+    const m=await c.read();
+    if(m.version!==run.planVersion||await c.capture(m)!==packet.candidate)throw new Error('Версия изменилась во время Review.');
+    if(verdict.decision==='incomplete')throw new Error(verdict.reason);
+    if(verdict.decision==='accepted'){
+      const intent={base:packet.base,candidate:packet.candidate,key,reason:verdict.reason,sources:packet.sources.map(s=>s.attempt),
+        warnings:[...result.finished.warnings,...result.finished.review.items.map(f=>f.id+' '+f.text)]};
+      this.save(run,'accepting',packet.candidate,intent);
+      await this.finishAccepted(run,c,intent);
+      return;
+    }
+    this.db.transaction(()=>{
+      this.save(run,'review','previous',{round:packet.round,candidate:packet.candidate});
+      if(verdict.decision==='manual_review_required'){
+        const next=this.move(run,verdict.decision,key,{reason:verdict.reason});
+        this.save(next,'manual',String(next.revision),{reason:verdict.reason,attempt:key});return;
+      }
+      this.fix(run,c,m,'review',[verdict.reason,result.finished.output,JSON.stringify(packet.sources),JSON.stringify(result.decisions)].join('\n'));
+    }).immediate();
   }
 }

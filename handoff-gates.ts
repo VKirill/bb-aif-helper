@@ -63,8 +63,25 @@ export class GateLedger {
     return this.store.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:decision+'-'+run.revision,decision,basis},changes,effect);
   }
   attempt(run:HandoffRun,role:string,round:number){
-    return this.db.prepare('SELECT a.*,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.candidate=? AND a.planVersion=? AND a.role=? AND a.round=? ORDER BY a.rowid DESC LIMIT 1')
+    return this.db.prepare(`SELECT a.*,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.candidate=? AND a.planVersion=? AND a.role=? AND a.round=? AND a.rowid>COALESCE((SELECT MAX(c.rowid) FROM handoff_attempts c WHERE c.runId=a.runId AND c.role='coder'),0) ORDER BY a.rowid DESC LIMIT 1`)
       .get(run.id,run.candidate,run.planVersion,role,round) as GateAttempt|undefined;
+  }
+  async commitProof(run:HandoffRun,bb:BbPluginApi){
+    const rows=this.db.prepare("SELECT a.threadId,a.turnId,v.value FROM handoff_attempts a JOIN handoff_versions v ON v.runId=a.runId AND v.kind='task_result' AND v.version=a.id WHERE a.runId=? AND a.role='coder' AND a.state='completed' ORDER BY a.rowid").all(run.id) as {threadId:string;turnId:string;value:string}[];
+    const proof:({transfer:string}|{diff:string})[]=[];
+    for(const row of rows){
+      const receipt=JSON.parse(row.value);
+      if(receipt.applied&&receipt.patch){proof.push({transfer:receipt.patch});continue;}
+      let cursor=0,diff='';
+      for(;;){
+        const events=await bb.sdk.threads.events.list({threadId:row.threadId,types:['turn/diff/updated'],order:'asc',afterSeq:String(cursor),limit:'100'});
+        for(const e of events)if(e.type==='turn/diff/updated'&&e.scope.kind==='turn'&&e.scope.turnId===row.turnId)diff=e.data.diff??'';
+        if(events.length<100)break;
+        const next=events.at(-1)!.seq;if(next<=cursor)throw new Error('Неполный журнал изменений кодера.');cursor=next;
+      }
+      if(diff)proof.push({diff});
+    }
+    return proof;
   }
   async material(run:HandoffRun,c:ResultContext){
     const m=await c.read();
@@ -78,9 +95,9 @@ export class GateLedger {
     const coder=c.settings.coder;
     if(!task||!coder)throw new Error('Нет задачи или модели для исправления.');
     this.db.transaction(()=>{
-      this.save(run,'execution','rework',{source,candidate:run.candidate,reason,verify:run.verifyRound,review:run.reviewRound});
+      this.save(run,'execution','rework',{source,candidate:run.candidate,reason,verify:source==='owner'?0:run.verifyRound,review:source==='owner'?0:run.reviewRound});
       const history=this.db.prepare('SELECT id,role,round,threadId FROM handoff_attempts WHERE runId=?').all(run.id);
-      this.move(run,'request_rework',reason,{phase:'implementing',reason:null},{role:'coder',taskId:run.taskId,round:run.revision,selection:coder,resume:source==='verify'?'resume_if_available':'never',
+      this.move(run,'request_rework',reason,{phase:'implementing',reason:null,...(source==='owner'?{candidate:run.candidate,reviewRound:0,verifyRound:0}:{})},{role:'coder',taskId:run.taskId,round:run.revision,selection:coder,resume:source==='verify'?'resume_if_available':'never',
         message:['Исправь только Task '+task.id+' по правилам $aif-implement. Последнее поручение действует при закрытом checklist. Без FIX_PLAN, смены ветки, коммита, изменения плана или выдачи другим агентам.',
           'Запрос: '+run.request,'Ссылки на вложения: '+JSON.stringify(run.contextRefs),'Бриф: '+JSON.stringify(c.brief),'План: '+m.entry+' '+run.acceptedVersion,task.detail,'Кандидат: '+run.candidate,
           'Предыдущие попытки: '+JSON.stringify(history),'Замечания и наблюдаемое поведение:',reason,'Исправь и проверь. Перечисли исправленные и оставшиеся ID с причинами.'].join('\n')});

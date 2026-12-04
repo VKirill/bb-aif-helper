@@ -100,6 +100,8 @@ export class HandoffStore {
         if (this.db.prepare("SELECT 1 FROM handoff_attempts WHERE runId=? AND state IN ('sent','reserved','uncertain')").get(run.id)) {
           throw new Error('Ожидается завершение исполнителей.');
         }
+        const paths=this.db.prepare('SELECT hostId,path FROM handoff_reservations WHERE runId=?').all(run.id);
+        if(paths.length)this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'workspace','released',?)").run(run.id,JSON.stringify(paths));
         this.db.prepare('DELETE FROM handoff_reservations WHERE runId=?').run(run.id);
       }
       this.db.prepare('UPDATE handoff_runs SET value=?, active=? WHERE id=?').run(JSON.stringify(next), Number(active), next.id);
@@ -107,6 +109,16 @@ export class HandoffStore {
       this.log.info(`handoff run=${next.id} phase=${next.phase} revision=${next.revision}`);
       return next;
     }).immediate();
+  }
+
+  reclaim(run:HandoffRun){
+    const row=this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='workspace' AND version='released'").get(run.id) as {value:string}|undefined;
+    if(!row)throw new Error('Нет сохранённых путей Run для возобновления.');
+    for(const entry of JSON.parse(row.value) as {hostId:string;path:string}[]){
+      const taken=this.db.prepare('SELECT runId FROM handoff_reservations WHERE hostId=? AND path=?').get(entry.hostId,entry.path);
+      if(taken)throw new Error('Рабочая папка или план заняты другим Run.');
+      this.db.prepare('INSERT INTO handoff_reservations VALUES (?,?,?)').run(entry.hostId,entry.path,run.id);
+    }
   }
 
   private reserveWorkspace(run: HandoffRun, workspace: Workspace) {

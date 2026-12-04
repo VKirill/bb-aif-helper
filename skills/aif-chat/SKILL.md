@@ -5,6 +5,12 @@ description: Show AI Factory/AIFHub versions, workflow buttons, selected plan ta
 
 # AI Factory Chat
 
+## Handoff в BB
+
+Кнопка 🙌 в открытом треде Codex включает Run. После обычного Enter координатор сохраняет исходный запрос и ведёт интервью, план, исполнение, Verify и Review. Сверяй текущую редакцию плана, кандидата и причину ожидания в карточке Run. При вопросе продолжай то же интервью. При ручном разборе владелец может возобновить ту же задачу с комментарием. После `done` доступны подтверждение и запрос изменений.
+
+Для обычного Enter итоговый коммит имеет статус `not_required`. Коммит после Review возможен только при явно сохранённом разрешении задачи. Смена режима через 🏭 во время работы предлагает остановить Handoff и вернуться в обычный AI Factory.
+
 ## AI Factory 2.22
 
 Read canonical plan settings and task-kind/outcome markers. A skipped checked task is not an executed task, a commit receipt is not a task checkbox, and metadata is not execution evidence. Deferred commit strategies and pending marked commit tasks stay with aif-implement: do not bypass them with generic aif-commit. Respect workflow.fix_mode and the independent boolean workflow.fix_patch; do not add per-call override flags implicitly.

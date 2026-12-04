@@ -98,7 +98,8 @@ export class HandoffInput {
           decision: 'stop', basis: 'Команда владельца.' }, { stopping: true, reason: 'Ожидается остановка исполнителей.' });
       }
     }
-    await threads.stop({ threadId });
+    const terminal=m.runId && ['done','verified'].includes(this.store.get(m.runId).phase);
+    if(!terminal)await threads.stop({ threadId });
     const thread = await threads.get({ threadId });
     if (thread.status !== 'idle' || thread.runtime.displayStatus !== 'idle') return;
     if (m.runId) {
@@ -110,6 +111,11 @@ export class HandoffInput {
     this.save(threadId, { ...m, mode: 'off', planner: null, reason: null, localAif: m.toAif ? true : null });
   }
 
+  reactivate(run:HandoffRun){
+    const mode=this.read(run.threadId);
+    if(!mode||mode.runId!==run.id||!['off','active'].includes(mode.mode))throw new Error('Исходный тред занят другим процессом.');
+    this.save(run.threadId,{...mode,mode:'active',reason:null});
+  }
   pendingThreads() {
     return this.db.prepare("SELECT threadId FROM handoff_modes WHERE json_extract(mode,'$.mode') <> 'off'").all() as { threadId: string }[];
   }
