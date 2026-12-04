@@ -8,7 +8,6 @@ import { workflowActions } from '../workflow.ts';
 import { VERSION_TTL } from '../versions.ts';
 import { readinessSteps } from '../readiness.ts';
 import { nativePlanInput } from '../basic-workflow.ts';
-
 async function setup() {
   let value = snapshot(); value.actions = workflowActions(value);
   let sends = 0;
@@ -58,6 +57,15 @@ async function setup() {
     setFailure(v: boolean) { failSend = v; }, setPending(v: number) { pending = v; }, setActive(v: boolean) { thread = { ...thread, status: v ? 'active' : 'idle', runtime: { displayStatus: v ? 'active' : 'idle' } }; } };
 }
 function runInput(fingerprint = 'a'.repeat(64)) { return { threadId: 'thr_test', target: '.ai-factory/plans/demo.md', phase: 'plan', fingerprint, actionId: 'improve', requestId: randomUUID() }; }
+
+test('Handoff reads an empty thread without dispatching', async () => {
+  const h = await setup();
+  try {
+    assert.equal(await h.harness.behavior.callRpc('handoffStatus', { threadId: 'thr_test' }), null);
+    assert.equal(h.sends, 0);
+    assert.equal(h.collections, 0);
+  } finally { await h.harness.lifecycle.dispose(); }
+});
 
 test('preparation visibility is shared within a project and scoped by folder in the personal project', async () => {
   const h = await setup();

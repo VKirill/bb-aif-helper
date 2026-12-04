@@ -1,7 +1,7 @@
 import type { defineRpcContract as DefineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { delegationChoiceSchema, delegationDefaultsSchema, delegationRoleSchema, delegationStateSchema, systemOneConnectionSchema } from './model.ts';
-import { requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
+import { handoffRunSchema, requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
 import { SKIPPABLE_STEPS } from './readiness.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './live-updates.ts';
 // The app bundle cannot import the server SDK at runtime; defineRpcContract is an identity helper.
@@ -31,6 +31,8 @@ const chipScoringInput = z.object({
 }).strict();
 export type ChipScoringInput = z.infer<typeof chipScoringInput>;
 export const hostContract = defineRpcContract({
+  handoffWorkspace: { input: z.object({ root: z.string().min(1), artifact: z.string().min(1) }).strict(),
+    output: z.object({ checkout: z.string(), artifact: z.string(), exists: z.boolean() }), experimental_retryable: true },
   collect: { input: hostInputSchema, output: snapshotSchema, experimental_retryable: true },
   delegation: { input: z.object({ root: z.string().min(1).max(4096) }).strict(), output: delegationStateSchema, experimental_retryable: true },
   setDelegation: { input: z.object({ root: z.string().min(1).max(4096), choice: delegationChoiceSchema, role: delegationRoleSchema.optional() }).strict(), output: delegationStateSchema },
@@ -54,6 +56,7 @@ export const hostSignals = {
   watchLost: { payload: z.object({ root: z.string(), reason: z.string().max(500) }) },
 };
 export const rpcContract = defineRpcContract({
+  handoffStatus: { input: suggestionRequestSchema, output: handoffRunSchema.nullable(), tags: input => [threadTag(input.threadId)] },
   planDocument: { input: z.object({ threadId: z.string().min(1).max(200), text: z.string().min(1).max(96000) }).strict(),
     output: z.object({ path: z.string(), seq: z.number(), hash: z.string(), environmentId: z.string() }).nullable() },
   status: { input: requestSchema.extend({ checkUpdates: z.boolean().default(false), force: z.boolean().default(false) }), output: snapshotSchema,
