@@ -1,7 +1,9 @@
+import { documentSchema, planOptions, destinationSchema, manifestSchema, evidenceSchema } from './handoff-plan-model.ts';
+import { profileSchema, researchSchema, selection as roleSelection, scopeSchema, settingsSchema, settingsView } from './handoff-settings.ts';
 import type { defineRpcContract as DefineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { delegationChoiceSchema, delegationDefaultsSchema, delegationRoleSchema, delegationStateSchema, systemOneConnectionSchema } from './model.ts';
-import { requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
+import { handoffRunSchema, requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
 import { SKIPPABLE_STEPS } from './readiness.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './live-updates.ts';
 // The app bundle cannot import the server SDK at runtime; defineRpcContract is an identity helper.
@@ -31,7 +33,25 @@ const chipScoringInput = z.object({
 }).strict();
 export type ChipScoringInput = z.infer<typeof chipScoringInput>;
 const rootInput = z.object({ root: z.string().min(1).max(4096) }).strict();
+const rootPlan = z.object({ root: z.string().min(1), options: planOptions });
+const runFolder = z.object({root:z.string(),runId:z.string().uuid()});
 export const hostContract = defineRpcContract({
+  reviewHelper:{input:z.object({root:z.string(),operation:z.enum(['prepare','finish']),payload:z.string()}),output:z.string()},
+  saveTaskReport:{input:runFolder.extend({file:z.string()}),output:z.object({file:z.string(),hash:z.string()})},
+  commitCandidate:{input:runFolder.extend({base:z.string(),candidate:z.string(),branch:z.string().min(1),proof:z.array(z.union([z.object({diff:z.string()}),z.object({transfer:z.string()})]))}),output:z.object({status:z.enum(['committed','no_changes']),sha:z.string().nullable()})},
+  captureCandidate:{input:runFolder.extend({git:z.boolean(),exclude:z.array(z.string())}),output:z.object({id:z.string(),head:z.string().nullable()})},
+  candidateDiff:{input:runFolder.extend({base:z.string(),candidate:z.string()}),output:z.object({files:z.array(z.string()),deleted:z.array(z.string()),diff:z.string(),base:z.string(),candidate:z.string()})},
+  preparePatch:{input:runFolder.extend({worker:z.string(),attempt:z.string(),sha:z.string(),exclude:z.array(z.string())}),output:z.object({id:z.string(),files:z.array(z.string())})},
+  applyPatch:{input:runFolder.extend({id:z.string(),recover:z.boolean()}),output:z.object({applied:z.literal(true)})},
+  checkpointGroup: { input:z.object({root:z.string(),docs:z.array(documentSchema),branch:z.string().min(1)}),output:z.object({sha:z.string()}) },
+  planDestination: { input: rootPlan, output: destinationSchema },
+  preparePlanBranch: { input: rootPlan.extend({ destination: destinationSchema }), output: z.object({ ok: z.literal(true) }) },
+  loadManifest: { input: rootPlan.extend({ entry: z.string(), evidence: evidenceSchema }), output: manifestSchema },
+  updatePlanBundle: { input: rootPlan.extend({ entry:z.string(), evidence:evidenceSchema, before:manifestSchema, after:z.array(documentSchema) }), output:manifestSchema },
+  handoffEntryFacts: { input: z.object({ root: z.string().min(1), gitEnabled: z.boolean(), inspectExplore: z.boolean().optional() }), output: z.object({ explore: z.boolean().optional(), grilling: z.boolean(), branch: z.string().nullable() }) },
+  handoffConfig: { input: z.object({ root: z.string().min(1) }), output: z.enum(['normal','strict','lenient']), experimental_retryable: true },
+  handoffWorkspace: { input: z.object({ root: z.string().min(1), artifact: z.string().min(1) }).strict(),
+    output: z.object({ checkout: z.string(), artifact: z.string(), exists: z.boolean() }), experimental_retryable: true },
   collect: { input: hostInputSchema, output: snapshotSchema, experimental_retryable: true },
   delegation: { input: z.object({ root: z.string().min(1).max(4096) }).strict(), output: delegationStateSchema, experimental_retryable: true },
   setDelegation: { input: z.object({ root: z.string().min(1).max(4096), choice: delegationChoiceSchema, role: delegationRoleSchema.optional() }).strict(), output: delegationStateSchema },
@@ -57,7 +77,41 @@ export const hostSignals = {
   filesChanged: { payload: z.object({ root: z.string() }) },
   watchLost: { payload: z.object({ root: z.string(), reason: z.string().max(500) }) },
 };
+export const handoffModeView = z.object({
+  mode: z.enum(['off','pending_if_busy','arming','armed','active','stopping']), activation: z.string().nullable(),
+  research: researchSchema.extend({ offered: z.boolean(), environmentId: z.string() }).optional(),
+  reason: z.string().nullable(), planner: roleSelection.nullable(), previous: roleSelection.nullable(), localAif: z.boolean().nullable(),
+});
+
+const draftView = z.object({
+  id: z.string().uuid(), projectId: z.string(), research: researchSchema, offered: z.boolean(),
+  previous: roleSelection.nullable(), selected: roleSelection,
+});
+export type HandoffDraft = z.infer<typeof draftView>;
+
 export const rpcContract = defineRpcContract({
+  handoffOutcome:{input:suggestionRequestSchema,output:z.object({manual:z.boolean(),summary:z.string().nullable(),coordinatorTask:z.object({id:z.number().int().positive(),title:z.string(),canWaive:z.boolean()}).optional(),sources:z.array(z.object({role:z.string(),threadId:z.string()}))}),tags:input=>[threadTag(input.threadId)]},
+  coordinatorAction:{input:z.object({threadId:z.string(),runId:z.string(),revision:z.number().int(),taskId:z.number().int().positive(),
+    result:z.string().trim().min(1).max(4000),waived:z.boolean()}),output:handoffRunSchema},
+  outcomeAction:{input:z.object({threadId:z.string(),runId:z.string(),revision:z.number().int(),action:z.enum(['approve_done','request_changes','restart']),comment:z.string()}),output:handoffRunSchema},
+  readyAction: { input:z.object({ threadId:z.string(),runId:z.string(),revision:z.number().int(),action:z.enum(['start_implementation','request_replanning','fast_fix']),comment:z.string() }),output:handoffRunSchema },
+  chooseImprovements: { input:z.object({ threadId:z.string(),runId:z.string(),revision:z.number().int(),ids:z.union([z.literal('all'),z.array(z.string())]) }),output:handoffRunSchema },
+  prepareHandoffDraft: {input:z.object({projectId:z.string().min(1),hostId:z.string().optional(),environmentId:z.string().optional(),
+    previous:roleSelection.nullable(),research:researchSchema.partial().optional()}),output:draftView},
+  handoffDraft: {input:z.object({projectId:z.string(),id:z.string()}),output:draftView.nullable()},
+  handoffMode: { input: suggestionRequestSchema, output: handoffModeView, tags: input => [threadTag(input.threadId)] },
+  setThreadResearch: { input: suggestionRequestSchema.extend({ activation: z.string(), patch: researchSchema.partial() }), output: handoffModeView },
+  enableHandoff: { input: suggestionRequestSchema.extend({ previous: roleSelection.nullable() }), output: handoffModeView },
+  stopHandoff: { input: suggestionRequestSchema.extend({ toAif: z.boolean() }), output: handoffModeView },
+  handoffSettings: { input: suggestionRequestSchema.extend({ scope: scopeSchema }), output: settingsView,
+    tags: input => ['handoff-settings', threadTag(input.threadId)] },
+  setHandoffSettings: { input: suggestionRequestSchema.extend({ scope: scopeSchema, patch: profileSchema, inherit: settingsSchema.keyof().optional() }), output: settingsView },
+  handoffAttempts: { input: suggestionRequestSchema, output: z.array(z.object({
+    id: z.string(), role: z.string(), taskId: z.string().nullable(), round: z.number(), state: z.string(), reason: z.string().nullable(),
+    threadId: z.string().nullable(), requestId: z.string().nullable(), turnId: z.string().nullable(), sessionId: z.string().nullable(),
+    requested: z.string(), effective: z.string().nullable(), reportedModel: z.string().nullable(), fallback: z.string().nullable(),
+  })), tags: input => [threadTag(input.threadId)] },
+  handoffStatus: { input: suggestionRequestSchema, output: handoffRunSchema.nullable(), tags: input => [threadTag(input.threadId)] },
   planDocument: { input: z.object({ threadId: z.string().min(1).max(200), text: z.string().min(1).max(96000) }).strict(),
     output: z.object({ path: z.string(), seq: z.number(), hash: z.string(), environmentId: z.string() }).nullable() },
   status: { input: requestSchema.extend({ checkUpdates: z.boolean().default(false), force: z.boolean().default(false) }), output: snapshotSchema,

@@ -1,6 +1,18 @@
 import { z } from 'zod';
 
 export const phaseSchema = z.enum(['unknown', 'explore', 'plan', 'improve', 'implement', 'verify', 'fix', 'done']);
+export const handoffPhaseSchema = z.enum(['grilling', 'planning', 'improving', 'plan_ready', 'implementing', 'verify', 'review', 'done', 'verified', 'stopped']);
+export const handoffRunSchema = z.object({
+  id: z.string(), threadId: z.string(), projectId: z.string(), environmentId: z.string(), hostId: z.string(),
+  branch: z.string().nullable(), request: z.string(), contextRefs: z.array(z.string()), constraints: z.array(z.string()),
+  phase: handoffPhaseSchema, revision: z.number(), base: z.string().nullable(), planVersion: z.string().nullable(),
+  candidate: z.string().nullable(), acceptedVersion: z.string().nullable(), taskId: z.string().nullable(),
+  improveRound: z.number(), verifyRound: z.number(), reviewRound: z.number(),
+  improveLimit: z.number(), verifyLimit: z.number(), reviewLimit: z.number(),
+  question: z.string().nullable(), reason: z.string().nullable(), stopping: z.boolean(),
+});
+export type HandoffRun = z.infer<typeof handoffRunSchema>;
+
 export const requestSchema = z.object({
   threadId: z.string().min(1).max(200),
   target: z.string().max(1000).default(''),

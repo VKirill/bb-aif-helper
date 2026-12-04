@@ -1,0 +1,202 @@
+import { Parser, type Node } from 'commonmark';
+
+const shellFence = /^([ \t]*)((`|~)\3{2,})[ \t]*([^ \t\r\n]*)[^\r\n]*\r?\n([\s\S]*?)^[ \t]*\2\3*[ \t]*\r?$/gm;
+const standaloneCheck = /^(?:true|false|test|\[|pytest|(?:npx[ \t]+)?(?:tsc|eslint|jest|vitest)|node[ \t]+(?:--check|--test|-e|--eval)|(?:npm|pnpm|yarn|bun)(?:[ \t]+run)?[ \t]+(?:test|lint|typecheck|build)(?::[\w-]+)?|(?:go|cargo)[ \t]+test|make[ \t]+(?:check|test)|bb[ \t]+plugin[ \t]+build)(?=[ \t]|$)/;
+const literalArgs = /^(?:[ \t]+(?:[\w./:=+%,@*?\[\]-]+|'[^']*'|"[^"$`\\]*"))*[ \t]*$/;
+const labelled = /(?:^|[^\p{L}\p{N}_])(?:Проверк[аи]|Verification|Checks?):[ \t]*$/iu;
+const verificationHeading = /^[ \t]*#{2,6}[ \t]+(?:Проверк[аи]|Verification|Checks?)(?:[ \t]+#+)?[ \t]*$/iu;
+const outOfScope = /^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*|__)?(?:out[ \t]+of[ \t]+scope|вне[ \t]+(?:объ[её]ма|скоупа|границ)|за[ \t]+границ(?:ами|ей))(?:\*\*|__)?(?:[ \t]*[:—–]|[ \t]*(?:#+[ \t]*)?$)/iu;
+const instruction = /(?:^|[^\p{L}\p{N}_])(?:run|execute|verify with|выполнить|выполните|запустить|запустите|прогнать|прогон|проверить командой)(?:\s+(?:the following|commands?|checks?|команд[ауые]|проверку))?[ \t]*:?[ \t]*$/iu;
+const continuation = /^[ \t]*(?:[,;][ \t]*|(?:[,;][ \t]*)?(?:and then|and|then|а затем|затем|и)[ \t]+)$/iu;
+const codeSpan = /(?<!`)`([^`\r\n]+)`(?!`)/g;
+const listItem = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/;
+const commandResult = /^[ \t]*(?:[.]?[ \t]*$|[,;]|(?:and|then|и|затем|(?:(?:must|should)[ \t]+)?(?:exit(?:s)?|return(?:s)?|pass(?:es)?|succeed(?:s)?)|успешн\p{L}*|проход\p{L}*|пройд\p{L}*|заверш\p{L}*|возвращ\p{L}*|долж\p{L}*)(?=[ \t.!]|$))/iu;
+const commandSpan = /^(?:[a-zA-Z_][\w]*=(?:"[^"]*"|'[^']*'|[^ \t"']*)[ \t]+)*(?:(?:\.\/|\/)[\w./-]+(?:\s|$)|[a-z][\w./-]*[ \t]+\S|(?:make|pytest|tsc|eslint|jest|vitest|true|false)$)/;
+const independentChecks = /(?:\b(?:checks?|commands?|tests?)\b.*\b(?:separately|independently)\b|\b(?:separate|independent)[ \t]+(?:checks?|commands?|tests?)\b|(?:проверк|команд|тест)\p{L}*.*(?:отдельн|независим)\p{L}*|(?:отдельн|независим)\p{L}*.*(?:проверк|команд|тест)\p{L}*)/iu;
+const eachMustPass = /\beach[ \t]+(?:command|check)[ \t]+must[ \t]+exit(?:[ \t]+with[ \t]+(?:code|status))?[ \t]+0\b/iu;
+const joinedChecks = /\bnot[ \t]+(?:separately|independently)\b/iu;
+const executable = /^(?:[a-zA-Z_][\w.-]*|(?:\.\/|\/)[\w./-]+)(?=[ \t]|$)/;
+const shellControl = /^(?:alias|bg|bind|break|builtin|cd|command|continue|declare|disown|enable|eval|exec|exit|export|fc|fg|function|getopts|hash|history|if|elif|then|else|fi|case|esac|while|until|for|select|do|done|coproc|let|local|logout|mapfile|popd|pushd|read|readarray|readonly|return|set|shift|shopt|source|time|trap|typeset|ulimit|umask|unalias|unset|wait)$/;
+
+type CheckScope = {item: Node | undefined; level: number | null} & (
+  {heading: true} | {checks: true} | {separate: boolean} | {excluded: true}
+);
+type CheckContext = {
+  itemsByLine: (Node | undefined)[];
+  headingsByLine: (number | undefined)[];
+  exclusionsByLine: ('container' | 'paragraph' | undefined)[];
+  item?: Node;
+  scopes: CheckScope[];
+};
+
+function markdownContext(markdown: string): CheckContext {
+  const lines = markdown.split(/\r?\n/);
+  const itemsByLine = new Array<Node | undefined>(lines.length);
+  const headingsByLine: (number | undefined)[] = [];
+  const exclusionsByLine = new Array<'container' | 'paragraph' | undefined>(lines.length);
+  const walker = new Parser().parse(markdown).walker();
+  for (let event = walker.next(); event; event = walker.next()) {
+    if (!event.entering) continue;
+    const {node} = event;
+    if (node.type === 'item') {
+      const [[first], [last]] = node.sourcepos;
+      itemsByLine.fill(node, first - 1, last);
+    }
+    if (node.type === 'heading' || node.type === 'paragraph') {
+      const first = node.sourcepos[0][0] - 1;
+      if (node.type === 'heading') headingsByLine[first] = node.level;
+      if (!outOfScope.test(lines[first]?.replace(listItem, '') ?? '')) continue;
+      const itemTitle = node.parent?.type === 'item' && node.parent.firstChild === node;
+      if (node.type === 'heading' || itemTitle) exclusionsByLine[first] = 'container';
+      else exclusionsByLine.fill('paragraph', first, node.sourcepos[1][0]);
+    }
+  }
+  return {itemsByLine,headingsByLine,exclusionsByLine,scopes:[]};
+}
+
+function enterItem(context: CheckContext, line: number) {
+  const item = context.itemsByLine[line];
+  if (item === context.item) return item;
+  context.item = item;
+  const parents = new Set<Node>();
+  for (let node = item; node; node = node.parent ?? undefined) parents.add(node);
+  context.scopes = context.scopes.filter(scope => !scope.item || parents.has(scope.item));
+  return item;
+}
+
+function columnWidth(text: string) {
+  return [...text].reduce((column, char) => char === '\t' ? column + 4 - column % 4 : column + 1, 0);
+}
+
+function shellMode(context: CheckContext) {
+  return context.scopes.find(scope => 'separate' in scope)?.separate;
+}
+
+function excludesChecks(context: CheckContext) {
+  return context.scopes.some(scope => 'excluded' in scope);
+}
+
+function inline(lines: string[], firstLine: number, includeInline: boolean, context: CheckContext) {
+  const commands: string[] = [];
+  for (const [index,line] of lines.entries()) {
+    if (!line.trim()) continue;
+    const lineNumber = firstLine + index;
+    const item = enterItem(context, lineNumber);
+    const content = line.replace(listItem, '');
+    const level = context.headingsByLine[lineNumber];
+    if (level !== undefined) {
+      context.scopes = context.scopes.filter(scope => scope.item !== item || scope.level === null || scope.level < level);
+      context.scopes.unshift({item,level,heading:true});
+    }
+    const exclusion = context.exclusionsByLine[lineNumber];
+    if (exclusion === 'container') {
+      context.scopes.unshift({item,level:level ?? null,excluded:true});
+    }
+    if (exclusion === 'paragraph' || excludesChecks(context)) continue;
+    if (verificationHeading.test(content) || labelled.test(content)) {
+      context.scopes.unshift({item,level:level ?? 6,checks:true});
+      continue;
+    }
+    if (independentChecks.test(content) || eachMustPass.test(content)) {
+      const currentLevel = context.scopes.find(scope => 'heading' in scope)?.level ?? 6;
+      context.scopes.unshift({item,level:currentLevel,separate:!joinedChecks.test(content)});
+    }
+    const declared = context.scopes.some(scope => 'checks' in scope) || shellMode(context) === true;
+    let end = 0;
+    let previousCommand = false;
+    for (const match of line.matchAll(codeSpan)) {
+      const before = line.slice(end, match.index);
+      const command = match[1].trim();
+      const leading = end === 0 && !before.replace(listItem, '').trim();
+      end = match.index + match[0].length;
+      previousCommand = Boolean(command) && (
+        labelled.test(before) || instruction.test(before) && (includeInline || declared) ||
+        commandSpan.test(command) && (
+          previousCommand && continuation.test(before) ||
+          leading && (declared || includeInline && commandResult.test(line.slice(end)))
+        )
+      );
+      if (previousCommand) commands.push(command);
+    }
+  }
+  return commands;
+}
+
+export function markdownOutsideFences(markdown: string) {
+  return markdown.replace(shellFence, block => block.replace(/[^\r\n]/g, ' '));
+}
+
+function shellLines(body: string, indent: string) {
+  const width = columnWidth(indent);
+  return body.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n').map(line => {
+    let column = 0;
+    let start = 0;
+    while (column < width && (line[start] === ' ' || line[start] === '\t')) {
+      column += line[start] === '\t' ? 4 - column % 4 : 1;
+      start++;
+    }
+    return ' '.repeat(Math.max(0, column - width)) + line.slice(start);
+  });
+}
+
+export function parseCheckCommands(markdown: string, includeInline = false) {
+  const commands: string[] = [];
+  let end = 0;
+  let firstLine = 0;
+  let ambiguous = false;
+  const context = markdownContext(markdown);
+  for (const match of markdown.matchAll(shellFence)) {
+    const before = markdown.slice(end, match.index).split(/\r?\n/);
+    commands.push(...inline(before, firstLine, includeInline, context));
+    firstLine += before.length - 1;
+    enterItem(context, firstLine);
+    const excluded = context.exclusionsByLine[firstLine] === 'paragraph' || excludesChecks(context);
+    firstLine += match[0].split('\n').length - 1;
+    end = match.index + match[0].length;
+    if (excluded || !/^(?:sh|bash|shell)$/i.test(match[4])) continue;
+    const lines = shellLines(match[5], match[1]);
+    const checks = lines.map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+    if (!checks.length) continue;
+    const separate = shellMode(context);
+    // shortcut: known check invocations or an explicit declaration split a fence, use separate fences for other independent checks.
+    const independent = separate !== false && checks.every(line => {
+      const invocation = standaloneCheck.exec(line) ?? (separate ? executable.exec(line) : null);
+      return invocation && !shellControl.test(invocation[0]) && literalArgs.test(line.slice(invocation[0].length));
+    });
+    if (separate && !independent) ambiguous = true;
+    commands.push(...(independent ? checks : [lines.join('\n')]));
+  }
+  commands.push(...inline(markdown.slice(end).split(/\r?\n/), firstLine, includeInline, context));
+  return {commands:[...new Set(commands)],ambiguous};
+}
+
+export function checkCommandsInMarkdown(markdown: string, includeInline = false) {
+  return parseCheckCommands(markdown,includeInline).commands;
+}
+
+// Keep a release check assigned to Review with its Markdown list item, including nested commands.
+export function checksByPhase(markdown: string) {
+  const lines=markdown.split(/\r?\n/);
+  const verify=[...lines], review=new Set<string>();
+  const walker=new Parser().parse(markdown).walker();
+  for(let event=walker.next();event;event=walker.next()){
+    const node=event.node;
+    if(!event.entering || node.type!=='item' || node.firstChild?.type!=='paragraph')continue;
+    const first=node.sourcepos[0][0]-1, end=node.sourcepos[1][0];
+    const intro=lines.slice(first,node.firstChild.sourcepos[1][0]).join(' ').replace(listItem,'').trim();
+    if(!/^(?:(?:Give Review\b[^.]*\.\s*)?During Review,?\s+(?:run|execute)\b|(?:На этапе|Во время) Review[, ]+выполн|Review\s*[:—])/i.test(intro))continue;
+    const commands=checkCommandsInMarkdown(lines.slice(first,end).join('\n'),true);
+    if(!commands.length)continue;
+    for(const command of commands)review.add(command);
+    verify.fill('',first,end);
+  }
+  return {verify:verify.join('\n'),review:[...review]};
+}
+
+export const shellArg = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+
+export function matchesCheckCommand(actual: string, expected: string) {
+  const doubleQuoted = '"' + expected.replace(/["\\$`]/g, '\\$&') + '"';
+  return actual === expected || ['/bin/bash -lc ', '/bin/sh -c '].some(prefix =>
+    actual === prefix + shellArg(expected) || actual === prefix + doubleQuoted);
+}

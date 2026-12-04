@@ -1,3 +1,4 @@
+import { improveArguments } from './handoff-improve.ts';
 import type { HistoryRow } from './check-history.ts';
 import type { Snapshot } from './model.ts';
 import { asksToApplyPlanChanges } from './confirmation.ts';
@@ -17,7 +18,12 @@ export function pendingImproveProposal(rows: HistoryRow[], output: string | null
     .map(part => part.type === 'text' ? part.text : '').join('\n').trim();
   const launch = text.match(/^[/$]aif-improve(?:[ \t]+([^\r\n]+))?(?:\r?\n|$)/);
   if (!launch) return null;
-  const argument = (launch[1] ?? '').trim().replace(/^(?:"([^"]*)"|'([^']*)')$/, '$1$2').replaceAll('\\', '/').replace(/^@/, '');
+  let argument = (launch[1] ?? '').trim().replace(/^(?:"([^"]*)"|'([^']*)')$/, '$1$2').replaceAll('\\', '/').replace(/^@/, '');
+  try {
+    const parsed=improveArguments((launch[1] ?? '').trim());
+    if (parsed.list) return null;
+    if (parsed.peer) argument=parsed.target;
+  } catch { return null; }
   // An explicit launch for another plan never inherits the currently selected tab.
   const names = [target.id, target.path, target.path.replace(/\/(?:tasks|index)\.md$/, '')];
   if (argument ? !names.includes(argument) : !names.some(name => output.includes(name))) return null;

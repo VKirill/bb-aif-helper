@@ -1,9 +1,14 @@
+import { reviewHelper } from './handoff-review-helper.ts';
+import { commitCandidate,saveTaskReport,captureCandidate,candidateDiff,preparePatch,applyPatch } from './handoff-candidate.ts';
+import { checkpointGroup } from './handoff-checkpoint.ts';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { handoffWorkspace } from './handoff-workspace.ts';
+import { planDestination, preparePlanBranch, loadManifest, updatePlanBundle } from './handoff-plan.ts';
 import { experimental_defineHostEntry } from '@get-bb/plugin-sdk';
 import type { ExperimentalHostRpcContext, ExperimentalHostWatchEvent } from '@get-bb/plugin-sdk';
 import { hostContract, hostSignals } from './contract.ts';
-import { collectSnapshot } from './reader.ts';
+import { collectSnapshot, inheritedVerifyMode, handoffEntryFacts } from './reader.ts';
 import { readDelegation, writeDelegation } from './delegation.ts';
 import { savePlanDocument, markPlanVerified } from './plan-document.ts';
 import { WATCH_IGNORED, relevantChange } from './live-updates.ts';
@@ -66,6 +71,8 @@ const addSeparateWatches = async (root: string, context: HostContext) => {
   }
 };
 
+export { handoffWorkspace };
+
 export default experimental_defineHostEntry({
   contract: hostContract,
   experimental_signals: hostSignals,
@@ -84,6 +91,15 @@ export default experimental_defineHostEntry({
     },
     markPlanVerified: input => markPlanVerified(input),
     createWorktree: input => createWorktree(input),
+    planDestination, preparePlanBranch, loadManifest: input => loadManifest(input), updatePlanBundle,
+    commitCandidate:input=>commitCandidate(input),
+    reviewHelper,
+    saveTaskReport:input=>saveTaskReport(input),
+    captureCandidate:input=>captureCandidate(input),candidateDiff:input=>candidateDiff(input),
+    preparePatch:input=>preparePatch(input),applyPatch:input=>applyPatch(input),
+    checkpointGroup, handoffEntryFacts,
+    handoffConfig: ({ root }) => inheritedVerifyMode(root),
+    handoffWorkspace,
     removeWorktree: input => removeWorktree(input),
     headCommit: input => headCommit(input),
     bringBack: input => bringBack(input),
