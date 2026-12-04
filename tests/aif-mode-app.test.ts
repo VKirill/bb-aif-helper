@@ -5,11 +5,11 @@ import { JSDOM } from 'jsdom';
 import { snapshot } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
 
+const { loadPluginApp, renderSlot } = await import('@get-bb/plugin-sdk/testing/app');
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
-for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
+for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle', 'CustomEvent', 'Event', 'NodeFilter', 'HTMLInputElement']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 registerHooks({ load(url, context, next) { return url.endsWith('.css') ? { format: 'module', source: '', shortCircuit: true } : next(url, context); } });
-const { loadPluginApp, renderSlot } = await import('@get-bb/plugin-sdk/testing/app');
 const { act, fireEvent, waitFor, within } = await import('@testing-library/react');
 const app = await loadPluginApp(() => import('../app.tsx'));
 
@@ -122,5 +122,46 @@ test('the enabled mode button uses its own orange fill with a white factory icon
     assert.equal(button.style.color, 'rgb(255, 255, 255)');
     assert.equal(button.style.background.includes('rgb(234, 88, 12)'), true);
     assert.ok(button.querySelector('svg path'), 'factory icon is drawn inline');
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('Handoff activation preserves other mentions and attachments; leaving requires an explicit confirmation', async () => {
+  const prior = { providerId: 'codex' as const, model: 'prior', reasoningLevel: 'high' };
+  const planner = { ...prior, model: 'planner' };
+  let mode = 'off', stopCalls = 0;
+  const read = () => ({ mode, activation: mode === 'off' ? null : 'activation', planner, previous: prior, localAif: null, reason: null });
+  const attachment = { type: 'localFile' as const, path: 'input.txt', name: 'input.txt' };
+  const pill = { from: 0, to: 11, label:'AI Factory',kind:'plugin' as const,pluginId:'test-plugin',provider:'aif-mode',id:'aif-mode',icon:null };
+  const other = { ...pill, from:12,to:17,id:'data',provider:'another',label:'data' };
+  const slot = renderSlot(modeAction, {}, {
+    composer: { scope: { kind:'thread',threadId:'owner' }, text:'@AI Factory @data', mentions:[pill,other], attachments:[attachment], selection:prior },
+    rpc: { aifMode: () => modeView(false), handoffMode: read,
+      enableHandoff: () => { mode = 'armed'; return read(); }, stopHandoff: () => { stopCalls++; mode = 'off'; return read(); } },
+  });
+  const body = within(dom.window.document.body);
+  try {
+    const toggle = await slot.findByRole('button',{ name:'Режим Handoff' }) as HTMLButtonElement;
+    await waitFor(() => assert.equal(toggle.disabled,false));
+    fireEvent.click(toggle);
+    await waitFor(() => assert.equal(slot.inspection.composer.draft.text,' @data'));
+    assert.equal(slot.inspection.composer.draft.mentions[0].from,1);
+    assert.deepEqual(slot.inspection.composer.draft.attachments,[attachment]);
+    const factory = slot.getByRole('button',{ name:'Режим AI Factory' });
+    fireEvent.click(factory);
+    fireEvent.click(await body.findByRole('button',{ name:'Продолжить Handoff' }));
+    assert.equal(stopCalls,0);
+    fireEvent.click(factory);
+    await body.findByRole('dialog');
+    fireEvent.click(await body.findByRole('button',{ name:'Close' }));
+    await waitFor(() => assert.equal(body.queryByRole('dialog'),null));
+    assert.equal(stopCalls,0);
+    fireEvent.click(factory);
+    await body.findByRole('dialog');
+    fireEvent.keyDown(dom.window.document,{ key:'Escape' });
+    await waitFor(() => assert.equal(body.queryByRole('dialog'),null));
+    assert.equal(stopCalls,0);
+    fireEvent.click(factory);
+    fireEvent.click(await body.findByRole('button',{ name:'Остановить Handoff и перейти в AI Factory' }));
+    await waitFor(() => assert.equal(stopCalls,1));
   } finally { slot.lifecycle.unmount(); }
 });

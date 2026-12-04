@@ -1,3 +1,5 @@
+import { HandoffInput, grillingInstructions } from './handoff-input.ts';
+import { setTimeout as wait } from 'node:timers/promises';
 import { profileSchema, resolveSettings, enabledRoles, roleNames, type Scope, type Profile, type Settings } from './handoff-settings.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash, randomUUID } from 'node:crypto';
@@ -103,6 +105,36 @@ export default async function plugin(bb: BbPluginApi) {
   const handoff = new HandoffStore(db, bb.log);
   const runtime = new HandoffRuntime(handoff, bb);
   bb.background.service('handoff-runtime', { start: signal => runtime.serve(signal) });
+  const entry = new HandoffInput(bb, handoff, runtime, async threadId => {
+    const { thread, environment } = await context(threadId);
+    if (thread.providerId !== 'codex') throw new Error('Включите Handoff в треде Codex.');
+    const { effective, issues } = await handoffSettings(threadId, 'task');
+    const plannerIssue = issues.find(issue => issue.startsWith(roleNames.planner));
+    if (plannerIssue) throw new Error(plannerIssue);
+    const facts = await host.call('handoffEntryFacts', { root: environment.path!, gitEnabled: effective.git }, { hostId: environment.hostId });
+    if (!facts.grilling) throw new Error('В среде отсутствует aif-explore с расширением --grilling.');
+    return { projectId: thread.projectId, environmentId: environment.id, hostId: environment.hostId, branch: facts.branch, settings: effective };
+  });
+  const refreshEntry = (threadId: string) => serial('handoff:' + threadId, () => entry.refresh(threadId));
+  bb.background.service('handoff-input', { async start(signal) {
+    while (!signal.aborted) {
+      for (const { threadId } of entry.pendingThreads()) {
+        try { await refreshEntry(threadId); } catch { bb.log.warn(`handoff reconcile failed thread=${threadId}`); }
+      }
+      await wait(2000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
+    }
+  } });
+  bb.events.on('experimental_thread.events', async ({ thread }) => {
+    if (entry.view(thread.id).mode !== 'off') await refreshEntry(thread.id);
+  });
+  bb.experimental_hooks.on('message.dispatch', ctx => {
+    const m = entry.view(ctx.thread.id);
+    if (m.mode === 'arming' || m.mode === 'stopping') return { action: 'reject', message: m.reason ?? 'Дождитесь переключения режима.' };
+    if ((m.mode === 'armed' || (m.mode === 'active' && handoff.latest(ctx.thread.id)?.phase === 'grilling')) && ctx.initiator === 'user' && m.planner &&
+      (ctx.requestedExecution.model !== m.planner.model || (m.planner.reasoningLevel && ctx.requestedExecution.reasoningLevel !== m.planner.reasoningLevel)))
+      return { action: 'reject', message: 'Выберите модель и уровень планировщика в композере.' };
+    return { action: 'proceed' };
+  });
   const versionScopes = new Map<string, string>();
   const readLocalVersions = (key: string) => {
     const row = db.prepare('SELECT at, value FROM local_versions WHERE key = ?').get(key) as { at: number; value: string } | undefined;
@@ -417,14 +449,14 @@ export default async function plugin(bb: BbPluginApi) {
   }
   async function suggested(threadId: string, fresh = false) {
     const empty: Suggestions = { sourceKey: '', fingerprint: '', threadState: 'unknown', items: [], gate: null, gateError: null, origin: 'reply' };
-    if (!enabled) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
+    if (!enabled || entry.suppressesAif(threadId)) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
     const { output } = await bb.sdk.threads.output({ threadId });
     const reply = analyzeReply(output ?? '');
     const ids = [...reply.ids];
     const applyQuestion = asksToApplyPlanChanges(output ?? '');
     if (!ids.length && !reply.gate && !reply.error && !applyQuestion) {
       const projectId = (await bb.sdk.threads.get({ threadId })).projectId;
-      if (!getMode(projectId)) return { view: empty, ids, hidden: [] as string[], snapshot: null, proposal: null };
+      if (!(entry.view(threadId).localAif ?? getMode(projectId))) return { view: empty, ids, hidden: [] as string[], snapshot: null, proposal: null };
       return fallbackSuggestions(threadId, output, fresh);
     }
     const snapshot = await status({ threadId, target: '', phase: 'unknown' }, false, fresh);
@@ -794,6 +826,9 @@ export default async function plugin(bb: BbPluginApi) {
       .catch(() => {}).finally(() => { chipScoreInflight.delete(key); });
   }
   bb.rpc.register(rpcContract, {
+    handoffMode: async ({ threadId }) => entry.view(threadId),
+    enableHandoff: ({ threadId, previous }) => serial('handoff:' + threadId, () => entry.enable(threadId, previous)),
+    stopHandoff: ({ threadId, toAif }) => serial('handoff:' + threadId, () => entry.stop(threadId, toAif)),
     handoffSettings: ({ threadId, scope }) => handoffSettings(threadId, scope),
     setHandoffSettings: saveHandoffSettings,
     handoffAttempts: async ({ threadId }) => {
@@ -901,6 +936,7 @@ export default async function plugin(bb: BbPluginApi) {
       return { sent: true, message: 'Команда отправлена в этот чат.' };
     }),
     run: input => serial(input.threadId, async () => {
+      if (entry.suppressesAif(input.threadId)) throw new Error('В треде активен Handoff.');
       if (input.actionId === 'basic-explore' && !input.researchTask) throw new Error('Опишите, что нужно исследовать.');
       if (input.actionId !== 'basic-explore' && input.researchTask !== undefined) throw new Error('Описание исследования допустимо только для кнопки «Исследовать задачу».');
       const deliveries = await bb.storage.kv.get<Delivery[]>(`deliveries:${input.threadId}`) ?? [];
@@ -990,10 +1026,13 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     aifMode: async input => {
       const { threadId, projectId } = await aifModeTarget(input);
-      return aifModeView(threadId, projectId, getMode(projectId));
+      const on = threadId ? !entry.suppressesAif(threadId) && (entry.view(threadId).localAif ?? getMode(projectId)) : getMode(projectId);
+      return aifModeView(threadId, projectId, on);
     },
     setAifMode: input => serial(`aif-mode:${input.projectId ?? input.threadId}`, async () => {
       const { threadId, projectId } = await aifModeTarget(input);
+      if (threadId && entry.suppressesAif(threadId)) throw new Error('Сначала подтвердите остановку Handoff.');
+      if (threadId && entry.view(threadId).localAif !== null) db.prepare('DELETE FROM handoff_modes WHERE threadId=?').run(threadId);
       setMode(projectId, input.on);
       bb.log.info(`aif-chat: aif-mode set projectId=${projectId} on=${input.on}`);
       bb.rpc.experimental_invalidate([projectTag(projectId), ...(threadId ? [threadTag(threadId)] : [])]);
@@ -1100,16 +1139,21 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.agents.configure(ctx => {
     if (!enabled) return { tools: [], skills: [], instructions: '' };
+    if (entry.suppressesAif(ctx.thread.id)) {
+      const mode = entry.view(ctx.thread.id).mode;
+      const interview = mode === 'armed' || (mode === 'active' && handoff.latest(ctx.thread.id)?.phase === 'grilling');
+      return { tools: [], skills: [], instructions: interview ? grillingInstructions : '' };
+    }
     let modeOn = false;
-    try { modeOn = getMode(ctx.project.id); } catch (error) { bb.log.warn(`aif-chat: aif-mode read failed projectId=${ctx.project.id}: ${error instanceof Error ? error.message : String(error)}`); }
+    try { modeOn = entry.view(ctx.thread.id).localAif ?? getMode(ctx.project.id); } catch (error) { bb.log.warn(`aif-chat: aif-mode read failed projectId=${ctx.project.id}: ${error instanceof Error ? error.message : String(error)}`); }
     const mode = shouldContribute({ enabled, modeOn, parentThreadId: ctx.thread.parentThreadId }) ? '\n\n' + aifModeInstructions() : '';
     return { tools: ["aif_chat_status"], skills: ["aif-chat"], instructions: 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.' + mode };
   });
   bb.ui.registerMentionProvider({
     id: AIF_MENTION.provider,
     label: 'AI Factory',
-    search: ({ query }) => {
-      if (!enabled) return [];
+    search: ({ query, threadId }) => {
+      if (!enabled || (threadId && entry.suppressesAif(threadId))) return [];
       return aifMentionItems(query);
     },
     resolve: itemId => {
@@ -1206,6 +1250,7 @@ export default async function plugin(bb: BbPluginApi) {
     bb.rpc.experimental_invalidate([threadTag(thread.id), ...(thread.parentThreadId ? [threadTag(thread.parentThreadId)] : [])]);
   });
   bb.events.on('thread.idle', async ({ thread, lastAssistantText }) => {
+    if (entry.suppressesAif(thread.id)) return;
     try { await saveCompletedPlan(thread.id); }
     catch { bb.log.warn('Could not save the completed plan; its response remains intact and the document view can retry.'); }
     const updating = await bb.storage.kv.get<{ key: string }>(`updating-versions:${thread.id}`);

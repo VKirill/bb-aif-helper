@@ -63,7 +63,7 @@ export class HandoffRuntime {
 
   private async reconcileAll() {
     const changed = new Set<string>();
-    const attempts = this.db.prepare('SELECT * FROM handoff_attempts WHERE ' + active + ' ORDER BY rowid').all() as Attempt[];
+    const attempts = this.db.prepare('SELECT * FROM handoff_attempts WHERE role<>\'grilling\' AND ' + active + ' ORDER BY rowid').all() as Attempt[];
     for (const attempt of attempts) {
       const before = this.attemptState(attempt.id);
       try { await this.reconcile(attempt); }

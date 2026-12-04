@@ -16,6 +16,7 @@ import { mountPlanPresentation } from './plan-presentation.ts';
 import { sessionBriefBlocked } from './session-brief.ts';
 import { preparationCommands, preparationHelp } from './project-preparation.ts';
 import { toast } from 'sonner';
+import { Dialog, DialogContent, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
@@ -1157,6 +1158,30 @@ function FactoryIcon({ className = 'size-4' }: { className?: string }) {
   </svg>;
 }
 
+function HandoffRunCard() {
+  const composer = useComposer();
+  const threadId = composer.scope.kind === 'thread' ? composer.scope.threadId : '';
+  const input = { threadId };
+  const mode = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input, enabled: !!threadId }).data;
+  const run = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffStatus', input, enabled: !!threadId }).data;
+  const attempts = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffAttempts', input, enabled: !!run }).data;
+  if (!mode || (mode.mode === 'off' && !run)) return null;
+  const current = mode.mode === 'active' || mode.mode === 'stopping' || mode.mode === 'off' ? run : null;
+  return <section aria-label="Run Handoff" className="grid gap-1 rounded-md border p-2 text-sm" aria-live="polite">
+    <strong>{current ? 'Handoff · ' + current.phase : 'Handoff'}</strong>
+    {mode.reason && <span>{mode.reason}</span>}
+    {mode.mode === 'armed' && <span>Отправьте задачу для интервью.</span>}
+    {current && <>
+      <small>Run {current.id}</small>
+      {current.planVersion && <span>План · {current.planVersion}</span>}
+      {current.candidate && <span>Кандидат · {current.candidate}</span>}
+      {current.reason && <span>{current.reason}</span>}{current.question && <p>{current.question}</p>}
+      {attempts?.filter(a => ['sent','reserved','uncertain'].includes(a.state)).map(a =>
+        <span key={a.id}>{a.role} · {a.threadId ?? 'ожидает назначения'}{a.reason ? ' · ' + a.reason : ''}</span>)}
+    </>}
+  </section>;
+}
+
 function AifModeAction() {
   const composer = useComposer();
   const rpc = useRpc<typeof rpcContract>();
@@ -1172,8 +1197,57 @@ function AifModeAction() {
   useEffect(() => { setView(null); }, [query.data]);
   const view = threadId || projectId ? written ?? query.data ?? null : null;
   const error = actionError || (query.error ? query.error.message : '');
+  const handoff = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input: { threadId: threadId ?? '' }, enabled: !!threadId });
+  const mode = handoff.data;
+  const [confirm, setConfirm] = useState(false);
+  const applied = useRef('');
+  const selectionRequest = useRef(0);
+  useEffect(() => {
+    if (!threadId || !mode?.activation) return;
+    if (!['armed','active','off'].includes(mode.mode)) return;
+    const restore = mode.mode === 'off';
+    const key = mode.activation + (restore ? '-restore' : '-planner');
+    if (applied.current === key || (restore && !applied.current)) return;
+    const selected = restore ? mode.previous : mode.planner;
+    if (!selected) return;
+    applied.current = key;
+    const generation = ++selectionRequest.current;
+    if (!restore) removeAifPill(composer);
+    void (async () => {
+      try {
+        if (composer.selection?.providerId !== 'codex') throw new Error('В текущем треде выберите Codex.');
+        const actual = await composer.setSelection({ model: selected.model, ...(selected.reasoningLevel ? { reasoningLevel: selected.reasoningLevel } : {}) });
+        if (actual.model !== selected.model || (selected.reasoningLevel && actual.reasoningLevel !== selected.reasoningLevel))
+          throw new Error('Композер не применил выбранную модель или уровень рассуждения.');
+      } catch (e) {
+        if (!mounted.current || generation !== selectionRequest.current) return;
+        setError(e instanceof Error ? e.message : String(e));
+        if (!restore) await rpc.call('stopHandoff', { threadId, toAif: false }).catch(() => {});
+      }
+    })();
+  }, [composer, mode, rpc, threadId]);
+  async function enableHandoff() {
+    if (!threadId || pending) return;
+    if (mode && mode.mode !== 'off') { setConfirm(true); return; }
+    const selected = composer.selection;
+    if (selected?.providerId !== 'codex') { setError('Для Handoff нужен открытый тред Codex.'); return; }
+    setPending(true); setError('');
+    try {
+      await rpc.call('enableHandoff', { threadId, previous: selected.model ? { providerId: 'codex', model: selected.model, reasoningLevel: selected.reasoningLevel ?? null } : null });
+      await handoff.refetch();
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setPending(false); }
+  }
+  async function stopHandoff() {
+    if (!threadId) return;
+    setPending(true);
+    try { await rpc.call('stopHandoff', { threadId, toAif: true }); setConfirm(false); await handoff.refetch(); await query.refetch(); }
+    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setPending(false); }
+  }
   async function toggle() {
     if (pending || !view) return;
+    if (mode && mode.mode !== 'off') { setConfirm(true); return; }
     if (threadId && view.configured === false) {
       panel.openTab({ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } });
       return;
@@ -1195,14 +1269,24 @@ function AifModeAction() {
     || (!threadId && !projectId ? 'Сначала выберите проект' : '')
     || (threadId && view?.configured === false ? 'В проекте нет AI Factory — откройте вкладку, чтобы установить' : '')
     || (view?.on ? 'AI Factory включён для проекта: агент ведёт работу через /aif-plan → /aif-implement' : 'Включить режим AI Factory для проекта');
-  return <button type="button" aria-label="Режим AI Factory" aria-pressed={!!view?.on} title={title}
+  return <><button type="button" aria-label="Режим AI Factory" aria-pressed={!!view?.on} title={title}
     disabled={pending || !view || (!threadId && !projectId)} onClick={() => void toggle()}
     className={cn('grid size-7 cursor-pointer place-items-center rounded-md outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
       view?.on ? 'hover:brightness-110' : 'text-muted-foreground hover:bg-state-hover hover:text-foreground')}
     // Own colour, not the theme's primary: some themes pair primary with a low-contrast foreground.
     style={view?.on ? { background: '#EA580C', color: '#fff' } : undefined}>
     <FactoryIcon />
-  </button>;
+  </button>
+    {threadId && <button type="button" className="grid size-7 place-items-center rounded-md" aria-label="Режим Handoff"
+      title={actionError || mode?.reason || 'Handoff'} aria-pressed={!!mode && mode.mode !== 'off'} disabled={pending || !mode}
+      onClick={() => void enableHandoff()}>🙌</button>}
+    {actionError && <span role="alert" className="text-xs">{actionError}</span>}
+    {confirm && <Dialog open={confirm} onOpenChange={setConfirm}><DialogContent>
+      <DialogTitle>Остановить Handoff и перейти в AI Factory?</DialogTitle>
+      <DialogFooter><Button variant="outline" onClick={() => setConfirm(false)}>Продолжить Handoff</Button>
+        <Button disabled={pending} onClick={() => void stopHandoff()}>Остановить Handoff и перейти в AI Factory</Button></DialogFooter>
+    </DialogContent></Dialog>}
+  </>;
 }
 
 export default definePluginApp(app => {
@@ -1210,7 +1294,7 @@ export default definePluginApp(app => {
   app.slots.experimental_codeFenceRenderer({ id: 'plan-document', languages: ['aif-plan'], component: PlanDocument });
   app.contentScripts.register({ id: 'plan-presentation', mount: mountPlanPresentation });
   app.composer.customize({ id: 'suggested-commands', scopes: ['thread'], banners: [{ id: 'commands', chrome: 'bare', component: SuggestedCommands }] });
-  app.composer.customize({ id: 'aif-mode', scopes: ['new-thread', 'thread'], actions: [{ id: 'aif-mode', component: AifModeAction }] });
+  app.composer.customize({ id: 'aif-mode', scopes: ['new-thread', 'thread'], actions: [{ id: 'aif-mode', component: AifModeAction }], banners: [{ id: 'handoff-run', chrome: 'bare', component: HandoffRunCard }] });
   app.slots.messageDirective({ id: 'aif-chat', component: Directive });
   app.slots.experimental_threadContextCardSection({ id: 'workflow', title: 'AI Factory', group: '9_aif', order: 10, component: ContextCard });
   app.experimental_icons.register({ name: 'aif-factory', component: FactoryIcon });

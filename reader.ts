@@ -232,6 +232,16 @@ async function upstream(repo: string, ref: string, signal?: AbortSignal): Promis
   return result;
 }
 
+export async function handoffEntryFacts({ root, gitEnabled }: { root: string; gitEnabled: boolean }) {
+  const read = new Reader(await fs.realpath(root));
+  const meta = await read.json('.ai-factory.json') ?? {};
+  const installs = Array.isArray(meta.agents) ? meta.agents : [meta];
+  const install = installs.find((item: any) => ['codex', 'codex-app', 'universal'].includes(item.id ?? item.agent));
+  const skill = install?.skillsDir && await read.skill(install.skillsDir + '/aif-explore/SKILL.md', meta);
+  return { grilling: !!skill?.includes('<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->'),
+    branch: gitEnabled ? (await git(root, ['branch','--show-current'])) || null : null };
+}
+
 export async function inheritedVerifyMode(root: string) {
   const text = await new Reader(await fs.realpath(root)).read('.ai-factory/config.yaml');
   const mode = text && parseYaml(text).workflow?.verify_mode;
