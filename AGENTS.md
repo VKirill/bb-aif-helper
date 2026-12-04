@@ -4,7 +4,7 @@
 
 ## Начало работы
 
-1. Открой [инструкцию запуска](START-HERE.md). Источник требований к Handoff — [11 согласованных этапов](docs/orchestration/bb-aif-orchestration-design.md). [Исследовательский отчёт](docs/orchestration/agent-orchestration-research-2026-12-03.md) содержит справочные материалы.
+1. Сверь изменения с [требованиями к Handoff](docs/orchestration/bb-aif-orchestration-design.md).
 2. Перед планированием сверь требования с текущим кодом и незакоммиченными изменениями. Для разработки плагина выбран Ultra. Используй путь к созданному индексу плана при передаче в Improve и исполнителю.
 3. При самостоятельном вызове Improve с `+peer` владелец выбирает поправки. В автоматическом Handoff выбор определяется вердиктом peer по правилам [локальной инструкции](.ai-factory/skill-context/aif-improve/SKILL.md).
 4. Проверки upstream описаны в [CONTRIBUTING.md](CONTRIBUTING.md). База форка — BB AIF Helper 0.8.36, Node 24, npm с lock-файлом. Публикацию разрешает владелец отдельно.
