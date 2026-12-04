@@ -1,5 +1,7 @@
-import { lstat, realpath, stat } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { handoffWorkspace } from './handoff-workspace.ts';
+import { planDestination, preparePlanBranch, loadManifest, updatePlanBundle } from './handoff-plan.ts';
 import { experimental_defineHostEntry } from '@get-bb/plugin-sdk';
 import type { ExperimentalHostRpcContext, ExperimentalHostWatchEvent } from '@get-bb/plugin-sdk';
 import { hostContract, hostSignals } from './contract.ts';
@@ -65,29 +67,7 @@ const addSeparateWatches = async (root: string, context: HostContext) => {
   }
 };
 
-// Resolve existing ancestors on the environment host, including checkout aliases.
-export async function handoffWorkspace({ root, artifact }: { root: string; artifact: string }) {
-  if (path.isAbsolute(artifact) || artifact.split(/[\\/]/).some(part => !part || ['.', '..', '.git'].includes(part))) {
-    throw new Error('Недопустимый путь плана.');
-  }
-  const checkout = await realpath(root);
-  let current = checkout;
-  let exists = true;
-  for (const part of artifact.split(/[\\/]/)) {
-    current = path.join(current, part);
-    if (!exists) continue;
-    try { await lstat(current); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      exists = false;
-      continue;
-    }
-    current = await realpath(current);
-    const relative = path.relative(checkout, current);
-    if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) throw new Error('Путь плана вне рабочей папки.');
-  }
-  return { checkout, artifact: current, exists };
-}
+export { handoffWorkspace };
 
 export default experimental_defineHostEntry({
   contract: hostContract,
@@ -104,6 +84,7 @@ export default experimental_defineHostEntry({
     },
     markPlanVerified: input => markPlanVerified(input),
     createWorktree: input => createWorktree(input),
+    planDestination, preparePlanBranch, loadManifest: input => loadManifest(input), updatePlanBundle,
     handoffEntryFacts,
     handoffConfig: ({ root }) => inheritedVerifyMode(root),
     handoffWorkspace,

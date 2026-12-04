@@ -91,7 +91,7 @@ export function lastGate(text: string, gate: string): { status: string; blocking
   } catch { return null; }
 }
 
-class Reader {
+export class Reader {
   readonly seen = new Map<string, string>();
   constructor(readonly root: string) {}
   async resolve(rel: string): Promise<string> {

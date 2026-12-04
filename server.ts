@@ -1,3 +1,7 @@
+import { HandoffReady } from './handoff-ready.ts';
+import { HandoffImprove } from './handoff-improve.ts';
+import type { HandoffRun } from './model.ts';
+import { HandoffPlanning } from './handoff-planning.ts';
 import { HandoffInput, grillingInstructions } from './handoff-input.ts';
 import { setTimeout as wait } from 'node:timers/promises';
 import { profileSchema, resolveSettings, enabledRoles, roleNames, type Scope, type Profile, type Settings } from './handoff-settings.ts';
@@ -105,6 +109,16 @@ export default async function plugin(bb: BbPluginApi) {
   const handoff = new HandoffStore(db, bb.log);
   const runtime = new HandoffRuntime(handoff, bb);
   bb.background.service('handoff-runtime', { start: signal => runtime.serve(signal) });
+  async function planHost(run: HandoffRun) {
+    const { environment } = await context(run.threadId);
+    if (environment.id !== run.environmentId || environment.hostId !== run.hostId) throw new Error('Изменилась среда Run.');
+    return { root: environment.path!, hostId: environment.hostId };
+  }
+  const planning = new HandoffPlanning(handoff,bb,{
+    async destination(run,options) { const {root,hostId} = await planHost(run); return host.call('planDestination',{ root,options },{ hostId }); },
+    async prepare(run,options,destination) { const {root,hostId} = await planHost(run); return host.call('preparePlanBranch',{ root,options,destination },{ hostId }); },
+    async load(run,options,d,brief) { const {root,hostId} = await planHost(run); return host.call('loadManifest',{ root,options,entry:d.entry,evidence:{ brief,request:run.request,layout:d.layout } },{ hostId }); },
+  });
   const entry = new HandoffInput(bb, handoff, runtime, async threadId => {
     const { thread, environment } = await context(threadId);
     if (thread.providerId !== 'codex') throw new Error('Включите Handoff в треде Codex.');
@@ -114,8 +128,30 @@ export default async function plugin(bb: BbPluginApi) {
     const facts = await host.call('handoffEntryFacts', { root: environment.path!, gitEnabled: effective.git }, { hostId: environment.hostId });
     if (!facts.grilling) throw new Error('В среде отсутствует aif-explore с расширением --grilling.');
     return { projectId: thread.projectId, environmentId: environment.id, hostId: environment.hostId, branch: facts.branch, settings: effective };
+  }, (run,text,seq) => planning.ownerAnswer(run,text,seq));
+  const improve = new HandoffImprove(handoff);
+  const ready = new HandoffReady(handoff);
+  function improveContext(run: HandoffRun) {
+    return planning.improveContext(run,async (p,before,after) => {
+      const {root,hostId} = await planHost(run);
+      return host.call('updatePlanBundle',{root,entry:p.destination.entry,options:p.options,evidence:{ brief:p.brief,request:run.request,layout:p.destination.layout },before,after},{hostId});
+    });
+  }
+  const refreshEntry = (threadId: string) => serial('handoff:' + threadId, async () => {
+    await entry.refresh(threadId);
+    if (entry.view(threadId).mode !== 'active') return;
+    const run = handoff.latest(threadId);
+    if (!run || run.stopping) return;
+    if (run.phase === 'improving' || run.phase === 'plan_ready') {
+      try { await (run.phase === 'improving' ? improve : ready).advance(run,improveContext(run)); }
+      catch (e) {
+        const reason = e instanceof Error ? e.message : 'Ожидается результат Improve.';
+        if (handoff.get(run.id).revision === run.revision && run.reason !== reason)
+          handoff.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'phase_wait-'+run.revision,decision:'waiting',basis:reason},{reason});
+      }
+      if (run.revision !== handoff.get(run.id).revision) bb.rpc.experimental_invalidate([threadTag(threadId)]);
+    } else await planning.advance(threadId);
   });
-  const refreshEntry = (threadId: string) => serial('handoff:' + threadId, () => entry.refresh(threadId));
   bb.background.service('handoff-input', { async start(signal) {
     while (!signal.aborted) {
       for (const { threadId } of entry.pendingThreads()) {
@@ -826,6 +862,18 @@ export default async function plugin(bb: BbPluginApi) {
       .catch(() => {}).finally(() => { chipScoreInflight.delete(key); });
   }
   bb.rpc.register(rpcContract, {
+    readyAction: input => serial('handoff:' + input.threadId,async () => {
+      const run = handoff.latest(input.threadId);
+      if (!run || run.id!==input.runId || run.revision!==input.revision) throw new Error('План уже изменился.');
+      await ready.action(run,improveContext(run),input.action,input.comment);
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]); return handoff.get(run.id);
+    }),
+    chooseImprovements: input => serial('handoff:' + input.threadId,async () => {
+      const run = handoff.latest(input.threadId);
+      if (!run || run.id!==input.runId || run.revision!==input.revision || run.stopping) throw new Error('Устаревший выбор поправок.');
+      improve.choose(run,input.ids,improveContext(run)); bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return handoff.get(run.id);
+    }),
     handoffMode: async ({ threadId }) => entry.view(threadId),
     enableHandoff: ({ threadId, previous }) => serial('handoff:' + threadId, () => entry.enable(threadId, previous)),
     stopHandoff: ({ threadId, toAif }) => serial('handoff:' + threadId, () => entry.stop(threadId, toAif)),
@@ -1142,12 +1190,12 @@ export default async function plugin(bb: BbPluginApi) {
     if (entry.suppressesAif(ctx.thread.id)) {
       const mode = entry.view(ctx.thread.id).mode;
       const interview = mode === 'armed' || (mode === 'active' && handoff.latest(ctx.thread.id)?.phase === 'grilling');
-      return { tools: [], skills: [], instructions: interview ? grillingInstructions : '' };
+      return { tools: [], skills: [], instructions: interview ? grillingInstructions : 'Координатор ведёт Run. Ответ владельца на вопрос передаётся фоновому исполнителю. Не начинай своё планирование или реализацию.' };
     }
     let modeOn = false;
     try { modeOn = entry.view(ctx.thread.id).localAif ?? getMode(ctx.project.id); } catch (error) { bb.log.warn(`aif-chat: aif-mode read failed projectId=${ctx.project.id}: ${error instanceof Error ? error.message : String(error)}`); }
     const mode = shouldContribute({ enabled, modeOn, parentThreadId: ctx.thread.parentThreadId }) ? '\n\n' + aifModeInstructions() : '';
-    return { tools: ["aif_chat_status"], skills: ["aif-chat"], instructions: 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.' + mode };
+    return { tools: ["aif_chat_status"], skills: ["aif-chat"], instructions: 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.' + mode + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.' };
   });
   bb.ui.registerMentionProvider({
     id: AIF_MENTION.provider,

@@ -1,3 +1,4 @@
+import { documentSchema, planOptions, destinationSchema, manifestSchema, evidenceSchema } from './handoff-plan-model.ts';
 import { profileSchema, selection as roleSelection, scopeSchema, settingsSchema, settingsView } from './handoff-settings.ts';
 import type { defineRpcContract as DefineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
@@ -31,7 +32,12 @@ const chipScoringInput = z.object({
   connection: systemOneConnectionSchema.nullable().optional(), customKey: z.string().trim().min(1).max(4096).optional(),
 }).strict();
 export type ChipScoringInput = z.infer<typeof chipScoringInput>;
+const rootPlan = z.object({ root: z.string().min(1), options: planOptions });
 export const hostContract = defineRpcContract({
+  planDestination: { input: rootPlan, output: destinationSchema },
+  preparePlanBranch: { input: rootPlan.extend({ destination: destinationSchema }), output: z.object({ ok: z.literal(true) }) },
+  loadManifest: { input: rootPlan.extend({ entry: z.string(), evidence: evidenceSchema }), output: manifestSchema },
+  updatePlanBundle: { input: rootPlan.extend({ entry:z.string(), evidence:evidenceSchema, before:manifestSchema, after:z.array(documentSchema) }), output:manifestSchema },
   handoffEntryFacts: { input: z.object({ root: z.string().min(1), gitEnabled: z.boolean() }), output: z.object({ grilling: z.boolean(), branch: z.string().nullable() }) },
   handoffConfig: { input: z.object({ root: z.string().min(1) }), output: z.enum(['normal','strict','lenient']), experimental_retryable: true },
   handoffWorkspace: { input: z.object({ root: z.string().min(1), artifact: z.string().min(1) }).strict(),
@@ -64,6 +70,8 @@ export const handoffModeView = z.object({
 });
 
 export const rpcContract = defineRpcContract({
+  readyAction: { input:z.object({ threadId:z.string(),runId:z.string(),revision:z.number().int(),action:z.enum(['start_implementation','request_replanning','fast_fix']),comment:z.string() }),output:handoffRunSchema },
+  chooseImprovements: { input:z.object({ threadId:z.string(),runId:z.string(),revision:z.number().int(),ids:z.union([z.literal('all'),z.array(z.string())]) }),output:handoffRunSchema },
   handoffMode: { input: suggestionRequestSchema, output: handoffModeView, tags: input => [threadTag(input.threadId)] },
   enableHandoff: { input: suggestionRequestSchema.extend({ previous: roleSelection.nullable() }), output: handoffModeView },
   stopHandoff: { input: suggestionRequestSchema.extend({ toAif: z.boolean() }), output: handoffModeView },

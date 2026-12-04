@@ -1,3 +1,4 @@
+import { Input } from '@/components/ui/input';
 import { profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { definePluginApp, useRpc, experimental_useRpcQuery, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
@@ -1159,12 +1160,17 @@ function FactoryIcon({ className = 'size-4' }: { className?: string }) {
 }
 
 function HandoffRunCard() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [ids,setIds] = useState('');
+  const [comment,setComment] = useState('');
+  const [error,setError] = useState('');
   const composer = useComposer();
   const threadId = composer.scope.kind === 'thread' ? composer.scope.threadId : '';
   const input = { threadId };
   const mode = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input, enabled: !!threadId }).data;
   const run = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffStatus', input, enabled: !!threadId }).data;
   const attempts = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffAttempts', input, enabled: !!run }).data;
+  const settings = experimental_useRpcQuery({contract:rpcContract,method:'handoffSettings',input:{threadId,scope:'task'},enabled:run?.phase==='plan_ready'}).data;
   if (!mode || (mode.mode === 'off' && !run)) return null;
   const current = mode.mode === 'active' || mode.mode === 'stopping' || mode.mode === 'off' ? run : null;
   return <section aria-label="Run Handoff" className="grid gap-1 rounded-md border p-2 text-sm" aria-live="polite">
@@ -1176,6 +1182,23 @@ function HandoffRunCard() {
       {current.planVersion && <span>План · {current.planVersion}</span>}
       {current.candidate && <span>Кандидат · {current.candidate}</span>}
       {current.reason && <span>{current.reason}</span>}{current.question && <p>{current.question}</p>}
+      {current.phase==='plan_ready' && settings?.effective.control==='manual' && <div>
+        <Input aria-label="Комментарий к плану" value={comment} onChange={event=>setComment(event.target.value)} />
+        {([['start_implementation','Начать реализацию'],['request_replanning','Вернуть на планирование'],['fast_fix','Исправить план']] as const).map(([action,label])=>
+          <Button key={action} variant="outline" disabled={action!=='start_implementation' && !comment.trim()} onClick={async()=>{
+            try { await rpc.call('readyAction',{threadId,runId:current.id,revision:current.revision,action,comment}); setError(''); }
+            catch(e){setError(e instanceof Error?e.message:String(e));}
+          }}>{label}</Button>)}
+        {error && <span role="alert">{error}</span>}
+      </div>}
+      {current.phase === 'improving' && current.question && <div>
+        <Input aria-label="ID поправок" value={ids} onChange={event => setIds(event.target.value)} />
+        {(['Все','Выбранные ID','Ничего'] as const).map(label => <Button key={label} variant="outline" disabled={label==='Выбранные ID' && !ids.trim()} onClick={async () => {
+          try { await rpc.call('chooseImprovements',{threadId,runId:current.id,revision:current.revision,ids:label==='Все'?'all':label==='Ничего'?[]:ids.trim().split(/[,\s]+/)}); setError(''); }
+          catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+        }}>{label}</Button>)}
+        {error && <span role="alert">{error}</span>}
+      </div>}
       {attempts?.filter(a => ['sent','reserved','uncertain'].includes(a.state)).map(a =>
         <span key={a.id}>{a.role} · {a.threadId ?? 'ожидает назначения'}{a.reason ? ' · ' + a.reason : ''}</span>)}
     </>}

@@ -6,6 +6,8 @@ import { pendingConfirmation } from './confirmation.ts';
 import { threadTag } from './live-updates.ts';
 import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRuntime } from './handoff-runtime.ts';
+import type { HandoffRun } from './model.ts';
+import { briefInstructions } from './handoff-planning.ts';
 import type { Settings } from './handoff-settings.ts';
 
 type View = z.infer<typeof handoffModeView>;
@@ -14,11 +16,11 @@ type Mode = View & { since: number; readThrough?: number; projectId: string; env
 type Rows = Awaited<ReturnType<BbPluginApi['sdk']['threads']['events']['list']>>;
 type Context = { projectId: string; environmentId: string; hostId: string; branch: string | null; settings: Settings };
 const off: View = { mode: 'off', previous: null, planner: null, activation: null, reason: null, localAif: null };
-export const grillingInstructions = 'Вызови $aif-explore --grilling с дословным сообщением владельца как темой. Веди интервью в этом треде. Ответы продолжают начатое интервью. Когда решений для плана достаточно, верни итоговую сводку.';
+export const grillingInstructions = 'Вызови $aif-explore --grilling с дословным сообщением владельца как темой. Веди интервью в этом треде. Ответы продолжают начатое интервью. Когда решений для плана достаточно, верни итоговую сводку. ' + briefInstructions;
 
 export class HandoffInput {
   constructor(private bb: BbPluginApi, private store: HandoffStore, private runtime: HandoffRuntime,
-    private prepare: (threadId: string) => Promise<Context>) {}
+    private prepare: (threadId: string) => Promise<Context>, private answer: (run: HandoffRun, text: string, seq: number) => void) {}
 
   private get db() { return this.store.db; }
   private read(threadId: string): Mode | null {
@@ -122,7 +124,10 @@ export class HandoffInput {
     if (m.mode === 'stopping' || (m.runId && ['done','verified'].includes(this.store.get(m.runId).phase))) {
       await this.finish(threadId, m); return;
     }
-    if (m.runId && this.store.get(m.runId).phase !== 'grilling') return;
+    if (m.runId) {
+      const current = this.store.get(m.runId);
+      if (current.phase !== 'grilling' && !(current.phase === 'planning' && current.question)) return;
+    }
     if (m.readThrough !== undefined) {
       const probe = await this.bb.sdk.threads.events.list({ threadId, afterSeq: String(m.readThrough), order: 'asc', limit: '1' });
       if (!probe.length) return;
@@ -153,6 +158,13 @@ export class HandoffInput {
           (request.data.systemMessageKind && request.data.systemMessageKind !== 'unlabeled')) continue;
         const text = request.data.input.flatMap(p => p.type === 'text' && p.visibility !== 'agent-only' ? [p.text] : []).join('');
         const refs = [threadId + '#msg=' + request.seq, ...request.data.input.flatMap((p,i) => p.type === 'text' ? [] : [threadId + '#msg=' + request.seq + '/input/' + i])];
+        if (m.runId) {
+          const run = this.store.get(m.runId);
+          if (run.phase !== 'grilling') {
+            if (request.seq > (m.readThrough ?? m.since)) this.answer(run,text,request.seq);
+            continue;
+          }
+        }
         turns.add(row.scope.turnId);
         if (!m.runId) {
           const run = this.store.start({ threadId, environmentId: m.environmentId, projectId: m.projectId, hostId: m.hostId, branch: m.branch,
@@ -171,7 +183,7 @@ export class HandoffInput {
       } else if (m.runId && row.scope.kind === 'turn' && turns.has(row.scope.turnId)) {
         if (row.type === 'item/completed' && row.data.item.type === 'agentMessage' && !row.data.item.parentToolCallId) {
           const text = row.data.item.text;
-          this.record(m.runId, threadId, row.seq, 'planner', text, text.includes('?') ? text : null);
+          this.record(m.runId, threadId, row.seq, 'planner', text, text.includes('?') && !text.includes('```handoff-brief') ? text : null,row.scope.turnId);
         } else if (row.type === 'system/userQuestion/lifecycle' || row.type === 'system/interaction/lifecycle') {
           const q = row.type === 'system/userQuestion/lifecycle' ? row.data : row.data.interaction;
           if (q.payload.kind !== 'user_question') continue;
@@ -188,10 +200,10 @@ export class HandoffInput {
     if (original !== JSON.stringify(m)) this.save(threadId,m);
   }
 
-  private record(runId: string, threadId: string, seq: number, kind: string, text: string, question: string | null) {
+  private record(runId: string, threadId: string, seq: number, kind: string, text: string, question: string | null, turnId?: string) {
     const key = 'seq-' + seq;
     const insert = this.db.prepare('INSERT OR IGNORE INTO handoff_messages VALUES (?,?,?,?)')
-      .run(threadId,key,runId,JSON.stringify({ kind,text,seq }));
+      .run(threadId,key,runId,JSON.stringify({ kind,text,seq,turnId }));
     if (!insert.changes) return;
     const run = this.store.get(runId);
     this.store.transition({ runId, eventId: key, phase: run.phase, revision: run.revision, decision: kind, basis: threadId + '#msg=' + seq },

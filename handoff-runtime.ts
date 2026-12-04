@@ -144,8 +144,11 @@ export class HandoffRuntime {
     if (target) {
       await this.threads.send({ threadId: target.id, input: [{ type: 'text', text: a.message, mentions: [] }], mode: 'start', ...execution });
     } else {
+      const readOnly = ['peer','review','tests','security','check'].includes(a.role);
+      const submission = readOnly ? { input: [{ type:'text' as const, text:a.message, mentions:[{ start:0,end:5,
+        resource:{ kind:'command' as const, trigger:'/' as const, name:'plan',source:'command' as const, origin:'builtin' as const,label:'plan',argumentHint:null } }] }] } : { prompt:a.message };
       const thread = await this.threads.spawn({ projectId: run.projectId, parentThreadId: run.threadId, environment: { type: 'reuse', environmentId: a.environmentId },
-        providerId: selection.providerId, title: 'Handoff · ' + a.role, prompt: a.message, parentNotifications: 'off', ...execution });
+        providerId: selection.providerId, title: 'Handoff · ' + a.role, ...submission, parentNotifications: 'off', ...execution });
       if (!this.ownsThread(thread, a, run)) throw new EvidenceError('BB вернул исполнителя в другой среде.');
       a.threadId = thread.id;
     }

@@ -6,7 +6,7 @@ type Database = ReturnType<BbPluginApi['storage']['database']>;
 type Phase = HandoffRun['phase'];
 export type Selection = { providerId: string; model: string; reasoningLevel: string | null };
 export type AttemptSpec = {
-  role: 'coder' | 'planner' | 'grilling' | 'improve' | 'peer' | 'verify' | 'review' | 'check' | 'tests' | 'security';
+  role: 'coder' | 'planner' | 'grilling' | 'improve' | 'peer' | 'formatter' | 'fast_fix' | 'verify' | 'review' | 'check' | 'tests' | 'security';
   resume?: 'resume_if_available' | 'never'; environmentId?: string;
   taskId: string | null; round: number; selection: Selection; message: string;
 };
@@ -122,7 +122,7 @@ export class HandoffStore {
     const id = randomUUID();
     this.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,planVersion,candidate,state,environmentId,resume,requested,message)
       VALUES (?,?,?,?,?,?,?,'reserved',?,?,?,?)`).run(id, run.id, effect.role, effect.taskId, effect.round, run.planVersion,
-        run.candidate, effect.environmentId ?? run.environmentId, effect.resume ?? 'never', JSON.stringify(effect.selection), effect.message + '\n<!-- handoff-attempt:' + id + ' -->');
+        run.candidate, effect.environmentId ?? run.environmentId, effect.resume ?? 'never', JSON.stringify(effect.selection), (['peer','review','tests','security','check'].includes(effect.role) ? '/plan ' : '') + effect.message + '\n<!-- handoff-attempt:' + id + ' -->');
   }
 
   recordResult(binding: { attemptId: string; runId: string; taskId: string | null; candidate: string | null; planVersion: string | null }, value: string) {
