@@ -13,7 +13,7 @@
   "homepage": "https://github.com/ichinya/bb-aif-helper#readme",
   "files": [
     "dist",
-    "vendor",
+    "THIRD_PARTY_NOTICES.txt",
     "*.ts",
     "*.tsx",
     "*.css",

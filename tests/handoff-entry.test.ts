@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { readFile } from 'node:fs/promises';
+import grillingText from '../lib/grilling-text.json' with { type: 'json' };
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makeThreadResponse, makePluginAgentConfigurationContext, makeMessageDispatchHookContext } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
@@ -97,13 +97,12 @@ for (const nativeGrilling of [true,false]) test(`one accepted Enter and intervie
   const mention = live.harness.inspection.registrations.mentionProviders.find(p => p.id === 'handoff')!;
   assert.ok(mention);
   const context = (await mention.resolve(itemId)).context;
-  const original = await readFile(new URL('../vendor/aif-ext-grilling/injections/explore-grilling.md',import.meta.url),'utf8');
   function checkSources(configuration: string, markedInput: string) {
     assert.match(configuration, /@Handoff/);
-    assert.ok(!configuration.includes(original),'agent configuration must not repeat the embedded skill');
+    assert.ok(!configuration.includes(grillingText),'agent configuration must not repeat the embedded skill');
     assert.match(markedInput, /\$aif-explore --grilling/);
     assert.match(markedInput, /handoff-brief/);
-    assert.equal(markedInput.split(original).length - 1,nativeGrilling ? 0 : 1);
+    assert.equal(markedInput.split(grillingText).length - 1,nativeGrilling ? 0 : 1);
   }
   checkSources(await instructions(parent) ?? '',context);
   const hook = live.harness.inspection.registrations.hooks['message.dispatch']!;
@@ -343,15 +342,14 @@ test('research choices survive reload only in their thread; direct Enter reserve
   const savedChoice = live.bb.storage.database().prepare('SELECT value FROM handoff_thread_research WHERE threadId=?').get('research') as {value:string};
   assert.deepEqual(JSON.parse(savedChoice.value).exploreModel,researcher);
   m = await update({grilling:true});
-  const original = await readFile(new URL('../vendor/aif-ext-grilling/injections/explore-grilling.md',import.meta.url),'utf8');
-  assert.ok((await prompt('research',m.activation)).endsWith(original));
+  assert.ok((await prompt('research',m.activation)).endsWith(grillingText));
   await rpc('stopHandoff','research',{toAif:false});
   // A project which already ran the old JSON Merge Patch may have this stored shape.
   live.bb.storage.database().prepare("UPDATE handoff_thread_research SET value=json_remove(value,'$.exploreModel.reasoningLevel') WHERE threadId=?").run('research');
   live = await live.harness.lifecycle.reload(plugin); stub();
   m = await arm('research');
   assert.deepEqual(m.planner,researcher);
-  assert.ok((await prompt('research',m.activation)).endsWith(original));
+  assert.ok((await prompt('research',m.activation)).endsWith(grillingText));
   const direct = await arm('direct');
   assert.equal(direct.research.explore,false);
   assert.doesNotMatch(await prompt('direct',direct.activation),/aif-explore|handoff-brief/);
