@@ -1,0 +1,85 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, writeFile, rm,readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { prepareGroup,nextGroup,reserveGroup } from '../handoff-execution.ts';
+import { checkpointGroup } from '../handoff-checkpoint.ts';
+import type { Manifest } from '../handoff-plan-model.ts';
+import { resolveSettings } from '../handoff-settings.ts';
+import { createFakePluginHost,makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import plugin from '../server.ts';
+import { HandoffStore } from '../handoff-store.ts';
+import { HandoffRuntime } from '../handoff-runtime.ts';
+
+const settings=resolveSettings({providerId:'codex',model:'test',reasoningLevel:null},{parallel:4});
+function plan():Manifest {
+  return {entry:'plans/one.md',version:'v',format:'test',verification:'check',documents:[{path:'plans/one.md',text:'plan'}],
+    tasks:[1,2,3,4].map(id=>({id,source:'plan.md',phase:1,title:'Task '+id,detail:'Edit file '+id,kind:'code',files:['src/f'+id],done:false,dependsOn:[]}))};
+}
+test('scheduler respects formats, limits, completed dependencies, overlap and sequential fallback',()=>{
+  for(const entry of ['plans/full.md','PLAN.md','plans/ultra/index.md','FIX_PLAN.md']){
+    for(const limit of [1,2,3,4] as const){
+      const m={...plan(),entry};
+      assert.equal(nextGroup(m,{...settings,parallel:limit},false).ids.length,/index|FIX/.test(entry)?1:limit);
+      assert.equal(nextGroup(m,{...settings,git:false},false).ids.length,1);
+    }
+  }
+  const m=plan();m.tasks[1].files=['src/f1/sub'];m.tasks[2].dependsOn=[1];
+  assert.deepEqual(nextGroup(m,settings,false).ids,[1,4]);m.tasks[0].done=true;
+  assert.deepEqual(nextGroup(m,settings,false).ids,[2,3,4]);
+  m.tasks[1].dependsOn=[99];assert.ok(nextGroup(m,settings,false).sequential);
+  m.tasks[1].dependsOn=[3];m.tasks[2].dependsOn=[2];assert.ok(nextGroup(m,settings,false).sequential);
+});
+test('checkpoint preserves foreign staged, unstaged and untracked files and workers start at the verified SHA',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'handoff-group-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const git=(cwd:string,...args:string[])=>execFileSync('git',['-C',cwd,...args],{encoding:'utf8'}).trim();
+  git(root,'init','-qb','main');git(root,'config','user.name','Test');git(root,'config','user.email','test@localhost');
+  await writeFile(join(root,'base'),'base');git(root,'add','base');git(root,'commit','-qm','base');
+  const sub=join(root,'part');await mkdir(sub);
+  await writeFile(join(sub,'plan.md'),'ours');
+  const docs=[{path:'plan.md',text:'ours'}],prepare=()=>checkpointGroup({root:sub,branch:'main',docs});
+  await writeFile(join(root,'other'),'outside');await assert.rejects(prepare,/other/);
+  git(root,'add','other');await assert.rejects(prepare,/other/);assert.equal(git(root,'show',':other'),'outside');
+  git(root,'commit','-qm','other');await writeFile(join(root,'base'),'changed');await assert.rejects(prepare,/base/);
+  await writeFile(join(root,'base'),'base');await writeFile(join(sub,'plan.md'),'mixed');git(sub,'add','plan.md');
+  await writeFile(join(sub,'plan.md'),'ours');await assert.rejects(prepare,/staged/);
+  git(sub,'add','plan.md');const {sha}=await prepare();assert.equal(sha,git(root,'rev-parse','HEAD'));assert.equal(git(root,'status','--porcelain'),'');
+  assert.equal((await prepare()).sha,sha);
+  for(const id of [1,2]){
+    const dir=await mkdtemp(join(tmpdir(),'handoff-copy-'));
+    t.after(()=>rm(dir,{recursive:true,force:true}));
+    git(root,'worktree','add','-q','--detach',dir,sha);
+    await writeFile(join(dir,'part','file'+id),'worker result '+id);
+    git(dir,'add','-A');assert.equal(git(dir,'diff','--cached','--name-only'),'part/file'+id);
+    assert.equal(git(dir,'rev-parse','HEAD'),sha);assert.equal(await readFile(join(dir,'part/plan.md'),'utf8'),'ours');
+  }
+});
+test('partial spawn is reconciled across reload and prevents more parallel dispatch',async t=>{
+  let h=createFakePluginHost({pluginId:'aif-chat',agentSkillIds:['aif-chat'],experimental_hostEntry:true});
+  t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
+  let store=new HandoffStore(h.bb.storage.database(),h.bb.log);
+  const run=store.start({threadId:'owner',hostId:'host',projectId:'p',environmentId:'env',branch:'main',settings,request:'build',contextRefs:[],constraints:[],messageId:'r'});
+  const m=plan();
+  const ready=store.transition({runId:run.id,phase:run.phase,revision:1,eventId:'p',decision:'plan',basis:'ok'},{phase:'plan_ready',planVersion:m.version},undefined,{checkout:'/project',artifact:'/project/plan.md',exists:false});
+  const c={root:'/project',settings,brief:'test',checkpoint:async()=> 'sha'};
+  reserveGroup(store,ready,m,c,await prepareGroup(store,ready,m,c),true);
+  const copies:any[]=[];
+  function env(i:number) {return {id:'env-'+i,projectId:'p',hostId:'host',environmentProviderId:'aif-chat-worktree',
+    environmentProviderSelection:{inputs:copies[i-1]},status:i===2?'error':'ready'};}
+  const child=makeThreadResponse({id:'c1',parentThreadId:'owner',projectId:'p',environmentId:'env-1',providerId:'codex'});
+  function stubs(){
+    h.harness.sdk.stub('threads.spawn',({environment}:{environment:{inputs:unknown}})=>{
+      copies.push(environment.inputs);if(copies.length===2)throw new Error('provision failed');return child;
+    });
+    h.harness.sdk.stub('environments.get',()=>env(1));h.harness.sdk.stub('environments.list',()=>[env(1),env(2)]);
+    h.harness.sdk.stub('threads.get',()=>child);h.harness.sdk.stub('threads.events.list',()=>[]);h.harness.sdk.stub('threads.queuedMessages.list',()=>[]);
+  }
+  stubs();await new HandoffRuntime(store,h.bb).sweep();assert.equal(copies.length,2);
+  h=await h.harness.lifecycle.reload(plugin);stubs();store=new HandoffStore(h.bb.storage.database(),h.bb.log);
+  await new HandoffRuntime(store,h.bb).sweep();assert.equal(copies.length,2);
+  assert.deepEqual(store.db.prepare('SELECT state FROM handoff_attempts ORDER BY rowid').all().map(row=>(row as {state:string}).state),['sent','failed','cancelled','cancelled']);
+  assert.deepEqual((await prepareGroup(store,store.get(run.id),m,c)).ids,[1]);
+});

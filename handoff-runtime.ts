@@ -1,3 +1,5 @@
+import type { WorkerCopy } from './handoff-execution.ts';
+import { WORKTREE_PROVIDER_ID,worktreeInputs } from './worktree-provider.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { setTimeout as delay } from 'node:timers/promises';
 import { threadTag } from './live-updates.ts';
@@ -114,14 +116,30 @@ export class HandoffRuntime {
     }
   }
 
+  private workerCopy(a: Attempt): WorkerCopy|null {
+    const row=this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='worker_copy' AND version=?").get(a.runId,a.id) as {value:string}|undefined;
+    return row?JSON.parse(row.value):null;
+  }
+  private sequential(a:Attempt) {
+    this.db.transaction(()=>{
+      this.db.prepare("INSERT OR IGNORE INTO handoff_versions VALUES (?,'execution','sequential',?)").run(a.runId,JSON.stringify('Сбой запуска параллельной группы.'));
+      this.db.prepare("UPDATE handoff_attempts SET state='cancelled',reason='Последовательный остаток плана' WHERE runId=? AND role='coder' AND state='reserved'").run(a.runId);
+    }).immediate();
+  }
+  private async matchesCopy(id:string,run:HandoffRun,spec:WorkerCopy) {
+    const env=await this.bb.sdk.environments.get({environmentId:id});
+    const inputs=worktreeInputs.safeParse(env.environmentProviderSelection?.inputs);
+    return env.projectId===run.projectId && env.hostId===run.hostId && env.environmentProviderId===WORKTREE_PROVIDER_ID && inputs.success &&
+      inputs.data.ref===spec.ref && inputs.data.basePath===spec.basePath && inputs.data.name===spec.name;
+  }
   private ownsThread(t: Pick<Thread, 'parentThreadId' | 'projectId' | 'environmentId'>, a: Attempt, run: HandoffRun) {
     return t.parentThreadId === run.threadId && t.projectId === run.projectId && t.environmentId === a.environmentId;
   }
 
   private async target(a: Attempt, run: HandoffRun) {
-    if (a.resume !== 'resume_if_available' || !['planner','improve','coder'].includes(a.role)) return null;
+    if (a.resume !== 'resume_if_available' || !['planner','improve','coder','task_check'].includes(a.role)) return null;
     const previous = this.db.prepare(`SELECT threadId FROM handoff_attempts WHERE runId=? AND taskId IS ? AND role=? AND environmentId=?
-      AND state='completed' AND sessionId IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(run.id, a.taskId, a.role, a.environmentId) as { threadId: string } | undefined;
+      AND state='completed' AND sessionId IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(run.id, a.taskId,a.role==='task_check'?'coder':a.role,a.environmentId) as { threadId: string } | undefined;
     if (!previous) return null;
     const t = await this.threads.get({ threadId: previous.threadId });
     if (!this.ownsThread(t, a, run) || t.archivedAt || t.deletedAt || t.status === 'error') return null;
@@ -147,12 +165,28 @@ export class HandoffRuntime {
       const readOnly = ['peer','review','tests','security','check'].includes(a.role);
       const submission = readOnly ? { input: [{ type:'text' as const, text:a.message, mentions:[{ start:0,end:5,
         resource:{ kind:'command' as const, trigger:'/' as const, name:'plan',source:'command' as const, origin:'builtin' as const,label:'plan',argumentHint:null } }] }] } : { prompt:a.message };
-      const thread = await this.threads.spawn({ projectId: run.projectId, parentThreadId: run.threadId, environment: { type: 'reuse', environmentId: a.environmentId },
+      const copy=this.workerCopy(a);
+      let thread:Thread;
+      try {
+        thread=await this.threads.spawn({projectId:run.projectId,parentThreadId:run.threadId,environment:copy?
+          {type:'provider',environmentProviderId:WORKTREE_PROVIDER_ID,inputs:copy,machine:{type:'existing',hostId:run.hostId}}:
+          {type:'reuse',environmentId:a.environmentId},
         providerId: selection.providerId, title: 'Handoff · ' + a.role, ...submission, parentNotifications: 'off', ...execution });
+      } catch(error) {
+        if(copy)this.sequential(a);
+        throw error;
+      }
+      if(copy) {
+        if(!thread.environmentId || !await this.matchesCopy(thread.environmentId,run,copy)) {
+          this.sequential(a);
+          throw new EvidenceError('BB не подтвердил общую базу и рабочую копию кодера.');
+        }
+        a.environmentId=thread.environmentId;
+      }
       if (!this.ownsThread(thread, a, run)) throw new EvidenceError('BB вернул исполнителя в другой среде.');
       a.threadId = thread.id;
     }
-    this.db.prepare("UPDATE handoff_attempts SET state='sent', threadId=?, reason=NULL WHERE id=? AND state='uncertain'").run(target?.id ?? a.threadId, a.id);
+    this.db.prepare("UPDATE handoff_attempts SET state='sent', threadId=?, environmentId=?, reason=NULL WHERE id=? AND state='uncertain'").run(target?.id ?? a.threadId,a.environmentId,a.id);
   }
 
   private async locate(a: Attempt, run: HandoffRun) {
@@ -160,6 +194,21 @@ export class HandoffRuntime {
       const t = await this.threads.get({ threadId: a.threadId });
       if (!this.ownsThread(t, a, run)) throw new EvidenceError('Родитель или среда треда изменились.');
       return t;
+    }
+    const copy=this.workerCopy(a);
+    if(copy){
+      const envs=await this.bb.sdk.environments.list({projectId:run.projectId,hostId:run.hostId,environmentProviderId:WORKTREE_PROVIDER_ID});
+      const matches=envs.filter(e=>{
+        const i=worktreeInputs.safeParse(e.environmentProviderSelection?.inputs);
+        return i.success && i.data.name===copy.name && i.data.basePath===copy.basePath && i.data.ref===copy.ref;
+      });
+      if(matches.length!==1)return null;
+      a.environmentId=matches[0].id;
+      if(matches[0].status==='error'){
+        this.sequential(a);
+        this.db.prepare("UPDATE handoff_attempts SET state='failed',reason='Не удалось создать рабочую копию.',environmentId=? WHERE id=? AND state='uncertain'").run(a.environmentId,a.id);
+        return null;
+      }
     }
     const summary = await this.threads.childSummary({ threadId: run.threadId });
     if (!summary.nonDeletedChildCount) return null;
@@ -189,7 +238,10 @@ export class HandoffRuntime {
     }
     const t = await this.locate(a, run);
     if (!t) throw new EvidenceError('Исход запуска не подтверждён журналом BB.');
-    const trace = evidence(await this.history(t.id), a.message);
+    const rows=await this.history(t.id);
+    const trace=evidence(rows,a.message);
+    if(a.role==='task_check' && trace && !trace.output && trace.status==='completed' && rows.some(r=>r.type==='item/completed'&&r.scope.kind==='turn'&&r.scope.turnId===trace.turnId&&r.data.item.type==='commandExecution'))
+      trace.output='Команды записаны в журнал BB.';
     const queue = await this.threads.queuedMessages.list({ threadId: t.id });
     const owned = queue.filter(entry => textMatches(entry.content, a.message));
     if (this.store.get(run.id).stopping) {
@@ -210,8 +262,8 @@ export class HandoffRuntime {
       trace.status && trace.status !== 'completed' ? 'Попытка прервана. Требуется возобновление.' :
       trace.status === 'completed' && !trace.output ? 'Завершённый turn не содержит отчёта.' :
       !trace.status && t.status === 'idle' && !owned.length ? 'BB ожидает. Завершение этой попытки не подтверждено.' : null;
-    this.db.prepare(`UPDATE handoff_attempts SET state='sent',threadId=?,turnId=?,requestId=?,sessionId=?,effective=?,reportedModel=?,fallback=?,reason=? WHERE id=?`)
-      .run(t.id, trace.turnId, trace.requestId, trace.sessionId, trace.execution ? JSON.stringify({ ...trace.execution, providerId: t.providerId }) : null,
+    this.db.prepare(`UPDATE handoff_attempts SET state='sent',threadId=?,environmentId=?,turnId=?,requestId=?,sessionId=?,effective=?,reportedModel=?,fallback=?,reason=? WHERE id=?`)
+      .run(t.id,a.environmentId, trace.turnId, trace.requestId, trace.sessionId, trace.execution ? JSON.stringify({ ...trace.execution, providerId: t.providerId }) : null,
         trace.fallback?.to ?? null, trace.fallback ? JSON.stringify(trace.fallback) : null, reason, a.id);
     if (reason) {
       if (reason !== a.reason) this.bb.log.warn(`handoff paused attempt=${a.id}`);

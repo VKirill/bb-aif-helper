@@ -1,3 +1,4 @@
+import type { WorkerCopy } from './handoff-execution.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { randomUUID } from 'node:crypto';
 import { handoffRunSchema, type HandoffRun } from './model.ts';
@@ -6,8 +7,8 @@ type Database = ReturnType<BbPluginApi['storage']['database']>;
 type Phase = HandoffRun['phase'];
 export type Selection = { providerId: string; model: string; reasoningLevel: string | null };
 export type AttemptSpec = {
-  role: 'coder' | 'planner' | 'grilling' | 'improve' | 'peer' | 'formatter' | 'fast_fix' | 'verify' | 'review' | 'check' | 'tests' | 'security';
-  resume?: 'resume_if_available' | 'never'; environmentId?: string;
+  role: 'coder' | 'planner' | 'grilling' | 'improve' | 'peer' | 'task_check' | 'formatter' | 'fast_fix' | 'verify' | 'review' | 'check' | 'tests' | 'security';
+  resume?: 'resume_if_available' | 'never'; environmentId?: string; copy?: WorkerCopy;
   taskId: string | null; round: number; selection: Selection; message: string;
 };
 type Workspace = { checkout: string; artifact: string; exists: boolean };
@@ -74,7 +75,7 @@ export class HandoffStore {
     }).immediate();
   }
 
-  transition(event: RunEvent, changes: RunChanges, effect?: AttemptSpec, workspace?: Workspace) {
+  transition(event: RunEvent, changes: RunChanges, effect?: AttemptSpec | AttemptSpec[], workspace?: Workspace) {
     return this.db.transaction(() => {
       const run = this.get(event.runId);
       if (this.db.prepare('SELECT 1 FROM handoff_events WHERE runId=? AND eventId=?').get(run.id, event.eventId)) return run;
@@ -92,7 +93,7 @@ export class HandoffStore {
       const next = handoffRunSchema.parse({ ...run, ...(reason ? { reason } : changes), revision: run.revision + 1 });
       if (!reason && effect) {
         if (next.stopping) throw new Error('Остановка Run уже началась.');
-        this.reserveAttempt(next, effect);
+        for (const spec of Array.isArray(effect) ? effect : [effect]) this.reserveAttempt(next,spec);
       }
       const active = !['done', 'verified', 'stopped'].includes(next.phase);
       if (!active) {
@@ -120,6 +121,7 @@ export class HandoffStore {
 
   private reserveAttempt(run: HandoffRun, effect: AttemptSpec) {
     const id = randomUUID();
+    if (effect.copy) this.db.prepare("INSERT INTO handoff_versions VALUES (?,'worker_copy',?,?)").run(run.id,id,JSON.stringify(effect.copy));
     this.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,planVersion,candidate,state,environmentId,resume,requested,message)
       VALUES (?,?,?,?,?,?,?,'reserved',?,?,?,?)`).run(id, run.id, effect.role, effect.taskId, effect.round, run.planVersion,
         run.candidate, effect.environmentId ?? run.environmentId, effect.resume ?? 'never', JSON.stringify(effect.selection), (['peer','review','tests','security','check'].includes(effect.role) ? '/plan ' : '') + effect.message + '\n<!-- handoff-attempt:' + id + ' -->');

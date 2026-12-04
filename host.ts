@@ -1,3 +1,5 @@
+import { saveTaskReport,captureCandidate,candidateDiff,preparePatch,applyPatch } from './handoff-candidate.ts';
+import { checkpointGroup } from './handoff-checkpoint.ts';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { handoffWorkspace } from './handoff-workspace.ts';
@@ -85,7 +87,10 @@ export default experimental_defineHostEntry({
     markPlanVerified: input => markPlanVerified(input),
     createWorktree: input => createWorktree(input),
     planDestination, preparePlanBranch, loadManifest: input => loadManifest(input), updatePlanBundle,
-    handoffEntryFacts,
+    saveTaskReport:input=>saveTaskReport(input),
+    captureCandidate:input=>captureCandidate(input),candidateDiff:input=>candidateDiff(input),
+    preparePatch:input=>preparePatch(input),applyPatch:input=>applyPatch(input),
+    checkpointGroup, handoffEntryFacts,
     handoffConfig: ({ root }) => inheritedVerifyMode(root),
     handoffWorkspace,
     removeWorktree: input => removeWorktree(input),

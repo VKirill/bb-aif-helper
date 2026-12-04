@@ -1,7 +1,8 @@
 import type { Manifest } from './handoff-plan-model.ts';
 import { documentSchema, reportBlock } from './handoff-plan-model.ts';
 import type { HandoffRun } from './model.ts';
-import type { HandoffStore, AttemptSpec } from './handoff-store.ts';
+import { prepareGroup,reserveGroup,type GroupContext } from './handoff-execution.ts';
+import type { HandoffStore } from './handoff-store.ts';
 import type { Settings } from './handoff-settings.ts';
 
 type Docs = Manifest['documents'];
@@ -31,18 +32,8 @@ export function formattedPlan(doc:string,reply?:string): string | null {
   return checked.test(converted)?before+converted+after:doc;
 }
 
-type Context = {settings:Settings;brief:unknown;read():Promise<Manifest>;write(m:Manifest,docs:Docs):Promise<Manifest>};
+type Context = GroupContext & {read():Promise<Manifest>;write(m:Manifest,docs:Docs):Promise<Manifest>};
 type Pending = { role:'fast_fix'|'formatter'; attemptId:string; version:string; comment:string; after?:Docs };
-export function coderEffect(run:HandoffRun,m:Manifest,t:Manifest['tasks'][number],settings:Settings,brief:unknown): AttemptSpec {
-  if (!settings.coder) throw new Error('Выберите модель кодера.');
-  const message=['Выполни только назначенную Task '+t.id+' по правилам $aif-implement. Не запускай другие задачи, треды, commit/push или смену ветки. Координатор сам ведёт checklist.',
-    'Run '+run.id+'. Исходная задача: '+run.request,'Сводка и ограничения: '+JSON.stringify(brief),'План: '+m.entry+' · '+m.version,
-    'Источник задачи: '+t.source,'Задание: '+t.detail,'База: '+(run.base??'снимок рабочей папки'),
-    'Files — подсказка. Изменяй необходимые файлы в границах задачи. Выполни локальную проверку и дай отчёт с командой, результатом и изменёнными файлами.',
-    settings.git?'Сохрани текущую ветку.':'Git отключён.'].join('\n');
-  return {role:'coder',taskId:String(t.id),round:1,selection:settings.coder,message,resume:'resume_if_available'};
-}
-
 export class HandoffReady {
   constructor(private store:HandoffStore) {}
   private get db(){return this.store.db;}
@@ -70,22 +61,14 @@ export class HandoffReady {
     }).immediate();
   }
 
-  private start(run:HandoffRun,c:Context,m:Manifest) {
-    const done=new Set(m.tasks.filter(t=>t.done).map(t=>t.id));
-    const work=m.tasks.filter(t=>!t.done && t.kind==='code');
-    const first=work.find(t=>t.dependsOn.every(id=>done.has(id)))??work[0];
-    this.db.transaction(()=>{
-      for(const t of m.tasks) this.db.prepare('INSERT INTO handoff_tasks VALUES (?,?,?) ON CONFLICT(runId,taskId) DO UPDATE SET value=excluded.value')
-        .run(run.id,String(t.id),JSON.stringify({task:t,state:t.done?'completed':'pending',planVersion:m.version}));
-      this.put(run,'plan',m.version,m);
-      this.store.transition(this.event(run,'start_implementation'),{phase:'implementing',acceptedVersion:m.version,planVersion:m.version,
-        reason:null,taskId:first?String(first.id):null}, first?coderEffect(run,m,first,c.settings,c.brief):undefined);
-    }).immediate();
+  private async start(run:HandoffRun,c:Context,m:Manifest) {
+    const group=await prepareGroup(this.store,run,m,c);
+    reserveGroup(this.store,run,m,c,group,true);
   }
   async action(run:HandoffRun,c:Context,action:ReadyAction,comment:string) {
     if(run.phase!=='plan_ready'||run.stopping||c.settings.control!=='manual'||this.artifact(run,'ready','pending')) throw new Error('Ручное действие сейчас недоступно.');
     const m=this.artifact<Manifest>(run,'plan',run.planVersion!)!;
-    if(action==='start_implementation'){this.start(run,c,m);return;}
+    if(action==='start_implementation'){await this.start(run,c,m);return;}
     if(!comment.trim()) throw new Error('Введите содержательный комментарий к плану.');
     if(action==='fast_fix'){this.launch(run,c,m,'fast_fix',comment);return;}
     const last=this.db.prepare("SELECT id FROM handoff_attempts WHERE runId=? AND role='planner' AND state='completed' ORDER BY rowid DESC LIMIT 1").get(run.id) as {id:string}|undefined;
@@ -108,7 +91,7 @@ export class HandoffReady {
       if(c.settings.control==='manual')return;
       const text=formattedPlan(m.documents[0].text);
       if(text===null){this.launch(run,c,m,'formatter','');return;}
-      if(text===m.documents[0].text){this.start(run,c,m);return;}
+      if(text===m.documents[0].text){await this.start(run,c,m);return;}
       this.put(run,'ready','pending',{role:'formatter',attemptId:'local',version:m.version,comment:'',after:[{...m.documents[0],text},...m.documents.slice(1)]});
       return;
     }
@@ -136,10 +119,11 @@ export class HandoffReady {
       if (p.role!=='fast_fix' || !(error instanceof Error) || !error.message.includes('Ошибка проверки предложенной редакции:')) throw error;
       this.rejectFix(run,error); return;
     }
+    const group=p.role==='formatter'?await prepareGroup(this.store,run,updated,c):null;
     this.db.transaction(()=>{
       this.put(run,'plan',updated.version,updated);
       this.db.prepare("DELETE FROM handoff_versions WHERE runId=? AND kind='ready' AND version='pending'").run(run.id);
-      if(p.role==='formatter')this.start(run,c,updated);
+      if(group)reserveGroup(this.store,run,updated,c,group,true);
       else this.store.transition(this.event(run,'fast_fix_saved'),{planVersion:updated.version,reason:null});
     }).immediate();
   }

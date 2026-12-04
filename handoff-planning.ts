@@ -36,7 +36,7 @@ export class HandoffPlanning {
     const p = this.value<Packet>(run,'planning','packet');
     if (!p) throw new Error('Пакет Run не найден.');
     const row = this.db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as {value:string};
-    return { settings: settingsSchema.parse(JSON.parse(row.value)), brief:p.brief,
+    return { root:p.destination.checkout, branch:p.destination.branch, settings: settingsSchema.parse(JSON.parse(row.value)), brief:p.brief,
       read: () => this.ops.load(run,p.options,p.destination,p.brief),
       write: (m:Manifest, after:Manifest['documents']) => write(p,m,after) };
   }
@@ -140,7 +140,7 @@ export class HandoffPlanning {
       'Не запускай следующий этап, внешний MCP sync или отдельное согласование сводки. Для независимых технических вопросов используй настройки разведчиков BB Helper. Один вопрос каждому, вернуть факты с путями. План пишет планировщик.',
       'Исходная переписка @thread:' + run.threadId + '. Вложения и ссылки: ' + JSON.stringify(run.contextRefs),
       'Исходный запрос (дословно):\n' + run.request, 'Сводка и цитаты: ' + JSON.stringify(p.brief),
-      'Для проверки формата укажи цель, границы и вне объёма, ## Definition of Done с общими проверками. Для каждой Task N укажи Files и Depends on в checklist, локальную проверку и ожидаемый результат. Сохрани Original Request.',
+      'Для проверки формата укажи цель, границы и вне объёма, ## Definition of Done с общими проверками. Для каждой Task N укажи Files и Depends on в checklist, локальную проверку и ожидаемый результат. Укажи точную исполняемую команду проверки отдельной строкой «Проверка: `команда`» или в блоке sh/bash в описании задачи. Сохрани Original Request.',
       'В конце верни блок Markdown handoff-plan с JSON {"kind":"written","entry":"путь"} или {"kind":"question","question":"продуктовый выбор","options":["вариант"]}.',
       feedback,
     ].filter(Boolean).join('\n');

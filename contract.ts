@@ -33,7 +33,14 @@ const chipScoringInput = z.object({
 }).strict();
 export type ChipScoringInput = z.infer<typeof chipScoringInput>;
 const rootPlan = z.object({ root: z.string().min(1), options: planOptions });
+const runFolder = z.object({root:z.string(),runId:z.string().uuid()});
 export const hostContract = defineRpcContract({
+  saveTaskReport:{input:runFolder.extend({file:z.string()}),output:z.object({file:z.string(),hash:z.string()})},
+  captureCandidate:{input:runFolder.extend({git:z.boolean(),exclude:z.array(z.string())}),output:z.object({id:z.string(),head:z.string().nullable()})},
+  candidateDiff:{input:runFolder.extend({base:z.string(),candidate:z.string()}),output:z.object({files:z.array(z.string()),deleted:z.array(z.string()),diff:z.string(),base:z.string(),candidate:z.string()})},
+  preparePatch:{input:runFolder.extend({worker:z.string(),attempt:z.string(),sha:z.string(),exclude:z.array(z.string())}),output:z.object({id:z.string(),files:z.array(z.string())})},
+  applyPatch:{input:runFolder.extend({id:z.string(),recover:z.boolean()}),output:z.object({applied:z.literal(true)})},
+  checkpointGroup: { input:z.object({root:z.string(),docs:z.array(documentSchema),branch:z.string().min(1)}),output:z.object({sha:z.string()}) },
   planDestination: { input: rootPlan, output: destinationSchema },
   preparePlanBranch: { input: rootPlan.extend({ destination: destinationSchema }), output: z.object({ ok: z.literal(true) }) },
   loadManifest: { input: rootPlan.extend({ entry: z.string(), evidence: evidenceSchema }), output: manifestSchema },

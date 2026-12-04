@@ -1,0 +1,131 @@
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { type Group, type GroupContext, type Task,prepareGroup,reserveGroup } from './handoff-execution.ts';
+import type { HandoffStore } from './handoff-store.ts';
+import type { HandoffRun } from './model.ts';
+import type { Manifest } from './handoff-plan-model.ts';
+
+type Attempt={id:string;state:string;threadId:string;turnId:string;environmentId:string;taskId:string;role:string};
+type Evidence={seq:number;command:string;cwd:string;exitCode:number;outputRef:string;report:{file:string;hash:string}|null};
+type Receipt={patch?:string;applied?:boolean;checked?:Evidence[];writeIntent?:boolean;candidate?:string};
+export type ResultContext=GroupContext & {root:string;read():Promise<Manifest>;write(m:Manifest,docs:Manifest['documents']):Promise<Manifest>;
+  capture(m:Manifest):Promise<string>; diff(base:string,candidate:string):Promise<{files:string[];diff:string}>;
+  patch(worker:string,attempt:string,sha:string,m:Manifest):Promise<{id:string}>;
+  report?(file:string):Promise<{file:string;hash:string}>;
+  apply(id:string,recover:boolean):Promise<unknown>};
+export function taskCommands(t:Task){
+  const explicit=[...t.detail.matchAll(/(?:Проверка|Verification|Check):[ \t]*\x60([^\x60\n]+)\x60/gi)].map(m=>m[1].trim());
+  if(explicit.length)return explicit;
+  return [...t.detail.matchAll(/^\x60{3}(?:sh|bash|shell)\s*\n([\s\S]*?)^\x60{3}$/gm)].flatMap(m=>m[1].trim().split('\n').filter(l=>l.trim() && !l.startsWith('#')));
+}
+export function completedLedger(m:Manifest,id:number) {
+  const d=m.documents[0];
+  const section=/^## (?:Tasks|Задачи)\s*$/m.exec(d.text);
+  if(!section)throw new Error('В принятом плане нет раздела Tasks.');
+  const at=section.index+section[0].length;
+  const rest=d.text.slice(at),end=rest.search(/^## /m);
+  const ledger=end<0?rest:rest.slice(0,end);
+  const line=new RegExp('^([ \\t]*- )\\[ \\]( Task '+id+':)','gm');
+  if(Array.from(ledger.matchAll(line)).length!==1)throw new Error('Изменилась строка Task '+id+'.');
+  return [{...d,text:d.text.slice(0,at)+ledger.replace(line,'$1[x]$2')+(end<0?'':rest.slice(end))},...m.documents.slice(1)];
+}
+export class HandoffResults {
+  constructor(private store:HandoffStore,private bb:BbPluginApi){}
+  private get db(){return this.store.db;}
+  private artifact<T>(run:HandoffRun,kind:string,version:string){
+    const row=this.db.prepare('SELECT value FROM handoff_versions WHERE runId=? AND kind=? AND version=?').get(run.id,kind,version) as {value:string}|undefined;
+    return row?JSON.parse(row.value) as T:null;
+  }
+  private put(run:HandoffRun,kind:string,version:string,value:unknown){
+    this.db.prepare('INSERT OR REPLACE INTO handoff_versions VALUES (?,?,?,?)').run(run.id,kind,version,JSON.stringify(value));
+  }
+  private event(run:HandoffRun,decision:string,basis:string){
+    return {runId:run.id,phase:run.phase,revision:run.revision,eventId:decision+'-'+run.revision,decision,basis};
+  }
+  private async evidence(a:Attempt,root:string,commands:string[]){
+    const evidence=new Map<string,Evidence>();
+    let cursor=0;
+    for(;;){
+      const rows=await this.bb.sdk.threads.events.list({threadId:a.threadId,afterSeq:String(cursor),order:'asc',types:['item/completed'],limit:'100'});
+      for(const row of rows){
+        if(row.type!=='item/completed'||row.scope.kind!=='turn'||row.scope.turnId!==a.turnId)continue;
+        const item=row.data.item;
+        if(item.type!=='commandExecution'||item.cwd!==root||typeof item.exitCode!=='number'||item.approvalStatus||!['completed','failed'].includes(item.status))continue;
+        const command=commands.find(c=>[c,"/bin/bash -lc '"+c+"'","/bin/sh -c '"+c+"'"].includes(item.command));
+        if(command)evidence.set(command,{seq:row.seq,command,cwd:root,exitCode:item.exitCode,outputRef:a.threadId+'#msg='+row.seq,report:null});
+      }
+      if(rows.length<100)break;
+      const last=rows.at(-1)!.seq;if(last<=cursor)throw new Error('Некорректная страница команд BB.');cursor=last;
+    }
+    return commands.flatMap(c=>evidence.has(c)?[evidence.get(c)!]:[]);
+  }
+  async advance(run:HandoffRun,c:ResultContext){
+    const m=this.artifact<Manifest>(run,'plan',run.planVersion!)!;
+    const group=this.artifact<Group>(run,'execution','group');
+    if(!group)throw new Error('Не найдена активная группа.');
+    const attempts=this.db.prepare("SELECT * FROM handoff_attempts WHERE runId=? AND role IN ('coder','task_check') ORDER BY rowid DESC").all(run.id) as Attempt[];
+    if(attempts.some(a=>['sent','reserved','uncertain'].includes(a.state)))return;
+    for(const id of group.ids){
+      const task=m.tasks.find(t=>t.id===id)!;
+      if(task.done)continue;
+      if(task.kind!=='code')return;
+      const coder=attempts.find(a=>a.taskId===String(id)&&a.role==='coder');
+      if(!coder||['cancelled','failed'].includes(coder.state))continue;
+      if(coder.state!=='completed')throw new Error('Не подтверждено завершение кодера '+id);
+      await this.finish(run,m,task,coder,group,c,attempts);return;
+    }
+    if(m.tasks.some(t=>!t.done)){
+      reserveGroup(this.store,run,m,c,await prepareGroup(this.store,run,m,c),false);return;
+    }
+    const candidate=await c.capture(m);
+    if((await c.read()).version!==m.version || candidate!==run.candidate)throw new Error('План или кандидат изменился перед Verify.');
+    this.store.transition(this.event(run,'verify_candidate',candidate),{phase:'verify',candidate,verifyRound:1,reason:null});
+  }
+  private async finish(run:HandoffRun,m:Manifest,t:Task,coder:Attempt,group:Group,c:ResultContext,attempts:Attempt[]){
+    const receipt=this.artifact<Receipt>(run,'task_result',coder.id)??{};
+    const record=()=>this.put(run,'task_result',coder.id,receipt);
+    if(!receipt.writeIntent && (await c.read()).version!==m.version)throw new Error('Сохранённый комплект плана изменён вне Run.');
+    if(group.ids.length>1&&!receipt.applied){
+      const recover=!!receipt.patch;
+      if(!receipt.patch){
+        const env=await this.bb.sdk.environments.get({environmentId:coder.environmentId});
+        if(!env.path||env.projectId!==run.projectId||env.hostId!==run.hostId)throw new Error('Недоступна рабочая копия Task '+t.id);
+        receipt.patch=(await c.patch(env.path,coder.id,group.sha!,m)).id;record();
+      }
+      await c.apply(receipt.patch,recover);receipt.applied=true;record();
+    }
+    if(!group.snapshot)throw new Error('Нет исходного снимка группы для проверки изменений.');
+    if(!receipt.checked){
+      const commands=taskCommands(t);
+      if(!commands.length)throw new Error('В плане отсутствует исполняемая команда проверки Task '+t.id);
+      if(!receipt.candidate){receipt.candidate=await c.capture(m);record();}
+      const delta=await c.diff(run.candidate??group.snapshot,receipt.candidate);
+      if(!delta.files.length)throw new Error('Task '+t.id+' не содержит изменений.');
+      const check=attempts.find(a=>a.role==='task_check'&&a.taskId===String(t.id));
+      if(!check){
+        if(!c.settings.coder)throw new Error('Не выбрана модель кодера.');
+        this.store.transition(this.event(run,'local_check',coder.id),{reason:null},{role:'task_check',taskId:String(t.id),round:1,
+          selection:c.settings.coder,resume:'resume_if_available',message:['Проверь результат Task '+t.id+' в исходной папке '+c.root+'. Сохрани код и план.',
+          'Осмотри изменения. Выполни каждую команду плана отдельным вызовом, точно в указанной папке со штатными правами BB.',
+          ...commands,'Критерий: '+t.detail,'Изменённые файлы: '+delta.files.join(', '),delta.diff,'Если создан штатный отчёт, закончи ответ строкой HANDOFF_REPORT и относительным путём через пробел.'].join('\n')});
+        return;
+      }
+      if(check.state!=='completed')return;
+      const facts=await this.evidence(check,c.root,commands);
+      if(facts.length!==commands.length)throw new Error('Task '+t.id+': не все команды подтверждены журналом BB.');
+      const output=this.db.prepare('SELECT value FROM handoff_results WHERE attemptId=?').get(check.id) as {value:string};
+      const file=output.value.trimEnd().match(/(?:^|\n)HANDOFF_REPORT ([^\n]+)$/)?.[1];
+      if(file && c.report){const report=await c.report(file);for(const fact of facts)fact.report=report;}
+      receipt.checked=facts;record();
+    }
+    const failed=receipt.checked.find(f=>f.exitCode!==0);
+    if(failed)throw new Error('Task '+t.id+': код выхода '+failed.exitCode+' · '+failed.outputRef);
+    if(await c.capture(m)!==receipt.candidate)throw new Error('Кандидат изменился во время проверки Task '+t.id+'.');
+    receipt.writeIntent=true;record();
+    const updated=await c.write(m,completedLedger(m,t.id));
+    this.db.transaction(()=>{
+      this.put(run,'plan',updated.version,updated);
+      this.db.prepare("UPDATE handoff_tasks SET value=json_set(value,'$.state','completed','$.result',?) WHERE runId=? AND taskId=?").run(coder.id,run.id,String(t.id));
+      this.store.transition(this.event(run,'task_completed',coder.id),{planVersion:updated.version,candidate:receipt.candidate,taskId:String(t.id),reason:null});
+    }).immediate();
+  }
+}

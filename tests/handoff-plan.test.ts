@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, cp, rm } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
-import { execFileSync } from 'node:child_process';
+import { execFileSync,spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
+import { captureCandidate,candidateDiff,saveTaskReport } from '../handoff-candidate.ts';
+import { HandoffResults } from '../handoff-results.ts';
 import { HandoffRuntime } from '../handoff-runtime.ts';
 import { HandoffStore } from '../handoff-store.ts';
 import { resolveSettings } from '../handoff-settings.ts';
@@ -168,12 +170,12 @@ test('plan-checker covers ready, mixed, complete model output, fragment, empty a
   assert.equal(formattedPlan('# Plan\n- Do work','fragment'),'# Plan\n- [ ] Do work');
   assert.throws(()=>formattedPlan(old,'  '),/Пустой/);
 });
-test('manual fast_fix preserves the complete bundle and reserves one coder on direct start',async t=>{
+for(const exit of [0,1])for(const withReport of [false,true])test('manual fast_fix through Verify, command exit '+exit+', native report '+withReport,async t=>{
   const root=await project(t), options={...initial(),mode:'ultra' as const};
   const h=createFakePluginHost({pluginId:'aif-chat',agentSkillIds:['aif-chat'],experimental_hostEntry:true});
   t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
   const store=new HandoffStore(h.bb.storage.database(),h.bb.log);
-  const settings=resolveSettings({providerId:'codex',model:'test',reasoningLevel:null},{control:'manual'});
+  const settings=resolveSettings({providerId:'codex',model:'test',reasoningLevel:null},{control:'manual',git:false});
   const run=store.start({threadId:'owner',hostId:'host',projectId:'p',environmentId:'env',branch:null,settings,request,contextRefs:[],constraints:[],messageId:'r'});
   options.runId=run.id;
   const d=await planDestination({root,options});const entry=d.entry;
@@ -184,7 +186,12 @@ test('manual fast_fix preserves the complete bundle and reserves one coder on di
   store.transition({runId:run.id,revision:1,phase:'grilling',eventId:'plan',decision:'ready',basis:'test'},
     {phase:'plan_ready',planVersion:m.version},undefined,d);
   const ready=new HandoffReady(store);const get=()=>store.get(run.id);
-  const c={settings,brief,read:()=>loadManifest(input),write:(before:typeof m,after:typeof m.documents)=>updatePlanBundle({...input,before,after})};
+  const artifacts=await project(t);
+  const scope={root,runId:run.id};
+  const c={settings,brief,root,report:(file:string)=>saveTaskReport({...scope,file},artifacts),capture:async(m:Awaited<ReturnType<typeof loadManifest>>)=>(await captureCandidate({...scope,git:false,exclude:m.documents.map(d=>d.path)},artifacts)).id,
+    diff:(base:string,candidate:string)=>candidateDiff({...scope,base,candidate},artifacts),
+    patch:async()=>{throw new Error('single coder should not transfer patches');},apply:async()=>{throw new Error('unexpected apply');},
+    read:()=>loadManifest(input),write:(before:typeof m,after:typeof m.documents)=>updatePlanBundle({...input,before,after})};
   const count=(role:string)=>store.db.prepare('SELECT id FROM handoff_attempts WHERE role=?').all(role).length;
   function finish(value:string){
     const a=store.db.prepare("SELECT id FROM handoff_attempts WHERE role='fast_fix' ORDER BY rowid DESC LIMIT 1").get() as {id:string};
@@ -195,7 +202,7 @@ test('manual fast_fix preserves the complete bundle and reserves one coder on di
   await ready.action(get(),c,'fast_fix','Исправь фазу.'); finish('fragment'); await ready.advance(get(),c);
   assert.equal(get().planVersion,m.version);assert.equal(count('coder'),0);
   await ready.action(get(),c,'fast_fix','Исправь фазу.');
-  const docs=m.documents.map((d,i)=>i?{...d,text:d.text+'\nПроверить также цвет.'}:d);
+  const docs=m.documents.map((d,i)=>i?{...d,text:d.text+'\nПроверить также цвет.\nПроверка: `node --check app.js`'}:d);
   finish('```handoff-documents\n'+JSON.stringify(docs)+'\n```');await ready.advance(get(),c);
   const fixed=get();assert.equal(fixed.phase,'plan_ready');assert.notEqual(fixed.planVersion,m.version);
   assert.equal(count('coder'),0);await ready.action(fixed,c,'start_implementation','');
@@ -212,4 +219,41 @@ test('manual fast_fix preserves the complete bundle and reserves one coder on di
   assert.equal(calls.length,1);
   for(const part of [entry,phaseName,fixed.planVersion!,'Проверить также цвет.']) assert.ok(calls[0].includes(part),part);
   assert.deepEqual(store.db.prepare("SELECT taskId,state,threadId FROM handoff_attempts WHERE role='coder'").get(),{taskId:'1',state:'sent',threadId:'worker'});
+  const rows:{type:string;data:unknown;scope:{kind:string;turnId?:string};seq:number}[]=[];
+  const row=(type:string,data:unknown,turnId?:string)=>rows.push({type,data,scope:turnId?{kind:'turn',turnId}:{kind:'thread'},seq:rows.length+1});
+  function turn(id:string,message:string){
+    row('client/turn/requested',{requestId:id,input:[{type:'text',text:message}],execution:{model:'test'}});
+    row('turn/input/accepted',{clientRequestId:id,providerThreadId:'session'},id);
+  }
+  h.harness.sdk.stub('threads.events.list',()=>rows);
+  turn('code',calls[0]);
+  await write(root,'app.js',exit?'const = invalid;':'const elements = ["one","two"];');
+  row('item/completed',{item:{type:'agentMessage',text:'Созданы два элемента.'}},'code');
+  row('turn/completed',{status:'completed'},'code');
+  await runtime.sweep();
+  const results=new HandoffResults(store,h.bb);
+  await results.advance(get(),c);
+  assert.equal((await c.read()).tasks[0].done,false);
+  h.harness.sdk.stub('threads.send',({input}:{input:{text:string}[]})=>{
+    assert.match(input[0].text,/node --check app.js/);turn('check',input[0].text);
+    const output=spawnSync(process.execPath,['--check','app.js'],{cwd:root,encoding:'utf8'});
+    row('item/completed',{item:{type:'commandExecution',cwd:root,command:'node --check app.js',exitCode:output.status,status:exit?'failed':'completed',aggregatedOutput:output.stdout+output.stderr}},'check');
+    if(withReport)row('item/completed',{item:{type:'agentMessage',text:'HANDOFF_REPORT coverage/report.txt'}},'check');
+    row('turn/completed',{status:'completed'},'check');
+    return {ok:true,delivery:'sent'};
+  });
+  await runtime.sweep();await runtime.sweep();
+  if(withReport)await write(root,'coverage/report.txt','Отчёт запуска.');
+  if(exit){await assert.rejects(results.advance(get(),c),/код выхода 1/);assert.equal(get().phase,'implementing');assert.equal((await c.read()).tasks[0].done,false);}
+  else await results.advance(get(),c);
+  const rec=store.db.prepare("SELECT value FROM handoff_versions WHERE kind='task_result'").get() as {value:string};
+  const fact=JSON.parse(rec.value).checked[0];assert.equal(fact.exitCode,exit);assert.match(fact.outputRef,/worker#msg=/);
+  assert.equal(!!fact.report?.hash,withReport);
+  if(exit)return;
+  assert.equal((await c.read()).tasks[0].done,true);
+  await results.advance(get(),c);
+  assert.equal(get().phase,'verify');assert.equal(get().verifyRound,1);
+  assert.equal(get().acceptedVersion,fixed.planVersion);assert.notEqual(get().planVersion,fixed.planVersion);
+  assert.equal(calls.length,1);assert.equal(count('task_check'),1);
+
 });

@@ -1,3 +1,5 @@
+import type { Manifest } from './handoff-plan-model.ts';
+import { HandoffResults } from './handoff-results.ts';
 import { HandoffReady } from './handoff-ready.ts';
 import { HandoffImprove } from './handoff-improve.ts';
 import type { HandoffRun } from './model.ts';
@@ -131,19 +133,32 @@ export default async function plugin(bb: BbPluginApi) {
   }, (run,text,seq) => planning.ownerAnswer(run,text,seq));
   const improve = new HandoffImprove(handoff);
   const ready = new HandoffReady(handoff);
+  const results=new HandoffResults(handoff,bb);
   function improveContext(run: HandoffRun) {
-    return planning.improveContext(run,async (p,before,after) => {
+    const context=planning.improveContext(run,async (p,before,after) => {
       const {root,hostId} = await planHost(run);
       return host.call('updatePlanBundle',{root,entry:p.destination.entry,options:p.options,evidence:{ brief:p.brief,request:run.request,layout:p.destination.layout },before,after},{hostId});
     });
+    const scope={root:context.root,runId:run.id};
+    return {...context,
+      report:(file:string)=>host.call('saveTaskReport',{...scope,file},{hostId:run.hostId}),
+      capture:async(m:Manifest)=>(await host.call('captureCandidate',{...scope,git:context.settings.git,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId})).id,
+      diff:(base:string,candidate:string)=>host.call('candidateDiff',{...scope,base,candidate},{hostId:run.hostId}),
+      patch:(worker:string,attempt:string,sha:string,m:Manifest)=>host.call('preparePatch',{...scope,worker,attempt,sha,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId}),
+      apply:(id:string,recover:boolean)=>host.call('applyPatch',{...scope,id,recover},{hostId:run.hostId}),
+      checkpoint:async(docs: Parameters<typeof context.write>[1])=>{
+      const {root,hostId}=await planHost(run);
+      if(!context.branch)throw new Error('Ветка Run не определена.');
+      return (await host.call('checkpointGroup',{root,docs,branch:context.branch},{hostId})).sha;
+    }};
   }
   const refreshEntry = (threadId: string) => serial('handoff:' + threadId, async () => {
     await entry.refresh(threadId);
     if (entry.view(threadId).mode !== 'active') return;
     const run = handoff.latest(threadId);
     if (!run || run.stopping) return;
-    if (run.phase === 'improving' || run.phase === 'plan_ready') {
-      try { await (run.phase === 'improving' ? improve : ready).advance(run,improveContext(run)); }
+    if (['improving','plan_ready','implementing'].includes(run.phase)) {
+      try { await (run.phase === 'improving' ? improve : run.phase==='implementing'?results:ready).advance(run,improveContext(run)); }
       catch (e) {
         const reason = e instanceof Error ? e.message : 'Ожидается результат Improve.';
         if (handoff.get(run.id).revision === run.revision && run.reason !== reason)

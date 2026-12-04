@@ -132,7 +132,10 @@ export function parallelGroups(text: string, max: number): ParallelGroups {
   if (text.includes('<!-- aif:plan-mode:ultra -->')) {
     return { error: 'Ultra-планы не поддерживаются: выполняйте задачи последовательно.' };
   }
-  const tasks = parsePlanTasks(text);
+  return groupPlanTasks(parsePlanTasks(text),max);
+}
+
+export function groupPlanTasks(tasks: PlanTask[],max:number): ParallelGroups {
   if (!tasks.length) return { error: 'В плане нет задач.' };
   let limit = Math.trunc(max);
   if (!Number.isFinite(limit)) limit = 1;
