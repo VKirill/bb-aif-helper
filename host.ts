@@ -3,7 +3,7 @@ import path from 'node:path';
 import { experimental_defineHostEntry } from '@get-bb/plugin-sdk';
 import type { ExperimentalHostRpcContext, ExperimentalHostWatchEvent } from '@get-bb/plugin-sdk';
 import { hostContract, hostSignals } from './contract.ts';
-import { collectSnapshot, readPlanText } from './reader.ts';
+import { collectSnapshot, readPlanText, inheritedVerifyMode } from './reader.ts';
 import { readDelegation, writeDelegation } from './delegation.ts';
 import { savePlanDocument, markPlanVerified } from './plan-document.ts';
 import { WATCH_IGNORED, relevantChange } from './live-updates.ts';
@@ -104,6 +104,7 @@ export default experimental_defineHostEntry({
     },
     markPlanVerified: input => markPlanVerified(input),
     createWorktree: input => createWorktree(input),
+    handoffConfig: ({ root }) => inheritedVerifyMode(root),
     handoffWorkspace,
     removeWorktree: input => removeWorktree(input),
     watch: async (input, context) => {

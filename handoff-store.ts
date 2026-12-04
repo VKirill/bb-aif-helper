@@ -63,7 +63,8 @@ export class HandoffStore {
       const { messageId, settings, limits, ...origin } = input;
       const run: HandoffRun = { ...origin, id: randomUUID(), phase: 'grilling', revision: 1, base: null, taskId: null,
         planVersion: null, candidate: null, acceptedVersion: null, question: null, reason: null, stopping: false,
-        improveRound: 0, reviewRound: 0, verifyRound: 0, improveLimit: 3, reviewLimit: 3, verifyLimit: 3, ...limits };
+        improveRound: 0, reviewRound: 0, verifyRound: 0, improveLimit: limits?.improveLimit ?? 3,
+        reviewLimit: limits?.reviewLimit ?? 3, verifyLimit: limits?.verifyLimit ?? 3 };
       this.db.prepare('INSERT INTO handoff_runs VALUES (?,?,1,?)').run(run.id, run.threadId, JSON.stringify(run));
       this.db.prepare('INSERT INTO handoff_settings VALUES (?,?)').run(run.id, JSON.stringify(settings));
       this.db.prepare('INSERT INTO handoff_messages VALUES (?,?,?,?)').run(run.threadId, messageId, run.id, run.request);

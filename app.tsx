@@ -1,3 +1,4 @@
+import { profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { definePluginApp, useRpc, experimental_useRpcQuery, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView } from './contract.ts';
@@ -490,6 +491,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       {delegation && view === 'settings' && <>
         {snapshot.readiness.length > 0 && <ReadinessSection snapshot={snapshot} run={run} busy={busy} sending={sending} setReadinessSkip={setReadinessSkip} />}
         {snapshot.configured && <DelegationSection threadId={threadId} environmentId={environmentId} busy={busy} />}
+        {snapshot.configured && <HandoffSettings threadId={threadId} environmentId={environmentId} />}
         <ChipScoringSection threadId={threadId} />
         <Disclosure summary="Настройка инструментов">{renderActions(snapshot.actions.filter(a => a.group === 'setup' && (a.id === 'quality-setup' || a.id === 'ci-setup')))}</Disclosure>
         <ToolsSection actions={snapshot.actions.filter(a => a.group === 'setup' && toolHelp[a.id])} renderAction={renderAction} />
@@ -641,6 +643,95 @@ function ModelChoice({ role, saved, providerName, environmentId, busy, locked: l
     </>}
   </div>;
 }
+
+function HandoffSettings({ threadId, environmentId }: { threadId: string; environmentId: string | null }) {
+  const [scope, setScope] = useState<Scope>('project');
+  return <Section label="Handoff" title="Настройки Handoff">
+    <label>Уровень настроек <select value={scope} onChange={event => setScope(event.target.value as Scope)}>
+      <option value="global">Общие</option><option value="project">Проект</option><option value="task">Текущий Run</option>
+    </select></label>
+    <HandoffSettingsForm key={scope + threadId} {...{ threadId, environmentId, scope }} />
+  </Section>;
+}
+
+function HandoffSettingsForm({ threadId, environmentId, scope }: { threadId: string; environmentId: string | null; scope: Scope }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const query = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffSettings', input: { threadId, scope } });
+  const [patch, setPatch] = useState<Profile>({});
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [editRole, setEditRole] = useState<ModelRole | null>(null);
+  const data = query.data;
+  if (!data) return <p role="status">{query.error?.message ?? 'Загрузка настроек…'}</p>;
+  const s = { ...data.effective, ...patch };
+  const change = <K extends keyof Settings>(key: K, value: Settings[K]) => setPatch(current => ({ ...current, [key]: value }));
+  const frozen = data.started;
+  async function save(inherit?: keyof Settings) {
+    if (saving) return;
+    setSaving(true); setError('');
+    try {
+      await rpc.call('setHandoffSettings', { threadId, scope, patch: profileSchema.parse(patch), ...(inherit ? { inherit } : {}) });
+      await query.refetch(); setPatch({}); setEditRole(null);
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setSaving(false); }
+  }
+  function toggle(key: 'improve' | 'peer' | 'strict' | 'check' | 'coupling' | 'tests' | 'security' | 'git' | 'createPlanBranch' | 'skipPushPrompt', label: string) {
+    return <label><input type="checkbox" checked={s[key]} onChange={e => change(key, e.target.checked)} /> {label}</label>;
+  }
+  function limit(key: 'improveLimit' | 'verifyLimit' | 'reviewLimit', title: string) {
+    return <label>{title} <input className="w-16" type="number" min={1} required value={Number.isNaN(s[key]) ? '' : s[key]}
+      onChange={e => change(key, e.target.valueAsNumber)} /></label>;
+  }
+  function picker(role: ModelRole) {
+    const current = s[role];
+    return <div key={role} className="flex flex-col items-start gap-1">
+      <button type="button" aria-expanded={editRole === role} onClick={() => setEditRole(editRole === role ? null : role)}>
+        {roleNames[role]} · {current ? [current.providerId, current.model, current.reasoningLevel].filter(Boolean).join(' · ') : 'Выбрать модель'}
+      </button>
+      {editRole === role && <ProviderModelPicker value={current ? { ...current, reasoningLevel: current.reasoningLevel as PickerValue['reasoningLevel'] } : pickerSeed}
+        routing={environmentId ? { kind: 'environment', environmentId } : undefined} onChange={pick => {
+          if (pick.providerId !== 'codex') { setError('Для Handoff доступен Codex по подписке.'); return; }
+          setError(''); change(role, { providerId: 'codex', model: pick.model, reasoningLevel: pick.reasoningLevel ?? null });
+        }} />}
+    </div>;
+  }
+  return <form className="grid gap-2 text-sm" onSubmit={e => { e.preventDefault(); void save(); }}>
+    <label>Режим плана <select disabled={data.locked || saving} value={s.planMode} onChange={e => change('planMode', e.target.value as Settings['planMode'])}>
+      <option value="fast">Fast</option><option value="full">Full</option><option value="ultra">Ultra</option></select></label>
+    <fieldset disabled={frozen || saving} className="grid gap-2">
+      <label>Управление <select value={s.control} onChange={e => change('control', e.target.value as Settings['control'])}>
+        <option value="automatic">Автоматическое</option><option value="manual">Ручное</option></select></label>
+      {picker('coder')}
+      <label>Параллельные кодеры <select value={s.parallel} onChange={e => change('parallel', Number(e.target.value) as Settings['parallel'])}>
+        <option value={1}>Выкл.</option>{[2,3,4].map(n => <option key={n}>{n}</option>)}</select></label>
+      {picker('planner')}
+      {toggle('improve','Включить Improve')}
+      {s.improve && <>{picker('improveModel')}{limit('improveLimit','Круги Improve')}{toggle('peer','Независимая проверка (+peer)')}
+        {s.peer && picker('peerModel')}</>}
+      {picker('verifier')}{limit('verifyLimit','Круги Verify')}{toggle('strict', 'Строгая верификация (--strict)')}
+      {!s.strict && <span>Режим Verify из проекта · {data.inheritedVerify}</span>}
+      {picker('reviewer')}{limit('reviewLimit','Круги Review')}{toggle('check','Всегда перепроверять замечания (+check)')}{s.check && picker('checkModel')}
+      {toggle('coupling','Проверять связи между модулями (+coupling)')}
+      {toggle('tests','Проверять качество тестов')}{s.tests && picker('testsModel')}
+      {toggle('security','Проверять безопасность')}{s.security && picker('securityModel')}
+      {toggle('git','Включить Git')}
+      {s.git && <><label>Базовая ветка <input required value={s.baseBranch} onChange={e => change('baseBranch',e.target.value)} /></label>
+        {toggle('createPlanBranch','Создавать ветку для плана')}
+        <label>Префикс ветки <input value={s.branchPrefix} onChange={e => change('branchPrefix',e.target.value)} /></label>
+        {toggle('skipPushPrompt','Пропускать предложение push после коммита')}</>}
+    </fieldset>
+    {!!Object.keys(data.overrides).length && !frozen && <label>Восстановить унаследованное значение <select value="" disabled={saving} onChange={e => void save(e.target.value as keyof Settings)}>
+      <option value="">Выбрать настройку</option>{Object.keys(data.overrides).map(key => <option key={key} value={key}>{roleNames[key as ModelRole] ?? settingLabels[key]}</option>)}
+    </select></label>}
+    {data.issues.map(issue => <p role="status" key={issue}>{issue}</p>)}
+    {error && <p role="alert">{error}</p>}
+    <Button size="sm" type="submit" disabled={saving || !Object.keys(patch).length || data.locked}>Сохранить</Button>
+  </form>;
+}
+const settingLabels: Record<string, string> = { planMode: 'Режим плана', control: 'Управление', parallel: 'Параллельные кодеры',
+  improve: 'Improve', peer: '+peer', strict: '--strict', check: '+check', coupling: '+coupling', tests: 'Проверка тестов',
+  security: 'Безопасность', improveLimit: 'Круги Improve', verifyLimit: 'Круги Verify', reviewLimit: 'Круги Review', git: 'Включить Git',
+  baseBranch: 'Базовая ветка', createPlanBranch: 'Создавать ветку', branchPrefix: 'Префикс ветки', skipPushPrompt: 'Предложение push' };
 
 function useDelegationView(threadId: string) {
   const query = experimental_useRpcQuery({ contract: rpcContract, method: 'delegation', input: { threadId } });

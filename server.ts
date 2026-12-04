@@ -1,3 +1,4 @@
+import { profileSchema, resolveSettings, enabledRoles, roleNames, type Scope, type Profile, type Settings } from './handoff-settings.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash, randomUUID } from 'node:crypto';
 import { HandoffRuntime } from './handoff-runtime.ts';
@@ -97,7 +98,8 @@ export default async function plugin(bb: BbPluginApi) {
   const queues = new Map<string, Promise<unknown>>();
   let disposed = false;
   const db = bb.storage.database();
-  bb.storage.migrate(db, [...legacyMigrations, handoffMigration]);
+  bb.storage.migrate(db, [...legacyMigrations, handoffMigration,
+    'CREATE TABLE handoff_profiles (scope TEXT NOT NULL, owner TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,owner))']);
   const handoff = new HandoffStore(db, bb.log);
   const runtime = new HandoffRuntime(handoff, bb);
   bb.background.service('handoff-runtime', { start: signal => runtime.serve(signal) });
@@ -501,6 +503,59 @@ export default async function plugin(bb: BbPluginApi) {
       return { execution: null, fallback: null, mismatch: null };
     }
   }
+  function readProfile(scope: Scope, owner: string): Profile {
+    const row = db.prepare('SELECT value FROM handoff_profiles WHERE scope=? AND owner=?').get(scope, owner) as { value: string } | undefined;
+    return row ? profileSchema.parse(JSON.parse(row.value)) : {};
+  }
+
+  async function handoffSettings(threadId: string, scope: Scope) {
+    const { thread, environment } = await context(threadId);
+    const [catalog, inheritedVerify] = await Promise.all([
+      bb.sdk.providers.models({ providerId: 'codex', environmentId: environment.id }).catch(() => null),
+      host.call('handoffConfig', { root: environment.path! }, { hostId: environment.hostId }),
+    ]);
+    const owners = { global: '', project: thread.projectId, task: threadId };
+    const scopes: Scope[] = scope === 'global' ? ['global'] : scope === 'project' ? ['global','project'] : ['global','project','task'];
+    const layers = scopes.map(level => readProfile(level, owners[level]));
+    const latest = handoff.latest(threadId);
+    const active = latest && !['done','verified','stopped'].includes(latest.phase) ? latest : null;
+    const run = scope === 'task' ? active : null;
+    const stored = run && db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as { value: string } | null;
+    const defaultModel = catalog?.models.find(model => model.isDefault) ?? catalog?.models[0];
+    const seed = defaultModel ? { providerId: 'codex' as const, model: defaultModel.model, reasoningLevel: defaultModel.defaultReasoningEffort || null } : null;
+    const effective = resolveSettings(seed, ...layers, ...(stored ? [profileSchema.parse(JSON.parse(stored.value))] : []));
+    const issues = enabledRoles(effective).flatMap(role => {
+      const pick = effective[role];
+      const model = catalog?.models.find(m => m.model === pick?.model || m.id === pick?.model);
+      const available = !!pick && catalog?.providers.some(p => p.id === 'codex' && p.available) && model &&
+        (!pick.reasoningLevel || model.supportedReasoningEfforts.some(r => r.reasoningEffort === pick.reasoningLevel));
+      return available ? [] : [roleNames[role] + ' — выбранная модель или уровень рассуждения недоступны в этой среде.'];
+    });
+    return { effective, overrides: layers.at(-1)!, inheritedVerify, issues, locked: !!run && run.phase !== 'grilling', started: !!run };
+  }
+
+  async function saveHandoffSettings(input: { threadId: string; scope: Scope; patch: Profile; inherit?: keyof Settings }) {
+    const { thread } = await context(input.threadId);
+    const owner = input.scope === 'global' ? '' : input.scope === 'project' ? thread.projectId : thread.id;
+    db.transaction(() => {
+      const run = handoff.latest(thread.id);
+      if (run && input.scope === 'task' && !['stopped','done','verified'].includes(run.phase)) {
+        if (run.phase !== 'grilling' || input.inherit || Object.keys(input.patch).length !== 1 || !input.patch.planMode)
+          throw new Error('В текущем Run режим плана можно изменить только до планирования.');
+        db.prepare("UPDATE handoff_settings SET value=json_set(value,'$.planMode',?) WHERE runId=?").run(input.patch.planMode, run.id);
+        handoff.transition({ runId: run.id, phase: run.phase, revision: run.revision, eventId: randomUUID(), decision: 'plan_mode', basis: input.patch.planMode }, {});
+        return;
+      }
+      const updated = { ...readProfile(input.scope, owner), ...input.patch };
+      if (input.inherit) delete updated[input.inherit];
+      db.prepare('INSERT INTO handoff_profiles VALUES (?,?,?) ON CONFLICT(scope,owner) DO UPDATE SET value=excluded.value')
+        .run(input.scope, owner, JSON.stringify(updated));
+    }).immediate();
+    bb.rpc.experimental_invalidate(['handoff-settings', threadTag(thread.id)]);
+    bb.log.debug(`handoff settings scope=${input.scope} fields=${Object.keys(input.patch).join(',')}`);
+    return handoffSettings(input.threadId, input.scope);
+  }
+
   async function delegationView(threadId: string): Promise<DelegationView> {
     const { environment } = await context(threadId);
     const defaults = delegationDefaultsSchema.safeParse(await bb.storage.kv.get<DelegationDefaults>('delegation-defaults'));
@@ -739,6 +794,8 @@ export default async function plugin(bb: BbPluginApi) {
       .catch(() => {}).finally(() => { chipScoreInflight.delete(key); });
   }
   bb.rpc.register(rpcContract, {
+    handoffSettings: ({ threadId, scope }) => handoffSettings(threadId, scope),
+    setHandoffSettings: saveHandoffSettings,
     handoffAttempts: async ({ threadId }) => {
       const run = handoff.latest(threadId);
       return run ? runtime.attempts(run.id) : [];

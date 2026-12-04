@@ -1,3 +1,4 @@
+import { profileSchema, scopeSchema, settingsSchema, settingsView } from './handoff-settings.ts';
 import type { defineRpcContract as DefineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { delegationChoiceSchema, delegationDefaultsSchema, delegationRoleSchema, delegationStateSchema, systemOneConnectionSchema } from './model.ts';
@@ -31,6 +32,7 @@ const chipScoringInput = z.object({
 }).strict();
 export type ChipScoringInput = z.infer<typeof chipScoringInput>;
 export const hostContract = defineRpcContract({
+  handoffConfig: { input: z.object({ root: z.string().min(1) }), output: z.enum(['normal','strict','lenient']), experimental_retryable: true },
   handoffWorkspace: { input: z.object({ root: z.string().min(1), artifact: z.string().min(1) }).strict(),
     output: z.object({ checkout: z.string(), artifact: z.string(), exists: z.boolean() }), experimental_retryable: true },
   collect: { input: hostInputSchema, output: snapshotSchema, experimental_retryable: true },
@@ -56,6 +58,9 @@ export const hostSignals = {
   watchLost: { payload: z.object({ root: z.string(), reason: z.string().max(500) }) },
 };
 export const rpcContract = defineRpcContract({
+  handoffSettings: { input: suggestionRequestSchema.extend({ scope: scopeSchema }), output: settingsView,
+    tags: input => ['handoff-settings', threadTag(input.threadId)] },
+  setHandoffSettings: { input: suggestionRequestSchema.extend({ scope: scopeSchema, patch: profileSchema, inherit: settingsSchema.keyof().optional() }), output: settingsView },
   handoffAttempts: { input: suggestionRequestSchema, output: z.array(z.object({
     id: z.string(), role: z.string(), taskId: z.string().nullable(), round: z.number(), state: z.string(), reason: z.string().nullable(),
     threadId: z.string().nullable(), requestId: z.string().nullable(), turnId: z.string().nullable(), sessionId: z.string().nullable(),

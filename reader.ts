@@ -232,6 +232,12 @@ async function upstream(repo: string, ref: string, signal?: AbortSignal): Promis
   return result;
 }
 
+export async function inheritedVerifyMode(root: string) {
+  const text = await new Reader(await fs.realpath(root)).read('.ai-factory/config.yaml');
+  const mode = text && parseYaml(text).workflow?.verify_mode;
+  return mode === 'strict' || mode === 'lenient' ? mode as 'strict' | 'lenient' : 'normal';
+}
+
 export async function collectSnapshot(input: HostInput, signal?: AbortSignal): Promise<Snapshot> {
   const root = await fs.realpath(input.root);
   if (!(await fs.stat(root)).isDirectory()) throw new Error('Рабочая папка недоступна.');
