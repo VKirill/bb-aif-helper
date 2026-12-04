@@ -11,6 +11,8 @@ description: Show AI Factory/AIFHub versions, workflow buttons, selected plan ta
 
 Для обычного Enter итоговый коммит имеет статус `not_required`. Коммит после Review возможен только при явно сохранённом разрешении задачи. Смена режима через 🏭 во время работы предлагает остановить Handoff и вернуться в обычный AI Factory.
 
+Во время интервью следуй инструкции из контекста метки Handoff текущего сообщения. Если карточка сообщает об отсутствии `handoff-brief`, владелец может отправить «Продолжи интервью» и получить сводку от Codex в том же Run.
+
 ## AI Factory 2.22
 
 Read canonical plan settings and task-kind/outcome markers. A skipped checked task is not an executed task, a commit receipt is not a task checkbox, and metadata is not execution evidence. Deferred commit strategies and pending marked commit tasks stay with aif-implement: do not bypass them with generic aif-commit. Respect workflow.fix_mode and the independent boolean workflow.fix_patch; do not add per-call override flags implicitly.

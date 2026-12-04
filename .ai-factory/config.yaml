@@ -83,7 +83,7 @@ paths:
   # Keep this separate from paths.plans unless you want fast plans
   # to live next to full named plans.
   # Default: .ai-factory/PLAN.md
-  plan: docs/orchestration/PLAN.md
+  plan: .ai-factory/PLAN.md
 
   # Named plan artifacts directory
   # /aif-plan full stores named plan files here.
