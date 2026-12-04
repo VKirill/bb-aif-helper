@@ -16,6 +16,20 @@ type Attempt = {
   state: string; message: string; requested: string; threadId: string | null; reason: string | null;
 };
 const active = "state IN ('reserved','sent','uncertain')";
+const spawnRejected = 'BB отклонил запуск исполнителя до выдачи задания.';
+
+function isSpawnRejected(error: unknown) {
+  if (!(error instanceof Error) || error.name !== 'BbHttpError' || !('status' in error) || !('code' in error)) return false;
+  // Only BB refusals known to precede the first dispatch settle a possibly delivered spawn.
+  if (error.status === 400) {
+    return error.code === 'parent_thread_invalid' || (error.code === 'invalid_request' &&
+      (error.message === 'HTTP 400: unknown environment provider' ||
+        error.message.startsWith(`HTTP 400: The "${WORKTREE_PROVIDER_ID}" environment provider `)));
+  }
+  if (error.status === 404) return error.code === 'project_not_found';
+  return error.status === 409 && (error.code === 'environment_provider_rejected' ||
+    (error.code === 'invalid_request' && error.message === 'HTTP 409: No project source configured for this host'));
+}
 const textMatches = (parts: readonly { type: string; text?: string }[], message: string) =>
   parts.some(part => part.type === 'text' && part.text === message);
 
@@ -120,10 +134,12 @@ export class HandoffRuntime {
     const row=this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='worker_copy' AND version=?").get(a.runId,a.id) as {value:string}|undefined;
     return row?JSON.parse(row.value):null;
   }
-  private sequential(a:Attempt) {
+  private sequential(a:Attempt, rejected?:string) {
     this.db.transaction(()=>{
       this.db.prepare("INSERT OR IGNORE INTO handoff_versions VALUES (?,'execution','sequential',?)").run(a.runId,JSON.stringify('Сбой запуска параллельной группы.'));
       this.db.prepare("UPDATE handoff_attempts SET state='cancelled',reason='Последовательный остаток плана' WHERE runId=? AND role='coder' AND state='reserved'").run(a.runId);
+      if (rejected) this.db.prepare("UPDATE handoff_attempts SET state='failed',reason=?,environmentId=? WHERE id=? AND state='uncertain'")
+        .run(rejected,a.environmentId,a.id);
     }).immediate();
   }
   private async matchesCopy(id:string,run:HandoffRun,spec:WorkerCopy) {
@@ -156,7 +172,8 @@ export class HandoffRuntime {
     }
     if (this.store.get(run.id).stopping) return;
     // Commit the uncertain boundary before crossing the process boundary, including the resume destination.
-    if (!this.db.prepare("UPDATE handoff_attempts SET state='uncertain', threadId=?, reason=NULL WHERE id=? AND state='reserved'").run(target?.id ?? null, a.id).changes) return;
+    if (!this.db.prepare("UPDATE handoff_attempts SET state='uncertain', threadId=?, reason=NULL WHERE id=? AND state='reserved' AND reason IS NOT ?")
+      .run(target?.id ?? null, a.id, spawnRejected).changes) return;
     const execution = { model: selection.model, reasoningLevel: selection.reasoningLevel ?? undefined };
     this.bb.log.debug(`handoff dispatch attempt=${a.id} model=${selection.model}`);
     if (target) {
@@ -173,11 +190,20 @@ export class HandoffRuntime {
           {type:'reuse',environmentId:a.environmentId},
         providerId: selection.providerId, title: 'Handoff · ' + a.role, ...submission, parentNotifications: 'off', ...execution });
       } catch(error) {
-        if(copy)this.sequential(a);
-        throw error;
+        const rejected = isSpawnRejected(error);
+        if (copy) this.sequential(a, rejected ? spawnRejected : undefined);
+        if (!rejected) throw error;
+        // A refusal outside parallel dispatch pauses this attempt and leaves Stop able to cancel it.
+        if (!copy) this.db.prepare("UPDATE handoff_attempts SET state='reserved',reason=? WHERE id=? AND state='uncertain'")
+          .run(spawnRejected,a.id);
+        this.bb.log.warn(`handoff spawn rejected attempt=${a.id}`);
+        return;
       }
       if(copy) {
-        if(!thread.environmentId || !await this.matchesCopy(thread.environmentId,run,copy)) {
+        // BB can acknowledge spawn before provisioning attaches the worktree.
+        // Reconcile the reserved copy by its recorded inputs and first request.
+        if (!thread.environmentId) return;
+        if(!await this.matchesCopy(thread.environmentId,run,copy)) {
           this.sequential(a);
           throw new EvidenceError('BB не подтвердил общую базу и рабочую копию кодера.');
         }
@@ -205,8 +231,7 @@ export class HandoffRuntime {
       if(matches.length!==1)return null;
       a.environmentId=matches[0].id;
       if(matches[0].status==='error'){
-        this.sequential(a);
-        this.db.prepare("UPDATE handoff_attempts SET state='failed',reason='Не удалось создать рабочую копию.',environmentId=? WHERE id=? AND state='uncertain'").run(a.environmentId,a.id);
+        this.sequential(a,'Не удалось создать рабочую копию.');
         return null;
       }
     }
@@ -233,7 +258,7 @@ export class HandoffRuntime {
     const run = this.store.get(a.runId);
     if (a.state === 'reserved') {
       if (run.stopping) this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE id=? AND state='reserved'").run(a.id);
-      else await this.dispatch(a, run);
+      else if (a.reason !== spawnRejected) await this.dispatch(a, run);
       return;
     }
     const t = await this.locate(a, run);

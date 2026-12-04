@@ -55,6 +55,7 @@ test('binary patch, replay, independent working copies and atomic collision pres
   await apply(one.id);await apply(one.id,true);
   assert.deepEqual(await readFile(join(root,'binary')),Buffer.from([0,242,5]));
   await writeFile(join(root,'conflict'),'owner edit');
+  await assert.rejects(prepare(second),/Патч не применён\.[\s\S]*conflict/);
   await assert.rejects(apply(two.id),/conflict/);await assert.rejects(apply(two.id,true),/conflict/);
   assert.equal(await readFile(join(root,'other'),'utf8'),'other\n');
   assert.equal(await readFile(join(root,'moved'),'utf8'),'old\n');

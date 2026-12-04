@@ -5,7 +5,8 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import type { z } from 'zod';
 import { Reader, parseYaml, safeRelative } from './reader.ts';
-import { parsePlanTasks } from './parallel-plan.ts';
+import { checkCommandsInMarkdown, markdownOutsideFences, parseCheckCommands } from './handoff-commands.ts';
+import { parsePlanTasksWithDetails } from './parallel-plan.ts';
 import { handoffWorkspace } from './handoff-workspace.ts';
 import type { Destination, Manifest, PlanOptions, evidenceSchema } from './handoff-plan-model.ts';
 
@@ -69,13 +70,16 @@ export async function preparePlanBranch({ root, options: o, destination: d }: In
   return { ok: true as const };
 }
 
-function section(doc: string, heading: RegExp) {
+function section(doc: string, heading: RegExp, preserveIndent = false) {
   const lines = doc.split(/\r?\n/);
-  const at = lines.findIndex(line => heading.test(line));
+  const headings = markdownOutsideFences(doc).split(/\r?\n/);
+  const at = headings.findIndex(line => heading.test(line));
   if (at < 0) return '';
-  const level = lines[at].match(/^#+/)![0].length;
-  const next = lines.findIndex((line,i) => i > at && new RegExp('^#{1,' + level + '} ').test(line));
-  return lines.slice(at + 1,next < 0 ? undefined : next).join('\n').trim();
+  const level = headings[at].match(/^#+/)![0].length;
+  const boundary = new RegExp('^#{1,' + level + '} ');
+  const next = headings.findIndex((line,i) => i > at && boundary.test(line));
+  const text = lines.slice(at + 1,next < 0 ? undefined : next).join('\n');
+  return preserveIndent ? text.replace(/^(?:[ \t]*\n)+/, '').trimEnd() : text.trim();
 }
 
 async function installedFormat(read: Reader) {
@@ -89,6 +93,17 @@ async function installedFormat(read: Reader) {
   if (!skill?.match(/^version: 1\.0\.0$/m) || hashes.join(':') !== 'cc9c4a4e1ddcb64dac5486cabc93d7f3609981c7b0c17336d73409e40696c46e:95f7c5269c154eba292912e8b0af1b855e5ec3ddf565502b88c255e9233104ef')
     throw new Error('Установленная версия шаблона aif-plan не поддерживается.');
   return 'aif-plan/1.0.0:' + hashes.join(':');
+}
+
+export function taskCheckCommands(manifest: Manifest, tasks = manifest.tasks) {
+  const entry = tasks.some(task => task.source === manifest.entry)
+    ? manifest.documents.find(document => document.path === manifest.entry)
+    : undefined;
+  const checklist = new Map((entry ? parsePlanTasksWithDetails(entry.text) : []).map(task => [task.id,task.markdown]));
+  return tasks.map(task => {
+    const markdown = task.source === manifest.entry ? checklist.get(task.id) : undefined;
+    return {task,commands:checkCommandsInMarkdown(markdown ?? task.detail)};
+  });
 }
 
 type ManifestInput = Input & { entry: string; evidence: z.infer<typeof evidenceSchema> };
@@ -119,10 +134,11 @@ export async function loadManifest({ root, options, entry, evidence }: ManifestI
   if (evidence.brief.reconciliation && !section(doc,/^## Requirements Reconciliation$/)) fail(entry,'нет Requirements Reconciliation.');
   if (evidence.brief.research && !section(doc,/^## (Research Context|Контекст исследования)$/).includes(evidence.brief.research)) fail(entry,'нет ссылки на выбранный RESEARCH.md.');
   if (evidence.layout === 'task-based' && /^## Commit Plan$/m.test(doc)) fail(entry,'совмещены варианты оформления коммитов.');
-  const verification = section(doc,/^## (Definition of Done|Verification|Критерии готовности|Проверки|Приёмка)(?: .*)?$/i);
+  const verification = section(doc,/^## (Definition of Done|Verification|Критерии готовности|Проверки|Приёмка)(?: .*)?$/i,true);
   if (!verification || !section(doc,/^## (Scope|Goal|Цель|Границы)(?: .*)?$/i) || !/(?:out of scope|за границ|вне (?:скоупа|объёма|границ))/i.test(doc)) fail(entry,'нужны цель, границы и наблюдаемая проверка.');
+  if (parseCheckCommands(verification,true).ambiguous) fail(entry,'Оформите отдельные проверки отдельными shell-блоками или запишите общий скрипт без объявления отдельных проверок.');
   if (!section(doc,/^## Tasks$/)) fail(entry,'нет раздела Tasks.');
-  const parsed = parsePlanTasks(doc);
+  const parsed = parsePlanTasksWithDetails(doc);
   const ids = new Set(parsed.map(t => t.id));
   if (!parsed.length || ids.size !== parsed.length) fail(entry,'пустой список задач или повтор Task ID.');
   const details = new Map<number,{ source: string; detail: string }>();
@@ -138,14 +154,17 @@ export async function loadManifest({ root, options, entry, evidence }: ManifestI
       if (!/^phase-\d{2,}-[^/\\:#?]+\.md$/.test(link)) fail(entry,'недопустимая ссылка фазы ' + link);
       const file = dir + '/' + link;
       const phase = await add(file);
-      if (/^\s*[-*] \[[ xX]\] Task /m.test(phase)) fail(file,'повторный checklist.');
-      const sections = [...phase.matchAll(/^## Task (\d+):[^\n]*$/gm)];
+      const phaseStructure = markdownOutsideFences(phase);
+      if (/^\s*[-*] \[[ xX]\] Task /m.test(phaseStructure)) fail(file,'повторный checklist.');
+      const sections = [...phaseStructure.matchAll(/^## Task (\d+):[^\n]*$/gm)];
       for (const [i,m] of sections.entries()) {
         const id = Number(m[1]);
         const anchor = m[0].slice(3).toLowerCase().replace(/[^\p{L}\p{N}_ -]/gu,'').replaceAll(' ','-');
         const task = parsed.find(t => t.id === id);
         if (!task || details.has(id) || !task.title.includes('](' + link + '#' + anchor + ')')) fail(file,'неверная связь Task ' + id);
-        const detail = phase.slice(m.index,sections[i + 1]?.index).split(/\n## (?!Task )/)[0];
+        const next = sections[i + 1]?.index ?? phase.length;
+        const boundary = phaseStructure.slice(m.index,next).search(/\n## (?!Task )/);
+        const detail = phase.slice(m.index,boundary < 0 ? next : m.index + boundary);
         if (!/(?:acceptance|приёмк|критерии)/i.test(detail) || !/(?:verification|проверк|провероч)/i.test(detail)) fail(file,'нет проверки или ожидаемого результата Task ' + id);
         details.set(id,{ source: file, detail });
       }
@@ -155,11 +174,17 @@ export async function loadManifest({ root, options, entry, evidence }: ManifestI
     }
     if (details.size !== parsed.length) fail(entry,'отсутствует раздел Task в фазах.');
   }
-  const tasks = parsed.map(task => {
-    const detail = details.get(task.id) ?? { source: entry, detail: task.title };
-    if (!task.files || task.dependsOn === null || (Array.isArray(task.dependsOn) && task.dependsOn.some(id => !ids.has(id)))) return fail(entry,'Files или Depends on для Task ' + task.id);
-    if (!/(?:провер|verification|test|check)/i.test(detail.detail) || !/(?:ожида|критер|приёмк|результат|expected|acceptance)/i.test(detail.detail)) fail(entry,'локальная проверка и ожидаемый результат Task ' + task.id);
-    return { ...task, ...detail, files: task.files, dependsOn: task.dependsOn === 'none' ? [] : task.dependsOn };
+  const tasks = parsed.map(({markdown,...task}) => {
+    const phaseDetail = details.get(task.id);
+    const detail = phaseDetail ?? { source: entry, detail: task.detail };
+    if (!task.title.includes('Files:') || task.dependsOn === null) return fail(entry,'Files или Depends on для Task ' + task.id);
+    const checks = parseCheckCommands(phaseDetail?.detail ?? markdown);
+    if (checks.ambiguous) fail(detail.source,'Оформите отдельные проверки Task ' + task.id + ' отдельными shell-блоками или запишите общий скрипт без объявления отдельных проверок.');
+    if (task.kind === 'code') {
+      if (!/(?:ожида|критер|приёмк|результат|expected|acceptance)/i.test(detail.detail)) fail(detail.source,'нет ожидаемого результата Task ' + task.id);
+      if (!checks.commands.length) fail(detail.source,'нет исполняемой команды проверки Task ' + task.id);
+    }
+    return { ...task, ...detail, files: task.files ?? [], dependsOn: task.dependsOn === 'none' ? [] : task.dependsOn };
   });
   return { entry, format, version: digest(JSON.stringify([format,documents])), documents, tasks, verification };
 }

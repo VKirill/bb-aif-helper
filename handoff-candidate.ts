@@ -175,7 +175,12 @@ export async function preparePatch(input:{root:string;worker:string;runId:string
       else await git(top,['update-index','--force-remove','--',file],idx);
       paths.push({file,before,after:null});
     }
-    await git(top,['apply','--cached','--check',patchFile],idx);
+    try {await git(top,['apply','--cached','--check',patchFile],idx);}
+    catch(error){
+      const stderr=(error as {stderr?:Buffer}).stderr?.toString().trim();
+      if(!stderr)throw error;
+      throw new Error('Проверка переноса остановлена. Патч не применён. '+stderr,{cause:error});
+    }
     await git(top,['apply','--cached',patchFile],idx);
     for(const item of paths){
       const meta=(await git(top,['ls-files','--stage','-z','--',item.file],idx)).toString().split('\t')[0];

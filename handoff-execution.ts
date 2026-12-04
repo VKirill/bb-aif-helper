@@ -10,10 +10,11 @@ export type Group = { ids:number[]; sha:string|null; root:string; snapshot?:stri
 export type GroupContext = { settings:Settings; brief:unknown; root?:string; branch?:string|null;
   capture?(m:Manifest):Promise<string>; checkpoint?(docs:Manifest['documents']):Promise<string> };
 
-export function nextGroup(m:Manifest, settings:Settings, sequential:boolean) {
+export function nextGroup(m:Manifest, settings:Settings, sequential:boolean, waived = new Set<number>()) {
   const limit=settings.git && !sequential && !m.entry.endsWith('/index.md') && !/(^|\/)FIX_PLAN\.md$/i.test(m.entry)?settings.parallel:1;
-  const groups=groupPlanTasks(m.tasks.map((t,order)=>({...t,order,files:t.files.length?t.files:null})),limit);
-  if('error' in groups) return {ids:m.tasks.filter(t=>!t.done).slice(0,1).map(t=>t.id),sequential:true,reason:groups.error};
+  const tasks=m.tasks.map((t,order)=>({...t,order,done:t.done || waived.has(t.id),files:t.files.length?t.files:null}));
+  const groups=groupPlanTasks(tasks,limit);
+  if('error' in groups) return {ids:tasks.filter(t=>!t.done).slice(0,1).map(t=>t.id),sequential:true,reason:groups.error};
   return {ids:groups.groups[0]??[],sequential,reason:null};
 }
 
@@ -21,7 +22,7 @@ export function coderEffect(run:HandoffRun,m:Manifest,t:Task,c:GroupContext,grou
   if(!c.settings.coder)throw new Error('Выберите модель кодера.');
   const copy=group.ids.length>1 ? {basePath:group.root,ref:group.sha!,name:'handoff-'+run.id+'-'+run.revision+'-'+t.id}:undefined;
   const message=['Выполни только назначенную Task '+t.id+' по правилам $aif-implement. Не запускай другие задачи, треды, commit/push или смену ветки. Координатор сам ведёт checklist. Материалы плана доступны только для чтения.',
-    'Run '+run.id+'. Исходная задача: '+run.request,'Сводка и ограничения: '+JSON.stringify(c.brief),'План: '+m.entry+' · '+m.version,
+    'Run '+run.id+'. Исходная задача: '+run.request,'Сводка и ограничения: '+JSON.stringify(c.brief),'План: '+m.entry+' · версия комплекта документов '+m.version,
     'Источник задачи: '+t.source,'Задание: '+t.detail,'База: '+(group.sha??run.base??'снимок рабочей папки'),
     copy?'Работай в текущей рабочей копии BB '+copy.name+'.':'Рабочая папка: '+(c.root??'текущая среда BB'),
     'Files — подсказка. Изменяй необходимые файлы в границах задачи. Выполни локальную проверку и дай отчёт с командой, результатом и изменёнными файлами.',
@@ -29,9 +30,14 @@ export function coderEffect(run:HandoffRun,m:Manifest,t:Task,c:GroupContext,grou
   return {role:'coder',taskId:String(t.id),round:1,selection:c.settings.coder,message,resume:copy?'never':'resume_if_available',copy};
 }
 
+export function waivedTasks(store:HandoffStore,run:HandoffRun) {
+  const rows=store.db.prepare("SELECT taskId FROM handoff_tasks WHERE runId=? AND json_extract(value,'$.state')='waived'").all(run.id) as {taskId:string}[];
+  return new Set(rows.map(row=>Number(row.taskId)));
+}
+
 export async function prepareGroup(store:HandoffStore,run:HandoffRun,m:Manifest,c:GroupContext):Promise<Group>{
   const prior=store.db.prepare("SELECT 1 FROM handoff_versions WHERE runId=? AND kind='execution' AND version='sequential'").get(run.id);
-  const group=nextGroup(m,c.settings,!!prior);
+  const group=nextGroup(m,c.settings,!!prior,waivedTasks(store,run));
   let sha=run.base;
   if(group.ids.length>1) {
     if(!c.checkpoint || !c.root)throw new Error('Недоступна рабочая копия для параллельной группы.');
@@ -58,6 +64,6 @@ export function reserveGroup(store:HandoffStore,run:HandoffRun,m:Manifest,c:Grou
     store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','group',?)").run(run.id,JSON.stringify(group));
     if(group.sequential) store.db.prepare("INSERT OR IGNORE INTO handoff_versions VALUES (?,'execution','sequential',?)").run(run.id,JSON.stringify(group.reason));
     store.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'group-'+run.revision,decision:initial?'start_implementation':'next_group',basis:JSON.stringify(group)},
-      {phase:'implementing',acceptedVersion:run.acceptedVersion??m.version,planVersion:m.version,reason:first && first.kind!=='code'?'Ожидается действие координатора: '+first.title:group.reason,taskId:first?String(first.id):null},effects);
+      {phase:'implementing',acceptedVersion:run.acceptedVersion??m.version,planVersion:m.version,reason:first && first.kind!=='code'?'Ожидается результат Task '+first.id+' от владельца.':group.reason,taskId:first?String(first.id):null},effects);
   }).immediate();
 }

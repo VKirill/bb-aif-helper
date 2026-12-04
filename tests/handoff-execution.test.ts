@@ -57,7 +57,7 @@ test('checkpoint preserves foreign staged, unstaged and untracked files and work
     assert.equal(git(dir,'rev-parse','HEAD'),sha);assert.equal(await readFile(join(dir,'part/plan.md'),'utf8'),'ours');
   }
 });
-test('partial spawn is reconciled across reload and prevents more parallel dispatch',async t=>{
+for (const refusal of ['environment error', 'BB preflight refusal', 'delayed attachment then BB preflight refusal'] as const) test(`partial spawn preserves active workers and cancels unstarted siblings after ${refusal}`,async t=>{
   let h=createFakePluginHost({pluginId:'aif-chat',agentSkillIds:['aif-chat'],experimental_hostEntry:true});
   t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
   let store=new HandoffStore(h.bb.storage.database(),h.bb.log);
@@ -69,17 +69,45 @@ test('partial spawn is reconciled across reload and prevents more parallel dispa
   const copies:any[]=[];
   function env(i:number) {return {id:'env-'+i,projectId:'p',hostId:'host',environmentProviderId:'aif-chat-worktree',
     environmentProviderSelection:{inputs:copies[i-1]},status:i===2?'error':'ready'};}
-  const child=makeThreadResponse({id:'c1',parentThreadId:'owner',projectId:'p',environmentId:'env-1',providerId:'codex'});
+  let child=makeThreadResponse({id:'c1',parentThreadId:'owner',projectId:'p',environmentId:'env-1',providerId:'codex',status:'active'});
+  const stopped:string[]=[];
+  let firstPrompt='';
+  const delayed=refusal.startsWith('delayed');
   function stubs(){
-    h.harness.sdk.stub('threads.spawn',({environment}:{environment:{inputs:unknown}})=>{
-      copies.push(environment.inputs);if(copies.length===2)throw new Error('provision failed');return child;
+    h.harness.sdk.stub('threads.spawn',({environment,prompt}:{environment:{inputs:unknown};prompt:string})=>{
+      copies.push(environment.inputs);
+      if(copies.length===2){
+        if(refusal!=='environment error')throw Object.assign(new Error('HTTP 400: unknown environment provider'),{
+          name:'BbHttpError',status:400,code:'invalid_request',
+        });
+        throw new Error('provision failed');
+      }
+      firstPrompt=prompt;
+      return delayed ? {...child,environmentId:null,status:'pending'} : child;
     });
-    h.harness.sdk.stub('environments.get',()=>env(1));h.harness.sdk.stub('environments.list',()=>[env(1),env(2)]);
-    h.harness.sdk.stub('threads.get',()=>child);h.harness.sdk.stub('threads.events.list',()=>[]);h.harness.sdk.stub('threads.queuedMessages.list',()=>[]);
+    h.harness.sdk.stub('environments.get',()=>env(1));
+    h.harness.sdk.stub('environments.list',()=>refusal!=='environment error'?[env(1)]:[env(1),env(2)]);
+    h.harness.sdk.stub('threads.childSummary',()=>({nonDeletedChildCount:1}));
+    h.harness.sdk.stub('threads.list',({archived}:{archived:boolean})=>archived?[]:[child]);
+    h.harness.sdk.stub('threads.get',()=>child);
+    h.harness.sdk.stub('threads.events.list',()=>delayed?[{seq:1,type:'client/turn/requested',scope:{kind:'thread'},data:{
+      requestId:'first',input:[{type:'text',text:firstPrompt}],execution:{model:'test',reasoningLevel:null}}}]:[]);
+    h.harness.sdk.stub('threads.queuedMessages.list',()=>[]);
+    h.harness.sdk.stub('threads.stop',({threadId}:{threadId:string})=>{
+      stopped.push(threadId);
+      child=makeThreadResponse({...child,status:'idle',runtime:{displayStatus:'idle'}});
+      return {ok:true};
+    });
   }
-  stubs();await new HandoffRuntime(store,h.bb).sweep();assert.equal(copies.length,2);
+  stubs();await new HandoffRuntime(store,h.bb).sweep();
+  assert.equal(copies.length,delayed?1:2);
   h=await h.harness.lifecycle.reload(plugin);stubs();store=new HandoffStore(h.bb.storage.database(),h.bb.log);
-  await new HandoffRuntime(store,h.bb).sweep();assert.equal(copies.length,2);
+  const runtime=new HandoffRuntime(store,h.bb);
+  await runtime.sweep();assert.equal(copies.length,2);
   assert.deepEqual(store.db.prepare('SELECT state FROM handoff_attempts ORDER BY rowid').all().map(row=>(row as {state:string}).state),['sent','failed','cancelled','cancelled']);
   assert.deepEqual((await prepareGroup(store,store.get(run.id),m,c)).ids,[1]);
+  assert.deepEqual(stopped,[]);
+  await runtime.stop(run.id);
+  assert.deepEqual(stopped,['c1']);
+  assert.equal(store.get(run.id).phase,'stopped');
 });

@@ -13,7 +13,7 @@ export type AttemptSpec = {
 };
 type Workspace = { checkout: string; artifact: string; exists: boolean };
 type Start = Pick<HandoffRun, 'projectId' | 'threadId' | 'environmentId' | 'hostId' | 'branch' | 'request' | 'contextRefs' | 'constraints'> & {
-  messageId: string; settings: Record<string, unknown>; limits?: Pick<HandoffRun, 'improveLimit' | 'verifyLimit' | 'reviewLimit'>;
+  initialPhase?: 'planning' | 'grilling'; messageId: string; settings: Record<string, unknown>; limits?: Pick<HandoffRun, 'improveLimit' | 'verifyLimit' | 'reviewLimit'>;
 };
 export type RunEvent = { runId: string; eventId: string; revision: number; phase: Phase; decision: string; basis: string };
 type RunChanges = Partial<Pick<HandoffRun, 'phase' | 'base' | 'planVersion' | 'candidate' | 'acceptedVersion' | 'taskId' |
@@ -61,15 +61,15 @@ export class HandoffStore {
     return this.db.transaction(() => {
       const previous = this.db.prepare('SELECT runId FROM handoff_messages WHERE threadId=? AND messageId=?').get(input.threadId, input.messageId) as { runId: string } | undefined;
       if (previous) return this.get(previous.runId);
-      const { messageId, settings, limits, ...origin } = input;
-      const run: HandoffRun = { ...origin, id: randomUUID(), phase: 'grilling', revision: 1, base: null, taskId: null,
+      const { messageId, settings, limits, initialPhase = 'grilling', ...origin } = input;
+      const run: HandoffRun = { ...origin, id: randomUUID(), phase: initialPhase, revision: 1, base: null, taskId: null,
         planVersion: null, candidate: null, acceptedVersion: null, question: null, reason: null, stopping: false,
         improveRound: 0, reviewRound: 0, verifyRound: 0, improveLimit: limits?.improveLimit ?? 3,
         reviewLimit: limits?.reviewLimit ?? 3, verifyLimit: limits?.verifyLimit ?? 3 };
       this.db.prepare('INSERT INTO handoff_runs VALUES (?,?,1,?)').run(run.id, run.threadId, JSON.stringify(run));
       this.db.prepare('INSERT INTO handoff_settings VALUES (?,?)').run(run.id, JSON.stringify(settings));
       this.db.prepare('INSERT INTO handoff_messages VALUES (?,?,?,?)').run(run.threadId, messageId, run.id, run.request);
-      this.db.prepare('INSERT INTO handoff_events VALUES (?,?,1,?,?)').run(run.id, messageId, 'grilling', 'owner_message');
+      this.db.prepare('INSERT INTO handoff_events VALUES (?,?,1,?,?)').run(run.id, messageId, run.phase, 'owner_message');
       this.log.info(`handoff created run=${run.id} revision=1`);
       return run;
     }).immediate();

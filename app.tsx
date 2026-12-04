@@ -1,8 +1,9 @@
 import { Input } from '@/components/ui/input';
-import { profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
+import { useIsCompactViewport } from '@/components/ui/hooks/use-compact-viewport';
+import { type Research, profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { definePluginApp, useRpc, experimental_useRpcQuery, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
-import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView } from './contract.ts';
+import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft } from './contract.ts';
 import type { DelegationChoice, DelegationRole } from './delegation.ts';
 import { phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
 import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessHelp, type SkippableStepId } from './readiness.ts';
@@ -646,94 +647,184 @@ function ModelChoice({ role, saved, providerName, environmentId, busy, locked: l
   </div>;
 }
 
+const handoffSettingRow = 'flex min-h-11 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2 text-sm';
+const handoffSelect = 'min-h-8 max-w-full rounded-md border border-input bg-background px-2 text-sm text-foreground';
+
 function HandoffSettings({ threadId, environmentId }: { threadId: string; environmentId: string | null }) {
   const [scope, setScope] = useState<Scope>('project');
-  return <Section label="Handoff" title="Настройки Handoff">
-    <label>Уровень настроек <select value={scope} onChange={event => setScope(event.target.value as Scope)}>
-      <option value="global">Общие</option><option value="project">Проект</option><option value="task">Текущий Run</option>
-    </select></label>
-    <HandoffSettingsForm key={scope + threadId} {...{ threadId, environmentId, scope }} />
-  </Section>;
+  return <HandoffSettingsForm key={scope + threadId} {...{ threadId, environmentId, scope }} setScope={setScope} />;
 }
 
-function HandoffSettingsForm({ threadId, environmentId, scope }: { threadId: string; environmentId: string | null; scope: Scope }) {
+function ResearchControls({value, environmentId, thread = false, change}: {
+  value: Research; environmentId: string | null; thread?: boolean; change: (patch: Partial<Research>) => void;
+}) {
+  const [help,setHelp] = useState(false);
+  const [error,setError] = useState('');
+  const current = value.exploreModel;
+  return <>
+    <label className={handoffSettingRow}>{thread ? 'Исследование для этого треда' : 'Включить Explore'}
+      <input type="checkbox" className="size-4 accent-primary" checked={value.explore} onChange={e => change({explore:e.target.checked})} />
+    </label>
+    {value.explore && <>
+      <div className={handoffSettingRow}><span>Модель исследования</span>
+        <ProviderModelPicker className="max-w-full" align="start" value={current ? {...current,reasoningLevel:current.reasoningLevel as PickerValue['reasoningLevel']} : pickerSeed}
+          routing={environmentId ? {kind:'environment',environmentId} : undefined} onChange={pick => {
+            if (pick.providerId !== 'codex') { setError('Для Handoff доступен Codex по подписке.'); return; }
+            setError(''); change({exploreModel:{providerId:'codex',model:pick.model,reasoningLevel:pick.reasoningLevel ?? null}});
+          }} />
+      </div>
+      {error && <span role="alert">{error}</span>}
+      <div className={handoffSettingRow}><span className="flex items-center gap-1">
+        <label><input type="checkbox" className="mr-2 size-4 accent-primary" checked={value.grilling} onChange={e => change({grilling:e.target.checked})} />Прожарка (Grilling)</label>
+        <HelpMark label="Что такое Grilling?" open={help} onToggle={() => setHelp(!help)} />
+      </span></div>
+      {help && <p className="m-0 py-2 text-xs text-muted-foreground">Исследователь задаёт уточняющие вопросы, разбирает спорные решения и фиксирует ответы для планировщика.</p>}
+    </>}
+  </>;
+}
+
+function HandoffSettingsForm({ threadId, environmentId, scope, setScope }: {
+  threadId: string; environmentId: string | null; scope: Scope; setScope: (scope: Scope) => void;
+}) {
   const rpc = useRpc<typeof rpcContract>();
   const query = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffSettings', input: { threadId, scope } });
   const [patch, setPatch] = useState<Profile>({});
+  const [errorSection,setErrorSection] = useState('');
+  const [optionHelp,setOptionHelp] = useState('');
+  const formId = useId();
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [helpRole, setHelpRole] = useState<ModelRole | null>(null);
   const [editRole, setEditRole] = useState<ModelRole | null>(null);
   const data = query.data;
-  if (!data) return <p role="status">{query.error?.message ?? 'Загрузка настроек…'}</p>;
+  const scopeRow = <label className={handoffSettingRow}>Уровень настроек
+    <select className={handoffSelect} value={scope} disabled={saving} onChange={e => setScope(e.target.value as Scope)}>
+      <option value="global">Общие</option><option value="project">Проект</option><option value="task">Текущий Run</option>
+    </select>
+  </label>;
+  if (!data) return <Section label="Handoff" title="Настройки Handoff">{scopeRow}
+    <p role="status" className="text-xs text-muted-foreground">{query.error?.message ?? 'Загрузка настроек…'}</p>
+  </Section>;
   const s = { ...data.effective, ...patch };
   const change = <K extends keyof Settings>(key: K, value: Settings[K]) => setPatch(current => ({ ...current, [key]: value }));
   const frozen = data.started;
-  async function save(inherit?: keyof Settings) {
+  function clear(keys: readonly (keyof Settings)[]) {
+    setPatch(current => Object.fromEntries(Object.entries(current).filter(([key]) => !keys.includes(key as keyof Settings))));
+  }
+  async function save(keys: readonly (keyof Settings)[], section: string) {
     if (saving) return;
-    setSaving(true); setError('');
+    setSaving(true); setError(''); setErrorSection(section);
     try {
-      await rpc.call('setHandoffSettings', { threadId, scope, patch: profileSchema.parse(patch), ...(inherit ? { inherit } : {}) });
-      await query.refetch(); setPatch({}); setEditRole(null);
+      await rpc.call('setHandoffSettings', { threadId, scope, patch: profileSchema.parse(Object.fromEntries(keys.map(key => [key, patch[key]]))) });
+      await query.refetch(); clear(keys);
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setSaving(false); }
   }
   function toggle(key: 'improve' | 'peer' | 'strict' | 'check' | 'coupling' | 'tests' | 'security' | 'git' | 'createPlanBranch' | 'skipPushPrompt', label: string) {
-    return <label><input type="checkbox" checked={s[key]} onChange={e => change(key, e.target.checked)} /> {label}</label>;
+    const explanations = {
+      improve:'После планирования агент ищет пробелы и уточняет план.',peer:'Отдельный рецензент оценивает предложения Improve.',
+      strict:'Запускает Verify в строгом режиме.',check:'Отдельная модель перепроверяет замечания Review.',
+      coupling:'Review дополнительно проверяет влияние изменений на связанные модули.', tests:'Дополнительный рецензент оценивает пользу и корректность тестов.',
+      security:'Дополнительный рецензент проверяет риски безопасности.',git:'Использовать Git для веток и сравнения изменений.',
+      createPlanBranch:'Создавать отдельную ветку при планировании.',skipPushPrompt:'Пропустить предложение отправить локальный коммит в удалённый репозиторий.',
+    };
+    return <div><div className={handoffSettingRow}><span><label htmlFor={formId+key}>{label}</label><HelpMark label={`Подробнее: ${label}`} open={optionHelp === key}
+      onToggle={() => setOptionHelp(optionHelp === key ? '' : key)} /></span>
+      <input id={formId+key} aria-label={label} className="size-4 shrink-0 accent-primary" type="checkbox" checked={s[key]} onChange={e => change(key, e.target.checked)} />
+    </div>{optionHelp === key && <p className="m-0 pb-2 text-xs text-muted-foreground">{explanations[key]}</p>}</div>;
   }
   function limit(key: 'improveLimit' | 'verifyLimit' | 'reviewLimit', title: string) {
-    return <label>{title} <input className="w-16" type="number" min={1} required value={Number.isNaN(s[key]) ? '' : s[key]}
+    return <label className={handoffSettingRow}>{title} <Input className="h-8 w-16 text-center" type="number" min={1} required value={Number.isNaN(s[key]) ? '' : s[key]}
       onChange={e => change(key, e.target.valueAsNumber)} /></label>;
   }
   function picker(role: ModelRole) {
     const current = s[role];
-    return <div key={role} className="flex flex-col items-start gap-1">
-      <button type="button" aria-expanded={editRole === role} onClick={() => setEditRole(editRole === role ? null : role)}>
-        {roleNames[role]} · {current ? [current.providerId, current.model, current.reasoningLevel].filter(Boolean).join(' · ') : 'Выбрать модель'}
-      </button>
-      {editRole === role && <ProviderModelPicker value={current ? { ...current, reasoningLevel: current.reasoningLevel as PickerValue['reasoningLevel'] } : pickerSeed}
+    const levels: Record<string, string> = { low: 'низкий', medium: 'средний', high: 'высокий', xhigh: 'очень высокий' };
+    const selection = current ? ['Codex', current.model, current.reasoningLevel && (levels[current.reasoningLevel] ?? current.reasoningLevel)].filter(Boolean).join(' · ') : 'Выбрать модель';
+    return <div key={role} className="min-w-0 py-1">
+      <div className="relative flex min-h-11 min-w-0 items-center gap-2">
+        <button type="button" className="absolute inset-0 rounded-md focus-visible:ring-1 focus-visible:ring-ring"
+          aria-label={roleNames[role]} aria-expanded={editRole === role} onClick={() => setEditRole(editRole === role ? null : role)} />
+        <span className="pointer-events-none flex min-w-0 flex-1 flex-col">
+          <span className="text-sm font-medium">{roleNames[role]}<span className="pointer-events-auto relative">
+            <HelpMark label={`Подробнее: ${roleNames[role]}`} open={helpRole === role} onToggle={() => setHelpRole(helpRole === role ? null : role)} /></span></span>
+          <span className="break-words text-xs text-muted-foreground">{selection}</span></span>
+        <Icon name="ChevronRight" className={cn('pointer-events-none size-4 shrink-0 text-muted-foreground', editRole === role && 'rotate-90')} />
+      </div>
+      {helpRole === role && <p className="m-0 py-1 text-xs text-muted-foreground">{roleHelp[role]}</p>}
+      {editRole === role && <ProviderModelPicker className="my-2 max-w-full" align="start" value={current ? { ...current, reasoningLevel: current.reasoningLevel as PickerValue['reasoningLevel'] } : pickerSeed}
         routing={environmentId ? { kind: 'environment', environmentId } : undefined} onChange={pick => {
           if (pick.providerId !== 'codex') { setError('Для Handoff доступен Codex по подписке.'); return; }
           setError(''); change(role, { providerId: 'codex', model: pick.model, reasoningLevel: pick.reasoningLevel ?? null });
         }} />}
     </div>;
   }
-  return <form className="grid gap-2 text-sm" onSubmit={e => { e.preventDefault(); void save(); }}>
-    <label>Режим плана <select disabled={data.locked || saving} value={s.planMode} onChange={e => change('planMode', e.target.value as Settings['planMode'])}>
-      <option value="fast">Fast</option><option value="full">Full</option><option value="ultra">Ultra</option></select></label>
-    <fieldset disabled={frozen || saving} className="grid gap-2">
-      <label>Управление <select value={s.control} onChange={e => change('control', e.target.value as Settings['control'])}>
-        <option value="automatic">Автоматическое</option><option value="manual">Ручное</option></select></label>
-      {picker('coder')}
-      <label>Параллельные кодеры <select value={s.parallel} onChange={e => change('parallel', Number(e.target.value) as Settings['parallel'])}>
-        <option value={1}>Выкл.</option>{[2,3,4].map(n => <option key={n}>{n}</option>)}</select></label>
-      {picker('planner')}
-      {toggle('improve','Включить Improve')}
-      {s.improve && <>{picker('improveModel')}{limit('improveLimit','Круги Improve')}{toggle('peer','Независимая проверка (+peer)')}
-        {s.peer && picker('peerModel')}</>}
-      {picker('verifier')}{limit('verifyLimit','Круги Verify')}{toggle('strict', 'Строгая верификация (--strict)')}
-      {!s.strict && <span>Режим Verify из проекта · {data.inheritedVerify}</span>}
-      {picker('reviewer')}{limit('reviewLimit','Круги Review')}{toggle('check','Всегда перепроверять замечания (+check)')}{s.check && picker('checkModel')}
-      {toggle('coupling','Проверять связи между модулями (+coupling)')}
-      {toggle('tests','Проверять качество тестов')}{s.tests && picker('testsModel')}
-      {toggle('security','Проверять безопасность')}{s.security && picker('securityModel')}
-      {toggle('git','Включить Git')}
-      {s.git && <><label>Базовая ветка <input required value={s.baseBranch} onChange={e => change('baseBranch',e.target.value)} /></label>
-        {toggle('createPlanBranch','Создавать ветку для плана')}
-        <label>Префикс ветки <input value={s.branchPrefix} onChange={e => change('branchPrefix',e.target.value)} /></label>
-        {toggle('skipPushPrompt','Пропускать предложение push после коммита')}</>}
+  function choices<T extends string | number>(label: string, value: T, options: readonly (readonly [T, string])[], select: (v: T) => void, disabled = false) {
+    return <div className={handoffSettingRow}>
+      <span>{label}</span>
+      <div role="group" aria-label={label} className="flex max-w-full flex-wrap gap-1">
+        {options.map(([v, name]) => <Button key={v} type="button" size="sm" variant={value === v ? 'secondary' : 'outline'}
+          disabled={disabled} aria-pressed={value === v} onClick={() => select(v)}>{name}</Button>)}
+      </div>
+    </div>;
+  }
+  function stage(title: string, fields: (keyof Settings)[], children: ReactNode) {
+    const keys = fields.filter(key => key in patch && JSON.stringify(patch[key]) !== JSON.stringify(data!.effective[key]));
+    return <Section label={title} title={title}>
+      <form aria-label={title} onSubmit={event => { event.preventDefault(); if (keys.length) void save(keys,title); }}>
+        <div className="min-w-0 divide-y divide-border">{children}</div>
+        {error && errorSection === title && <Callout role="alert" tone="error">{error}</Callout>}
+        {!!keys.length && <div className="mt-2 flex gap-2">
+          <Button size="sm" type="submit" disabled={saving || data!.locked}>Сохранить</Button>
+          <Button size="sm" type="button" variant="outline" disabled={saving} onClick={() => { clear(fields); setError(''); }}>Отменить</Button>
+        </div>}
+      </form>
+    </Section>;
+  }
+  return <div className="grid min-w-0 gap-4 text-sm">
+    {stage('Настройки Handoff', ['planMode', 'control'], <>{scopeRow}
+      {choices('Режим плана', s.planMode, [['fast','Fast'],['full','Full'],['ultra','Ultra']], v => change('planMode',v), data.locked || saving)}
+      <label className={handoffSettingRow}>Управление
+        <select className={handoffSelect} disabled={frozen || saving} value={s.control} onChange={e => change('control', e.target.value as Settings['control'])}>
+          <option value="automatic">Автоматическое</option><option value="manual">Ручное</option>
+        </select>
+      </label>
+    </>)}
+    <fieldset disabled={frozen || saving} className="m-0 grid min-w-0 gap-4 border-0 p-0">
+      {stage('Режим исследования', ['explore', 'exploreModel', 'grilling'], <ResearchControls value={s} environmentId={environmentId} change={fields => setPatch(current => ({...current,...fields}))} />)}
+      {stage('Исполнители Handoff', ['planner', 'coder', 'parallel'], <>{picker('planner')}{picker('coder')}
+        {choices('Параллельные кодеры', s.parallel, [[1,'Выкл'],[2,'2'],[3,'3'],[4,'4']], v => change('parallel',v))}
+      </>)}
+      {stage('Улучшение плана · Improve', ['improve', 'peer', 'improveModel', 'peerModel', 'improveLimit'], <>{toggle('improve','Включить Improve')}
+        {s.improve && <>{picker('improveModel')}{limit('improveLimit','Круги Improve')}{toggle('peer','Независимая проверка (+peer)')}
+          {s.peer && picker('peerModel')}</>}
+      </>)}
+      {stage('Верификация · Verify', ['verifier', 'verifyLimit', 'strict'], <>{picker('verifier')}{limit('verifyLimit','Круги Verify')}{toggle('strict', 'Строгая верификация (--strict)')}
+        {!s.strict && <p className="m-0 pt-2 text-xs text-muted-foreground">Режим Verify из проекта · {data.inheritedVerify}</p>}
+      </>)}
+      {stage('Ревью · Review', ['reviewer', 'reviewLimit', 'check', 'checkModel', 'coupling', 'tests', 'testsModel', 'security', 'securityModel'], <>{picker('reviewer')}{limit('reviewLimit','Круги Review')}{toggle('check','Всегда перепроверять замечания (+check)')}{s.check && picker('checkModel')}
+        {toggle('coupling','Проверять связи между модулями (+coupling)')}
+        {toggle('tests','Проверять качество тестов')}{s.tests && picker('testsModel')}
+        {toggle('security','Проверять безопасность')}{s.security && picker('securityModel')}
+      </>)}
+      {stage('Git', ['git', 'baseBranch', 'createPlanBranch', 'branchPrefix', 'skipPushPrompt'], <>{toggle('git','Включить Git')}
+        {s.git && <><label className={handoffSettingRow}>Базовая ветка <Input className="h-8 w-32 max-w-full" required value={s.baseBranch} onChange={e => change('baseBranch',e.target.value)} /></label>
+          {toggle('createPlanBranch','Создавать ветку для плана')}
+          <label className={handoffSettingRow}>Префикс ветки <Input className="h-8 w-32 max-w-full" value={s.branchPrefix} onChange={e => change('branchPrefix',e.target.value)} /></label>
+          {toggle('skipPushPrompt','Пропускать предложение push после коммита')}</>}
+      </>)}
     </fieldset>
-    {!!Object.keys(data.overrides).length && !frozen && <label>Восстановить унаследованное значение <select value="" disabled={saving} onChange={e => void save(e.target.value as keyof Settings)}>
-      <option value="">Выбрать настройку</option>{Object.keys(data.overrides).map(key => <option key={key} value={key}>{roleNames[key as ModelRole] ?? settingLabels[key]}</option>)}
-    </select></label>}
-    {data.issues.map(issue => <p role="status" key={issue}>{issue}</p>)}
-    {error && <p role="alert">{error}</p>}
-    <Button size="sm" type="submit" disabled={saving || !Object.keys(patch).length || data.locked}>Сохранить</Button>
-  </form>;
+    {data.issues.map(issue => <Callout role="status" key={issue}>{issue}</Callout>)}
+    {error && !errorSection && <Callout role="alert" tone="error">{error}</Callout>}
+  </div>;
 }
-const settingLabels: Record<string, string> = { planMode: 'Режим плана', control: 'Управление', parallel: 'Параллельные кодеры',
-  improve: 'Improve', peer: '+peer', strict: '--strict', check: '+check', coupling: '+coupling', tests: 'Проверка тестов',
-  security: 'Безопасность', improveLimit: 'Круги Improve', verifyLimit: 'Круги Verify', reviewLimit: 'Круги Review', git: 'Включить Git',
-  baseBranch: 'Базовая ветка', createPlanBranch: 'Создавать ветку', branchPrefix: 'Префикс ветки', skipPushPrompt: 'Предложение push' };
+const roleHelp: Record<ModelRole, string> = {
+  planner: 'Составляет план по задаче и результатам исследования.', coder: 'Выполняет задачи из утверждённого плана.',
+  exploreModel: 'Уточняет задачу перед планированием.', improveModel: 'Ищет пробелы в плане и предлагает улучшения.',
+  peerModel: 'Независимо проверяет предложенные улучшения.', verifier: 'Сверяет результат реализации с планом и проверками.',
+  reviewer: 'Ищет ошибки и регрессии в изменённом коде.', checkModel: 'Перепроверяет замечания ревью по коду.',
+  testsModel: 'Проверяет, нужны ли тесты и проверяют ли они требуемое поведение.', securityModel: 'Проверяет изменения на риски безопасности.',
+};
 
 function useDelegationView(threadId: string) {
   const query = experimental_useRpcQuery({ contract: rpcContract, method: 'delegation', input: { threadId } });
@@ -1133,21 +1224,32 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
     {notice && <p className="aif-muted aif-small" role="status">{notice}</p>}
   </section>;
 }
-const isAifPill = (m: { kind?: string; provider?: string; id?: string }) =>
-  m.kind === 'plugin' && m.provider === AIF_MENTION.provider && m.id === AIF_MENTION.id;
+type DraftMention = PluginComposerApi['draft']['mentions'][number];
+const isLocalFactoryPill = (m: DraftMention) =>
+  m.kind === 'plugin' && m.pluginId === 'aif-chat' && m.provider === 'handoff' && m.id.startsWith('factory/');
+const isAifPill = (m: DraftMention) =>
+  isLocalFactoryPill(m) || (m.kind === 'plugin' && m.provider === AIF_MENTION.provider && m.id === AIF_MENTION.id);
+const isPreparingHandoff = (m: DraftMention) =>
+  m.kind === 'plugin' && m.pluginId === 'aif-chat' && m.provider === 'handoff' && m.id.startsWith('preparing/');
+const isHandoffPill = (m: DraftMention) =>
+  m.kind === 'plugin' && m.pluginId === 'aif-chat' && m.provider === 'handoff' && !isLocalFactoryPill(m) && !isPreparingHandoff(m);
 
 /** Drop our mode pill(s) from the draft, shifting later mentions left. */
-function removeAifPill(composer: PluginComposerApi) {
+function removeModePills(composer: PluginComposerApi, matches = isAifPill) {
   composer.replace(current => {
-    const pills = current.mentions.filter(isAifPill).sort((a, b) => a.from - b.from);
+    const pills = current.mentions.filter(matches).sort((a, b) => a.from - b.from);
     if (!pills.length) return current;
     let text = '';
     let pos = 0;
     for (const m of pills) { text += current.text.slice(pos, m.from); pos = Math.max(pos, m.to); }
     text += current.text.slice(pos);
     const shift = (at: number) => pills.reduce((n, m) => n + (m.to <= at ? m.to - m.from : m.from < at ? at - m.from : 0), 0);
-    return { text, mentions: current.mentions.filter(m => !isAifPill(m)).map(m => ({ ...m, from: m.from - shift(m.from), to: m.to - shift(m.to) })) };
+    return { text, mentions: current.mentions.filter(m => !matches(m)).map(m => ({ ...m, from: m.from - shift(m.from), to: m.to - shift(m.to) })) };
   });
+}
+
+function researchStage(research?: Pick<Research, 'explore' | 'grilling'>) {
+  return research?.explore ? (research.grilling ? 'Explore + Grilling' : 'Explore') : 'Планирование';
 }
 
 const aifModeInput = (threadId: string | null, projectId: string | null) => threadId ? { threadId } : projectId ? { projectId } : {};
@@ -1159,40 +1261,220 @@ function FactoryIcon({ className = 'size-4' }: { className?: string }) {
   </svg>;
 }
 
+function newHandoffId(composer: PluginComposerApi) {
+  const marker = composer.draft.mentions.find(isHandoffPill);
+  return marker?.kind === 'plugin' && marker.id.startsWith('draft/') ? marker.id.slice(6) : '';
+}
+
+// The banner and toolbar are separate slots of the same draft.
+const newHandoffChanges = new Map<string,{operation?: string; draft?: HandoffDraft; selection?: Promise<void>; wake?: () => void}>();
+function useNewHandoff(composer: PluginComposerApi) {
+  const rpc = useRpc<typeof rpcContract>();
+  const projectId = composer.scope.kind === 'new-thread' ? composer.scope.projectId : null;
+  const id = newHandoffId(composer);
+  const key = composer.key;
+  const snapshot = composer.draft;
+  const submitting = composer.isSubmitting;
+  const ownOperation = useRef<string | undefined>(undefined);
+  const query = experimental_useRpcQuery({contract:rpcContract,method:'handoffDraft',input:{projectId:projectId ?? '',id},enabled:!!projectId && !!id});
+  const cached = newHandoffChanges.get(key)?.draft;
+  const draft = cached?.projectId === projectId && cached.id === id ? cached
+    : query.data?.projectId === projectId && query.data?.id === id ? query.data : null;
+  const [busy,setBusy] = useState(false);
+  const [error,setError] = useState('');
+  useEffect(() => {
+    if (!projectId) return;
+    const unsubscribe = composer.onSubmitted(() => {
+      const changes = newHandoffChanges.get(key);
+      newHandoffChanges.delete(key);
+      changes?.wake?.();
+    });
+    return () => {
+      unsubscribe();
+      const changes = newHandoffChanges.get(key);
+      if (!changes?.operation || changes.operation !== ownOperation.current) return;
+      const operation = changes.operation;
+      delete changes.operation;
+      changes.wake?.();
+      removeModePills(composer,m=>isPreparingHandoff(m) && m.kind === 'plugin' && m.id === operation);
+    };
+  }, [composer,key,projectId]);
+  useEffect(() => {
+    if (!projectId || submitting) return;
+    const changes = newHandoffChanges.get(key);
+    changes?.wake?.();
+    if (snapshot.mentions.some(m=>isPreparingHandoff(m) && m.kind === 'plugin' && m.id !== changes?.operation))
+      removeModePills(composer,m=>isPreparingHandoff(m) && m.kind === 'plugin' && m.id !== changes?.operation);
+  }, [composer,key,projectId,snapshot,submitting]);
+  async function change(on: boolean, research?: Partial<Research>, toAif = false) {
+    if (!projectId || busy || composer.isSubmitting) return false;
+    const changes = newHandoffChanges.get(key) ?? {};
+    const operation = 'preparing/'+crypto.randomUUID();
+    changes.wake?.();
+    changes.operation = operation;
+    ownOperation.current = operation;
+    newHandoffChanges.set(key,changes);
+    const isOwner = () => newHandoffChanges.get(key)?.operation === operation &&
+      composer.scope.kind === 'new-thread' && composer.scope.projectId === projectId;
+    async function isCurrent() {
+      // A refused native submit may temporarily clear and then restore the draft.
+      while (isOwner() && composer.isSubmitting) await new Promise<void>(resolve=>{changes.wake = resolve;});
+      return isOwner() && newHandoffId(composer) === id &&
+        composer.draft.mentions.some(m=>m.kind === 'plugin' && m.id === operation && isPreparingHandoff(m));
+    }
+    function applySelection(selection: NonNullable<PluginComposerApi['selection']>) {
+      const applied = (changes.selection ?? Promise.resolve()).then(async () => await isCurrent() ? composer.setSelection(selection) : null);
+      changes.selection = applied.then(() => {}, () => {});
+      return applied;
+    }
+    setBusy(true); setError('');
+    try {
+      removeModePills(composer,isPreparingHandoff);
+      composer.insert({provider:'handoff',id:operation,label:'Подготовка Handoff'},{at:'end'});
+      if (!on) {
+        if (!id) return false;
+        const saved = draft ?? await rpc.call('handoffDraft',{projectId,id});
+        if (!await isCurrent()) return false;
+        if (!saved) throw new Error('Не удалось загрузить исходный выбор модели Handoff.');
+        if (saved.previous && composer.selection?.providerId === 'codex') {
+          const actual = await applySelection({model:saved.previous.model,
+            reasoningLevel:saved.previous.reasoningLevel as PickerValue['reasoningLevel'] ?? undefined});
+          if (!await isCurrent()) return false;
+          if (actual?.model !== saved.previous.model || (saved.previous.reasoningLevel && actual.reasoningLevel !== saved.previous.reasoningLevel))
+            throw new Error('Не удалось восстановить исходный выбор модели Handoff.');
+        }
+        removeModePills(composer,isHandoffPill);
+        if (toAif) composer.insert({provider:'handoff',id:'factory/'+id,label:'AI Factory'},{at:'end'});
+        newHandoffChanges.delete(composer.key);
+        return true;
+      }
+      const selected = composer.selection;
+      if (selected?.providerId !== 'codex') throw new Error('Для Handoff выберите Codex.');
+      const previous = draft?.previous ?? (selected.model ? {providerId:'codex' as const,model:selected.model,reasoningLevel:selected.reasoningLevel ?? null} : null);
+      const env = selected.environment;
+      const next = await rpc.call('prepareHandoffDraft',{projectId,previous,
+        ...(env?.type === 'reuse' ? {environmentId:env.environmentId} : env?.type === 'host' && env.hostId ? {hostId:env.hostId} : {}),
+        ...(research ? {research:{...draft?.research,...research}} : {})});
+      if (!await isCurrent()) return false;
+      const actual = await applySelection({model:next.selected.model,reasoningLevel:next.selected.reasoningLevel as PickerValue['reasoningLevel'] ?? undefined});
+      if (!await isCurrent()) return false;
+      if (actual?.model !== next.selected.model || (next.selected.reasoningLevel && actual.reasoningLevel !== next.selected.reasoningLevel))
+        throw new Error('Не удалось применить модель Handoff в выбранном проекте.');
+      changes.draft = next;
+      removeModePills(composer,isAifPill);
+      removeModePills(composer,isHandoffPill);
+      composer.insert({provider:'handoff',id:'draft/'+next.id,label:'Handoff'},{at:'end'});
+      return true;
+    } catch (e) {
+      if (isOwner()) setError(e instanceof Error ? e.message : String(e));
+      return false;
+    } finally {
+      if (changes.operation === operation) {
+        delete changes.operation;
+        delete changes.wake;
+      }
+      if (ownOperation.current === operation) ownOperation.current = undefined;
+      removeModePills(composer,m=>isPreparingHandoff(m) && m.kind === 'plugin' && m.id === operation);
+      setBusy(false);
+    }
+  }
+  return {on:!!projectId && !!id,draft,busy,error,change};
+}
+
+function NewHandoffCard() {
+  const composer = useComposer();
+  const {on,draft,busy,error,change} = useNewHandoff(composer);
+  if (!on) return null;
+  const environment = composer.selection?.environment;
+  return <section aria-label="Run Handoff" className="grid gap-1 rounded-md border p-2 text-sm" aria-live="polite">
+    <strong>{draft ? 'Handoff · '+researchStage(draft.research) : 'Handoff'}</strong>
+    {draft?.offered && <fieldset className="m-0 border-0 p-0" disabled={busy}>
+      <ResearchControls thread value={draft.research} environmentId={environment?.type === 'reuse' ? environment.environmentId : null}
+        change={patch=>void change(true,patch)} /></fieldset>}
+    {error && <span role="alert">{error}</span>}
+  </section>;
+}
+function ComposerRunCard() {
+  return useComposer().scope.kind === 'new-thread' ? <NewHandoffCard /> : <HandoffRunCard />;
+}
+
 function HandoffRunCard() {
   const navigate=useBbNavigate();
   const rpc = useRpc<typeof rpcContract>();
+  const [savingResearch,setSavingResearch] = useState(false);
   const [ids,setIds] = useState('');
   const [comment,setComment] = useState('');
   const [error,setError] = useState('');
   const composer = useComposer();
   const threadId = composer.scope.kind === 'thread' ? composer.scope.threadId : '';
   const input = { threadId };
-  const mode = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input, enabled: !!threadId }).data;
+  const modeQuery = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input, enabled: !!threadId });
+  const mode = modeQuery.data;
   const run = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffStatus', input, enabled: !!threadId }).data;
-  const outcome = experimental_useRpcQuery({contract:rpcContract,method:'handoffOutcome',input,enabled:!!run}).data;
-  const attempts = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffAttempts', input, enabled: !!run }).data;
-  const settings = experimental_useRpcQuery({contract:rpcContract,method:'handoffSettings',input:{threadId,scope:'task'},enabled:run?.phase==='plan_ready'}).data;
-  if (!mode || (mode.mode === 'off' && !run)) return null;
-  const current = mode.mode === 'active' || mode.mode === 'stopping' || mode.mode === 'off' ? run : null;
+  const draft = composer.draft;
+  useEffect(() => {
+    if (!mode) return;
+    const id = threadId + '/' + mode.activation;
+    const marker = draft.mentions.find(isHandoffPill);
+    const content = marker ? draft.text.slice(0,marker.from) + draft.text.slice(marker.to) : draft.text;
+    const needed = ['armed','active'].includes(mode.mode) && (!!content.trim() || !!draft.attachments.length);
+    if (marker && (!needed || marker.kind !== 'plugin' || marker.id !== id)) {
+      removeModePills(composer, isHandoffPill);
+    } else if (needed && !marker) {
+      // BB resolves this mention into agent-only input on the owner's existing turn.
+      composer.replace(current => ({
+        text: '@Handoff' + current.text,
+        mentions: [{kind:'plugin',pluginId:'aif-chat',provider:'handoff',id,label:'Handoff',from:0,to:8},
+          ...current.mentions.map(m => ({...m,from:m.from+8,to:m.to+8}))],
+      }));
+    }
+  }, [composer, draft, mode, threadId]);
+  // A finished run still needs its owner's decision until the result is approved.
+  const current = mode?.mode === 'active' || mode?.mode === 'stopping' || (mode?.mode === 'off' && run?.phase === 'done') ? run : null;
+  const outcome = experimental_useRpcQuery({contract:rpcContract,method:'handoffOutcome',input,enabled:!!current}).data;
+  const attempts = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffAttempts', input, enabled: !!current }).data;
+  const settings = experimental_useRpcQuery({contract:rpcContract,method:'handoffSettings',input:{threadId,scope:'task'},enabled:current?.phase==='plan_ready'}).data;
+  if (mode?.mode === 'off' && mode.reason && !current) return <p role="alert">{mode.reason}</p>;
+  if (!mode || (mode.mode === 'off' && !current)) return null;
+  const stage = current?.phase === 'planning' ? phaseNames.plan
+    : mode.research && (current?.phase === 'grilling' || mode.mode === 'armed') ? researchStage(mode.research) : current?.phase;
   return <section aria-label="Run Handoff" className="grid gap-1 rounded-md border p-2 text-sm" aria-live="polite">
-    <strong>{current ? 'Handoff · ' + current.phase : 'Handoff'}</strong>
+    <strong>{stage ? 'Handoff · ' + stage : 'Handoff'}</strong>
     {mode.reason && <span>{mode.reason}</span>}
-    {mode.mode === 'armed' && <span>Отправьте задачу для интервью.</span>}
+    {mode.mode === 'armed' && mode.research?.offered && <fieldset className="m-0 grid min-w-0 border-0 p-0" disabled={savingResearch}>
+      <ResearchControls thread value={mode.research} environmentId={mode.research.environmentId} change={async patch => {
+        if (savingResearch || !mode.activation) return;
+        setSavingResearch(true); setError('');
+        try { await rpc.call('setThreadResearch',{threadId,activation:mode.activation,patch}); await modeQuery.refetch(); }
+        catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+        finally { setSavingResearch(false); }
+      }} /></fieldset>}
+    {mode.mode === 'armed' && error && <span role="alert">{error}</span>}
+    {mode.mode === 'armed' && <span>{mode.research?.explore === false ? 'Отправьте задачу для планирования.' : 'Отправьте задачу для исследования.'}</span>}
     {current && <>
-      <small>Run {current.id}{current.taskId && ' · Task '+current.taskId}</small>
-      {current.planVersion && <span>План · {current.planVersion}</span>}
-      {current.candidate && <span>Кандидат · {current.candidate}</span>}
+      {current.taskId && <small>Задача {current.taskId}</small>}
       {current.reason && <span>{current.reason}</span>}{current.question && <p>{current.question}</p>}
       {['verify','review'].includes(current.phase) && <small>Verify {current.verifyRound}/{current.verifyLimit} · Review {current.reviewRound}/{current.reviewLimit}</small>}
       {['done','verified'].includes(current.phase) && outcome?.summary && <p>{outcome.summary}</p>}
       {outcome && (current.phase==='done'||outcome.manual) && <div>
-        <Input aria-label="Описание исправления" value={comment} onChange={event=>setComment(event.target.value)} />
+        <Input aria-label="Описание исправления" placeholder="Task N и описание исправления" value={comment} onChange={event=>setComment(event.target.value)} />
         {(current.phase==='done'?['approve_done','request_changes'] as const:['restart'] as const).map(action=>
           <Button key={action} variant="outline" disabled={action!=='approve_done'&&!comment.trim()} onClick={async()=>{
             try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment});setError('');}
             catch(e){setError(e instanceof Error?e.message:String(e));}
           }}>{{approve_done:'Подтвердить результат',request_changes:'Запросить изменения',restart:'Возобновить после разбора'}[action]}</Button>)}
+        {error && <span role="alert">{error}</span>}
+      </div>}
+      {current.phase==='implementing' && outcome?.coordinatorTask && <div>
+        <p>Task {outcome.coordinatorTask.id} · {outcome.coordinatorTask.title}</p>
+        <Input aria-label="Результат действия владельца" value={comment} onChange={event=>setComment(event.target.value)} />
+        {(outcome.coordinatorTask.canWaive?[false,true]:[false]).map(waived=>
+          <Button key={String(waived)} variant="outline" disabled={!comment.trim()} onClick={async()=>{
+            try{
+              await rpc.call('coordinatorAction',{threadId,runId:current.id,revision:current.revision,taskId:outcome.coordinatorTask!.id,result:comment,waived});
+              setComment('');setError('');
+            }catch(e){setError(e instanceof Error?e.message:String(e));}
+          }}>{waived?'Продолжить без коммита':'Подтвердить выполненное действие'}</Button>)}
         {error && <span role="alert">{error}</span>}
       </div>}
       {outcome && outcome.sources.length>0 && <details><summary>Отчёты исполнителей</summary>
@@ -1214,10 +1496,28 @@ function HandoffRunCard() {
         }}>{label}</Button>)}
         {error && <span role="alert">{error}</span>}
       </div>}
+      <details className="text-xs text-muted-foreground"><summary>Данные запуска</summary>
+        <div className="grid gap-1 break-all py-1"><span>ID запуска · {current.id}</span>
+          {current.planVersion && <span>Версия плана · {current.planVersion}</span>}
+          {current.candidate && <span>Кандидат · {current.candidate}</span>}
+        </div>
+      </details>
       {attempts?.filter(a => ['sent','reserved','uncertain'].includes(a.state)).map(a =>
         <span key={a.id}>{a.role} · {a.threadId ?? 'ожидает назначения'}{a.reason ? ' · ' + a.reason : ''}</span>)}
     </>}
   </section>;
+}
+
+function InlineModeButtons() {
+  return useIsCompactViewport() ? null : <AifModeAction />;
+}
+
+function MobileModeButtons() {
+  const compact = useIsCompactViewport();
+  if (!compact) return null;
+  return <div role="group" aria-label="Режимы чата" className="flex items-center justify-end gap-1">
+    <AifModeAction />
+  </div>;
 }
 
 function AifModeAction() {
@@ -1236,6 +1536,8 @@ function AifModeAction() {
   const view = threadId || projectId ? written ?? query.data ?? null : null;
   const error = actionError || (query.error ? query.error.message : '');
   const handoff = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input: { threadId: threadId ?? '' }, enabled: !!threadId });
+  const fresh = useNewHandoff(composer);
+  const localFactory = !!projectId && composer.draft.mentions.some(isLocalFactoryPill);
   const mode = handoff.data;
   const [confirm, setConfirm] = useState(false);
   const applied = useRef('');
@@ -1244,13 +1546,13 @@ function AifModeAction() {
     if (!threadId || !mode?.activation) return;
     if (!['armed','active','off'].includes(mode.mode)) return;
     const restore = mode.mode === 'off';
-    const key = mode.activation + (restore ? '-restore' : '-planner');
+    const key = mode.activation + (restore ? '-restore' : JSON.stringify(mode.planner));
     if (applied.current === key || (restore && !applied.current)) return;
     const selected = restore ? mode.previous : mode.planner;
     if (!selected) return;
     applied.current = key;
     const generation = ++selectionRequest.current;
-    if (!restore) removeAifPill(composer);
+    if (!restore) removeModePills(composer);
     void (async () => {
       try {
         if (composer.selection?.providerId !== 'codex') throw new Error('В текущем треде выберите Codex.');
@@ -1264,9 +1566,10 @@ function AifModeAction() {
       }
     })();
   }, [composer, mode, rpc, threadId]);
-  async function enableHandoff() {
-    if (!threadId || pending) return;
-    if (mode && mode.mode !== 'off') { setConfirm(true); return; }
+  async function toggleHandoff() {
+    if (pending) return;
+    if (!threadId) { await fresh.change(!fresh.on); return; }
+    if (mode && mode.mode !== 'off') { await stopHandoff(false); return; }
     const selected = composer.selection;
     if (selected?.providerId !== 'codex') { setError('Для Handoff нужен открытый тред Codex.'); return; }
     setPending(true); setError('');
@@ -1276,16 +1579,20 @@ function AifModeAction() {
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setPending(false); }
   }
-  async function stopHandoff() {
-    if (!threadId) return;
-    setPending(true);
-    try { await rpc.call('stopHandoff', { threadId, toAif: true }); setConfirm(false); await handoff.refetch(); await query.refetch(); }
+  async function stopHandoff(toAif: boolean) {
+    if (!threadId) {
+      if (fresh.on && await fresh.change(false,undefined,toAif)) setConfirm(false);
+      return;
+    }
+    setPending(true); setError('');
+    try { await rpc.call('stopHandoff', { threadId, toAif }); setConfirm(false); await handoff.refetch(); await query.refetch(); }
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setPending(false); }
   }
   async function toggle() {
-    if (pending || !view) return;
-    if (mode && mode.mode !== 'off') { setConfirm(true); return; }
+    if (pending || fresh.busy || !view) return;
+    if (localFactory) { removeModePills(composer,isLocalFactoryPill); return; }
+    if (fresh.on || (mode && mode.mode !== 'off')) { setConfirm(true); return; }
     if (threadId && view.configured === false) {
       panel.openTab({ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } });
       return;
@@ -1297,32 +1604,44 @@ function AifModeAction() {
       const next = await rpc.call('setAifMode', input);
       if (!mounted.current) return;
       setView(next);
-      if (threadId && !next.on) removeAifPill(composer);
+      if (threadId && !next.on) removeModePills(composer);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       if (mounted.current) setError(message);
     } finally { if (mounted.current) setPending(false); }
   }
+  const handoffOn = threadId ? !!mode && mode.mode !== 'off' : fresh.on;
+  const factoryOn = (localFactory || !!view?.on) && !handoffOn;
+  const activeStyle = { background: '#EA580C', color: '#fff' };
+  // On touch, losing editor focus can collapse BB's toolbar before the native click.
+  const keepComposerFocus = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (event.pointerType === 'touch') event.preventDefault();
+  };
+  const modeClass = (on: boolean) => cn('aif-mode-button grid size-7 cursor-pointer place-items-center rounded-md outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
+      on ? 'hover:brightness-110' : 'text-muted-foreground hover:bg-state-hover hover:text-foreground');
   const title = error
     || (!threadId && !projectId ? 'Сначала выберите проект' : '')
     || (threadId && view?.configured === false ? 'В проекте нет AI Factory — откройте вкладку, чтобы установить' : '')
+    || (localFactory ? 'AI Factory включён для нового треда' : '')
     || (view?.on ? 'AI Factory включён для проекта: агент ведёт работу через /aif-plan → /aif-implement' : 'Включить режим AI Factory для проекта');
-  return <><button type="button" aria-label="Режим AI Factory" aria-pressed={!!view?.on} title={title}
-    disabled={pending || !view || (!threadId && !projectId)} onClick={() => void toggle()}
-    className={cn('grid size-7 cursor-pointer place-items-center rounded-md outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
-      view?.on ? 'hover:brightness-110' : 'text-muted-foreground hover:bg-state-hover hover:text-foreground')}
-    // Own colour, not the theme's primary: some themes pair primary with a low-contrast foreground.
-    style={view?.on ? { background: '#EA580C', color: '#fff' } : undefined}>
+  return <><button type="button" aria-label="Режим AI Factory" aria-pressed={factoryOn} title={title}
+    disabled={pending || fresh.busy || !view || (!threadId && !projectId)} onPointerDown={keepComposerFocus} onClick={() => void toggle()}
+    className={modeClass(factoryOn)} style={factoryOn ? activeStyle : undefined}>
     <FactoryIcon />
   </button>
-    {threadId && <button type="button" className="grid size-7 place-items-center rounded-md" aria-label="Режим Handoff"
-      title={actionError || mode?.reason || 'Handoff'} aria-pressed={!!mode && mode.mode !== 'off'} disabled={pending || !mode}
-      onClick={() => void enableHandoff()}>🙌</button>}
-    {actionError && <span role="alert" className="text-xs">{actionError}</span>}
+    {<button type="button" className={modeClass(handoffOn)} style={handoffOn ? activeStyle : undefined} aria-label="Режим Handoff"
+      title={actionError || mode?.reason || (handoffOn ? 'Выключить Handoff' : 'Включить Handoff')} aria-pressed={handoffOn} disabled={pending || fresh.busy || (threadId ? !mode || mode.mode === 'stopping' : !projectId)}
+      onPointerDown={keepComposerFocus} onClick={() => void toggleHandoff()}>
+      <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" aria-hidden="true">
+        <path d="M5 20.8v-2.5c-1.3-1.6-2-3.1-2-5.3V7.5a1 1 0 0 1 2 0V5a1 1 0 0 1 2 0v.8a1 1 0 0 1 2 0v7.4l.7-1.7c.5-1.3 2.1-.7 1.8.6l-1 4.3c-.2 1-.7 1.9-1.4 2.6v1.8Z" />
+        <path transform="translate(24 0) scale(-1 1)" d="M5 20.8v-2.5c-1.3-1.6-2-3.1-2-5.3V7.5a1 1 0 0 1 2 0V5a1 1 0 0 1 2 0v.8a1 1 0 0 1 2 0v7.4l.7-1.7c.5-1.3 2.1-.7 1.8.6l-1 4.3c-.2 1-.7 1.9-1.4 2.6v1.8Z" />
+      </svg>
+    </button>}
+    {(actionError || fresh.error) && <span role="alert" className="text-xs">{actionError || fresh.error}</span>}
     {confirm && <Dialog open={confirm} onOpenChange={setConfirm}><DialogContent>
       <DialogTitle>Остановить Handoff и перейти в AI Factory?</DialogTitle>
       <DialogFooter><Button variant="outline" onClick={() => setConfirm(false)}>Продолжить Handoff</Button>
-        <Button disabled={pending} onClick={() => void stopHandoff()}>Остановить Handoff и перейти в AI Factory</Button></DialogFooter>
+        <Button disabled={pending || fresh.busy} onClick={() => void stopHandoff(true)}>Остановить Handoff и перейти в AI Factory</Button></DialogFooter>
     </DialogContent></Dialog>}
   </>;
 }
@@ -1332,7 +1651,7 @@ export default definePluginApp(app => {
   app.slots.experimental_codeFenceRenderer({ id: 'plan-document', languages: ['aif-plan'], component: PlanDocument });
   app.contentScripts.register({ id: 'plan-presentation', mount: mountPlanPresentation });
   app.composer.customize({ id: 'suggested-commands', scopes: ['thread'], banners: [{ id: 'commands', chrome: 'bare', component: SuggestedCommands }] });
-  app.composer.customize({ id: 'aif-mode', scopes: ['new-thread', 'thread'], actions: [{ id: 'aif-mode', component: AifModeAction }], banners: [{ id: 'handoff-run', chrome: 'bare', component: HandoffRunCard }] });
+  app.composer.customize({ id: 'aif-mode', scopes: ['new-thread', 'thread'], actions: [{ id: 'aif-mode', component: InlineModeButtons }], banners: [{ id: 'handoff-run', chrome: 'bare', component: ComposerRunCard }, { id: 'mobile-modes', chrome: 'bare', component: MobileModeButtons }] });
   app.slots.messageDirective({ id: 'aif-chat', component: Directive });
   app.slots.experimental_threadContextCardSection({ id: 'workflow', title: 'AI Factory', group: '9_aif', order: 10, component: ContextCard });
   app.experimental_icons.register({ name: 'aif-factory', component: FactoryIcon });

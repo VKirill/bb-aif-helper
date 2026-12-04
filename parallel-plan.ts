@@ -1,6 +1,8 @@
 // Parses `## Tasks` checklists from AI Factory plans and packs pending tasks
 // into parallel groups: explicit and phase-implied dependencies, file overlap
 // and solo tasks (commit/deploy markers, unclear file sets) decide the packing.
+import { markdownOutsideFences } from './handoff-commands.ts';
+
 export type PlanTaskKind = 'code' | 'commit' | 'deploy';
 
 export type PlanTask = {
@@ -74,12 +76,13 @@ function parseFiles(line: string): string[] | null {
   return files.length ? files : null;
 }
 
-export function parsePlanTasks(text: string): PlanTask[] {
+export function parsePlanTasksWithDetails(text: string): (PlanTask & { detail: string; markdown: string })[] {
   const lines = text.split('\n').map(l => (l.endsWith('\r') ? l.slice(0, -1) : l));
+  const headingsOnly = markdownOutsideFences(text).split(/\r?\n/);
   let start = -1;
   let end = lines.length;
-  for (let i = 0; i < lines.length; i++) {
-    const t = lines[i].trim();
+  for (let i = 0; i < headingsOnly.length; i++) {
+    const t = headingsOnly[i].trim();
     if (start === -1) {
       if (t === '## Tasks') start = i;
     } else if (t.startsWith('## ')) {
@@ -88,38 +91,57 @@ export function parsePlanTasks(text: string): PlanTask[] {
     }
   }
   const scan = start === -1 ? lines : lines.slice(start, end);
-  const tasks: PlanTask[] = [];
+  const tasks: (PlanTask & { detail: string })[] = [];
   const hints: DependsHint[] = [];
   let headings = 0;
   let prev = '';
+  let current: (typeof tasks)[number] | undefined;
+  let fence: string | null = null;
   for (const line of scan) {
-    if (!line.trim()) continue;
-    if (line.trimStart().startsWith('### ')) {
-      headings++;
+    const delimiter = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+    if (fence || delimiter) {
+      if (current) current.detail += '\n' + line;
+      if (!fence) fence = delimiter![1];
+      else if (delimiter?.[1][0] === fence[0] && delimiter[1].length >= fence.length && !delimiter[2].trim()) fence = null;
+      continue;
+    }
+    if (line.startsWith('### ') || line.trim() === COMMIT_MARKER) {
+      if (line.startsWith('### ')) headings++;
+      current = undefined;
     } else {
       const m = TASK_LINE.exec(line);
       if (m) {
         const title = m[3];
         const kind: PlanTaskKind = prev.trim() === COMMIT_MARKER ? 'commit'
           : DEPLOY_PREFIXES.some(p => title.toLowerCase().startsWith(p)) ? 'deploy' : 'code';
-        tasks.push({
+        current = {
           id: Number(m[2]),
           done: m[1].toLowerCase() === 'x',
           title,
+          detail: line,
           files: parseFiles(line),
           dependsOn: null,
           phase: Math.max(1, headings),
           order: tasks.length,
           kind,
-        });
+        };
+        tasks.push(current);
         hints.push(parseDependsOn(line));
-      }
+      } else if (current) current.detail += '\n' + line;
     }
-    prev = line;
+    if (line.trim()) prev = line;
   }
   const taskIds = tasks.map(t => t.id);
-  tasks.forEach((t, i) => { t.dependsOn = resolveDependsOn(hints[i], taskIds); });
-  return tasks;
+  return tasks.map((task, i) => {
+    const markdown = task.detail.trimEnd();
+    const body = markdown.indexOf('\n');
+    const detail = body < 0 ? task.title.trimEnd() : task.title + markdown.slice(body);
+    return { ...task, detail, markdown, dependsOn: resolveDependsOn(hints[i], taskIds) };
+  });
+}
+
+export function parsePlanTasks(text: string): PlanTask[] {
+  return parsePlanTasksWithDetails(text).map(({ detail, markdown, ...task }) => task);
 }
 
 export function filesOverlap(a: string[], b: string[]): boolean {

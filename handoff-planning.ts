@@ -16,7 +16,7 @@ const answer = z.discriminatedUnion('kind',[
   z.object({ kind: z.literal('written'), entry: z.string().min(1) }),
   z.object({ kind: z.literal('question'), question: z.string().trim().min(1), options: z.array(z.string().min(1)) }),
 ]);
-export const briefInstructions = 'Заверши интервью итоговым блоком Markdown handoff-brief с JSON. Поля slug (английское имя темы через дефис), goal, constraints[], outOfScope[], criteria[], decisions[{seq,quote,decision}], references[{seq,quote}], facts[], proposals[], unknowns[], research (путь RESEARCH.md или null), reconciliation (boolean). Для ссылок возьми seq и точную цитату из журнала исходного треда BB. Разреши относительные ссылки владельца на предыдущие варианты и включи дословную цитату в references. Пока решений недостаточно, задай вопрос без блока.';
+export const briefInstructions = 'Заверши интервью итоговым блоком Markdown handoff-brief с JSON. Поля slug (английское имя темы через дефис), goal, constraints[], outOfScope[], criteria[], decisions[{seq,quote,decision}], references[{seq,quote}], facts[], proposals[], unknowns[], research (путь RESEARCH.md или null), reconciliation (boolean). В criteria перечисли наблюдаемое поведение продукта, которое предстоит подтвердить на Verify. Назначенные владельцем проверки последующих этапов сохрани целиком в decisions и constraints с указанием роли: Review получает ту же сводку. Для ссылок возьми seq и точную цитату из журнала исходного треда BB. Разреши относительные ссылки владельца на предыдущие варианты и включи дословную цитату в references. Пока решений недостаточно, задай вопрос без блока.';
 
 export class HandoffPlanning {
   constructor(private store: HandoffStore, private bb: BbPluginApi, private ops: PlanningOperations) {}
@@ -71,7 +71,12 @@ export class HandoffPlanning {
     if (!settings.planner) return;
     try {
       if (run.phase === 'grilling') await this.interview(run,settings);
-      else await this.plan(run,settings);
+      else if (!settings.explore && !this.value(run,'planning','packet')) {
+        const brief: Brief = { slug: 'task-' + run.id, goal: run.request.trim() || run.contextRefs[0],
+          constraints: run.constraints, criteria: [], outOfScope: [], decisions: [], references: [], facts: [],
+          proposals: [], unknowns: [], research: null, reconciliation: false };
+        await this.preparePlan(run,settings,brief);
+      } else await this.plan(run,settings);
     } catch (e) {
       const reason = e instanceof Error ? e.message : 'Не удалось подготовить план.';
       if (run.revision === this.store.get(run.id).revision && run.reason !== reason)
@@ -86,15 +91,20 @@ export class HandoffPlanning {
     if (last?.state !== 'completed') return;
     const msg = this.db.prepare("SELECT value FROM handoff_messages WHERE runId=? AND json_valid(value) AND json_extract(value,'$.kind')='planner' AND json_extract(value,'$.turnId')=? ORDER BY rowid DESC LIMIT 1").get(run.id,last.turnId) as { value: string } | undefined;
     const text = msg && JSON.parse(msg.value).text;
-    if (typeof text !== 'string' || !text.includes('```handoff-brief')) return;
+    if (typeof text !== 'string' || !text.includes('```handoff-brief'))
+      throw new Error('Интервью завершилось без вопроса и итогового блока handoff-brief. Отправьте «Продолжи интервью» в этом чате.');
     const brief = briefSchema.parse(reportBlock('handoff-brief',text));
     await this.quotes(run,brief);
+    await this.preparePlan(run,s,brief);
+  }
+
+  private async preparePlan(run: HandoffRun, s: Settings, brief: Brief) {
     const options: PlanOptions = { runId: run.id, mode: s.planMode, slug: brief.slug, git: s.git, createBranch: s.createPlanBranch,
       baseBranch: s.baseBranch, prefix: s.branchPrefix, sourceBranch: run.branch };
     const destination = await this.ops.destination(run,options);
     this.db.transaction(() => {
       const next = this.store.transition(this.event(run,'prepare_plan',destination.entry),{ phase: 'planning', base: destination.base, reason: null },undefined,destination);
-      if (next.phase === 'planning') this.save(run,'planning','packet',{ brief,options,destination });
+      if (next.phase === 'planning' && !next.reason) this.save(run,'planning','packet',{ brief,options,destination });
     }).immediate();
   }
 
@@ -139,7 +149,9 @@ export class HandoffPlanning {
       s.git ? 'Координатор подготовил ветку. Сохрани её и рабочую копию.' : 'Git отключён для всех действий и разведчиков.',
       'Не запускай следующий этап, внешний MCP sync или отдельное согласование сводки. Для независимых технических вопросов используй настройки разведчиков BB Helper. Один вопрос каждому, вернуть факты с путями. План пишет планировщик.',
       'Исходная переписка @thread:' + run.threadId + '. Вложения и ссылки: ' + JSON.stringify(run.contextRefs),
-      'Исходный запрос (дословно):\n' + run.request, 'Сводка и цитаты: ' + JSON.stringify(p.brief),
+      'Исходный запрос (дословно):\n' + run.request, s.explore ? 'Сводка и цитаты: ' + JSON.stringify(p.brief) : 'Начни планирование по исходному запросу и его вложениям.',
+      'Образец одной строки checklist: - [ ] Task 1: Название. Files: `src/file.ts`. Depends on none. Для зависимой задачи укажи, например, Depends on 1, 2.',
+      'Если процесс проекта назначает исполняемую проверку именно на Review, оформи её отдельным пунктом списка «- Review:» в Definition of Done. Внутри этого пункта укажи «Проверка: `команда`». Команды Verify оставь в своих пунктах.',
       'Для проверки формата укажи цель, границы и вне объёма, ## Definition of Done с общими проверками. Для каждой Task N укажи Files и Depends on в checklist, локальную проверку и ожидаемый результат. Укажи точную исполняемую команду проверки отдельной строкой «Проверка: `команда`» или в блоке sh/bash в описании задачи. Сохрани Original Request.',
       'В конце верни блок Markdown handoff-plan с JSON {"kind":"written","entry":"путь"} или {"kind":"question","question":"продуктовый выбор","options":["вариант"]}.',
       feedback,

@@ -60,7 +60,7 @@ test('explicit local commit preserves foreign stage, rejects overlapping changes
 });
 test('done is terminal, explicit review restart and owner changes reserve the same task and start fresh counters',async t=>{
   let h=createFakePluginHost({pluginId:'aif-chat',experimental_hostEntry:true,agentSkillIds:['aif-chat']});t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
-  let store=new HandoffStore(h.bb.storage.database(),h.bb.log),review=new HandoffReview(store);
+  let store=new HandoffStore(h.bb.storage.database(),h.bb.log),review=new HandoffReview(store,h.bb);
   const settings=resolveSettings({providerId:'codex',model:'test',reasoningLevel:null},{git:false});
   const m:Manifest={entry:'PLAN.md',version:'v',format:'x',documents:[{path:'PLAN.md',text:'[x]'}],verification:'check',
     tasks:[{id:1,title:'app',source:'PLAN.md',detail:'fix',done:true,dependsOn:[],phase:1,files:['app'],kind:'code'}]};
@@ -75,7 +75,7 @@ test('done is terminal, explicit review restart and owner changes reserve the sa
       review.save(get(),'accepting','candidate',{base:'base',candidate:'candidate',key:'review',reason:'Review принят.',sources:[],warnings:[]});
       await assert.rejects(review.advance(get(),{...c,terminalCommit:async()=>{throw new Error('disk failure');}}),/disk failure/);
       assert.equal(get().phase,'review');
-      h=await h.harness.lifecycle.reload(plugin);store=new HandoffStore(h.bb.storage.database(),h.bb.log);review=new HandoffReview(store);
+      h=await h.harness.lifecycle.reload(plugin);store=new HandoffStore(h.bb.storage.database(),h.bb.log);review=new HandoffReview(store,h.bb);
       await review.advance(get(),c);assert.equal(get().phase,'done');
     }
     await review.owner(get(),c,action,'Поправь стык двух изменений');
@@ -90,7 +90,7 @@ test('done is terminal, explicit review restart and owner changes reserve the sa
 test('Review returns the checked task in a new session and a restarted Run verifies the new candidate from round one',async t=>{
   let h=createFakePluginHost({pluginId:'aif-chat',experimental_hostEntry:true,agentSkillIds:['aif-chat']});t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
   let store=new HandoffStore(h.bb.storage.database(),h.bb.log);
-  const review=new HandoffReview(store),settings=resolveSettings({providerId:'codex',model:'test',reasoningLevel:null},{git:false});
+  const review=new HandoffReview(store,h.bb),settings=resolveSettings({providerId:'codex',model:'test',reasoningLevel:null},{git:false});
   const m:Manifest={entry:'PLAN.md',version:'progress',format:'x',documents:[{path:'PLAN.md',text:'[x] Task 1'}],verification:'check',
     tasks:[{id:1,title:'output',source:'PLAN.md',detail:'Проверка: `node --check app.js`',done:true,dependsOn:[],phase:1,files:['app.js'],kind:'code'}]};
   const r=store.start({threadId:'owner',projectId:'p',environmentId:'e',hostId:'h',branch:null,settings,request:'app',messageId:'r',contextRefs:['attachment'],constraints:[]});
@@ -114,4 +114,26 @@ test('Review returns the checked task in a new session and a restarted Run verif
   finish(check.id,'fresh-coder','local');
   h.harness.sdk.stub('threads.events.list',()=>[{seq:5,scope:{kind:'turn',turnId:'local'},type:'item/completed',data:{item:{type:'commandExecution',cwd:'/p',command:'node --check app.js',status:'completed',exitCode:0}}}]);
   await results.advance(get(),c);assert.equal(get().phase,'verify');assert.equal(get().candidate,'fixed');assert.equal(get().verifyRound,1);assert.equal(get().reviewRound,2);assert.equal(get().taskId,'1');
+});
+
+test('owner can route an ambiguous Verify finding to a specific task from the manual state',async t=>{
+  const h=createFakePluginHost({pluginId:'aif-chat',experimental_hostEntry:true,agentSkillIds:['aif-chat']});
+  t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
+  const store=new HandoffStore(h.bb.storage.database(),h.bb.log),review=new HandoffReview(store,h.bb);
+  const settings=resolveSettings({providerId:'codex',model:'test',reasoningLevel:null},{git:false});
+  const m:Manifest={entry:'PLAN.md',version:'progress',format:'x',documents:[{path:'PLAN.md',text:'[x]'}],verification:'check',
+    tasks:[1,2].map(id=>({id,title:'output',source:'PLAN.md',detail:'Проверка: `node --check app'+id+'.js`',
+      done:true,dependsOn:[],phase:1,files:['shared.js'],kind:'code'}))};
+  const r=store.start({threadId:'owner',projectId:'p',environmentId:'e',hostId:'h',branch:null,settings,request:'app',messageId:'r',contextRefs:[],constraints:[]});
+  for(const id of [1,2])store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(r.id,String(id));
+  const run=store.transition({runId:r.id,revision:1,phase:'grilling',eventId:'case',decision:'fixture',basis:'Verify'},{phase:'verify',taskId:'2',candidate:'old',planVersion:m.version,verifyRound:1},
+    undefined,{checkout:'/p',artifact:'/p/plan',exists:false});
+  review.save(run,'manual',String(run.revision),{reason:'Укажите Task N.'});
+  const c={root:'/p',settings,brief:{},read:async()=>m,capture:async()=>'old',write:async()=>m,diff:async()=>({diff:'',files:[]}),patch:async()=>({id:''}),apply:async()=>{}};
+  await assert.rejects(review.owner(run,c,'restart','Исправить ошибку.'),/Укажите Task N/);
+  assert.equal(store.get(r.id).phase,'verify');
+  await review.owner(run,c,'restart','Task 1: исправить ошибку.');
+  assert.equal(store.get(r.id).taskId,'1');
+  const attempt=store.db.prepare("SELECT taskId,message FROM handoff_attempts WHERE role='coder'").get() as {taskId:string;message:string};
+  assert.equal(attempt.taskId,'1');assert.match(attempt.message,/app1\.js/);assert.doesNotMatch(attempt.message,/app2\.js/);
 });

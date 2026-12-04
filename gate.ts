@@ -10,7 +10,7 @@ export const blockedByGate = (id: string, gate: GateResult | null, warning?: str
   && ['aif-commit', 'aif-done', 'aif-archive', 'aif-implement'].includes(id);
 
 /** Parse the last real, terminal gate fence. Quoted/nested examples are not results. */
-export function parseReplyGate(text: string): { gate: GateResult | null; error: string | null; warning: string | null; prose: string } {
+export function parseReplyGate(text: string, { allowVerifyCommitSuggestion = false } = {}): { gate: GateResult | null; error: string | null; warning: string | null; prose: string } {
   const lines = text.slice(0, 1024 * 1024).split(/\r?\n/);
   const prose: string[] = [];
   let fence: { char: string; size: number; gate: boolean } | null = null;
@@ -58,8 +58,10 @@ export function parseReplyGate(text: string): { gate: GateResult | null; error: 
   if (gate.blocking !== (gate.status === 'fail') || (gate.status === 'fail' ? !gate.blockers.length : !!gate.blockers.length)) {
     return result(gate, 'Противоречивые status, blocking и blockers. Следующий шаг не подтверждён.');
   }
-  if (gate.status === 'pass' && gate.suggested_next?.command != null) return result(gate, 'При PASS suggested_next.command должен быть null; следующий шаг указывается в тексте ответа.');
   const next = gate.suggested_next?.command;
+  const verifyCommitSuggestion = allowVerifyCommitSuggestion && gate.gate === 'verify'
+    && next?.replace(/^\$/, '/') === '/aif-commit';
+  if (gate.status === 'pass' && next != null && !verifyCommitSuggestion) return result(gate, 'При PASS suggested_next.command должен быть null; следующий шаг указывается в тексте ответа.');
   // Codex emits $skill, other runtimes /skill. Normalize only for validation;
   // retain the original gate data and all gate-specific restrictions.
   if (next && (!allowed[gate.gate].includes(next.replace(/^\$/, '/')) || blockedByGate(next.slice(1), gate))) {

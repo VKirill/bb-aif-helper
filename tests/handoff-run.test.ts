@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin, { legacyMigrations } from '../server.ts';
-import { HandoffStore } from '../handoff-store.ts';
+import { HandoffStore, handoffMigration } from '../handoff-store.ts';
 import { HandoffRuntime } from '../handoff-runtime.ts';
 import { handoffWorkspace } from '../host.ts';
 
@@ -29,6 +29,28 @@ test('migration opens populated strict and Helper storage without importing stri
   assert.deepEqual(db.prepare('SELECT enabled FROM project_modes').get(), { enabled: 1 });
   assert.deepEqual(db.prepare('SELECT * FROM handoff_runs').all(), []);
   assert.equal(await h.harness.behavior.callRpc('handoffStatus', { threadId: 'owner' }), null);
+});
+
+test('research upgrade preserves existing projects and resumes legacy snapshots on the next reload', async t => {
+  let h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  const db = h.bb.storage.database();
+  h.bb.storage.migrate(db,[...legacyMigrations,handoffMigration,
+    'CREATE TABLE handoff_profiles (scope TEXT NOT NULL, owner TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,owner))']);
+  const planner = {providerId:'codex',model:'custom',reasoningLevel:null};
+  db.prepare("INSERT INTO handoff_profiles VALUES ('project','old',?)").run(JSON.stringify({planner,coder:null}));
+  const store = new HandoffStore(db,h.bb.log);
+  const old = store.start({...origin,settings:{planner}});
+  h.harness.sdk.stub('projects.list',() => [{id:'old'},{id:'existing-unused'}]);
+  await plugin(h.bb);
+  h = await h.harness.lifecycle.reload(plugin);
+  const saved = h.bb.storage.database();
+  const projects = saved.prepare("SELECT owner,value FROM handoff_profiles WHERE scope='project' ORDER BY owner").all() as {owner:string;value:string}[];
+  assert.deepEqual(projects.map(p=>p.owner),['existing-unused','old','project']);
+  for (const p of projects) assert.equal(JSON.parse(p.value).explore && JSON.parse(p.value).grilling,true);
+  assert.deepEqual(JSON.parse(projects[1].value),{planner,coder:null,explore:true,grilling:true});
+  const snapshot = saved.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(old.id) as {value:string};
+  assert.deepEqual(JSON.parse(snapshot.value),{planner,explore:true,grilling:true,exploreModel:planner});
 });
 
 test('one message creates one Run and receipt ownership survives duplicate and stale events', async t => {
@@ -109,6 +131,7 @@ test('BB transport reconciles a lost spawn reply, binds the accepted turn and st
     store.transition({ runId: run.id, eventId: id, phase: current.phase, revision: current.revision, decision: 'dispatch', basis: 'brief' }, {}, { ...role, selection });
   };
   let spawns = 0, sends = 0, stops = 0;
+  let childVisible = false;
   let thread = makeThreadResponse({ id: 'child', providerId: 'codex', projectId: origin.projectId,
     parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'active' });
   let seq = 0;
@@ -137,7 +160,7 @@ test('BB transport reconciles a lost spawn reply, binds the accepted turn and st
       request('two', input.input[0].text, input.model, 'low');
       return { ok: true, delivery: 'sent' };
     });
-    sdk.stub('threads.childSummary', () => ({ nonDeletedChildCount: 1 }));
+    sdk.stub('threads.childSummary', () => ({ nonDeletedChildCount: Number(childVisible) }));
     sdk.stub('threads.list', ({ archived }: { archived: boolean }) => archived ? [] : [thread]);
     sdk.stub('threads.events.list', () => rows);
     sdk.stub('threads.get', () => thread);
@@ -159,6 +182,10 @@ test('BB transport reconciles a lost spawn reply, binds the accepted turn and st
   await runtime.sweep();
   assert.equal(runtime.attempts(run.id)[0].state, 'uncertain');
   await restart();
+  await runtime.sweep();
+  assert.equal(runtime.attempts(run.id)[0].state, 'uncertain');
+  assert.equal(spawns, 1);
+  childVisible = true;
   await runtime.sweep();
   const attached = runtime.attempts(run.id)[0];
   assert.equal(attached.threadId, 'child');
@@ -190,4 +217,36 @@ test('BB transport reconciles a lost spawn reply, binds the accepted turn and st
   assert.equal(store.get(run.id).phase, 'stopped');
   assert.equal(runtime.attempts(run.id)[1].state, 'cancelled');
   assert.equal(store.db.prepare('SELECT * FROM handoff_results').all().length, 1);
+});
+
+for (const refused of [true, false]) test(refused
+  ? 'BB refusal before creating a thread lets the owner stop an unstarted attempt'
+  : 'an ambiguous BB conflict with empty history keeps Stop pending', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb);
+  const run = store.start(origin);
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run.id, effect.taskId);
+  store.transition({ runId: run.id, eventId: 'refused', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'brief' }, {}, effect);
+  let spawns = 0;
+  h.harness.sdk.stub('threads.spawn', () => {
+    spawns++;
+    const status = refused ? 400 : 409;
+    const code = refused ? 'parent_thread_invalid' : 'invalid_request';
+    const detail = refused ? 'Parent thread is invalid' : 'Cannot append turn/input/accepted before turn/started is stored';
+    throw Object.assign(new Error(`HTTP ${status}: ${detail}`), { name: 'BbHttpError', status, code });
+  });
+  h.harness.sdk.stub('threads.childSummary', () => ({ nonDeletedChildCount: 0 }));
+  await runtime.sweep();
+  await runtime.sweep();
+  const reason = runtime.attempts(run.id)[0].reason;
+  await runtime.stop(run.id);
+  const stopped = store.get(run.id);
+  assert.equal(stopped.phase, refused ? 'stopped' : run.phase);
+  assert.equal(stopped.stopping, !refused);
+  assert.match(reason!, refused ? /отклонил запуск/ : /не подтверждён/);
+  assert.equal(runtime.attempts(run.id)[0].state, refused ? 'cancelled' : 'uncertain');
+  assert.equal(spawns, 1);
 });

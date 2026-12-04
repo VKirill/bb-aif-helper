@@ -2,52 +2,124 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { parseReplyGate } from './gate.ts';
-import { briefSchema,reportBlock,type Manifest } from './handoff-plan-model.ts';
-import { taskCommands,type ResultContext } from './handoff-results.ts';
+import { planningInputSchema,reportBlock,type Manifest } from './handoff-plan-model.ts';
+import { taskCheckCommands } from './handoff-plan.ts';
+import type { ResultContext,Rework } from './handoff-results.ts';
+import type { ReviewPacket,SavedReview } from './handoff-review.ts';
+import { filesOverlap } from './parallel-plan.ts';
+import { checkCommandsInMarkdown, checksByPhase, matchesCheckCommand, shellArg } from './handoff-commands.ts';
 import { checkCommands } from './handoff-settings.ts';
 import type { HandoffRun } from './model.ts';
 import type { AttemptSpec,HandoffStore } from './handoff-store.ts';
 
-export type GateAttempt = {id:string;state:string;threadId:string;turnId:string;value:string|null;requested:string;reportedModel:string|null;role:string};
+export type GateAttempt = {id:string;state:string;threadId:string;turnId:string;value:string|null;requested:string;reportedModel:string|null;role:string;message:string};
 type Fact={seq:number;command:string;output:string;exit:number};
 const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
-const criterion=z.object({id:z.string(),action:z.string().min(1),observation:z.string().trim().min(1),outcome:z.enum(['pass','defect','missing'])});
+const criterion=z.object({id:z.string(),action:z.string().min(1),observation:z.string().trim().min(1),outcome:z.enum(['pass','defect','missing']),taskIds:z.array(z.number().int().positive()).optional()});
 const evidence=z.object({candidate:z.string(),plan:z.string(),criteria:z.array(criterion)});
-export const shellArg=(s:string)=>"'"+s.replaceAll("'","'\\''")+"'";
 function documentCommand(m:Manifest){
   return 'sha256sum -- '+m.documents.map(d=>shellArg(d.path)).join(' ');
 }
-const exact=(actual:string,cmd:string)=>actual===cmd||['/bin/bash -lc ','/bin/sh -c '].some(prefix=>actual===prefix+shellArg(cmd)||actual===prefix+cmd);
 export function verifyCriteria(m:Manifest,brief:unknown){
-  const checks=taskCommands({detail:m.verification} as Manifest['tasks'][number]);
-  return [...briefSchema.parse(brief).criteria.map((description,i)=>({id:'B'+(i+1),description,command:null as string|null})),
-    ...m.tasks.filter(t=>t.kind==='code').map(t=>({id:'T'+t.id,description:t.detail,command:null})),
-    {id:'plan',description:m.verification,command:null},
-    ...checks.map((command,i)=>({id:'C'+(i+1),description:command,command}))];
+  const checkout=checksByPhase(m.verification).verify;
+  const checks=checkCommandsInMarkdown(checkout,true);
+  const tasks=taskCheckCommands(m).map(({task,commands})=>({
+    id:'T'+task.id,description:task.detail,kind:task.kind,required:commands,
+  })).filter(task=>task.kind==='code'||task.required.length);
+  const declared=[...new Set([...checks,...tasks.flatMap(task=>task.required)])];
+  return [...planningInputSchema.parse(brief).criteria.map((description,i)=>({id:'B'+(i+1),description,command:null,commands:declared,required:[]})),
+    ...tasks.map(task=>({...task,command:null,commands:task.required.length?task.required:checks})),
+    {id:'plan',description:checkout,command:null,commands:declared,required:[]},
+    ...checks.map((command,i)=>({id:'C'+(i+1),description:command,command,commands:[command],required:[command]}))];
 }
+type FixScope = {id?:string;taskIds?:number[];files?:string[]};
+type ReworkScope = {taskIds:number[];unresolved:string[]};
+export type ManualRework = {reason:string;report?:string;scope?:ReworkScope};
+export function attributeRework(m:Manifest,scopes:FixScope[],changes:{file:string;taskId:string}[]=[]):ReworkScope{
+  const tasks=m.tasks.filter(task=>task.kind==='code');
+  const matches=new Set<number>();
+  const unresolved=new Set<string>();
+  for(const scope of scopes){
+    const id=scope.id??'замечание';
+    if(scope.taskIds?.length){
+      for(const taskId of scope.taskIds){
+        if(tasks.some(task=>task.id===taskId))matches.add(taskId);
+        else unresolved.add(id);
+      }
+      continue;
+    }
+    if(tasks.length===1){matches.add(tasks[0].id);continue;}
+    if(!scope.files?.length)unresolved.add(id);
+    for(const file of scope.files??[]){
+      const recorded=changes.filter(change=>change.file===file);
+      const owners=tasks.filter(task=>recorded.length
+        ?recorded.some(change=>change.taskId===String(task.id)):filesOverlap(task.files,[file]));
+      if(owners.length===1)matches.add(owners[0].id);
+      else unresolved.add(id);
+    }
+  }
+  if(!scopes.length&&tasks.length===1)matches.add(tasks[0].id);
+  return {taskIds:[...matches],unresolved:[...unresolved]};
+}
+function reworkTaskIds(m:Manifest,scopes:FixScope[]){
+  const scope=attributeRework(m,scopes);
+  return scope.taskIds.length&&!scope.unresolved.length?scope.taskIds:null;
+}
+
 export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'>,run:HandoffRun,m:Manifest,criteria:ReturnType<typeof verifyCriteria>,facts:Fact[]){
-  const parsed=parseReplyGate(text);
+  const parsed=parseReplyGate(text,{allowVerifyCommitSuggestion:true});
   const retry=(reason:string)=>({decision:run.verifyRound>=run.verifyLimit?'manual':'retry',reason} as const);
   if(parsed.error||parsed.warning||parsed.gate?.gate!=='verify')return retry(parsed.error??parsed.warning??'Нет итогового Verify gate.');
   let report:z.infer<typeof evidence>;
   try{report=evidence.parse(reportBlock('handoff-verify',parsed.prose));}catch{return retry('Отсутствуют свидетельства Verify '+attempt.id);}
   if(report.plan!==m.version||report.candidate!==run.candidate)return retry('Verify проверял другую редакцию.');
-  const docs=facts.find(f=>exact(f.command,documentCommand(m))&&f.exit===0);
-  if(!docs||!m.documents.every(d=>docs.output.split(/\r?\n/).includes(hash(d.text)+'  '+d.path)))return retry('Нет подтверждения чтения всех документов Run.');
+  const checksum=documentCommand(m);
+  const latest=(command:string)=>facts.reduce<Fact|undefined>((last,fact)=>
+    matchesCheckCommand(fact.command,command)&&(!last||fact.seq>last.seq)?fact:last,undefined);
+  const docs=latest(checksum);
+  if(!docs||docs.exit!==0||!m.documents.every(d=>docs.output.split(/\r?\n/).includes(hash(d.text)+'  '+d.path)))return retry('Нет подтверждения чтения всех документов Run.');
+  const commands=[...new Set(criteria.flatMap(c=>c.commands))].filter(command=>!matchesCheckCommand(command,checksum));
+  if(!commands.length)return retry('План не задаёт команд для независимой проверки обязательных критериев.');
+  const recorded=new Map(commands.map(command=>[command,latest(command)]));
   const observed=criteria.map(c=>{
     const found=report.criteria.filter(r=>r.id===c.id);
     if(found.length!==1)return null;
-    const r=found[0],fact=facts.find(f=>exact(f.command,r.action)&&(!c.command||exact(f.command,c.command)));
-    if(!fact||r.outcome==='missing'||(r.outcome==='pass'&&fact.exit!==0))return null;
-    return {id:c.id,...{fact:fact.seq,observation:r.observation,outcome:r.outcome}};
+    const r=found[0];
+    const action=c.commands.find(command=>matchesCheckCommand(r.action,command));
+    const fact=action===undefined?undefined:recorded.get(action);
+    const taskIds=c.id.startsWith('T')?[Number(c.id.slice(1))]:r.taskIds;
+    const checks=c.required.map(command=>({command,fact:recorded.get(command)}));
+    const failures=checks.flatMap(({command,fact})=>fact&&fact.exit!==0?[{command,seq:fact.seq,exit:fact.exit}]:[]);
+    if(failures.length){
+      const observation=failures.map(({command,exit})=>'Код выхода '+exit+' · '+command).join('\n');
+      return {id:c.id,fact:failures[0].seq,observation:r.outcome==='defect'?r.observation+'\n'+observation:observation,outcome:'defect',taskIds};
+    }
+    if(!fact||r.outcome==='missing'||checks.some(check=>!check.fact)||r.outcome==='pass'&&fact.exit!==0)return null;
+    return {id:c.id,fact:fact.seq,observation:r.observation,outcome:r.outcome,taskIds,
+      checks:checks.flatMap(({command,fact})=>fact?[{command,seq:fact.seq}]:[])};
   });
-  const defects=observed.filter(r=>r?.outcome==='defect');
+  const defects=observed.flatMap(result=>result?.outcome==='defect'?[result]:[]);
   const incomplete=criteria.filter((_,i)=>!observed[i]).map(c=>c.id);
   if(incomplete.length&&!defects.length)return retry('Нет результата обязательных критериев: '+incomplete.join(', '));
   const last=run.verifyRound>=run.verifyLimit;
-  if(defects.length||parsed.gate.blocking)return {decision:last?'manual':'fix',reason:JSON.stringify([...defects,...parsed.gate.blockers])};
-  if(parsed.gate.status==='warn'&&!last)return {decision:'fix',reason:parsed.prose};
-  return {decision:'review',reason:parsed.gate.status==='warn'?parsed.prose:null,evidence:observed};
+  if(defects.length||parsed.gate.blocking||(parsed.gate.status==='warn'&&!last)){
+    const reason=defects.length||parsed.gate.blocking?JSON.stringify([...defects,...parsed.gate.blockers]):parsed.prose;
+    const {blockers,affected_files}=parsed.gate;
+    const scopes:FixScope[]=defects.map(defect=>{
+      const related=blockers.find(blocker=>blocker.id===defect.id);
+      return {id:defect.id,taskIds:defect.taskIds,files:related?.file?[related.file]:related||!blockers.length?affected_files:undefined};
+    });
+    for(const blocker of blockers){
+      if(!defects.some(defect=>defect.id===blocker.id))scopes.push({id:blocker.id,files:blocker.file?[blocker.file]:undefined});
+    }
+    if(!scopes.length)scopes.push({files:affected_files});
+    const scope=attributeRework(m,scopes);
+    if(scope.unresolved.length||!scope.taskIds.length)
+      return {decision:'manual',reason:'Укажите Task N для исправления Verify. '+reason,scope} as const;
+    if(last)return {decision:'manual',reason,scope} as const;
+    return {decision:'fix',reason,taskIds:scope.taskIds,warningOnly:!defects.length&&!incomplete.length&&!parsed.gate.blocking&&parsed.gate.status==='warn'} as const;
+  }
+  return {decision:'review',reason:parsed.gate.status==='warn'?parsed.prose:null,evidence:observed} as const;
 }
 export class GateLedger {
   constructor(readonly store:HandoffStore){}
@@ -90,62 +162,90 @@ export class GateLedger {
     if(!base||!run.candidate)throw new Error('Нет сохранённого снимка Run.');
     return {m,delta:await c.diff(base,run.candidate),base};
   }
-  fix(run:HandoffRun,c:ResultContext,m:Manifest,source:'verify'|'review'|'owner',reason:string){
-    const task=m.tasks.find(t=>String(t.id)===run.taskId);
+  fix(run:HandoffRun,c:ResultContext,m:Manifest,source:'verify'|'review'|'owner',reason:string,taskIds=reworkTaskIds(m,[])){
+    const tasks=m.tasks.filter(t=>t.kind==='code'&&taskIds?.includes(t.id));
     const coder=c.settings.coder;
-    if(!task||!coder)throw new Error('Нет задачи или модели для исправления.');
+    if(!tasks.length||tasks.length!==taskIds?.length||!coder)throw new Error('Укажите Task N для исправления и проверьте модель кодера.');
+    const taskId=String(tasks[0].id);
+    const scope=tasks.map(task=>'Task '+task.id).join(', ');
     this.db.transaction(()=>{
-      this.save(run,'execution','rework',{source,candidate:run.candidate,reason,verify:source==='owner'?0:run.verifyRound,review:source==='owner'?0:run.reviewRound});
+      const rework:Rework={source,candidate:run.candidate!,reason,taskIds:tasks.map(task=>task.id),
+        verify:source==='owner'?0:run.verifyRound,review:source==='owner'?0:run.reviewRound};
+      this.save(run,'execution','rework',rework);
       const history=this.db.prepare('SELECT id,role,round,threadId FROM handoff_attempts WHERE runId=?').all(run.id);
-      this.move(run,'request_rework',reason,{phase:'implementing',reason:null,...(source==='owner'?{candidate:run.candidate,reviewRound:0,verifyRound:0}:{})},{role:'coder',taskId:run.taskId,round:run.revision,selection:coder,resume:source==='verify'?'resume_if_available':'never',
-        message:['Исправь только Task '+task.id+' по правилам $aif-implement. Последнее поручение действует при закрытом checklist. Без FIX_PLAN, смены ветки, коммита, изменения плана или выдачи другим агентам.',
-          'Запрос: '+run.request,'Ссылки на вложения: '+JSON.stringify(run.contextRefs),'Бриф: '+JSON.stringify(c.brief),'План: '+m.entry+' '+run.acceptedVersion,task.detail,'Кандидат: '+run.candidate,
+      this.move(run,'request_rework',reason,{phase:'implementing',taskId,reason:null,...(source==='owner'?{candidate:run.candidate,reviewRound:0,verifyRound:0}:{})},{role:'coder',taskId,round:run.revision,selection:coder,resume:source==='verify'?'resume_if_available':'never',
+        message:['Исправь только '+scope+' по правилам $aif-implement. Последнее поручение действует при закрытом checklist. Без FIX_PLAN, смены ветки, коммита, изменения плана или выдачи другим агентам.',
+          'Запрос: '+run.request,'Ссылки на вложения: '+JSON.stringify(run.contextRefs),'Бриф: '+JSON.stringify(c.brief),'План: '+m.entry+' '+run.acceptedVersion,
+          ...tasks.map(task=>'Task '+task.id+': '+task.detail),'Кандидат: '+run.candidate,
           'Предыдущие попытки: '+JSON.stringify(history),'Замечания и наблюдаемое поведение:',reason,'Исправь и проверь. Перечисли исправленные и оставшиеся ID с причинами.'].join('\n')});
     }).immediate();
   }
 }
+export async function gateFacts(bb:BbPluginApi,a:GateAttempt,root:string){
+  const facts:Fact[]=[];
+  let cursor=0;
+  for(;;){
+    const rows=await bb.sdk.threads.events.list({threadId:a.threadId,afterSeq:String(cursor),types:['item/completed'],order:'asc',limit:'100'});
+    for(const row of rows){
+      if(row.type!=='item/completed'||row.scope.kind!=='turn'||row.scope.turnId!==a.turnId)continue;
+      const i=row.data.item;
+      if(i.type==='commandExecution'&&i.cwd===root&&!i.approvalStatus&&typeof i.exitCode==='number'&&['completed','failed'].includes(i.status))
+        facts.push({seq:row.seq,command:i.command,output:i.aggregatedOutput??'',exit:i.exitCode});
+    }
+    if(rows.length<100)return facts;
+    const next=rows.at(-1)!.seq;if(next<=cursor)throw new Error('Неполный журнал команд проверки.');cursor=next;
+  }
+}
 export class HandoffVerify extends GateLedger {
   constructor(store:HandoffStore,private bb:BbPluginApi){super(store);}
-  private async facts(a:GateAttempt,root:string){
-    const facts:Fact[]=[];
-    let cursor=0;
-    for(;;){
-      const rows=await this.bb.sdk.threads.events.list({threadId:a.threadId,afterSeq:String(cursor),types:['item/completed'],order:'asc',limit:'100'});
-      for(const row of rows){
-        if(row.type!=='item/completed'||row.scope.kind!=='turn'||row.scope.turnId!==a.turnId)continue;
-        const i=row.data.item;
-        if(i.type==='commandExecution'&&i.cwd===root&&!i.approvalStatus&&typeof i.exitCode==='number')
-          facts.push({seq:row.seq,command:i.command,output:i.aggregatedOutput??'',exit:i.exitCode});
-      }
-      if(rows.length<100)return facts;
-      const next=rows.at(-1)!.seq;if(next<=cursor)throw new Error('Неполный журнал Verify.');cursor=next;
-    }
+  private priorReview(run:HandoffRun){
+    const previous=this.read<{round:number;candidate:string}>(run,'review','previous');
+    if(!previous||run.reviewRound!==previous.round+1)return null;
+    const row=this.db.prepare(`SELECT p.version,p.value FROM handoff_versions p JOIN handoff_versions f
+      ON f.runId=p.runId AND f.kind='review_finish' AND f.version=p.version
+      WHERE p.runId=? AND p.kind='review_packet' AND json_extract(p.value,'$.candidate')=? AND json_extract(p.value,'$.round')=?
+      ORDER BY p.rowid DESC LIMIT 1`).get(run.id,previous.candidate,previous.round) as {version:string;value:string}|undefined;
+    if(!row)return null;
+    const packet=JSON.parse(row.value) as ReviewPacket;
+    const review=this.read<SavedReview>(run,'review_finish',row.version)!;
+    return {attempt:row.version,...previous,blockers:review.bbReply?.gate?.blockers,decisions:review.decisions,
+      checks:packet.sources.flatMap(source=>(source.checks??[]).map(check=>({...check,ref:source.thread+'#msg='+check.seq})))};
   }
   async advance(run:HandoffRun,c:ResultContext){
-    if(this.read(run,'manual',String(run.revision)))return;
+    const manual=this.read(run,'manual',String(run.revision));
     const a=this.attempt(run,'verify',run.verifyRound);
     if(a&&!['completed','failed'].includes(a.state))return;
+    const prior=(!a||manual)&&run.reviewRound>1?this.priorReview(run):null;
+    const heading=prior?'Основание исправления по предыдущему Review '+prior.attempt:'';
+    // Recheck a persisted manual verdict once if its Verify request omitted the preceding Review.
+    if(manual&&(!prior||a?.state!=='completed'||a.message.includes(heading)))return;
     const {m,delta}=await this.material(run,c);
     const criteria=verifyCriteria(m,c.brief);
-    if(!a){
+    if(!a||manual){
       if(!c.settings.verifier)throw new Error('Не выбрана модель Verify.');
       const message=[checkCommands(c.settings).verify,'Независимо проверь сохранённый план до штатного выбора по ветке. Рабочая папка '+c.root,
         'План '+m.entry+' · принят '+run.acceptedVersion+' · прогресс '+m.version,'Документы: '+m.documents.map(d=>d.path).join(', '),
-        'Прочитай эти файлы и выполни в указанной папке отдельной командой:',documentCommand(m),
+        'В поле plan укажи версию комплекта документов с пометкой «прогресс». Прочитай документы и проверь SHA-256 каждого файла отдельным вызовом:',documentCommand(m),
+        'Ожидаемый вывод команды:',...m.documents.map(d=>hash(d.text)+'  '+d.path),
         'Кандидат '+run.candidate,'CHANGED_FILES='+JSON.stringify(delta.files),'Существующие пути для lint: '+JSON.stringify(delta.files.filter(f=>!delta.deleted?.includes(f))),
+        ...(prior?[heading,JSON.stringify(prior),'Это факты предыдущего кандидата. Учитывай их при оценке оснований исправления. Текущий кандидат проверь заново.']:[]),
+        'Выполни команды Verify. У отдельно назначенных в плане проверок Review будет свой тред и свой журнал результатов.',
         c.settings.git?'Учитывай также staged, unstaged и новые файлы.':'Git выключен. Проверяй содержимое по указанному снимку без команд Git.',
-        'Критерии: '+JSON.stringify(criteria),'Выполни команды и зафиксируй наблюдение по каждому ID. Перед terminal aif-gate-result помести JSON в блок handoff-verify с полями candidate, plan и criteria. Элемент criteria: {id,action,observation,outcome}. action — точная исполненная команда в журнале этого turn, outcome — pass, defect или missing.'].join('\n');
+        'Критерии: '+JSON.stringify(criteria),'Выполни каждую команду из required отдельным вызовом и зафиксируй наблюдение по каждому ID. Проверяй результат действий владельца без публикации, коммита или других действий, порученных владельцу. Контрольная сумма плана подтверждает его редакцию. Для каждого критерия укажи подходящую команду из его списка commands и наблюдение по содержанию проверки. Перед terminal aif-gate-result помести JSON в блок handoff-verify с полями candidate, plan и criteria. Элемент criteria: {id,action,observation,outcome,taskIds?}. Для дефекта укажи ID исходных задач в taskIds. Если блокер gate повторяет дефект критерия, используй тот же ID. У самостоятельного блокера укажи его собственный ID и файл. action — точная исполненная команда в журнале этого turn, outcome — pass, defect или missing.'].join('\n');
       this.move(run,'start_verify',String(run.verifyRound),{reason:null},{role:'verify',round:run.verifyRound,taskId:run.taskId,selection:c.settings.verifier,message});return;
     }
-    const facts=a.state==='completed'?await this.facts(a,c.root):[];
+    const facts=a.state==='completed'?await gateFacts(this.bb,a,c.root):[];
     const result=verifyOutcome(a.value??'',a,run,m,criteria,facts);
     await this.material(run,c);
     this.db.transaction(()=>{
       this.save(run,'verify',a.id,{...result,attempt:a.id,candidate:run.candidate,plan:run.planVersion,requested:a.requested,reported:a.reportedModel,round:run.verifyRound});
       if(result.decision==='review')this.move(run,'verified_candidate',a.id,{phase:'review',reviewRound:Math.max(1,run.reviewRound),reason:result.reason});
-      else if(result.decision==='fix')this.fix(run,c,m,'verify',result.reason+'\n'+a.value);
+      else if(result.decision==='fix')this.fix(run,c,m,'verify',result.reason+'\n'+a.value,result.taskIds);
       else if(result.decision==='retry')this.move(run,'repeat_verify',a.id,{verifyRound:run.verifyRound+1,reason:result.reason});
-      else {const next=this.move(run,'manual_review_required',a.id,{reason:result.reason});this.save(next,'manual',String(next.revision),{reason:result.reason});}
+      else {
+        const next=this.move(run,'manual_review_required',a.id,{reason:result.reason});
+        this.save(next,'manual',String(next.revision),{reason:result.reason,report:a.value??undefined,scope:'scope' in result?result.scope:undefined} satisfies ManualRework);
+      }
     }).immediate();
   }
 }

@@ -2,13 +2,14 @@ import { z } from 'zod';
 
 const text = z.string().trim().min(1);
 const quote = z.object({ seq: z.number().int().positive(), quote: text });
-export const briefSchema = z.object({
+export const planningInputSchema = z.object({
   slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(50),
-  goal: text, constraints: z.array(text), criteria: z.array(text).min(1), outOfScope: z.array(text),
+  goal: text, constraints: z.array(text), criteria: z.array(text), outOfScope: z.array(text),
   decisions: z.array(quote.extend({ decision: text })), references: z.array(quote),
   facts: z.array(text), proposals: z.array(text), unknowns: z.array(text), research: text.nullable(),
   reconciliation: z.boolean(),
 });
+export const briefSchema = planningInputSchema.extend({ criteria: z.array(text).min(1) });
 export type Brief = z.infer<typeof briefSchema>;
 export const planOptions = z.object({ runId: z.string().uuid(), mode: z.enum(['fast','full','ultra']), slug: briefSchema.shape.slug,
   git: z.boolean(), createBranch: z.boolean(), baseBranch: text, prefix: z.string(), sourceBranch: text.nullable() });
@@ -22,7 +23,7 @@ export const manifestSchema = z.object({ entry: text, version: text, format: tex
 export type Destination = z.infer<typeof destinationSchema>;
 export type Manifest = z.infer<typeof manifestSchema>;
 export type PlanOptions = z.infer<typeof planOptions>;
-export const evidenceSchema = z.object({ brief: briefSchema, request: z.string(), layout: destinationSchema.shape.layout });
+export const evidenceSchema = z.object({ brief: planningInputSchema, request: z.string(), layout: destinationSchema.shape.layout });
 
 export function reportBlock(label: string, value: string) {
   const match = value.trimEnd().match(new RegExp('(?:^|\\n)```' + label + '\\s*\\n([\\s\\S]*?)\\n```$'));

@@ -77,24 +77,38 @@ test('workflow settings panel reloads a saved value and reveals nested role cont
     Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
   const hook = registerHooks({ load: (url, ctx, next) => url.endsWith('.css') ? { format: 'module', source: '', shortCircuit: true } : next(url, ctx) });
-  const { fireEvent, waitFor } = await import('@testing-library/react');
+  const { fireEvent, waitFor, within } = await import('@testing-library/react');
   const { snapshot } = await import('./fixtures.ts');
   const app = await loadPluginApp(() => import('../app.tsx'));
   const tab = app.tabs.find(tab => tab.id === 'workflow')!;
   let overrides: Profile = {};
   const view = () => ({ effective: resolveSettings(null, overrides), overrides, inheritedVerify: 'strict', issues: [], started: false, locked: false });
   const mount = () => renderSlot(tab as any, { threadId: 'owner', environment: { id: 'env' } }, { rpc: {
-    status: () => snapshot(), handoffSettings: view, setHandoffSettings: (input: any) => { overrides = input.patch; return view(); },
+    status: () => snapshot(), handoffSettings: view, setHandoffSettings: (input: any) => { overrides = {...overrides,...input.patch}; return view(); },
   } });
   let slot = mount();
   try {
     fireEvent.click(await slot.findByRole('tab', { name: /Настройки/ }));
+    assert.equal(slot.queryByLabelText('Прожарка (Grilling)'),null);
+    fireEvent.click(await slot.findByLabelText('Включить Explore'));
+    assert.ok(slot.getByText('Модель исследования'));
+    fireEvent.click(await slot.findByRole('button',{name:'Что такое Grilling?'}));
+    assert.ok(slot.getByText(/Исследователь задаёт уточняющие вопросы/));
+    fireEvent.click(await slot.findByLabelText('Прожарка (Grilling)'));
     fireEvent.click(await slot.findByLabelText('Включить Improve'));
     fireEvent.click(await slot.findByLabelText('Независимая проверка (+peer)'));
-    assert.ok(slot.getByRole('button', { name: /Независимый рецензент плана/ }));
+    assert.ok(slot.getByRole('button', { name: 'Независимый рецензент плана' }));
     const form = slot.getByLabelText('Включить Improve').closest('form')!;
-    fireEvent.submit(form);
-    await waitFor(() => assert.deepEqual(overrides, { improve: true, peer: true }));
+    const research = slot.getByLabelText('Включить Explore').closest('form')!;
+    fireEvent.click(within(form).getByRole('button',{name:'Сохранить'}));
+    await waitFor(() => assert.deepEqual(overrides,{improve:true,peer:true}));
+    await waitFor(() => assert.equal(within(form).queryByRole('button',{name:'Сохранить'}),null));
+    fireEvent.click(within(research).getByRole('button',{name:'Отменить'}));
+    assert.equal((slot.getByLabelText('Включить Explore') as HTMLInputElement).checked,false);
+    fireEvent.click(slot.getByLabelText('Включить Explore'));
+    fireEvent.click(slot.getByLabelText('Прожарка (Grilling)'));
+    fireEvent.click(within(research).getByRole('button',{name:'Сохранить'}));
+    await waitFor(() => assert.deepEqual(overrides, { explore:true, grilling:true, improve: true, peer: true }));
     slot.lifecycle.unmount();
     slot = mount();
     fireEvent.click(await slot.findByRole('tab', { name: /Настройки/ }));

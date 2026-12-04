@@ -8,7 +8,7 @@ import { candidateDiff,captureCandidate } from '../handoff-candidate.ts';
 import assert from 'node:assert/strict';
 import { reviewHelper } from '../handoff-review-helper.ts';
 import { parseReplyGate } from '../gate.ts';
-import { handoffReviewReply,HandoffReview,reviewRoles,reviewSource,validatorText,type Finding } from '../handoff-review.ts';
+import { handoffReviewReply,HandoffReview,readValidation,reviewRoles,reviewSource,validatorText,type Finding } from '../handoff-review.ts';
 import { HandoffRuntime } from '../handoff-runtime.ts';
 import { createFakePluginHost,makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
@@ -17,8 +17,19 @@ import { HandoffStore } from '../handoff-store.ts';
 import type { Manifest } from '../handoff-plan-model.ts';
 const f={id:'bad-auth',section:'critical',text:'Отсутствует проверка разрешения',files:['app.ts'],input:'гость',expected:'запрет',actual:'доступ',impact:'чтение',evidence:'app.ts:10',mandatory:true,basisFiles:['app.ts']};
 const fence=(kind:string,data:unknown)=>'```'+kind+'\n'+JSON.stringify(data)+'\n```';
+test('validator accepts a complete JSON reply or named block only for the assigned candidate and round',()=>{
+  const packet={candidate:'snapshot',round:2};
+  const payload={...packet,decisions:[]};
+  for(const reply of [JSON.stringify(payload),fence('handoff-validation',payload)]){
+    assert.deepEqual(readValidation(reply,packet,[]).decisions,[]);
+  }
+  for(const reply of [JSON.stringify({...payload,candidate:'stale'}),JSON.stringify({...payload,round:1}),JSON.stringify(payload)+' trailing text']){
+    assert.throws(()=>readValidation(reply,packet,[]));
+  }
+});
 function report(role:string,files:string[],items:typeof f[]=[],candidate='new',round=2){
-  return fence('handoff-review',{candidate,round,observations:'Статический обзор снимка.',changes:files.map(file=>({file,taskId:'1',reason:'Поведение',behavior:true})),items})
+  const observations=role==='review'?['Статический обзор снимка.','Проверен вызывающий модуль.']:'Статический обзор снимка.';
+  return fence('handoff-review',{candidate,round,observations,changes:files.map(file=>({file,taskId:'1',reason:'Поведение',behavior:true})),items})
     +(role==='tests'?'':'\n'+fence('aif-gate-result',{schema_version:1,gate:role,status:items.length?'fail':'pass',blocking:!!items.length,
       affected_files:files,blockers:items.map(i=>({id:i.id,severity:'error',summary:i.text}))}));
 }
@@ -30,7 +41,7 @@ test('optional roles use actual change and behavioral scope, including a deleted
 });
 test('fresh per-model read-only attempts share the verified candidate and aggregate only after valid audit',async t=>{
   const h=createFakePluginHost({pluginId:'aif-chat',experimental_hostEntry:true,agentSkillIds:['aif-chat']});t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
-  const store=new HandoffStore(h.bb.storage.database(),h.bb.log),reviewer=new HandoffReview(store);
+  const store=new HandoffStore(h.bb.storage.database(),h.bb.log),reviewer=new HandoffReview(store,h.bb);
   const model=(model:string)=>({model,providerId:'codex' as const,reasoningLevel:null});
   const settings=resolveSettings(model('default'),{tests:true,security:true,git:false,reviewer:model('main'),testsModel:model('tests'),securityModel:model('audit')});
   const r=store.start({threadId:'owner',hostId:'h',environmentId:'e',projectId:'p',branch:null,settings,request:'app',contextRefs:[],constraints:[],messageId:'start'});
@@ -56,11 +67,12 @@ test('fresh per-model read-only attempts share the verified candidate and aggreg
     complete(role,report(role,files,role==='security'?[f]:[]));
   }
   const packet=await reviewer.collect(get(),c);assert.equal(packet!.items[0].id,'security.bad-auth');assert.equal(packet!.sources.length,3);
+  assert.equal(packet!.sources[0].draft.observations,'Статический обзор снимка.\nПроверен вызывающий модуль.');
   let dispatches=0;
   const helper=async(operation:'prepare'|'finish',payload:unknown)=>JSON.parse(await reviewHelper({root:process.cwd(),operation,payload:JSON.stringify(payload)}));
   const explicit={...c,settings:{...settings,check:true,coupling:true,checkModel:model('validator')},helper};
   const items:Finding[]=[packet!.items[0],{...packet!.items[0],id:'tests.weak',section:'suggestion',mandatory:true}];
-  const bundle={...packet!,items};
+  const bundle={...packet!,items,sources:packet!.sources.map(s=>s.role==='review'?{...s,checks:[{command:'node release.cjs',seq:37,exit:1,output:'MODULE_NOT_FOUND'}]}:s)};
   await reviewer.validate(get(),explicit,bundle);await reviewer.validate(get(),explicit,bundle);
   const a=store.db.prepare("SELECT requested,message FROM handoff_attempts WHERE role='check'").all() as {message:string;requested:string}[];
   const child=makeThreadResponse({id:'check',providerId:'codex',projectId:r.projectId,parentThreadId:r.threadId,environmentId:r.environmentId});
@@ -71,8 +83,24 @@ test('fresh per-model read-only attempts share the verified candidate and aggreg
   const runtime=new HandoffRuntime(store,h.bb);await runtime.sweep();await runtime.sweep();
   assert.equal(dispatches,1);assert.equal(JSON.parse(a[0].requested).model,'validator');
   assert.match(a[0].message,/FULL CHANGE/);assert.match(a[0].message,/"mode":"snapshot"/);assert.match(a[0].message,/Item 2/);
+  assert.match(a[0].message,/review#msg=37/);assert.match(a[0].message,/MODULE_NOT_FOUND/);
   const decision=(id:string,unclear=false)=>({id,verdict:'drop',severity:'unchanged',assessment:unclear?'UNCLEAR':'NOT_REAL',reason:unclear?'unverified: нет покрытия':'Вызов проверяет роль',evidence:'app.ts:10',basisFiles:['app.ts']});
-  complete('check',fence('handoff-validation',{candidate:'new',round:2,decisions:[decision(items[0].id),decision(items[1].id,true)]}));
+  const decisions=[decision(items[0].id),decision(items[1].id,true)];
+  complete('check',JSON.stringify({candidate:'new',round:2,decisions:[{...decisions[0],assessment:'REAL'},decisions[1]]}));
+  assert.equal(await reviewer.validate(get(),explicit,bundle),null);
+  assert.equal(await reviewer.validate(get(),explicit,bundle),null);
+  const correction=reviewer.attempt(get(),'check',2)!;
+  assert.equal(correction.state,'reserved');
+  store.db.exec('SAVEPOINT invalid_reply');
+  try{
+    complete('check',JSON.stringify({candidate:'new',round:2,decisions:[]}));
+    await assert.rejects(reviewer.validate(get(),explicit,bundle),/неполный пакет/);
+    assert.equal(store.db.prepare("SELECT id FROM handoff_attempts WHERE role='check'").all().length,2);
+  }finally{
+    store.db.exec('ROLLBACK TO invalid_reply');
+    store.db.exec('RELEASE invalid_reply');
+  }
+  complete('check',JSON.stringify({candidate:'new',round:2,decisions}));
   const checked=await reviewer.validate(get(),explicit,bundle);assert.match(checked!.finished.output,/2 hidden/);assert.match(checked!.finished.output,/WARN.*review-validator unavailable/);
   assert.equal(checked!.decisions[1].assessment,'UNCLEAR');assert.equal(checked!.finished.review.items.length,0);
   for(const [index,list,expected] of [[1,[],false],[2,[{...items[0],id:'other.marker',text:'Issue (confidence: low)'}],true]] as const){
@@ -89,7 +117,7 @@ test('fresh per-model read-only attempts share the verified candidate and aggreg
       assert.ok(handoffReviewReply(trailing).error||handoffReviewReply(trailing).warning);
     }else assert.equal(result!.bbReply.output,result!.finished.output);
     assert.equal(result!.finished.output.includes('review-validation-failed'),expected);
-    assert.equal(store.db.prepare("SELECT id FROM handoff_attempts WHERE role='check'").all().length,1);
+    assert.equal(store.db.prepare("SELECT id FROM handoff_attempts WHERE role='check'").all().length,2);
   }
   await runtime.sweep();assert.equal(dispatches,1);
   const updated={...bundle,candidate:'changed',sources:[{...bundle.sources[0],attempt:'after-guard-edit'}],items:[]};

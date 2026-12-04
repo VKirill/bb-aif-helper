@@ -18,6 +18,10 @@ const brief={goal:'Синтаксис',criteria:['Файлы исполняем�
 const m:Manifest={entry:'PLAN.md',format:'ultra',version:'progress',documents:[{path:'PLAN.md',text:'[x] Task 1'},{path:'phase.md',text:'Проверить файлы.'}],
   verification:'Проверка: `node --check extra.js`',tasks:[{id:1,title:'Проверка',detail:'Исполнение',done:true,files:['main.js'],dependsOn:[],phase:1,kind:'code',source:'phase.md'}]};
 const criteria=verifyCriteria(m,brief);
+test('Verify keeps checkout checks and leaves an explicitly assigned list item to Review',()=>{
+  const plan={...m,verification:"1. Prepare evidence for Review in Verify.\n\n   Проверка: `node --test`\n\n2. Give Review the same brief. During Review, run the installed client.\n\n   Проверка: `node client.cjs`\n\n3. Проверка: `node smoke.cjs`"};
+  assert.deepEqual(verifyCriteria(plan,brief).flatMap(c=>c.command?[c.command]:[]),['node --test','node smoke.cjs']);
+});
 const sum=(s:string)=>createHash('sha256').update(s).digest('hex');
 const facts=[{seq:5,command:"sha256sum -- 'PLAN.md' 'phase.md'",output:m.documents.map(d=>sum(d.text)+'  '+d.path).join('\n'),exit:0},
   {seq:6,command:'node --check extra.js',output:'',exit:0}];
@@ -33,6 +37,7 @@ test('Verify only advances the bound revision with terminal gate and all mandato
       const r={candidate:'snapshot',verifyLimit:2,verifyRound:round} as HandoffRun;
       const decide=(s:string,f=facts)=>verifyOutcome(s,{id:'attempt'},r,m,criteria,f).decision;
       const retry=round===1?'retry':'manual';assert.equal(decide(output(status)),round===1?early:last);
+      assert.equal(decide(output(status),[{...facts[0],command:`/bin/bash -lc "${facts[0].command}"`},facts[1]]),round===1?early:last);
       for(const s of ['PASS',output(status)+'\nextra',output(status).replace('"verify"','"review"'),output(status).replace('"schema_version":1','invalid'),
         output(status,'other'),output(status,'snapshot',true)])assert.equal(decide(s),retry);
       assert.equal(decide(output(status),[facts[0]]),retry);
@@ -40,6 +45,151 @@ test('Verify only advances the bound revision with terminal gate and all mandato
     }
   }
 });
+test('Handoff accepts the native Verify PASS suggestion and checks every declared command',()=>{
+  const plan={...m,verification:'Выполнить `npm run typecheck`, затем обязательный CI-прогон `CI=1 npm test` и `bb plugin build .`.'};
+  const required=verifyCriteria(plan,brief);
+  const commands=required.flatMap(c=>c.command?[c.command]:[]);
+  assert.deepEqual(commands,['npm run typecheck','CI=1 npm test','bb plugin build .']);
+  for(const verification of [
+    '2. `npm run typecheck`, `CI=1 npm test`, `bb plugin build .` успешны под Node 24.',
+    '- `npm run typecheck`, `CI=1 npm test` and `bb plugin build .` pass on Node 24.',
+  ])assert.deepEqual(verifyCriteria({...plan,verification},brief).flatMap(c=>c.command?[c.command]:[]),commands);
+  const run={candidate:'snapshot',verifyLimit:2,verifyRound:1} as HandoffRun;
+  const response=(action:string,next='/aif-commit')=>fence('handoff-verify',{candidate:run.candidate,plan:plan.version,
+    criteria:required.map(c=>({id:c.id,action:c.command??action,observation:'Проверено наблюдаемое поведение.',outcome:'pass'}))})
+    +'\n'+fence('aif-gate-result',{...gate('pass'),suggested_next:{command:next,reason:'Проверки прошли.'}});
+  const observed=[facts[0],...commands.map((command,i)=>({command,seq:6+i,output:'',exit:0}))];
+  const decide=(text:string,selected=observed)=>verifyOutcome(text,{id:'attempt'},run,plan,required,selected).decision;
+  assert.equal(decide(response('CI=1 npm test')),'review');
+  assert.equal(decide(response('CI=1 npm test','$aif-commit')),'review');
+  assert.equal(decide(response('CI=1 npm test','/aif-verify')),'retry');
+  assert.equal(decide(response('CI=1 npm test')+'\nпродолжение'),'retry');
+  assert.equal(decide(response(facts[0].command)),'retry');
+  assert.equal(decide(response('CI=1 npm test'),observed.slice(0,-1)),'retry');
+  assert.equal(decide(response('CI=1 npm test'),[...observed,{...observed.at(-1)!,seq:20,exit:1}]),'fix');
+});
+
+test('Verify requires declared behavioral evidence even without a global shell command',()=>{
+  const plan={...m,verification:'После обновления данные сохраняются.',
+    tasks:[{...m.tasks[0],detail:'Продолжаются сохранённые настройки. Проверка: `node --check extra.js`'}]};
+  const required=verifyCriteria(plan,brief);
+  assert.deepEqual(required.map(c=>c.id),['B1','T1','plan']);
+  const run={candidate:'snapshot',verifyLimit:2,verifyRound:1} as HandoffRun;
+  const response=(action:string)=>fence('handoff-verify',{candidate:run.candidate,plan:plan.version,
+    criteria:required.map(c=>({id:c.id,action,observation:'Документ существует.',outcome:'pass'}))})
+    +'\n'+fence('aif-gate-result',gate('pass'));
+  const alternate={...facts[0],seq:7,command:'sha256sum PLAN.md',output:sum(m.documents[0].text)+'  PLAN.md'};
+  assert.equal(verifyOutcome(response(alternate.command),{id:'attempt'},run,plan,required,[...facts,alternate]).decision,'retry');
+  assert.equal(verifyOutcome(response(facts[1].command),{id:'attempt'},run,plan,required,facts).decision,'review');
+});
+
+test('Verify refuses an unquoted shell wrapper that did not run the required command',()=>{
+  const command='node -e "process.exit(7)"';
+  const plan={...m,verification:'Проверка: `'+command+'`'};
+  const required=verifyCriteria(plan,brief);
+  const run={candidate:'snapshot',verifyLimit:2,verifyRound:1} as HandoffRun;
+  const response=fence('handoff-verify',{candidate:run.candidate,plan:plan.version,
+    criteria:required.map(c=>({id:c.id,action:c.command??facts[1].command,observation:'Получен код выхода.',outcome:'pass'}))})
+    +'\n'+fence('aif-gate-result',gate('pass'));
+  const invoke=(script:string,args:string[])=>spawnSync('/bin/bash',['-lc',script,...args],{encoding:'utf8'});
+  const unquoted=invoke('node',['-e','process.exit(7)']);
+  const quoted=invoke(command,[]);
+  assert.equal(unquoted.status,0);assert.equal(quoted.status,7);
+  const decide=(actual:string,exit:number)=>verifyOutcome(response,{id:'attempt'},run,plan,required,[...facts,{seq:7,command:actual,exit,output:''}]);
+  assert.equal(decide('/bin/bash -lc '+command,unquoted.status!).decision,'retry');
+  assert.equal(decide("/bin/bash -lc '"+command+"'",quoted.status!).decision,'fix');
+});
+
+test('Verify binds a failing criterion to the original task and stops on ambiguous scope',()=>{
+  const plan:Manifest={...m,tasks:[{...m.tasks[0],files:['shared.js']},{...m.tasks[0],id:2,files:['shared.js']}]};
+  const required=verifyCriteria(plan,brief);
+  const run={candidate:'snapshot',taskId:'2',verifyLimit:2,verifyRound:1} as HandoffRun;
+  const response=(failed:string,status:string)=>fence('handoff-verify',{candidate:run.candidate,plan:plan.version,
+    criteria:required.map(c=>({id:c.id,action:'node --check extra.js',observation:'Синтаксис проверен.',outcome:c.id===failed?'defect':'pass'}))})
+    +'\n'+fence('aif-gate-result',{...gate(status),affected_files:['shared.js'],blockers:[{...gate(status).blockers[0],id:failed}]});
+  const first=verifyOutcome(response('T1','fail'),{id:'attempt'},run,plan,required,facts);
+  assert.equal(first.decision,'fix');assert.deepEqual(first.taskIds,[1]);
+  const ambiguous=verifyOutcome(response('C1','fail'),{id:'attempt'},run,plan,required,facts);
+  assert.equal(ambiguous.decision,'manual');assert.match(ambiguous.reason!,/Укажите Task N/);
+});
+
+test('Verify requires the latest successful fact for each local and global command',()=>{
+  const syntax=facts[1].command, behavior='node verify.cjs';
+  const plan:Manifest={...m,verification:'После обновления данные сохраняются.',
+    tasks:[{...m.tasks[0],detail:'Проверка:\n  `'+syntax+'` и `'+behavior+'`'}]};
+  const run={candidate:'snapshot',verifyLimit:2,verifyRound:1} as HandoffRun;
+  const decide=(manifest:Manifest,observed:typeof facts,behaviorAction=syntax)=>{
+    const required=verifyCriteria(manifest,brief);
+    const response=fence('handoff-verify',{candidate:run.candidate,plan:manifest.version,criteria:required.map(c=>
+      ({id:c.id,action:c.command?behaviorAction:syntax,observation:'Получен ожидаемый результат.',outcome:'pass'}))})
+      +'\n'+fence('aif-gate-result',gate('pass'));
+    return verifyOutcome(response,{id:'attempt'},run,manifest,required,[...facts,...observed]);
+  };
+  const failed={seq:10,command:behavior,output:'',exit:1};
+  const wrapped={seq:8,command:"/bin/sh -c 'node verify.cjs'",output:'',exit:0};
+  assert.equal(decide(plan,[]).decision,'retry');
+  assert.equal(decide(plan,[wrapped]).decision,'review');
+  const defect=decide(plan,[failed,wrapped]);
+  assert.equal(defect.decision,'fix');assert.deepEqual(defect.taskIds,[1]);assert.match(defect.reason!,/Код выхода 1 · node verify.cjs/);
+  const global={...plan,verification:'Выполнить `'+behavior+'`.'};
+  assert.equal(decide(global,[wrapped],wrapped.command).decision,'review');
+  assert.equal(decide(global,[failed,wrapped],wrapped.command).decision,'fix');
+  assert.equal(decide(global,[failed,{...wrapped,seq:11}],behavior).decision,'review');
+});
+
+test('Verify uses explicit DoD commands and accepts technical checks on coordinator-only plans',()=>{
+  const verification='test -s package.json';
+  const plan:Manifest={...m,tasks:[{...m.tasks[0],kind:'deploy',title:'Publish release',detail:'Check: `'+verification+'`'}],
+    verification:'Владелец подтвердил публикацию. Проверен манифест.'};
+  const run={candidate:'snapshot',verifyLimit:2,verifyRound:1} as HandoffRun;
+  const observed=[facts[0],{seq:6,command:verification,output:'',exit:0}];
+  const decide=(manifest:Manifest,selected=observed)=>{
+    const required=verifyCriteria(manifest,brief);
+    const response=fence('handoff-verify',{candidate:run.candidate,plan:manifest.version,criteria:required.map(c=>
+      ({id:c.id,action:verification,observation:'Манифест существует и не пуст.',outcome:'pass'}))})
+      +'\n'+fence('aif-gate-result',gate('pass'));
+    return verifyOutcome(response,{id:'attempt'},run,manifest,required,selected);
+  };
+  assert.deepEqual(verifyCriteria(plan,brief).map(c=>c.id),['B1','T1','plan']);
+  assert.equal(decide(plan).decision,'review');
+  assert.equal(decide(plan,[facts[0]]).decision,'retry');
+  assert.equal(decide(plan,[facts[0],{...observed[1],exit:1}]).decision,'manual');
+  for(const statement of [
+    'От сервиса ожидается `HTTP 200`. Выполнить `'+verification+'`.',
+    'Run `'+verification+'` and expect `HTTP 200` from the service.',
+    'The service returns `HTTP 200`. Run `'+verification+'`.',
+  ]){
+    const manifest={...plan,verification:statement};
+    assert.deepEqual(verifyCriteria(manifest,brief).flatMap(c=>c.command?[c.command]:[]),[verification]);
+    assert.equal(decide(manifest).decision,'review');
+  }
+});
+
+test('Verify requires nested check lists and recognizes commands described by their exit status',()=>{
+  const green='test -s package.json';
+  const red='test -s missing-probe-3687';
+  const run={candidate:'snapshot',verifyLimit:2,verifyRound:1} as HandoffRun;
+  const observed=(command:string,seq:number)=>({seq,command,output:'',exit:spawnSync('/bin/bash',['-lc',command],{encoding:'utf8'}).status!});
+  const greenFact=observed(green,6),redFact=observed(red,7);
+  assert.equal(greenFact.exit,0);
+  assert.equal(redFact.exit,1);
+  for(const entry of [
+    {detail:'Проверки:\n  - `'+green+'`\n  - `'+red+'` завершится с кодом 0.',verification:'Service returns `HTTP 200`.',id:'T1'},
+    {detail:'Проверка: `'+green+'`',verification:'- `'+red+'` exits with code 0.\n- `HTTP 200` is returned.',id:'C1'},
+  ]){
+    const manifest={...m,verification:entry.verification,tasks:[{...m.tasks[0],detail:entry.detail}]};
+    const required=verifyCriteria(manifest,brief);
+    assert.ok(required.find(c=>c.id===entry.id)?.required.some(command=>command===red));
+    assert.ok(required.every(c=>c.required.every(command=>command!=='HTTP 200')));
+    const response=fence('handoff-verify',{candidate:run.candidate,plan:manifest.version,criteria:required.map(c=>
+      ({id:c.id,action:c.command??green,observation:'Проверен код выхода.',outcome:'pass'}))})
+      +'\n'+fence('aif-gate-result',gate('pass'));
+    const decide=(selected:(typeof facts)[number][])=>verifyOutcome(response,{id:'attempt'},run,manifest,required,selected);
+    assert.equal(decide([facts[0],greenFact]).decision,'retry');
+    assert.equal(decide([facts[0],greenFact,redFact]).decision,'fix');
+  }
+});
+
 test('new unlisted file at unchanged HEAD or outside Git reaches native check and a retry keeps candidate and coder count',async t=>{
   for(const git of [false,true]){
     const dir=await mkdtemp(join(tmpdir(),'gate-')),storage=await mkdtemp(join(tmpdir(),'gate-store-'));

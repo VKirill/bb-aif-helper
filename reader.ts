@@ -232,14 +232,21 @@ async function upstream(repo: string, ref: string, signal?: AbortSignal): Promis
   return result;
 }
 
-export async function handoffEntryFacts({ root, gitEnabled }: { root: string; gitEnabled: boolean }) {
-  const read = new Reader(await fs.realpath(root));
-  const meta = await read.json('.ai-factory.json') ?? {};
-  const installs = Array.isArray(meta.agents) ? meta.agents : [meta];
-  const install = installs.find((item: any) => ['codex', 'codex-app', 'universal'].includes(item.id ?? item.agent));
-  const skill = install?.skillsDir && await read.skill(install.skillsDir + '/aif-explore/SKILL.md', meta);
-  return { grilling: !!skill?.includes('<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->'),
-    branch: gitEnabled ? (await git(root, ['branch','--show-current'])) || null : null };
+export async function handoffEntryFacts({ root, gitEnabled, inspectExplore = true }: { root: string; gitEnabled: boolean; inspectExplore?: boolean }) {
+  const branch = gitEnabled ? (await git(root, ['branch','--show-current'])) || null : null;
+  let skill: string | null = null;
+  if (inspectExplore) {
+    const read = new Reader(await fs.realpath(root));
+    const meta = await read.json('.ai-factory.json') ?? {};
+    const installs = Array.isArray(meta.agents) ? meta.agents : [meta];
+    for (const id of ['codex','codex-app','universal']) {
+      const install = installs.find((item: any) => (item?.id ?? item?.agent) === id);
+      if (!install?.skillsDir) continue;
+      skill = await read.skill(install.skillsDir + '/aif-explore/SKILL.md',meta);
+      if (skill) break;
+    }
+  }
+  return { explore: !!skill, grilling: !!skill?.includes('<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->'), branch };
 }
 
 export async function inheritedVerifyMode(root: string) {
