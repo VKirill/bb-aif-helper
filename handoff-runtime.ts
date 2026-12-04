@@ -265,6 +265,10 @@ export class HandoffRuntime {
     this.db.prepare(`UPDATE handoff_attempts SET state='sent',threadId=?,environmentId=?,turnId=?,requestId=?,sessionId=?,effective=?,reportedModel=?,fallback=?,reason=? WHERE id=?`)
       .run(t.id,a.environmentId, trace.turnId, trace.requestId, trace.sessionId, trace.execution ? JSON.stringify({ ...trace.execution, providerId: t.providerId }) : null,
         trace.fallback?.to ?? null, trace.fallback ? JSON.stringify(trace.fallback) : null, reason, a.id);
+    if(reason && a.role==='verify' && trace.turnId && trace.status && !mismatch){
+      this.db.prepare("UPDATE handoff_attempts SET state='failed' WHERE id=? AND state='sent'").run(a.id);
+      return;
+    }
     if (reason) {
       if (reason !== a.reason) this.bb.log.warn(`handoff paused attempt=${a.id}`);
       if (mismatch && trace.latest && trace.turnId && !trace.status && t.status === 'active') await this.threads.stop({ threadId: t.id });

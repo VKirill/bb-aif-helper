@@ -1,3 +1,4 @@
+import { reviewHelper } from './handoff-review-helper.ts';
 import { saveTaskReport,captureCandidate,candidateDiff,preparePatch,applyPatch } from './handoff-candidate.ts';
 import { checkpointGroup } from './handoff-checkpoint.ts';
 import { realpath, stat } from 'node:fs/promises';
@@ -87,6 +88,7 @@ export default experimental_defineHostEntry({
     markPlanVerified: input => markPlanVerified(input),
     createWorktree: input => createWorktree(input),
     planDestination, preparePlanBranch, loadManifest: input => loadManifest(input), updatePlanBundle,
+    reviewHelper,
     saveTaskReport:input=>saveTaskReport(input),
     captureCandidate:input=>captureCandidate(input),candidateDiff:input=>candidateDiff(input),
     preparePatch:input=>preparePatch(input),applyPatch:input=>applyPatch(input),

@@ -4,11 +4,11 @@ import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
 import type { Manifest } from './handoff-plan-model.ts';
 
-type Attempt={id:string;state:string;threadId:string;turnId:string;environmentId:string;taskId:string;role:string};
+type Attempt={rowid:number;id:string;state:string;threadId:string;turnId:string;environmentId:string;taskId:string;role:string};
 type Evidence={seq:number;command:string;cwd:string;exitCode:number;outputRef:string;report:{file:string;hash:string}|null};
 type Receipt={patch?:string;applied?:boolean;checked?:Evidence[];writeIntent?:boolean;candidate?:string};
 export type ResultContext=GroupContext & {root:string;read():Promise<Manifest>;write(m:Manifest,docs:Manifest['documents']):Promise<Manifest>;
-  capture(m:Manifest):Promise<string>; diff(base:string,candidate:string):Promise<{files:string[];diff:string}>;
+  capture(m:Manifest):Promise<string>; diff(base:string,candidate:string):Promise<{files:string[];deleted?:string[];diff:string}>;
   patch(worker:string,attempt:string,sha:string,m:Manifest):Promise<{id:string}>;
   report?(file:string):Promise<{file:string;hash:string}>;
   apply(id:string,recover:boolean):Promise<unknown>};
@@ -62,8 +62,15 @@ export class HandoffResults {
     const m=this.artifact<Manifest>(run,'plan',run.planVersion!)!;
     const group=this.artifact<Group>(run,'execution','group');
     if(!group)throw new Error('Не найдена активная группа.');
-    const attempts=this.db.prepare("SELECT * FROM handoff_attempts WHERE runId=? AND role IN ('coder','task_check') ORDER BY rowid DESC").all(run.id) as Attempt[];
+    const attempts=this.db.prepare("SELECT rowid,* FROM handoff_attempts WHERE runId=? AND role IN ('coder','task_check') ORDER BY rowid DESC").all(run.id) as Attempt[];
     if(attempts.some(a=>['sent','reserved','uncertain'].includes(a.state)))return;
+    const rework=this.artifact<{source:string;candidate:string;verify:number;review:number}>(run,'execution','rework');
+    if(rework){
+      const task=m.tasks.find(t=>String(t.id)===run.taskId);
+      const coder=attempts.find(a=>a.role==='coder' && a.taskId===run.taskId);
+      if(!task||coder?.state!=='completed')throw new Error('Ожидается отчёт кодера об исправлении.');
+      await this.finish(run,m,task,coder,{...group,ids:[task.id],snapshot:rework.candidate},c,attempts,rework);return;
+    }
     for(const id of group.ids){
       const task=m.tasks.find(t=>t.id===id)!;
       if(task.done)continue;
@@ -80,7 +87,7 @@ export class HandoffResults {
     if((await c.read()).version!==m.version || candidate!==run.candidate)throw new Error('План или кандидат изменился перед Verify.');
     this.store.transition(this.event(run,'verify_candidate',candidate),{phase:'verify',candidate,verifyRound:1,reason:null});
   }
-  private async finish(run:HandoffRun,m:Manifest,t:Task,coder:Attempt,group:Group,c:ResultContext,attempts:Attempt[]){
+  private async finish(run:HandoffRun,m:Manifest,t:Task,coder:Attempt,group:Group,c:ResultContext,attempts:Attempt[],rework?:{source:string;verify:number;review:number}){
     const receipt=this.artifact<Receipt>(run,'task_result',coder.id)??{};
     const record=()=>this.put(run,'task_result',coder.id,receipt);
     if(!receipt.writeIntent && (await c.read()).version!==m.version)throw new Error('Сохранённый комплект плана изменён вне Run.');
@@ -100,7 +107,7 @@ export class HandoffResults {
       if(!receipt.candidate){receipt.candidate=await c.capture(m);record();}
       const delta=await c.diff(run.candidate??group.snapshot,receipt.candidate);
       if(!delta.files.length)throw new Error('Task '+t.id+' не содержит изменений.');
-      const check=attempts.find(a=>a.role==='task_check'&&a.taskId===String(t.id));
+      const check=attempts.find(a=>a.role==='task_check'&&a.taskId===String(t.id)&&a.rowid>coder.rowid);
       if(!check){
         if(!c.settings.coder)throw new Error('Не выбрана модель кодера.');
         this.store.transition(this.event(run,'local_check',coder.id),{reason:null},{role:'task_check',taskId:String(t.id),round:1,
@@ -120,6 +127,14 @@ export class HandoffResults {
     const failed=receipt.checked.find(f=>f.exitCode!==0);
     if(failed)throw new Error('Task '+t.id+': код выхода '+failed.exitCode+' · '+failed.outputRef);
     if(await c.capture(m)!==receipt.candidate)throw new Error('Кандидат изменился во время проверки Task '+t.id+'.');
+    if(rework){
+      this.db.transaction(()=>{
+        this.db.prepare("DELETE FROM handoff_versions WHERE runId=? AND kind='execution' AND version='rework'").run(run.id);
+        this.store.transition(this.event(run,'verify_rework',coder.id),{phase:'verify',candidate:receipt.candidate,verifyRound:rework.source==='verify'?rework.verify+1:1,
+          reviewRound:rework.source==='review'?rework.review+1:rework.review,reason:null});
+      }).immediate();
+      return;
+    }
     receipt.writeIntent=true;record();
     const updated=await c.write(m,completedLedger(m,t.id));
     this.db.transaction(()=>{

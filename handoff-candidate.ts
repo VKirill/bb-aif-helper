@@ -12,7 +12,8 @@ const digest=(bytes:string|Buffer)=>createHash('sha256').update(bytes).digest('h
 const storageRoot=()=>path.join(homedir(),'.bb-aif-helper','handoff');
 type Image={kind:'file'|'link';mode:number;hash:string};
 type Entry={file:string;image:Image};
-type Snapshot={entries:Entry[];head:string|null;index:string|null;excluded:string[]};
+type Staged={file:string;head:Image|null;index:Image|null;blob:string|null};
+type Snapshot={entries:Entry[];staged?:Staged[];head:string|null;index:string|null;excluded:string[]};
 export type SnapshotInput={root:string;runId:string;git:boolean;exclude:string[]};
 type Patch={hash:string;paths:{file:string;before:Image|null;after:Image|null}[]};
 async function git(root:string,args:string[],index?:string){
@@ -63,6 +64,26 @@ async function listFiles(root:string,except:string[],dir=''):Promise<string[]>{
   }
   return result;
 }
+async function stagedFiles(root:string,folder:string,exclude:string[]){
+  const changed=(await git(root,['diff','--cached','--name-only','--relative','--no-renames','-z','HEAD','--','.'])).toString().split('\0').filter(f=>f&&!excluded(f,exclude));
+  const result:Staged[]=[];
+  for(const file of changed){
+    safeFile(root,file);
+    const raw=(await git(root,['ls-files','--stage','-z','--',file])).toString().split('\0').filter(Boolean);
+    if(raw.length>1)throw new Error('В индексе не разрешён конфликт: '+file);
+    const index=raw[0]?.split('\t')[0].split(' ');
+    const head=(await git(root,['ls-tree','-z','HEAD','--',file])).toString().split('\t')[0].split(' ');
+    const blobImage=async(mode:string|undefined,oid:string|undefined):Promise<Image|null>=>{
+      if(!oid)return null;
+      if(!['120000','100644','100755'].includes(mode??''))throw new Error('Неподдерживаемый тип объекта Git: '+file);
+      const data=await git(root,['cat-file','blob',oid]),hash=digest(data);
+      await persist(folder,'blob-'+hash,data);
+      return {kind:mode==='120000'?'link':'file',mode:mode==='120000'?0o777:parseInt(mode!,8)&0o777,hash};
+    };
+    result.push({file,head:await blobImage(head[0],head[2]),index:await blobImage(index?.[0],index?.[1]),blob:index?.[1]??null});
+  }
+  return result;
+}
 export async function captureCandidate(input:SnapshotInput,storage=storageRoot()){
   const root=await realpath(input.root),folder=await vault(root,input.runId,storage);
   const files=input.git?(await git(root,['ls-files','-z','--cached','--others','--exclude-standard','--','.'])).toString().split('\0').filter(Boolean):await listFiles(root,input.exclude);
@@ -71,7 +92,7 @@ export async function captureCandidate(input:SnapshotInput,storage=storageRoot()
     if(excluded(file,input.exclude))continue;
     const image=await imageAt(root,file,folder);if(image)entries.push({file,image});
   }
-  const snap:Snapshot={entries,head:input.git?scalar(await git(root,['rev-parse','HEAD'])):null,
+  const snap:Snapshot={entries,staged:input.git?await stagedFiles(root,folder,input.exclude):[],head:input.git?scalar(await git(root,['rev-parse','HEAD'])):null,
     index:input.git?digest((await git(root,['ls-files','-sz','--','.'])).toString().split('\0').filter(r=>r && !excluded(r.slice(r.indexOf('\t')+1),input.exclude)).join('\0')):null,
     excluded:[...input.exclude].sort()};
   const data=JSON.stringify(snap),id=digest(data);await persist(folder,'snapshot-'+id,data);
@@ -88,12 +109,13 @@ export async function candidateDiff(input:{root:string;runId:string;base:string;
   const [a,b]=await Promise.all([input.base,input.candidate].map(id=>object<Snapshot>(folder,'snapshot',id)));
   const old=new Map(a.entries.map(e=>[e.file,e.image])),now=new Map(b.entries.map(e=>[e.file,e.image]));
   const files:string[]=[],deleted:string[]=[],chunks:string[]=[];
-  for(const f of [...new Set([...old.keys(),...now.keys()])].sort()){
-    const x=old.get(f),y=now.get(f);if(JSON.stringify(x)===JSON.stringify(y))continue;
-    files.push(f);if(!y)deleted.push(f);
-    const bytes=async(i?:Image)=>i?await readFile(path.join(folder,'blob-'+i.hash)):Buffer.alloc(0);
+  const leftIndex=new Map(a.staged?.map(e=>[e.file,e])),rightIndex=new Map(b.staged?.map(e=>[e.file,e]));
+  async function render(f:string,x:Image|undefined|null,y:Image|undefined|null,layer:string){
+    if(JSON.stringify(x??null)===JSON.stringify(y??null))return;
+    if(!files.includes(f)){files.push(f);if(!now.has(f))deleted.push(f);}
+    const bytes=async(i?:Image|null)=>i?await readFile(path.join(folder,'blob-'+i.hash)):Buffer.alloc(0);
     const [left,right]=await Promise.all([bytes(x),bytes(y)]);
-    chunks.push('diff '+JSON.stringify(f)+' '+(x?.kind??'absent')+' '+(x?.mode.toString(8)??'-')+' '+(x?.hash??'-')+' → '+(y?.kind??'absent')+' '+(y?.mode.toString(8)??'-')+' '+(y?.hash??'-'));
+    chunks.push('diff '+layer+' '+JSON.stringify(f)+' '+(x?.kind??'absent')+' '+(x?.mode.toString(8)??'-')+' '+(x?.hash??'-')+' → '+(y?.kind??'absent')+' '+(y?.mode.toString(8)??'-')+' '+(y?.hash??'-'));
     if(!left.includes(0)&&!right.includes(0)){
       chunks.push('--- '+(x?'a/'+f:'/dev/null'),'+++ '+(y?'b/'+f:'/dev/null'));
       const lines=(b:Buffer)=>b.length?b.toString().replace(/\n$/,'').split('\n'):[];
@@ -103,7 +125,12 @@ export async function candidateDiff(input:{root:string;runId:string;base:string;
         for(const row of rows)chunks.push(sign+row);
         if(buf.length && buf.at(-1)!==10)chunks.push('\\ No newline at end of file');
       }
-    }else chunks.push('Binary blobs '+(x?.hash??'-')+' '+(y?.hash??'-'));
+    }else chunks.push('Binary blobs '+(x?.hash??'-')+' '+(y?.hash??'-'),'before-base64 '+left.toString('base64'),'after-base64 '+right.toString('base64'));
+  }
+  for(const f of [...new Set([...old.keys(),...now.keys(),...leftIndex.keys(),...rightIndex.keys()])].sort()){
+    await render(f,old.get(f),now.get(f),'worktree');
+    const before=leftIndex.get(f),after=rightIndex.get(f);
+    if(before||after)await render(f,before?before.index:after?.head,after?after.index:before?.head,'index');
   }
   return {files,deleted,diff:chunks.join('\n'),base:input.base,candidate:input.candidate};
 }

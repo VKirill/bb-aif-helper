@@ -1,4 +1,6 @@
 import type { Manifest } from './handoff-plan-model.ts';
+import { HandoffReview } from './handoff-review.ts';
+import { HandoffVerify } from './handoff-gates.ts';
 import { HandoffResults } from './handoff-results.ts';
 import { HandoffReady } from './handoff-ready.ts';
 import { HandoffImprove } from './handoff-improve.ts';
@@ -133,6 +135,8 @@ export default async function plugin(bb: BbPluginApi) {
   }, (run,text,seq) => planning.ownerAnswer(run,text,seq));
   const improve = new HandoffImprove(handoff);
   const ready = new HandoffReady(handoff);
+  const reviewer=new HandoffReview(handoff);
+  const verifier=new HandoffVerify(handoff,bb);
   const results=new HandoffResults(handoff,bb);
   function improveContext(run: HandoffRun) {
     const context=planning.improveContext(run,async (p,before,after) => {
@@ -141,6 +145,7 @@ export default async function plugin(bb: BbPluginApi) {
     });
     const scope={root:context.root,runId:run.id};
     return {...context,
+      helper:async(operation:'prepare'|'finish',payload:unknown)=>JSON.parse(await host.call('reviewHelper',{root:context.root,operation,payload:JSON.stringify(payload)},{hostId:run.hostId})) as unknown,
       report:(file:string)=>host.call('saveTaskReport',{...scope,file},{hostId:run.hostId}),
       capture:async(m:Manifest)=>(await host.call('captureCandidate',{...scope,git:context.settings.git,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId})).id,
       diff:(base:string,candidate:string)=>host.call('candidateDiff',{...scope,base,candidate},{hostId:run.hostId}),
@@ -157,8 +162,8 @@ export default async function plugin(bb: BbPluginApi) {
     if (entry.view(threadId).mode !== 'active') return;
     const run = handoff.latest(threadId);
     if (!run || run.stopping) return;
-    if (['improving','plan_ready','implementing'].includes(run.phase)) {
-      try { await (run.phase === 'improving' ? improve : run.phase==='implementing'?results:ready).advance(run,improveContext(run)); }
+    if (['improving','plan_ready','implementing','verify','review'].includes(run.phase)) {
+      try { await (run.phase === 'improving' ? improve : run.phase==='implementing'?results:run.phase==='verify'?verifier:run.phase==='review'?reviewer:ready).advance(run,improveContext(run)); }
       catch (e) {
         const reason = e instanceof Error ? e.message : 'Ожидается результат Improve.';
         if (handoff.get(run.id).revision === run.revision && run.reason !== reason)

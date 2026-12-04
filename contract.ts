@@ -35,6 +35,7 @@ export type ChipScoringInput = z.infer<typeof chipScoringInput>;
 const rootPlan = z.object({ root: z.string().min(1), options: planOptions });
 const runFolder = z.object({root:z.string(),runId:z.string().uuid()});
 export const hostContract = defineRpcContract({
+  reviewHelper:{input:z.object({root:z.string(),operation:z.enum(['prepare','finish']),payload:z.string()}),output:z.string()},
   saveTaskReport:{input:runFolder.extend({file:z.string()}),output:z.object({file:z.string(),hash:z.string()})},
   captureCandidate:{input:runFolder.extend({git:z.boolean(),exclude:z.array(z.string())}),output:z.object({id:z.string(),head:z.string().nullable()})},
   candidateDiff:{input:runFolder.extend({base:z.string(),candidate:z.string()}),output:z.object({files:z.array(z.string()),deleted:z.array(z.string()),diff:z.string(),base:z.string(),candidate:z.string()})},
