@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { runBash } from './bash-helper.ts';
 import { mkdtemp,mkdir,cp,rm,writeFile,readFile,realpath } from 'node:fs/promises';
 import { dirname,join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -171,7 +172,8 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
     }else if(role==='verify'){
       const command="sha256sum -- '"+entry+"'";
       assert.ok(prompt.includes(command));assert.equal(r.verifyRound,1);
-      assert.equal(native(id,turn,command,'sha256sum',['--',entry]),0);
+      const sumCmd=runBash(['-c',command],{cwd:root});assert.equal(sumCmd.error,undefined);assert.equal(sumCmd.status,0);
+      event(id,'item/completed',{item:{type:'commandExecution',cwd:root,command,exitCode:sumCmd.status,status:'completed',aggregatedOutput:sumCmd.stdout+sumCmd.stderr}},turn);
       assert.equal(native(id,turn,'node verify.cjs',process.execPath,['verify.cjs']),0);
       assert.equal(native(id,turn,"node 'verify.cjs'",process.execPath,['verify.cjs']),0);
       assert.equal(native(id,turn,'node verify-other.cjs',process.execPath,['verify-other.cjs']),0);

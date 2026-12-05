@@ -5,6 +5,7 @@ import { mkdtemp,writeFile,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { runBash } from './bash-helper.ts';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
 import { HandoffStore } from '../handoff-store.ts';
@@ -91,7 +92,7 @@ test('Verify refuses an unquoted shell wrapper that did not run the required com
   const response=fence('handoff-verify',{candidate:run.candidate,plan:plan.version,
     criteria:required.map(c=>({id:c.id,action:c.command??facts[1].command,observation:'Получен код выхода.',outcome:'pass'}))})
     +'\n'+fence('aif-gate-result',gate('pass'));
-  const invoke=(script:string,args:string[])=>spawnSync('/bin/bash',['-lc',script,...args],{encoding:'utf8'});
+  const invoke=(script:string,args:string[])=>runBash(['-lc',script,...args]);
   const unquoted=invoke('node',['-e','process.exit(7)']);
   const quoted=invoke(command,[]);
   assert.equal(unquoted.status,0);assert.equal(quoted.status,7);
@@ -169,7 +170,7 @@ test('Verify requires nested check lists and recognizes commands described by th
   const green='test -s package.json';
   const red='test -s missing-probe-3687';
   const run={candidate:'snapshot',verifyLimit:2,verifyRound:1} as HandoffRun;
-  const observed=(command:string,seq:number)=>({seq,command,output:'',exit:spawnSync('/bin/bash',['-lc',command],{encoding:'utf8'}).status!});
+  const observed=(command:string,seq:number)=>({seq,command,output:'',exit:runBash(['-lc',command]).status!});
   const greenFact=observed(green,6),redFact=observed(red,7);
   assert.equal(greenFact.exit,0);
   assert.equal(redFact.exit,1);
@@ -237,4 +238,9 @@ test('sameWorkspaceDir normalizes macOS /private symlinks and Windows paths, and
   ];
   const r = { candidate: 'snapshot', verifyLimit: 2, verifyRound: 1 } as HandoffRun;
   assert.equal(verifyOutcome(output('pass'), { id: 'a' }, r, m, criteria, nodeFacts).decision, 'review');
+  const winStarFacts = [
+    { ...facts[0], output: m.documents.map(d => sum(d.text) + ' *' + d.path).join('\r\n') },
+    ...facts.slice(1),
+  ];
+  assert.equal(verifyOutcome(output('pass'), { id: 'a' }, r, m, criteria, winStarFacts).decision, 'review');
 });

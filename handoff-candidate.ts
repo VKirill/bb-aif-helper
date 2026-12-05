@@ -17,7 +17,7 @@ type Snapshot={entries:Entry[];staged?:Staged[];head:string|null;index:string|nu
 export type SnapshotInput={root:string;runId:string;git:boolean;exclude:string[]};
 type Patch={hash:string;paths:{file:string;before:Image|null;after:Image|null}[]};
 async function git(root:string,args:string[],index?:string){
-  return (await exec('git',['--no-optional-locks','--literal-pathspecs','-C',root,...args],{encoding:'buffer',timeout:120000,maxBuffer:64<<20,env:index?{...process.env,GIT_INDEX_FILE:index}:process.env})).stdout;
+  return (await exec('git',['-c','core.autocrlf=false','--no-optional-locks','--literal-pathspecs','-C',root,...args],{encoding:'buffer',timeout:120000,maxBuffer:64<<20,env:index?{...process.env,GIT_INDEX_FILE:index}:process.env})).stdout;
 }
 const scalar=(buf:Buffer)=>buf.toString().trimEnd();
 const ignored=new Set([...WATCH_IGNORED,'.ssh','.aws','.gnupg','.venv','.npm-cache','.env','.hg','.svn']);
@@ -200,7 +200,7 @@ export async function applyPatch(input:{root:string;runId:string;id:string;recov
   const top=scalar(await git(input.root,['rev-parse','--show-toplevel']));
   const file=path.join(folder,'patch-'+p.hash);
   if(digest(await readFile(file))!==p.hash)throw new Error('Патч повреждён.');
-  const match=(a:Image|null,b:Image|null)=>!a||!b?a===b:a.hash===b.hash && a.kind===b.kind && (a.mode&0o111)===(b.mode&0o111);
+  const match=(a:Image|null,b:Image|null)=>!a||!b?a===b:a.hash===b.hash && a.kind===b.kind && (process.platform==='win32'||(a.mode&0o111)===(b.mode&0o111));
   const images=await Promise.all(p.paths.map(e=>imageAt(top,e.file)));
   if(input.recover && images.every((image,i)=>match(image,p.paths[i].after)))return {applied:true as const};
   const conflicts=p.paths.filter((e,i)=>!match(images[i],e.before));

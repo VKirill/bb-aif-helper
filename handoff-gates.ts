@@ -82,7 +82,12 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'>,run:Han
   const latest=(command:string)=>facts.reduce<Fact|undefined>((last,fact)=>
     matchesCheckCommand(fact.command,command)&&(!last||fact.seq>last.seq)?fact:last,undefined);
   const docs=[latest(checksum),latest(nodeChecksum)].filter((f):f is Fact=>!!f).sort((a,b)=>b.seq-a.seq)[0];
-  if(!docs||docs.exit!==0||!m.documents.every(d=>docs.output.split(/\r?\n/).includes(hash(d.text)+'  '+d.path)))return retry('Нет подтверждения чтения всех документов Run.');
+  const checksumLines=docs?new Set(docs.output.split(/\r?\n/)):new Set<string>();
+  const matchedDoc=(d:Manifest['documents'][number])=>{
+    const sum=hash(d.text);
+    return checksumLines.has(sum+'  '+d.path)||checksumLines.has(sum+' *'+d.path);
+  };
+  if(!docs||docs.exit!==0||!m.documents.every(matchedDoc))return retry('Нет подтверждения чтения всех документов Run.');
   const commands=[...new Set(criteria.flatMap(c=>c.commands))].filter(command=>!matchesCheckCommand(command,checksum)&&!matchesCheckCommand(command,nodeChecksum));
   if(!commands.length)return retry('План не задаёт команд для независимой проверки обязательных критериев.');
   const recorded=new Map(commands.map(command=>[command,latest(command)]));

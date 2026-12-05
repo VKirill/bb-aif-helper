@@ -35,6 +35,7 @@ test('binary patch, replay, independent working copies and atomic collision pres
   const {root,dir,storage,runId}=await workspace(t);
   const git=(cwd:string,...args:string[])=>execFileSync('git',['-C',cwd,...args],{encoding:'utf8'}).trim();
   git(root,'init','-qb','main');
+  git(root,'config','core.autocrlf','false');
   for(const name of ['old','other','owner','conflict'])await writeFile(join(root,name),name+'\n');
   git(root,'add','.');git(root,'-c','user.name=Test','-c','user.email=t@localhost','commit','-qm','base');
   const sha=git(root,'rev-parse','HEAD');
