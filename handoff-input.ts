@@ -64,8 +64,16 @@ export class HandoffInput {
     return pendingConfirmation(history);
   }
   async enable(threadId: string, previous: View['previous']) {
-    const prior = this.view(threadId);
-    if (prior.mode !== 'off') return prior;
+    let prior = this.view(threadId);
+    if (prior.mode !== 'off') {
+      const m = this.read(threadId);
+      const latestRun = m?.runId ? this.store.get(m.runId) : null;
+      if (m && latestRun && ['done', 'verified', 'stopped'].includes(latestRun.phase)) {
+        await this.finish(threadId, m);
+        prior = this.view(threadId);
+      }
+      if (prior.mode !== 'off') return prior;
+    }
     const context = await this.prepare(threadId);
     if (!context.settings.planner) throw new Error('В настройках Handoff недоступен планировщик.');
     const busy = await this.busy(threadId);

@@ -266,29 +266,33 @@ export async function inheritedVerifyMode(root: string) {
   return mode === 'strict' || mode === 'lenient' ? mode as 'strict' | 'lenient' : 'normal';
 }
 
-export async function inheritedGitConfig(root: string): Promise<ProjectGit> {
+export async function inheritedGitOverrides(root: string): Promise<Partial<ProjectGit>> {
   const text = await new Reader(await fs.realpath(root)).read('.ai-factory/config.yaml');
-  if (!text) return { ...DEFAULT_PROJECT_GIT };
+  if (!text) return {};
   let parsed: Record<string, any>;
   try {
     parsed = parseYaml(text);
   } catch {
-    return { ...DEFAULT_PROJECT_GIT };
+    return {};
   }
   const raw = parsed.git;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_PROJECT_GIT };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const overrides: Partial<ProjectGit> = {};
+  if (typeof raw.enabled === 'boolean') overrides.git = raw.enabled;
   const baseRaw = typeof raw.base_branch === 'string' ? raw.base_branch.trim() : '';
   const baseParsed = baseRaw ? projectGitSchema.shape.baseBranch.safeParse(baseRaw) : null;
+  if (baseParsed?.success) overrides.baseBranch = baseParsed.data;
+  if (typeof raw.create_branches === 'boolean') overrides.createPlanBranch = raw.create_branches;
   const prefixParsed = typeof raw.branch_prefix === 'string'
     ? projectGitSchema.shape.branchPrefix.safeParse(raw.branch_prefix)
     : null;
-  return projectGitSchema.parse({
-    git: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_PROJECT_GIT.git,
-    baseBranch: baseParsed?.success ? baseParsed.data : DEFAULT_PROJECT_GIT.baseBranch,
-    createPlanBranch: typeof raw.create_branches === 'boolean' ? raw.create_branches : DEFAULT_PROJECT_GIT.createPlanBranch,
-    branchPrefix: prefixParsed?.success ? prefixParsed.data : DEFAULT_PROJECT_GIT.branchPrefix,
-    skipPushPrompt: typeof raw.skip_push_after_commit === 'boolean' ? raw.skip_push_after_commit : DEFAULT_PROJECT_GIT.skipPushPrompt,
-  });
+  if (prefixParsed?.success) overrides.branchPrefix = prefixParsed.data;
+  if (typeof raw.skip_push_after_commit === 'boolean') overrides.skipPushPrompt = raw.skip_push_after_commit;
+  return overrides;
+}
+
+export async function inheritedGitConfig(root: string): Promise<ProjectGit> {
+  return projectGitSchema.parse({ ...DEFAULT_PROJECT_GIT, ...(await inheritedGitOverrides(root)) });
 }
 export async function collectSnapshot(input: HostInput, signal?: AbortSignal): Promise<Snapshot> {
   const root = await fs.realpath(input.root);

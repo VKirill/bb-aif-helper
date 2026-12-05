@@ -3,7 +3,7 @@ import { useIsCompactViewport } from '@/components/ui/hooks/use-compact-viewport
 import { GIT_SETTING_KEYS, type Research, profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { definePluginApp, useRpc, experimental_useRpcQuery, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_useThreadContextKind, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
 import { CHECKER_ROLES, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
 import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessHelp, type SkippableStepId } from './readiness.ts';
@@ -167,6 +167,7 @@ function GateData({ code, status, Original }: ExperimentalCodeFenceRendererProps
 }
 
 function PlanDocument({ code, status, message }: ExperimentalCodeFenceRendererProps) {
+  const showWorkflow = experimental_useThreadContextKind() !== 'card';
   const rpc = useRpc<typeof rpcContract>();
   const [saved, setSaved] = useState<{ path: string; seq: number; hash: string; environmentId: string } | null>(null);
   const [error, setError] = useState('');
@@ -191,13 +192,13 @@ function PlanDocument({ code, status, message }: ExperimentalCodeFenceRendererPr
     {status === 'unclosed' && <Callout tone="error">Генерация прервана. Неполный план не сохранён и не запускается.</Callout>}
     {error && <div className="flex flex-col gap-2"><Callout tone="error" role="alert">Не удалось сохранить план: {error}</Callout>
       <Button type="button" size="sm" variant="outline" className="w-fit" onClick={() => void save()}><ActionIcon id="verify" />Повторить сохранение</Button></div>}
-    {status === 'closed' && !saved && !error && <p className="m-0 text-xs text-muted-foreground">Действия появятся после завершения генерации и сохранения файла.</p>}
-    {saved && <div aria-label="Действия после плана"><WorkflowCard key={`${message.threadId}:${saved.path}`} threadId={message.threadId} initialTarget={saved.path} phase="plan" compact /></div>}
+    {showWorkflow && status === 'closed' && !saved && !error && <p className="m-0 text-xs text-muted-foreground">Действия появятся после завершения генерации и сохранения файла.</p>}
+    {showWorkflow && saved && <div aria-label="Действия после плана"><WorkflowCard key={`${message.threadId}:${saved.path}`} threadId={message.threadId} initialTarget={saved.path} phase="plan" compact /></div>}
   </section>;
 }
 
-function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFile, compact = false, delegation = false, environmentId = null, inline = false }: {
-  threadId: string; initialTarget?: string; phase?: Phase; openFile?: ((path: string) => boolean) | null; compact?: boolean; delegation?: boolean; environmentId?: string | null; inline?: boolean;
+function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFile, compact = false, onOpenDetails, delegation = false, environmentId = null, inline = false }: {
+  threadId: string; initialTarget?: string; phase?: Phase; openFile?: ((path: string) => boolean) | null; compact?: boolean; onOpenDetails?: () => void; delegation?: boolean; environmentId?: string | null; inline?: boolean;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [target, setTarget] = useState(initialTarget);
@@ -356,15 +357,74 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const readinessActionIds = new Set(snapshot?.readiness.map(s => s.actionId) ?? []);
   const primaryId = snapshot && (snapshot.actions.find(a => a.group === 'next' && a.available)
     ?? snapshot.actions.find(a => a.group === 'maintenance' && a.available && a.id !== 'update-factory' && a.id !== 'update-extensions' && !contextSetupInDetails(snapshot, a.id) && !(delegation && readinessActionIds.has(a.id))))?.id;
-  const renderAction = (a: Action) => <Hint key={a.id} text={`${a.reason}\n${a.command}`}><Button type="button" size="sm" variant={a.id === primaryId ? 'default' : 'outline'}
-    className="h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left" disabled={sending || busy || !a.available} onClick={() => {
-      if (a.id === 'basic-explore') { setResearchOpen(true); setScoutOpen(false); setError(''); setNotice(''); }
-      else if (a.id === 'scout') { setScoutOpen(true); setResearchOpen(false); setError(''); setNotice(''); }
-      else void run(a);
-    }}>
-    <ActionIcon id={a.id} command={a.command} />{a.label}{!a.available && unavailableSuffix(a)}</Button></Hint>;
-  const renderActions = (actions: Action[]) => actions.length ? <div className="flex flex-wrap gap-2">{actions.map(renderAction)}</div> : null;
   const stateText = snapshot ? snapshot.pendingQuestions ? `ожидаю ответы: ${snapshot.pendingQuestions}` : snapshot.pendingConfirmation ? 'ожидается подтверждение пользователя' : snapshot.pendingConfirmation === null ? 'ожидание подтверждения не проверено' : busy ? 'агент занят' : snapshot.threadState === 'error' ? 'ошибка выполнения BB' : 'агент свободен' : '';
+  const renderAction = (a: Action) => {
+    const disabled = sending || busy || !a.available;
+    const waitReason = sending ? 'Команда отправляется' : busy ? stateText : '';
+    const hint = [onOpenDetails && a.label, a.reason, onOpenDetails && waitReason && `Сейчас: ${waitReason}`, a.command].filter(Boolean).join('\n');
+    return <Hint key={a.id} text={hint} direct={!!onOpenDetails}><Button type="button" size={onOpenDetails ? 'icon' : 'sm'} variant={a.id === primaryId ? 'default' : 'outline'}
+      aria-label={onOpenDetails ? a.label : undefined}
+      className={onOpenDetails ? 'aria-disabled:cursor-default aria-disabled:opacity-50' : 'h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left'}
+      disabled={!onOpenDetails && disabled} aria-disabled={onOpenDetails && disabled ? true : undefined} onClick={() => {
+        if (disabled) return;
+        if (a.id === 'basic-explore') { setResearchOpen(true); setScoutOpen(false); setError(''); setNotice(''); }
+        else if (a.id === 'scout') { setScoutOpen(true); setResearchOpen(false); setError(''); setNotice(''); }
+        else void run(a);
+      }}>
+      <ActionIcon id={a.id} command={a.command} />{!onOpenDetails && <>{a.label}{!a.available && unavailableSuffix(a)}</>}</Button></Hint>;
+  };
+  const renderActions = (actions: Action[]) => actions.length ? <div className="flex flex-wrap gap-2">{actions.map(renderAction)}</div> : null;
+  const stageLine = snapshot && <p className="m-0 flex flex-wrap items-center gap-2" title={snapshot.phaseSource}>
+    <StatusDot tone={busy ? 'live' : snapshot.threadState === 'error' ? 'error' : 'idle'} />
+    <span className="font-medium">{phaseNames[snapshot.phase]} <span className="font-normal text-muted-foreground">· {stateText}</span></span>
+  </p>;
+  const researchForm = researchOpen && researchAction && <form aria-label="Описание исследования" className="flex flex-col gap-2" onSubmit={event => {
+    event.preventDefault();
+    if (!researchTask.trim() || busy || sending || !researchAction.available) return;
+    void run(researchAction, researchTask.trim());
+  }}>
+    <label className="flex flex-col gap-1 text-xs text-muted-foreground">Что исследовать?
+      <textarea autoFocus required maxLength={RESEARCH_TASK_MAX_LENGTH} rows={4} value={researchTask} disabled={sending || busy}
+        placeholder="Опишите вопрос, проблему или укажите ссылку на задачу" onChange={event => setResearchTask(event.target.value)}
+        className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50" />
+    </label>
+    <p className="m-0 text-xs text-muted-foreground">До {RESEARCH_TASK_MAX_LENGTH} символов. Исследование изучает задачу и код, не меняя файлы.</p>
+    {researchError && <Callout tone="error" role="alert">{researchError}</Callout>}
+    <div className="flex flex-wrap gap-2">
+      <Button type="submit" size="sm" disabled={!researchTask.trim() || sending || busy || !researchAction.available}><ActionIcon id="explore" />Начать исследование</Button>
+      <Button type="button" size="sm" variant="outline" disabled={sending} onClick={() => { setResearchOpen(false); setResearchTask(''); setResearchError(''); }}>Отмена</Button>
+    </div>
+  </form>;
+  if (onOpenDetails) {
+    const plan = snapshot?.target;
+    const title = plan?.kind === 'openspec' ? plan.id : plan?.title ?? snapshot?.chatPlan?.title;
+    const steps = snapshot?.actions.filter(action => action.group === 'next') ?? [];
+    const shortcuts = [...steps.filter(a => a.available), ...steps.filter(a => !a.available)].slice(0, 3);
+    return <section aria-label="AI Factory workflow" className="flex min-w-0 flex-col items-start gap-1.5 text-sm">
+      {snapshot && <>
+        {stageLine}
+        {title && <div className="flex w-full min-w-0 items-baseline justify-between gap-2 text-xs">
+          <span className="truncate" title={title}>{title}</span>
+          {tasks.length > 0 && <span className="shrink-0 text-muted-foreground tabular-nums">{completed}/{tasks.length} задач</span>}
+        </div>}
+        {!title && snapshot.profile !== 'invalid' && snapshot.candidates.length > 1 &&
+          <p className="m-0 text-xs text-muted-foreground">Выберите план во вкладке AI Factory.</p>}
+        {snapshot.profile === 'invalid' && <p className="m-0 text-xs text-destructive">Проверьте конфигурацию во вкладке AI Factory.</p>}
+        {sessionBriefBlocked(snapshot) && <p className="m-0 text-xs text-destructive">Выполнение заблокировано · SessionBrief {snapshot.sessionBrief!.status}</p>}
+        {!researchOpen && <div role="group" aria-label="Действия AI Factory" className="flex max-w-full flex-wrap gap-1">
+          {shortcuts.map(renderAction)}
+          <Hint direct text="Подробнее — выбор плана, проверки и настройки AI Factory"><Button type="button" size="icon" variant="ghost" aria-label="Подробнее" onClick={onOpenDetails}>
+            <Icon name="ExternalLink" className="size-4" aria-hidden="true" />
+          </Button></Hint>
+        </div>}
+        {researchForm}
+      </>}
+      {loading && !snapshot && <span role="status">Читаю статус…</span>}
+      {error && <Callout tone="error" role="alert">{error}</Callout>}
+      {failure && <Button size="sm" variant="outline" onClick={() => void refresh(false, true)}>Повторить</Button>}
+      {notice && <span role="status" className="text-xs">{notice}</span>}
+    </section>;
+  }
   const preparation = snapshot?.preparation;
   const hasPreparation = !!preparation?.length;
   const preparationVisible = localPreparationVisible ?? snapshot?.preparationVisible === true;
@@ -462,23 +522,6 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
           <Icon name={t.outcome === 'skipped' ? 'Minus' : t.done ? 'CircleCheck' : 'Circle'} aria-hidden="true" className={cn('size-4', t.done ? 'text-primary' : 'text-muted-foreground')} /></span>
         <span className={t.done ? 'text-muted-foreground' : ''}>{t.title}{t.kind === 'commit' && <span className="text-muted-foreground"> · коммит</span>}{t.outcome === 'skipped' && <span className="text-muted-foreground"> · пропущено по плану</span>}</span></li>)}</ul>
     : <p className="m-0 text-xs text-muted-foreground">Чекбоксы задач не найдены; прогресс неизвестен.</p>;
-  const researchForm = researchOpen && researchAction && <form aria-label="Описание исследования" className="flex flex-col gap-2" onSubmit={event => {
-    event.preventDefault();
-    if (!researchTask.trim() || busy || sending || !researchAction.available) return;
-    void run(researchAction, researchTask.trim());
-  }}>
-    <label className="flex flex-col gap-1 text-xs text-muted-foreground">Что исследовать?
-      <textarea autoFocus required maxLength={RESEARCH_TASK_MAX_LENGTH} rows={4} value={researchTask} disabled={sending || busy}
-        placeholder="Опишите вопрос, проблему или укажите ссылку на задачу" onChange={event => setResearchTask(event.target.value)}
-        className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50" />
-    </label>
-    <p className="m-0 text-xs text-muted-foreground">До {RESEARCH_TASK_MAX_LENGTH} символов. Исследование изучает задачу и код, не меняя файлы.</p>
-    {researchError && <Callout tone="error" role="alert">{researchError}</Callout>}
-    <div className="flex flex-wrap gap-2">
-      <Button type="submit" size="sm" disabled={!researchTask.trim() || sending || busy || !researchAction.available}><ActionIcon id="explore" />Начать исследование</Button>
-      <Button type="button" size="sm" variant="outline" disabled={sending} onClick={() => { setResearchOpen(false); setResearchTask(''); setResearchError(''); }}>Отмена</Button>
-    </div>
-  </form>;
   const scoutForm = scoutOpen && scoutAction && <form aria-label="Вопрос для внешней разведки" className="flex flex-col gap-2" onSubmit={event => {
     event.preventDefault();
     if (!scoutTask.trim() || busy || sending || !scoutAction.available) return;
@@ -863,7 +906,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
             {snapshot.configured && <HandoffSettings threadId={threadId} environmentId={environmentId} activeMode={activeMode} showHints={showSettingHints} />}
             <Section label="Дополнительно" title="Дополнительно">
               <div className="flex min-w-0 flex-col divide-y divide-border">
-                <ChipScoringRow threadId={threadId} showHints={showSettingHints} />
+                <ChipScoringRow showHints={showSettingHints} />
                 {snapshot.readiness.length > 0 && (
                   <div id="aif-readiness" className="scroll-mt-4">
                     <DisclosureRow
@@ -1098,7 +1141,7 @@ function ModelChoice({ role, saved, providerName, environmentId, busy, locked: l
   const choice: DelegationChoice | null = picked?.mode === 'bb' && role === 'implement' && saved.mode === 'bb' && saved.parallel ? { ...picked, parallel: saved.parallel } : picked;
   const dirty = !!choice && JSON.stringify(choice) !== savedKey;
   const locked = saving || lockedOuter;
-  const savedLabel = saved.mode === 'bb' ? [providerName(saved.providerId), saved.model, saved.reasoning].filter(Boolean).join(' · ') : text.selfBadge ?? 'агент этого чата';
+  const savedLabel = saved.mode === 'bb' ? [providerName(saved.providerId), saved.model, saved.reasoning, saved.tier && saved.tier !== 'default' ? saved.tier : null].filter(Boolean).join(' · ') : text.selfBadge ?? 'агент этого чата';
   const parallel = saved.mode === 'bb' ? saved.parallel ?? null : null;
   async function save() {
     if (!choice) return;
@@ -1441,8 +1484,14 @@ function HandoffSettingsForm({
   const planModeLabel = s.planMode === 'fast' ? 'Lite' : s.planMode === 'ultra' ? 'Max' : 'Full';
   const controlLabel = s.control === 'manual' ? 'По шагам' : 'Авто';
   const gitModeInherited = !gitCustom;
+  const gitSourceLabel = scope === 'global' ? 'По умолчанию' : 'Из проекта';
+  const gitSourceDetail = scope === 'global'
+    ? 'значения по умолчанию'
+    : scope === 'task'
+      ? 'наследуется от проекта'
+      : 'из проекта / .ai-factory/config.yaml';
   const gitSummary = gitModeInherited
-    ? (s.git ? `Из проекта · ${s.baseBranch}` : 'Из проекта · выкл')
+    ? (s.git ? `${gitSourceLabel} · ${s.baseBranch}` : `${gitSourceLabel} · выкл`)
     : (s.git ? `Свои · ${s.baseBranch}` : 'Свои · выкл');
 
   const cycleFormContent = (
@@ -1635,7 +1684,7 @@ function HandoffSettingsForm({
               <SegmentedControl
                 compact
                 value={gitCustom ? 'custom' : 'project'}
-                options={[{ value: 'project', label: 'Из проекта' }, { value: 'custom', label: 'Свои' }]}
+                options={[{ value: 'project', label: gitSourceLabel }, { value: 'custom', label: 'Свои' }]}
                 onChange={v => {
                   if (v === 'custom') setGitCustom(true);
                   else void switchGitToProject();
@@ -1647,8 +1696,8 @@ function HandoffSettingsForm({
             {gitModeInherited ? (
               <p className="m-0 py-2 text-xs text-muted-foreground">
                 {s.git
-                  ? `Базовая ветка ${s.baseBranch} · ${s.createPlanBranch ? 'отдельная ветка для плана' : 'текущая ветка'} · ${s.skipPushPrompt ? 'без запроса push' : 'запрос push'} (из .ai-factory/config.yaml)`
-                  : 'Git отключён в .ai-factory/config.yaml'}
+                  ? `Базовая ветка ${s.baseBranch} · ${s.createPlanBranch ? 'отдельная ветка для плана' : 'текущая ветка'} · ${s.skipPushPrompt ? 'без запроса push' : 'запрос push'} (${gitSourceDetail})`
+                  : `Git отключён (${gitSourceDetail})`}
               </p>
             ) : (
               <>
@@ -1840,7 +1889,7 @@ function DefaultsSection({ view, busy, showHints = false, onChange }: { view: De
   const label = (role: DelegationRole) => {
     const choice = view.defaults?.[role];
     if (!choice) return '';
-    return choice.mode === 'bb' ? [providerName(choice.providerId), choice.model, choice.reasoning].filter(Boolean).join(' · ') : (roleText[role] as { selfBadge?: string }).selfBadge ?? 'агент этого чата';
+    return choice.mode === 'bb' ? [providerName(choice.providerId), choice.model, choice.reasoning, choice.tier && choice.tier !== 'default' ? choice.tier : null].filter(Boolean).join(' · ') : (roleText[role] as { selfBadge?: string }).selfBadge ?? 'агент этого чата';
   };
   async function act(action: DefaultsAction) {
     if (pending || busy) return;
@@ -1863,7 +1912,7 @@ function DefaultsSection({ view, busy, showHints = false, onChange }: { view: De
   </DisclosureRow>;
 }
 
-function useChipScoringView(threadId: string) {
+function useChipScoringView() {
   const query = experimental_useRpcQuery({ contract: rpcContract, method: 'chipScoring', input: {} });
   const [written, setView] = useState<ChipScoringView | null>(null);
   const [actionError, setError] = useState('');
@@ -1877,9 +1926,9 @@ const CHIP_SCORING_HELP = 'Для расчёта процентов плагин
 const scoringField = 'h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring';
 
 /** Plugin-wide scoring configuration. Saved credentials are never returned to the tab. */
-function ChipScoringRow({ threadId, showHints = false }: { threadId: string; showHints?: boolean }) {
+function ChipScoringRow({ showHints = false }: { showHints?: boolean }) {
   const [open, setOpen] = useState(false);
-  const scoring = useChipScoringView(threadId);
+  const scoring = useChipScoringView();
   const summary = scoring.view ? (scoring.view.enabled ? 'Вкл' : 'Выкл') : (scoring.error ? 'Ошибка' : '…');
   return (
     <DisclosureRow
@@ -2022,12 +2071,14 @@ function ChipScoringContent({ state }: { state: ReturnType<typeof useChipScoring
 }
 
 const RECENT_DONE_WORKERS = 5;
+const RUNNING_CHILD_STATUSES = new Set(['pending', 'starting', 'active', 'stopping']);
 
 function activeWorkersLabel(n: number): string {
   const mod10 = n % 10;
   const mod100 = n % 100;
   if (mod10 === 1 && mod100 !== 11) return `${n} активна`;
-  return `${n} активны`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${n} активны`;
+  return `${n} активных`;
 }
 
 function WorkingSection({ threadId, compactInline = false }: { threadId: string; compactInline?: boolean }) {
@@ -2039,7 +2090,11 @@ function WorkingSection({ threadId, compactInline = false }: { threadId: string;
   if (!view || view.children.length === 0) return null;
   const providerName = (id: string | null) => view.providers.find(p => p.id === id)?.name ?? id;
   const activeChildren = view.children.filter(c => c.status !== 'idle');
-  const doneChildren = view.children.filter(c => c.status === 'idle');
+  const runningCount = activeChildren.filter(c => RUNNING_CHILD_STATUSES.has(c.status)).length;
+  const errorCount = activeChildren.filter(c => c.status === 'error').length;
+  const doneChildren = view.children
+    .filter(c => c.status === 'idle')
+    .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
   const visibleDone = showAllDone ? doneChildren : doneChildren.slice(0, RECENT_DONE_WORKERS);
   const remainingDone = doneChildren.length - visibleDone.length;
 
@@ -2122,9 +2177,11 @@ function WorkingSection({ threadId, compactInline = false }: { threadId: string;
     </div>
   );
 
-  const aside = activeChildren.length > 0
-    ? <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-semibold text-primary tabular-nums">{activeWorkersLabel(activeChildren.length)}</span>
-    : <span className="text-[11px] text-muted-foreground">активных нет</span>;
+  const aside = runningCount > 0
+    ? <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-semibold text-primary tabular-nums">{activeWorkersLabel(runningCount)}</span>
+    : errorCount > 0
+      ? <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-[11px] font-semibold text-destructive tabular-nums">{`${errorCount} с ошибкой`}</span>
+      : <span className="text-[11px] text-muted-foreground">активных нет</span>;
 
   if (compactInline) {
     return <section aria-label="В работе" className="border-t border-border px-3 py-2.5 @md/aif:px-3.5">
@@ -2178,7 +2235,7 @@ function CheckerToggleSection({ threadId }: { threadId: string }) {
             type="button"
             aria-pressed={on}
             aria-label={`Делегирование: ${roleText[role].title}`}
-            disabled={savingRole === role}
+            disabled={savingRole !== null}
             onClick={() => void toggle(role, !on)}
             className={cn(
               'relative inline-flex h-[22px] w-[38px] shrink-0 cursor-pointer items-center rounded-full p-0.5 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
@@ -2290,6 +2347,7 @@ function ReadinessSection({ snapshot, run, busy, sending, setReadinessSkip, embe
 }
 
 function Directive(props: PluginMessageDirectiveProps) {
+  if (experimental_useThreadContextKind() === 'card') return null;
   // Legacy directives have no identity; hide their historical output as well.
   const cardId = cardIdSchema.safeParse(props.attributes.card);
   if (!cardId.success) return null;
@@ -2312,7 +2370,11 @@ function CardVisibility({ cardId, threadId, initialTarget, phase, openFile, onSu
   useEffect(() => { if (state === 'superseded') onSuperseded(); }, [state, onSuperseded]);
   return state === 'current' ? <WorkflowCard threadId={threadId} initialTarget={initialTarget} phase={phase} openFile={openFile} inline /> : null;
 }
-function ContextCard({ threadId }: ExperimentalThreadContextCardProps) { return <WorkflowCard threadId={threadId} compact />; }
+function ContextCard({ threadId }: ExperimentalThreadContextCardProps) {
+  const panel = experimental_useAppPanel();
+  return <WorkflowCard key={threadId} threadId={threadId}
+    onOpenDetails={() => panel.openTab({ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } })} />;
+}
 function WorkflowPanel({ threadId, environment }: ExperimentalThreadTabProps) { return <SurfaceProvider value="panel"><div className="aif-panel h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain bg-muted/40 @container/aif px-1.5 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-3 sm:pt-3"><WorkflowCard key={threadId} threadId={threadId} environmentId={environment?.id ?? null} compact delegation /></div></SurfaceProvider>; }
 function SuggestedCommands() {
   const composer = useComposer();
@@ -2653,10 +2715,11 @@ function AifActivationCard() {
   const handoffQuery = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input: { threadId }, enabled: !!threadId });
   const [dismissed, setDismissed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
   const view = aifQuery.data;
   const handoffOn = !!handoffQuery.data && handoffQuery.data.mode !== 'off';
   useEffect(() => {
-    if (!view?.needsActivation) setDismissed(false);
+    if (!view?.needsActivation) { setDismissed(false); setError(''); }
   }, [view?.needsActivation, threadId]);
   if (!threadId || !view?.on || !view.needsActivation || handoffOn || dismissed) return null;
 
@@ -2666,14 +2729,19 @@ function AifActivationCard() {
   async function startPlan() {
     if (busy || composer.isRunning || composer.isSubmitting) return;
     setBusy(true);
+    setError('');
     try {
-      const prompt = `${prefix} Подгрузи контекст проекта (DESCRIPTION.md, ARCHITECTURE.md) и составь план (/aif-plan) по текущему разговору.`;
+      const existing = composer.draft.text.trim();
+      const base = `${prefix} Подгрузи контекст проекта (DESCRIPTION.md, ARCHITECTURE.md) и составь план (/aif-plan) по текущему разговору.`;
+      const prompt = existing ? `${base}\n\n${existing}` : base;
       flushSync(() => composer.replace({
         text: prompt,
         mentions: [{ ...mentionPill, from: 0, to: prefix.length }],
       }));
       await composer.submit({ experimental_mode: 'queue-if-active' });
       setDismissed(true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -2736,6 +2804,7 @@ function AifActivationCard() {
           С текстом
         </Button>
       </div>
+      {error && <Callout tone="error" role="alert">{error}</Callout>}
     </section>
   );
 }
@@ -2750,6 +2819,7 @@ function HandoffRunCard() {
   const navigate=useBbNavigate();
   const rpc = useRpc<typeof rpcContract>();
   const [savingResearch,setSavingResearch] = useState(false);
+  const [repeating,setRepeating] = useState(false);
   const [ids,setIds] = useState('');
   const [comment,setComment] = useState('');
   const [error,setError] = useState('');
@@ -2817,11 +2887,19 @@ function HandoffRunCard() {
               type="button"
               size="sm"
               variant="outline"
+              disabled={repeating}
               onClick={async () => {
+                if (repeating) return;
+                const selected = composer.selection;
+                if (!selected?.providerId) {
+                  setError('Для повтора цикла Handoff выберите провайдера и модель в поле ввода.');
+                  return;
+                }
+                setRepeating(true);
+                setError('');
                 try {
                   await rpc.call('outcomeAction', { threadId, runId: current.id, revision: current.revision, action: 'approve_done', comment: '' });
-                  const selected = composer.selection;
-                  if (selected?.providerId) {
+                  try {
                     await rpc.call('enableHandoff', {
                       threadId,
                       previous: selected.model ? {
@@ -2831,12 +2909,16 @@ function HandoffRunCard() {
                         ...(selected.serviceTier ? { serviceTier: selected.serviceTier } : {}),
                       } : null,
                     });
+                  } catch (e) {
+                    const msg = e instanceof Error ? e.message : String(e);
+                    toast.error(`Результат подтверждён, но не удалось запустить новый цикл Handoff: ${msg}`);
                   }
                   setComment('');
-                  setError('');
                   await modeQuery.refetch();
                 } catch (e) {
                   setError(e instanceof Error ? e.message : String(e));
+                } finally {
+                  setRepeating(false);
                 }
               }}
             >
@@ -2915,27 +2997,9 @@ function AifModeAction() {
   const [written, setView] = useState<{ on: boolean; configured: boolean | null; projectId: string; needsActivation?: boolean } | null>(null);
   const [pending, setPending] = useState(false);
   const [actionError, setError] = useState('');
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [rememberScope, setRememberScope] = useState(true);
-  const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => { setView(null); }, [query.data]);
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onDown = (event: MouseEvent) => {
-      if (menuWrapRef.current && !menuWrapRef.current.contains(event.target as Node)) setMenuOpen(false);
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMenuOpen(false);
-    };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [menuOpen]);
   const view = threadId || projectId ? written ?? query.data ?? null : null;
   const error = actionError || (query.error ? query.error.message : '');
   const handoff = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input: { threadId: threadId ?? '' }, enabled: !!threadId });
@@ -3014,7 +3078,7 @@ function AifModeAction() {
     if (!threadId) {
       markManualDraftScope();
       const ok = await fresh.change(true);
-      if (ok && rememberScope) void rememberMode('handoff');
+      if (ok) void rememberMode('handoff');
       return;
     }
     const selected = composer.selection;
@@ -3023,7 +3087,6 @@ function AifModeAction() {
     try {
       await rpc.call('enableHandoff', {
         threadId,
-        remember: rememberScope,
         previous: selected.model ? { providerId: selected.providerId, model: selected.model, reasoningLevel: selected.reasoningLevel ?? null, ...(selected.serviceTier ? { serviceTier: selected.serviceTier } : {}) } : null,
       });
       await handoff.refetch();
@@ -3036,14 +3099,14 @@ function AifModeAction() {
       markManualDraftScope();
       if (fresh.on && await fresh.change(false, undefined, toAif)) {
         setConfirm(false);
-        if (rememberScope) void rememberMode(toAif ? 'aif' : 'off');
+        if (toAif) void rememberMode('aif');
       }
       return;
     }
     setPending(true); setError('');
     try {
-      await rpc.call('stopHandoff', { threadId, toAif });
-      if (toAif && rememberScope) await rememberMode('aif');
+      await rpc.call('stopHandoff', { threadId, toAif, remember: toAif });
+      if (toAif) await rememberMode('aif');
       setConfirm(false);
       await handoff.refetch();
       await query.refetch();
@@ -3060,7 +3123,7 @@ function AifModeAction() {
       return;
     }
     const input = threadId
-      ? { threadId, on, remember: rememberScope }
+      ? { threadId, on }
       : projectId
         ? { projectId, ...envHint, on }
         : null;
@@ -3080,24 +3143,25 @@ function AifModeAction() {
   const handoffOn = threadId ? !!mode && mode.mode !== 'off' : fresh.on;
   const factoryOn = (localFactory || !!view?.on) && !handoffOn;
   const currentMode: WorkflowMode = handoffOn ? 'handoff' : factoryOn ? 'aif' : 'off';
+  const isOn = currentMode !== 'off';
+  const preferredActiveMode: 'aif' | 'handoff' = workflowView?.mode === 'handoff' ? 'handoff' : 'aif';
 
-  async function selectMode(target: WorkflowMode) {
-    setMenuOpen(false);
+  async function toggleMode() {
     if (pending || fresh.busy) return;
-    if (target === currentMode) return;
-    if (target === 'off') {
-      if (handoffOn) { await stopHandoff(false); return; }
+    if (handoffOn) {
+      if (threadId && mode?.mode === 'active') { setConfirm(true); return; }
+      await stopHandoff(false);
+      return;
+    }
+    if (factoryOn) {
       await setAifEnabled(false);
       return;
     }
-    if (target === 'aif') {
-      if (handoffOn) { setConfirm(true); return; }
-      await setAifEnabled(true);
+    if (preferredActiveMode === 'handoff') {
+      await enableHandoffNow();
       return;
     }
-    if (target === 'handoff') {
-      await enableHandoffNow();
-    }
+    await setAifEnabled(true);
   }
 
   // On touch, losing editor focus can collapse BB's toolbar before the native click.
@@ -3105,111 +3169,55 @@ function AifModeAction() {
     if (event.pointerType === 'touch') event.preventDefault();
   };
   const scopeNoun = workflowView?.scopeLevel === 'section' ? 'этого раздела' : 'проекта';
-  const triggerDisabled = pending || fresh.busy || (!threadId && !projectId) || (!!threadId && mode?.mode === 'stopping');
+  const needsAifView = !handoffOn && preferredActiveMode === 'aif';
+  const triggerDisabled = pending || fresh.busy || (!threadId && !projectId)
+    || (needsAifView && !view)
+    || (!!threadId && mode?.mode === 'stopping');
   const buttonStyle = currentMode === 'aif'
     ? { background: '#EA580C', color: '#fff' }
     : currentMode === 'handoff'
       ? { background: '#8B2D8B', color: '#fff' }
       : undefined;
-  const triggerLabel = currentMode === 'aif' ? 'AI Factory' : currentMode === 'handoff' ? 'Handoff' : 'Выкл';
+  const showHandoffIcon = currentMode === 'handoff' || (currentMode === 'off' && preferredActiveMode === 'handoff');
   const triggerTitle = error
     || mode?.reason
     || (!threadId && !projectId ? 'Сначала выберите проект' : '')
+    || (threadId && view?.configured === false && preferredActiveMode === 'aif' ? 'В проекте нет AI Factory — откройте вкладку, чтобы установить' : '')
     || (currentMode === 'aif'
-      ? `AI Factory включён (${scopeNoun}): /aif-plan → /aif-implement`
+      ? `AI Factory включён (${scopeNoun}) — нажмите, чтобы выключить`
       : currentMode === 'handoff'
-        ? `Handoff включён (${scopeNoun})`
-        : 'Режим выключен · 0 токенов системной инструкции');
+        ? `Handoff включён (${scopeNoun}) — нажмите, чтобы выключить`
+        : preferredActiveMode === 'handoff'
+          ? `Включить Handoff (${scopeNoun}) · сейчас 0 токенов инструкции`
+          : `Включить AI Factory (${scopeNoun}) · сейчас 0 токенов инструкции`);
 
-  const menuItems: { value: WorkflowMode; label: string; desc: string; disabled?: boolean }[] = [
-    { value: 'off', label: 'Выкл', desc: 'Обычный чат · 0 токенов инструкции' },
-    { value: 'aif', label: 'AI Factory', desc: threadId && view?.configured === false ? 'Открыть вкладку для настройки проекта' : 'Ручной цикл /aif-plan → commit', disabled: !view && !handoffOn },
-    { value: 'handoff', label: 'Handoff', desc: 'Автономный цикл в тредах BB', disabled: threadId ? !mode || mode.mode === 'stopping' : !projectId },
-  ];
-
-  return <div ref={menuWrapRef} className="relative inline-flex items-center gap-1.5">
+  return <>
     <button
       type="button"
       aria-label="Режим работы AI Factory"
-      aria-haspopup="menu"
-      aria-expanded={menuOpen}
+      aria-pressed={isOn}
       data-mode={currentMode}
       title={triggerTitle}
       disabled={triggerDisabled}
       onPointerDown={keepComposerFocus}
-      onClick={() => setMenuOpen(v => !v)}
+      onClick={() => void toggleMode()}
       style={buttonStyle}
       className={cn(
-        'aif-mode-button inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs font-medium outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
-        currentMode === 'off'
-          ? 'border border-border bg-background/60 text-muted-foreground hover:bg-state-hover hover:text-foreground'
-          : 'hover:brightness-110',
+        'aif-mode-button grid size-7 cursor-pointer place-items-center rounded-md outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
+        isOn ? 'hover:brightness-110' : 'text-muted-foreground hover:bg-state-hover hover:text-foreground',
       )}
     >
-      {currentMode === 'handoff' ? <HandoffIcon className="size-3.5 shrink-0" /> : <FactoryIcon className="size-3.5 shrink-0" />}
-      <span translate="no" className="whitespace-nowrap">{triggerLabel}</span>
-      <Icon name="ChevronDown" className="size-3 shrink-0 opacity-80" aria-hidden="true" />
+      {showHandoffIcon ? <HandoffIcon className="size-4" /> : <FactoryIcon className="size-4" />}
     </button>
-    {menuOpen && (
-      <div
-        role="menu"
-        aria-label="Выбор режима работы"
-        className="absolute right-0 bottom-full z-50 mb-1.5 w-64 rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-lg"
-      >
-        <div className="flex flex-col gap-0.5">
-          {menuItems.map(item => {
-            const active = item.value === currentMode;
-            return (
-              <button
-                key={item.value}
-                type="button"
-                role="menuitemradio"
-                aria-label={item.label}
-                aria-checked={active}
-                disabled={item.disabled || pending || fresh.busy}
-                onPointerDown={keepComposerFocus}
-                onClick={() => void selectMode(item.value)}
-                className={cn(
-                  'flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors outline-none hover:bg-muted focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
-                  active && 'bg-muted/80',
-                )}
-              >
-                <span className="mt-0.5 shrink-0">
-                  {item.value === 'handoff'
-                    ? <HandoffIcon className={cn('size-4', active ? 'text-primary' : 'text-muted-foreground')} />
-                    : item.value === 'aif'
-                      ? <FactoryIcon className={cn('size-4', active ? 'text-orange-500' : 'text-muted-foreground')} />
-                      : <Icon name="CircleOff" className="size-4 text-muted-foreground" aria-hidden="true" />}
-                </span>
-                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span translate="no" className="text-xs font-semibold leading-snug text-foreground">{item.label}</span>
-                  <span className="text-[11px] leading-snug text-muted-foreground">{item.desc}</span>
-                </span>
-                {active && <Icon name="Check" className="mt-0.5 size-3.5 shrink-0 text-primary" aria-hidden="true" />}
-              </button>
-            );
-          })}
-        </div>
-        <div className="mt-1.5 border-t border-border pt-1.5 px-2 pb-0.5">
-          <label className="flex cursor-pointer items-center gap-2 text-[11px] text-muted-foreground">
-            <input
-              type="checkbox"
-              checked={rememberScope}
-              onChange={e => setRememberScope(e.target.checked)}
-              className="size-3.5 accent-primary"
-            />
-            <span>Запомнить для {scopeNoun}</span>
-          </label>
-        </div>
-      </div>
-    )}
     {(actionError || fresh.error) && <span role="alert" className="text-xs">{actionError || fresh.error}</span>}
     {confirm && <Dialog open={confirm} onOpenChange={setConfirm}><DialogContent>
-      <DialogTitle>Остановить Handoff и перейти в AI Factory?</DialogTitle>
-      <DialogFooter><Button variant="outline" onClick={() => setConfirm(false)}>Продолжить Handoff</Button>
-        <Button disabled={pending || fresh.busy} onClick={() => void stopHandoff(true)}>Остановить Handoff и перейти в AI Factory</Button></DialogFooter>
+      <DialogTitle>Остановить активный Handoff?</DialogTitle>
+      <DialogFooter>
+        <Button variant="outline" onClick={() => setConfirm(false)}>Продолжить Handoff</Button>
+        <Button disabled={pending || fresh.busy} onClick={() => void stopHandoff(false)}>Остановить Handoff</Button>
+      </DialogFooter>
     </DialogContent></Dialog>}
-  </div>;
+  </>;
 }
 
 /** Composer banner (invisible): a typed `@AI Factory` never stays in a `/aif-…` command, where its text would become arguments. */

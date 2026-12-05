@@ -308,8 +308,40 @@ test('enableHandoff remembers handoff for next sessions across reload and stopHa
     h = await h.harness.lifecycle.reload(plugin); stub();
     const afterReload = await h.harness.behavior.callRpc('workflowMode', { projectId: 'proj_h' }) as any;
     assert.equal(afterReload.mode, 'handoff');
+    await h.harness.behavior.callRpc('stopHandoff', { threadId: 'thr_h', toAif: false, remember: false });
+    const afterTempStop = await h.harness.behavior.callRpc('workflowMode', { projectId: 'proj_h' }) as any;
+    assert.equal(afterTempStop.mode, 'handoff');
     await h.harness.behavior.callRpc('stopHandoff', { threadId: 'thr_h', toAif: false });
     const afterStop = await h.harness.behavior.callRpc('workflowMode', { projectId: 'proj_h' }) as any;
     assert.equal(afterStop.mode, 'off');
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('zero-token OFF mode grants aif_chat_status and plugin skills after an explicit panel run, and setWorkflowMode clears thread overrides', async () => {
+  const h = await setup();
+  try {
+    const provider = h.harness.inspection.registrations.agentConfigurationProvider!;
+    const ctxFor = (id: string) => makePluginAgentConfigurationContext({ project: { id: 'proj_test' }, thread: { id, parentThreadId: null } });
+    assert.deepEqual(provider(ctxFor('thr_test')), { tools: [], skills: [], instructions: '' });
+    await h.harness.behavior.callRpc('setAifMode', { threadId: 'thr_test', on: true, remember: false });
+    assert.ok(provider(ctxFor('thr_test')).instructions?.includes('## AI Factory mode'));
+    await h.harness.behavior.callRpc('setWorkflowMode', { threadId: 'thr_test', mode: 'off' });
+    assert.deepEqual(provider(ctxFor('thr_test')), { tools: [], skills: [], instructions: '' });
+
+    const s = await h.harness.behavior.callRpc('status', { threadId: 'thr_test', target: '', phase: 'unknown' }) as any;
+    await h.harness.behavior.callRpc('run', {
+      threadId: 'thr_test',
+      target: s.target?.path ?? '',
+      phase: 'unknown',
+      actionId: 'scout',
+      fingerprint: s.fingerprint,
+      requestId: '11111111-1111-4111-8111-111111111111',
+      researchTask: 'test scout topic',
+    });
+    const afterPanel = provider(ctxFor('thr_test'));
+    assert.deepEqual(afterPanel.tools, ['aif_chat_status']);
+    assert.ok(afterPanel.skills?.includes('aif-scout'));
+    assert.equal(afterPanel.instructions, '');
+    assert.deepEqual(provider(ctxFor('thr_other_off')), { tools: [], skills: [], instructions: '' });
   } finally { await h.harness.lifecycle.dispose(); }
 });

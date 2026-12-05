@@ -3,14 +3,3 @@ node_modules/
 .npm-cache/
 *.tsbuildinfo
 *.tgz
-
-# Local AI Factory work and acceptance notes
-/.ai-factory/archive/
-/.ai-factory/patches/
-/.ai-factory/plans/feature-orchestration/
-/START-HERE.md
-/VERIFICATION.md
-/docs/orchestration/agent-orchestration-research-2026-12-03.md
-
-# Local copy of the bundled Grilling extension
-/vendor/aif-ext-grilling/
