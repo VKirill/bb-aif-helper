@@ -581,9 +581,17 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
               {showSettingHints && <span>Подсказки</span>}
             </button>
           </Hint>}
-          {hasPreparation && view === 'nav' && <Hint text={preparationVisible ? 'Скрыть шаги подготовки проекта' : 'Показать шаги подготовки проекта'}><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground"
-            disabled={savingPreparation} aria-label={preparationVisible ? 'Скрыть подготовку проекта' : 'Показать подготовку проекта'}
-            aria-expanded={preparationVisible} aria-controls={preparationId} onClick={() => void togglePreparation(!preparationVisible)}>
+          {(hasPreparation || (snapshot?.readiness.length ?? 0) > 0) && <Hint text={snapshot?.readiness.length ? 'Перейти к шагам подготовки проекта' : preparationVisible ? 'Скрыть шаги подготовки проекта' : 'Показать шаги подготовки проекта'}><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground"
+            disabled={savingPreparation} aria-label={snapshot?.readiness.length ? 'Подготовка проекта' : preparationVisible ? 'Скрыть подготовку проекта' : 'Показать подготовку проекта'}
+            aria-expanded={snapshot?.readiness.length ? (view === 'settings' && (!coreReady || readinessOpen)) : preparationVisible} aria-controls={snapshot?.readiness.length ? 'aif-readiness' : preparationId}
+            onClick={() => {
+              if (snapshot?.readiness.length) {
+                if (view === 'settings' && coreReady && readinessOpen) { setReadinessOpen(false); return; }
+                openReadiness();
+              } else {
+                void togglePreparation(!preparationVisible);
+              }
+            }}>
             <Icon name="ListTodo" className="size-4" aria-hidden="true" />
           </Button></Hint>}
           {snapshot && <Hint text={showUpdateIndicator ? 'Версии и расширения · доступно обновление' : 'Показать версии AI Factory и установленные расширения'}><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground data-[update=true]:text-primary"
@@ -673,7 +681,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       {delegation && view === 'nav' && <>
         {invalidCallout}
         {preparationSection}
-        {!hasPreparation && !coreReady && <Section label="Подготовка проекта" highlight>
+        {!coreReady && !preparationVisible && <Section label="Подготовка проекта" highlight>
           <div className="flex min-w-0 items-center gap-3">
             <div className="min-w-0 flex-1">
               <p className="m-0 text-sm font-medium">Проект не подготовлен к AI Factory</p>
@@ -901,18 +909,20 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         </>;
         return <>
           {delegation && view === 'settings' && <>
+            {snapshot.readiness.length > 0 && !coreReady && (
+              <ReadinessSection snapshot={snapshot} run={run} busy={busy} sending={sending} setReadinessSkip={setReadinessSkip} />
+            )}
             <WorkflowModeSection threadId={threadId} showHints={showSettingHints} />
             {snapshot.configured && <DelegationSection threadId={threadId} environmentId={environmentId} busy={busy} showPlanner={activeMode === 'handoff'} showHints={showSettingHints} />}
             {snapshot.configured && <HandoffSettings threadId={threadId} environmentId={environmentId} activeMode={activeMode} showHints={showSettingHints} />}
             <Section label="Дополнительно" title="Дополнительно">
               <div className="flex min-w-0 flex-col divide-y divide-border">
-                <ChipScoringRow showHints={showSettingHints} />
-                {snapshot.readiness.length > 0 && (
+                {snapshot.readiness.length > 0 && coreReady && (
                   <div id="aif-readiness" className="scroll-mt-4">
                     <DisclosureRow
                       title="Подготовка проекта"
-                      summary={coreReady ? 'Готово' : `${readinessDoneCount} из ${readinessTotalCount}`}
-                      summaryAccent={!coreReady}
+                      summary={readinessComplete(snapshot.readiness) ? 'Готово' : `${readinessDoneCount} из ${readinessTotalCount}`}
+                      summaryAccent={!readinessComplete(snapshot.readiness)}
                       hint="Шаги настройки AI Factory и окружения проекта"
                       showHint={showSettingHints}
                       open={readinessOpen}
@@ -922,6 +932,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
                     </DisclosureRow>
                   </div>
                 )}
+                <ChipScoringRow showHints={showSettingHints} />
                 <div id={updatesId} className="scroll-mt-4">
                   <DisclosureRow
                     title="Инструменты и версии"
@@ -1311,28 +1322,71 @@ function HandoffSettings({
 function ResearchControls({value, environmentId, thread = false, change}: {
   value: Research; environmentId: string | null; thread?: boolean; change: (patch: Partial<Research>) => void;
 }) {
-  const [help,setHelp] = useState(false);
-  const [error,setError] = useState('');
+  const [help, setHelp] = useState(false);
+  const [error, setError] = useState('');
+  const exploreId = useId();
+  const grillingId = useId();
   const current = value.exploreModel;
-  return <>
-    <label className={handoffSettingRow}>{thread ? 'Исследование для этого треда' : 'Включить Explore'}
-      <input type="checkbox" className="size-4 accent-primary" checked={value.explore} onChange={e => change({explore:e.target.checked})} />
-    </label>
+  return <div className="mt-1.5 flex min-w-0 flex-col divide-y divide-border/70 border-t border-border/70 pt-1">
+    <div className="flex min-h-8 min-w-0 items-center justify-between gap-3 py-1">
+      <label htmlFor={exploreId} className="cursor-pointer text-xs font-medium text-foreground">
+        {thread ? 'Исследование для этого треда' : 'Включить Explore'}
+      </label>
+      <input
+        id={exploreId}
+        type="checkbox"
+        className="size-4 shrink-0 cursor-pointer rounded accent-primary"
+        checked={value.explore}
+        onChange={e => change({ explore: e.target.checked })}
+      />
+    </div>
     {value.explore && <>
-      <div className={handoffSettingRow}><span>Модель исследования</span>
-        <ProviderModelPicker className="max-w-full" align="start" value={current ? { providerId: current.providerId, model: current.model, reasoningLevel: current.reasoningLevel as PickerValue['reasoningLevel'], ...(current.serviceTier ? { serviceTier: current.serviceTier } : {}) } : pickerSeed}
-          routing={environmentId ? {kind:'environment',environmentId} : undefined} onChange={pick => {
-            setError(''); change({exploreModel:{providerId:pick.providerId,model:pick.model,reasoningLevel:pick.reasoningLevel ?? null,...(pick.serviceTier?{serviceTier:pick.serviceTier}:{})}});
-          }} />
+      <div className="flex min-h-8 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1.5">
+        <span className="text-xs text-muted-foreground">Модель исследования</span>
+        <ProviderModelPicker
+          className="max-w-full"
+          align="start"
+          value={current ? { providerId: current.providerId, model: current.model, reasoningLevel: current.reasoningLevel as PickerValue['reasoningLevel'], ...(current.serviceTier ? { serviceTier: current.serviceTier } : {}) } : pickerSeed}
+          routing={environmentId ? { kind: 'environment', environmentId } : undefined}
+          onChange={pick => {
+            setError('');
+            change({ exploreModel: { providerId: pick.providerId, model: pick.model, reasoningLevel: pick.reasoningLevel ?? null, ...(pick.serviceTier ? { serviceTier: pick.serviceTier } : {}) } });
+          }}
+        />
       </div>
-      {error && <span role="alert">{error}</span>}
-      <div className={handoffSettingRow}><span className="flex items-center gap-1">
-        <label><input type="checkbox" className="mr-2 size-4 accent-primary" checked={value.grilling} onChange={e => change({grilling:e.target.checked})} />Прожарка (Grilling)</label>
-        <HelpMark label="Что такое Grilling?" open={help} onToggle={() => setHelp(!help)} />
-      </span></div>
-      {help && <p className="m-0 py-2 text-xs text-muted-foreground">Исследователь задаёт уточняющие вопросы, разбирает спорные решения и фиксирует ответы для планировщика.</p>}
+      {error && <Callout tone="error" role="alert">{error}</Callout>}
+      <div className="flex min-w-0 flex-col py-1">
+        <div className="flex min-h-7 min-w-0 items-center justify-between gap-3">
+          <span className="inline-flex min-w-0 items-center gap-1">
+            <label htmlFor={grillingId} className="cursor-pointer text-xs font-medium text-foreground">
+              Прожарка (Grilling)
+            </label>
+            <button
+              type="button"
+              aria-label="Что такое Grilling?"
+              aria-expanded={help}
+              onClick={() => setHelp(v => !v)}
+              className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <InfoIcon />
+            </button>
+          </span>
+          <input
+            id={grillingId}
+            type="checkbox"
+            className="size-4 shrink-0 cursor-pointer rounded accent-primary"
+            checked={value.grilling}
+            onChange={e => change({ grilling: e.target.checked })}
+          />
+        </div>
+        {help && (
+          <p className="m-0 mt-1 rounded-md bg-muted/60 px-2.5 py-1.5 text-[11px] leading-snug text-muted-foreground">
+            Исследователь задаёт уточняющие вопросы, разбирает спорные решения и фиксирует ответы для планировщика.
+          </p>
+        )}
+      </div>
     </>}
-  </>;
+  </div>;
 }
 
 function HandoffSettingsForm({
@@ -2693,12 +2747,19 @@ function NewHandoffCard() {
   const {on,draft,busy,error,change} = useNewHandoff(composer);
   if (!on) return null;
   const environment = composer.selection?.environment;
-  return <section aria-label="Run Handoff" className="grid gap-1 rounded-md border p-2 text-sm" aria-live="polite">
-    <strong>{draft ? 'Handoff · '+researchStage(draft.research) : 'Handoff'}</strong>
-    {draft?.offered && <fieldset className="m-0 border-0 p-0" disabled={busy}>
+  return <section aria-label="Run Handoff" className="flex min-w-0 flex-col gap-1 rounded-xl border border-primary/25 bg-card px-3 py-2.5 text-sm shadow-xs" aria-live="polite">
+    <div className="flex min-w-0 items-center gap-2">
+      <span className="grid size-5 shrink-0 place-items-center rounded-md text-white" style={{ background: '#8B2D8B' }}>
+        <HandoffIcon className="size-3" />
+      </span>
+      <strong className="truncate text-[13px] font-semibold leading-snug text-foreground">
+        {draft ? 'Handoff · ' + researchStage(draft.research) : 'Handoff'}
+      </strong>
+    </div>
+    {draft?.offered && <fieldset className="m-0 min-w-0 border-0 p-0" disabled={busy}>
       <ResearchControls thread value={draft.research} environmentId={environment?.type === 'reuse' ? environment.environmentId : null}
         change={patch=>void change(true,patch)} /></fieldset>}
-    {error && <span role="alert">{error}</span>}
+    {error && <Callout tone="error" role="alert">{error}</Callout>}
   </section>;
 }
 function HandoffIcon({ className = 'size-4' }: { className?: string }) {
@@ -2856,9 +2917,23 @@ function HandoffRunCard() {
   if (!mode || (mode.mode === 'off' && !current)) return null;
   const stage = current?.phase === 'planning' ? phaseNames.plan
     : mode.research && (current?.phase === 'grilling' || mode.mode === 'armed') ? researchStage(mode.research) : current?.phase;
-  return <section aria-label="Run Handoff" className="grid gap-1 rounded-md border p-2 text-sm" aria-live="polite">
-    <strong>{stage ? 'Handoff · ' + stage : 'Handoff'}</strong>
-    {mode.reason && <span>{mode.reason}</span>}
+  return <section aria-label="Run Handoff" className="flex min-w-0 flex-col gap-1.5 rounded-xl border border-primary/25 bg-card px-3 py-2.5 text-sm shadow-xs" aria-live="polite">
+    <div className="flex min-w-0 items-center justify-between gap-2">
+      <div className="flex min-w-0 items-center gap-2">
+        <span className="grid size-5 shrink-0 place-items-center rounded-md text-white" style={{ background: '#8B2D8B' }}>
+          <HandoffIcon className="size-3" />
+        </span>
+        <strong className="truncate text-[13px] font-semibold leading-snug text-foreground">
+          {stage ? 'Handoff · ' + stage : 'Handoff'}
+        </strong>
+      </div>
+      {current && ['verify', 'review'].includes(current.phase) && (
+        <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
+          Verify {current.verifyRound}/{current.verifyLimit} · Review {current.reviewRound}/{current.reviewLimit}
+        </span>
+      )}
+    </div>
+    {mode.reason && <span className="text-xs text-muted-foreground">{mode.reason}</span>}
     {mode.mode === 'armed' && mode.research?.offered && <fieldset className="m-0 grid min-w-0 border-0 p-0" disabled={savingResearch}>
       <ResearchControls thread value={mode.research} environmentId={mode.research.environmentId} change={async patch => {
         if (savingResearch || !mode.activation) return;
@@ -2867,13 +2942,12 @@ function HandoffRunCard() {
         catch (e) { setError(e instanceof Error ? e.message : String(e)); }
         finally { setSavingResearch(false); }
       }} /></fieldset>}
-    {mode.mode === 'armed' && error && <span role="alert">{error}</span>}
-    {mode.mode === 'armed' && <span>{mode.research?.explore === false ? 'Отправьте задачу для планирования.' : 'Отправьте задачу для исследования.'}</span>}
+    {mode.mode === 'armed' && error && <Callout tone="error" role="alert">{error}</Callout>}
+    {mode.mode === 'armed' && <span className="text-xs text-muted-foreground">{mode.research?.explore === false ? 'Отправьте задачу для планирования.' : 'Отправьте задачу для исследования.'}</span>}
     {current && <>
-      {current.taskId && <small>Задача {current.taskId}</small>}
-      {current.reason && <span>{current.reason}</span>}{current.question && <p>{current.question}</p>}
-      {['verify','review'].includes(current.phase) && <small>Verify {current.verifyRound}/{current.verifyLimit} · Review {current.reviewRound}/{current.reviewLimit}</small>}
-      {['done','verified'].includes(current.phase) && outcome?.summary && <p>{outcome.summary}</p>}
+      {current.taskId && <small className="text-xs font-medium text-muted-foreground">Задача {current.taskId}</small>}
+      {current.reason && <span className="text-xs text-muted-foreground">{current.reason}</span>}{current.question && <p className="m-0 text-xs text-foreground">{current.question}</p>}
+      {['done','verified'].includes(current.phase) && outcome?.summary && <p className="m-0 text-xs text-muted-foreground">{outcome.summary}</p>}
       {outcome && (current.phase==='done'||outcome.manual) && <div className="flex flex-col gap-2">
         <Input aria-label="Описание исправления" placeholder="Task N и описание исправления" value={comment} onChange={event=>setComment(event.target.value)} />
         <div className="flex flex-wrap items-center gap-1.5">
