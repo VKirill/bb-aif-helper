@@ -18,7 +18,7 @@ Without AI Factory, planning uses native BB Plan mode. Completed plans render as
 
 ## Requirements
 
-Requires BB 0.48+ and a compatible Plugin SDK runtime, 0.6.104+. The interface is currently in Russian. Verified on Windows; other operating systems have not been separately qualified.
+Requires BB 0.49+ and a compatible Plugin SDK runtime, 0.6.132+. The interface is currently in Russian. Automated checks cover Linux, macOS, and Windows.
 
 The bundled workflow needs no AI Factory installation. Full AI Factory/AIFHub actions require their separately installed project skills. Actions use your configured BB agent; its provider may require an account or payment. Git-backed commit actions require Git.
 

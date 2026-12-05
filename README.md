@@ -4,7 +4,7 @@
 
 Плагин добавляет кнопку **AI Factory** в заголовок чата и открывает панель справа. Версии, установленные расширения, действия workflow и задачи плана доступны без поиска сообщений в ленте.
 
-Версия: **0.8.38** · Статус: **experimental** · Интерфейс: **русский**.
+Версия: **0.8.39** · Статус: **experimental** · Интерфейс: **русский**.
 
 BB plugin ID: `aif-chat`. Репозиторий: [ichinya/bb-aif-helper](https://github.com/ichinya/bb-aif-helper).
 
@@ -72,7 +72,7 @@ JSON `aif-gate-result` в сообщении свёрнут в строку **Д
 
 ## Быстрый старт
 
-Нужны [BB](https://getbb.app/) **0.48+** с совместимым SDK **0.6.104+** и Git на хосте установки. Для workflow-действий установите [AI Factory](https://github.com/lee-to/ai-factory) в рабочую папку проекта. AIFHub необязателен.
+Нужны [BB](https://getbb.app/) **0.49+** с совместимым SDK **0.6.132+** и Git на хосте установки. Для workflow-действий установите [AI Factory](https://github.com/lee-to/ai-factory) в рабочую папку проекта. AIFHub необязателен.
 
 ```text
 bb plugin install https://github.com/ichinya/bb-aif-helper
@@ -211,7 +211,7 @@ bb plugin update aif-chat
 
 ## Сборка и установка
 
-Требуется BB >=0.48 и Plugin SDK 0.6.104. React предоставляется самим BB.
+Требуется BB 0.49+ и Plugin SDK 0.6.132+. React предоставляется самим BB.
 
 ```text
 npm ci --include=dev
@@ -226,6 +226,6 @@ Build создаёт server, frontend и self-contained host bundles в `dist/`.
 
 Fixture-тесты проверяют маршруты, испорченные metadata, nested tasks, отсутствие выполнения extension modules, stale/double-click/uncertain delivery, pending questions и UI через официальный BB test harness. Ни inference, ни пользовательские workflow в тестах не запускаются.
 
-Проверенная среда: Windows, BB 0.48.1, SDK 0.6.104, Node.js 24.13.0. Другие ОС отдельно не проверены. GitHub-запросы используют публичные endpoints без токена; закрытый upstream и превышение лимитов API могут приводить к ошибке проверки версии.
+Автоматические проверки выполняются на Linux, macOS и Windows с Node.js 24. GitHub-запросы используют публичные endpoints без токена; закрытый upstream и превышение лимитов API могут приводить к ошибке проверки версии.
 
 Подробности: [разработка](CONTRIBUTING.md) и [отчёт проверки 0.8.0](VERIFICATION.md). Публикация в npm или BB Community Marketplace не выполнялась. Ошибки и предложения: [GitHub Issues](https://github.com/ichinya/bb-aif-helper/issues).
