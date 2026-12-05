@@ -159,19 +159,27 @@
 .aif-prep-mark { display: flex; align-items: center; min-height: 19px; }
 .aif-explained-label { min-width: 0; }
 .aif-help-heading {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 4px;
-  min-height: 24px;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  min-height: 22px;
   max-width: 100%;
 }
-.aif-help-heading > strong { min-width: 0; overflow-wrap: anywhere; }
+.aif-help-heading > strong {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow-wrap: normal;
+  word-break: break-word;
+}
 .aif-help-toggle {
   display: inline-grid;
   flex: none;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: 22px;
+  height: 22px;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -194,52 +202,82 @@
 }
 .aif-help-text {
   padding: 6px 8px;
-  margin: 0 0 4px;
+  margin: 4px 0 2px;
   border-radius: 6px;
   background: var(--muted);
   color: var(--foreground);
   font-size: 12px;
+  line-height: 1.4;
 }
+.aif-checks > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.aif-checks > summary::-webkit-details-marker { display: none; }
+.aif-checks[open] > summary .aif-check-chevron { transform: rotate(90deg); }
 .aif-check-summary {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 8px;
-  max-width: calc(100% - 16px);
+  max-width: 100%;
   vertical-align: middle;
 }
 .aif-check-summary-count {
   color: var(--muted-foreground);
   font-size: 11px;
-  font-weight: 400;
+  font-weight: 500;
 }
-.aif-card .aif-check-list { margin: 0; }
-.aif-check-row { padding: 7px 0; }
+.aif-card .aif-check-list { margin: 0; padding: 0; list-style: none; }
+.aif-check-row { padding: 8px 0; }
+.aif-check-row:first-child { padding-top: 2px; }
+.aif-check-row:last-child { padding-bottom: 2px; }
 .aif-check-row + .aif-check-row { border-top: 1px solid var(--border); }
 .aif-check-head {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
-  gap: 4px 12px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 12px;
   align-items: center;
 }
-.aif-check-label, .aif-check-controls {
+.aif-check-info {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 8px;
-  align-items: center;
+  flex-direction: column;
+  gap: 3px;
   min-width: 0;
 }
-.aif-check-controls { justify-content: flex-end; }
+.aif-check-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.aif-check-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+}
+.aif-check-controls button {
+  min-height: 28px;
+  padding-block: 4px;
+  padding-inline: 10px;
+  font-size: 12px;
+}
 .aif-check-state, .aif-check-required {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 7px;
+  padding: 1px 7px;
   border-radius: 6px;
   background: var(--muted, var(--background));
   color: var(--muted-foreground);
   font-size: 11px;
   font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
 }
 .aif-check-state svg { width: 12px; height: 12px; flex: none; }
 .aif-check-state[data-state="reported-pass"] { color: var(--success, var(--foreground)); }
@@ -249,9 +287,10 @@
   color: var(--destructive);
 }
 .aif-check-required { color: var(--foreground); }
-.aif-check-optional { color: var(--muted-foreground); font-size: 11px; }
-.aif-card .aif-check-report { margin-top: 4px; }
-.aif-check-report > summary { width: fit-content; }
+.aif-check-optional { color: var(--muted-foreground); font-size: 11px; white-space: nowrap; }
+.aif-card .aif-check-report { margin-top: 5px; font-size: 12px; }
+.aif-check-report > summary { width: fit-content; cursor: pointer; color: var(--muted-foreground); }
+.aif-check-report > summary:hover { color: var(--foreground); }
 .aif-check-report[open], .aif-check-findings {
   padding: 6px 10px;
   border-radius: 7px;
@@ -264,7 +303,7 @@
 }
 .aif-card .aif-check-findings ul { margin: 4px 0; padding-inline-start: 16px; list-style: disc; }
 .aif-check-findings li + li { margin-top: 4px; }
-@container (max-width: 520px) {
+@container aif (max-width: 440px) {
   .aif-check-head { grid-template-columns: minmax(0, 1fr); }
   .aif-check-controls { justify-content: flex-start; }
 }
@@ -331,3 +370,4 @@
 }
 
 .aif-button-icon { width: 14px; height: 14px; flex: none; }
+[data-aif-hidden-handoff="true"] { display: none !important; }

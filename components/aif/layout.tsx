@@ -58,18 +58,22 @@ export function Callout({ tone = 'info', role, children }: { tone?: 'info' | 'er
 }
 
 /** BB buttons take no `title`: hints go through BB's tooltip. The span keeps hints on disabled buttons. */
-export function Hint({ text, className, children, direct = false }: { text?: string; className?: string; children: ReactElement; direct?: boolean }) {
+export function Hint({ text, className, children, direct = false, side, align }: {
+  text?: string; className?: string; children: ReactElement; direct?: boolean;
+  side?: 'top' | 'right' | 'bottom' | 'left';
+  align?: 'start' | 'center' | 'end';
+}) {
   if (!text) return children;
   return <TooltipProvider delayDuration={300}><Tooltip>
     <TooltipTrigger asChild>{direct ? children : <span className={cn('inline-flex max-w-full', className)}>{children}</span>}</TooltipTrigger>
-    <TooltipContent className="whitespace-pre-line">{text}</TooltipContent>
+    <TooltipContent side={side} align={align} className="whitespace-pre-line">{text}</TooltipContent>
   </Tooltip></TooltipProvider>;
 }
 
 /** Wraps children in a hover tooltip when inline hints are off. */
 export function RowHint({ hint, showHint, children }: { hint?: string; showHint?: boolean; children: ReactNode }) {
   if (hint && !showHint) {
-    return <Hint text={hint}>{isValidElement(children) ? children : <span className="inline-flex min-w-0 max-w-full">{children}</span>}</Hint>;
+    return <Hint text={hint} side="top" align="start" className="w-fit">{isValidElement(children) ? children : <span className="inline-flex min-w-0 max-w-full">{children}</span>}</Hint>;
   }
   return <>{children}</>;
 }

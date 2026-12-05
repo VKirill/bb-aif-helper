@@ -79,6 +79,7 @@ function CheckPanel({ checks, actions, renderAction, openReport }: {
   return <details className="aif-checks aif-disclosure" open={blocking > 0 || undefined}>
     <summary>
       <span className="aif-check-summary">
+        <Icon name="ChevronRight" className="aif-check-chevron size-3.5 shrink-0 text-muted-foreground transition-transform duration-200" aria-hidden="true" />
         <span>Что проверить</span>
         {blocking > 0 && <span className="aif-check-state" data-state="fail">Блокирующие · {blocking}</span>}
         {fromChat > 0 && <span className="aif-check-summary-count">Из чата · {fromChat}</span>}
@@ -97,20 +98,22 @@ function CheckPanel({ checks, actions, renderAction, openReport }: {
 
           return <li key={check.id} className="aif-check-row" data-blocking={chat?.result.blocking || undefined}>
             <div className="aif-check-head">
-              <div className="aif-check-label">
+              <div className="aif-check-info">
                 <ExplainedLabel label={check.label} help={checkHelp[check.id]} />
-                {check.required ? <small className="aif-check-required" title="Нужно для завершения">Обязательно</small>
-                  : supplementaryChecks.has(check.id) && <small className="aif-check-optional">по выбору</small>}
+                <div className="aif-check-meta">
+                  <span className="aif-check-state" data-state={state}>
+                    <Icon name={checkIcons[state]} aria-hidden="true" />{label}
+                  </span>
+                  {check.required ? <small className="aif-check-required" title="Нужно для завершения">Обязательно</small>
+                    : supplementaryChecks.has(check.id) && <small className="aif-check-optional">по выбору</small>}
+                </div>
               </div>
-              <div className="aif-check-controls">
-                <span className="aif-check-state" data-state={state}>
-                  <Icon name={checkIcons[state]} aria-hidden="true" />{label}
-                </span>
+              {(action || (reportPath && openReport)) && <div className="aif-check-controls">
                 {action && renderAction(action)}
                 {reportPath && openReport && <button type="button" className="aif-action aif-secondary" onClick={() => openReport(reportPath)}>
                   <Icon name="FileText" className="aif-button-icon" aria-hidden="true" />Отчёт
                 </button>}
-              </div>
+              </div>}
             </div>
             {chat && (chat.result.blocking || chat.result.blockers.length > 0) && <div className="aif-check-findings">
               {chat.result.blocking && <strong>Блокирует следующий этап</strong>}
