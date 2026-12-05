@@ -1,0 +1,168 @@
+import { reviewProject } from './handoff-skill-fixture.ts';
+import test from 'node:test';
+import { mkdtemp,writeFile,rm,chmod,readFile } from 'node:fs/promises';
+import { join,delimiter } from 'node:path';
+import { tmpdir } from 'node:os';
+import { randomUUID,createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { candidateDiff,captureCandidate } from '../handoff-candidate.ts';
+import assert from 'node:assert/strict';
+import { reviewHelper } from '../handoff-review-helper.ts';
+import { parseReplyGate } from '../gate.ts';
+import { handoffReviewReply,HandoffReview,readValidation,reviewRoles,reviewSource,validatorText,type Finding } from '../handoff-review.ts';
+import { HandoffRuntime } from '../handoff-runtime.ts';
+import { createFakePluginHost,makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import plugin from '../server.ts';
+import { resolveSettings } from '../handoff-settings.ts';
+import { HandoffStore } from '../handoff-store.ts';
+import type { Manifest } from '../handoff-plan-model.ts';
+const f={id:'bad-auth',section:'critical',text:'Отсутствует проверка разрешения',files:['app.ts'],input:'гость',expected:'запрет',actual:'доступ',impact:'чтение',evidence:'app.ts:10',mandatory:true,basisFiles:['app.ts']};
+const fence=(kind:string,data:unknown)=>'```'+kind+'\n'+JSON.stringify(data)+'\n```';
+test('validator accepts a complete JSON reply or named block only for the assigned candidate and round',()=>{
+  const packet={candidate:'snapshot',round:2};
+  const payload={...packet,decisions:[]};
+  for(const reply of [JSON.stringify(payload),fence('handoff-validation',payload)]){
+    assert.deepEqual(readValidation(reply,packet,[]).decisions,[]);
+  }
+  for(const reply of [JSON.stringify({...payload,candidate:'stale'}),JSON.stringify({...payload,round:1}),JSON.stringify(payload)+' trailing text']){
+    assert.throws(()=>readValidation(reply,packet,[]));
+  }
+});
+function report(role:string,files:string[],items:typeof f[]=[],candidate='new',round=2){
+  const observations=role==='review'?['Статический обзор снимка.','Проверен вызывающий модуль.']:'Статический обзор снимка.';
+  return fence('handoff-review',{candidate,round,observations,changes:files.map(file=>({file,taskId:'1',reason:'Поведение',behavior:true})),items})
+    +(role==='tests'?'':'\n'+fence('aif-gate-result',{schema_version:1,gate:role,status:items.length?'fail':'pass',blocking:!!items.length,
+      affected_files:files,blockers:items.map(i=>({id:i.id,severity:'error',summary:i.text}))}));
+}
+test('optional roles use actual change and behavioral scope, including a deleted test',()=>{
+  assert.deepEqual(reviewRoles(['old.test.ts'],false,true,false),['review','tests']);
+  assert.deepEqual(reviewRoles(['app.ts'],true,true,true),['review','tests','security']);
+  assert.deepEqual(reviewRoles(['readme.md'],false,true,true),['review','security']);
+  assert.deepEqual(reviewRoles(['old.test.ts'],true,false,false),['review']);
+});
+test('fresh per-model read-only attempts share the verified candidate and aggregate only after valid audit',async t=>{
+  const h=createFakePluginHost({pluginId:'aif-chat',experimental_hostEntry:true,agentSkillIds:['aif-chat']});t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
+  const store=new HandoffStore(h.bb.storage.database(),h.bb.log),reviewer=new HandoffReview(store,h.bb);
+  const model=(model:string)=>({model,providerId:'codex' as const,reasoningLevel:null});
+  const settings=resolveSettings(model('default'),{tests:true,security:true,git:false,reviewer:model('main'),testsModel:model('tests'),securityModel:model('audit')});
+  const r=store.start({threadId:'owner',hostId:'h',environmentId:'e',projectId:'p',branch:null,settings,request:'app',contextRefs:[],constraints:[],messageId:'start'});
+  const m:Manifest={version:'v',entry:'PLAN.md',format:'x',documents:[{path:'PLAN.md',text:'[x]'}],tasks:[{id:1,title:'app',phase:1,source:'plan',detail:'app',dependsOn:[],kind:'code',files:['app.ts'],done:true}],verification:'проверено'};
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(r.id);
+  reviewer.save(r,'execution','base','base');reviewer.save(r,'review','previous',{round:1,candidate:'old'});
+  const get=()=>store.get(r.id);
+  reviewer.move(r,'fixture','checked',{phase:'verify',taskId:'1',planVersion:'v',candidate:'new',verifyRound:1},{role:'verify',taskId:'1',round:1,selection:model('verify'),message:'verify'});
+  function complete(role:string,text:string){
+    const a=reviewer.attempt(get(),role,role==='verify'?1:2)!;
+    store.db.prepare("UPDATE handoff_attempts SET state='sent',threadId=? WHERE id=?").run(role,a.id);
+    store.recordResult({attemptId:a.id,runId:r.id,candidate:'new',planVersion:'v',taskId:'1'},text);return a;
+  }
+  const verified=complete('verify','Native Verify');reviewer.save(r,'verify',verified.id,{decision:'review'});reviewer.move(get(),'fixture-review','verify',{phase:'review',reviewRound:2});
+  const files=['app.ts','old.test.ts'];const c={root:'/checkout',settings,brief:{},read:async()=>m,write:async()=>m,capture:async()=>'new',
+    diff:async(base:string)=>({files,diff:base==='base'?'FULL CHANGE':'SINCE R1'}),patch:async()=>({id:''}),apply:async()=>{}};
+  for(const [role,model] of [['review','main'],['tests','tests'],['security','audit']]){
+    assert.equal(await reviewer.collect(get(),c),null);
+    const a=store.db.prepare("SELECT requested,message,resume FROM handoff_attempts WHERE role=?").get(role) as {requested:string;message:string;resume:string};
+    assert.equal(JSON.parse(a.requested).model,model);assert.equal(a.resume,'never');assert.match(a.message,/^\/plan /);
+    for(const word of ['FULL CHANGE','SINCE R1','Native Verify'])assert.ok(a.message.includes(word));
+    if(role==='security')assert.match(a.message,/без|неприменима/);
+    complete(role,report(role,files,role==='security'?[f]:[]));
+  }
+  const packet=await reviewer.collect(get(),c);assert.equal(packet!.items[0].id,'security.bad-auth');assert.equal(packet!.sources.length,3);
+  assert.equal(packet!.sources[0].draft.observations,'Статический обзор снимка.\nПроверен вызывающий модуль.');
+  let dispatches=0;
+  const reviewRoot = await reviewProject(t);
+  await writeFile(join(reviewRoot,'.ai-factory.json'),JSON.stringify({agents:[{id:'universal',skillsDir:'.agents/skills'},{id:'codex',skillsDir:'.codex/skills'}]}));
+  await writeFile(join(reviewRoot,'.codex/skills/aif-review/references/check-workflow.mjs'),"throw Error('project JavaScript must not execute')");
+  const helper=async(operation:'prepare'|'finish',payload:unknown)=>JSON.parse(await reviewHelper({root:reviewRoot,operation,payload:JSON.stringify(payload)}));
+  const explicit={...c,settings:{...settings,check:true,coupling:true,checkModel:model('validator')},helper};
+  const items:Finding[]=[packet!.items[0],{...packet!.items[0],id:'tests.weak',section:'suggestion',mandatory:true}];
+  const bundle={...packet!,items,sources:packet!.sources.map(s=>s.role==='review'?{...s,checks:[{command:'node release.cjs',seq:37,exit:1,output:'MODULE_NOT_FOUND'}]}:s)};
+  await reviewer.validate(get(),explicit,bundle);await reviewer.validate(get(),explicit,bundle);
+  const a=store.db.prepare("SELECT requested,message FROM handoff_attempts WHERE role='check'").all() as {message:string;requested:string}[];
+  const child=makeThreadResponse({id:'check',providerId:'codex',projectId:r.projectId,parentThreadId:r.threadId,environmentId:r.environmentId});
+  h.harness.sdk.stub('threads.spawn',({model,input}:{model:string;input:{text:string}[]})=>{
+    dispatches++;assert.equal(model,'validator');assert.match(input[0].text,/FULL CHANGE/);return child;
+  });
+  h.harness.sdk.stub('threads.get',()=>child);h.harness.sdk.stub('threads.events.list',()=>[]);h.harness.sdk.stub('threads.queuedMessages.list',()=>[]);
+  const runtime=new HandoffRuntime(store,h.bb);await runtime.sweep();await runtime.sweep();
+  assert.equal(dispatches,1);assert.equal(JSON.parse(a[0].requested).model,'validator');
+  assert.match(a[0].message,/FULL CHANGE/);assert.match(a[0].message,/"mode":"snapshot"/);assert.match(a[0].message,/Item 2/);
+  assert.match(a[0].message,/review#msg=37/);assert.match(a[0].message,/MODULE_NOT_FOUND/);
+  const decision=(id:string,unclear=false)=>({id,verdict:'drop',severity:'unchanged',assessment:unclear?'UNCLEAR':'NOT_REAL',reason:unclear?'unverified: нет покрытия':'Вызов проверяет роль',evidence:'app.ts:10',basisFiles:['app.ts']});
+  const decisions=[decision(items[0].id),decision(items[1].id,true)];
+  complete('check',JSON.stringify({candidate:'new',round:2,decisions:[{...decisions[0],assessment:'REAL'},decisions[1]]}));
+  assert.equal(await reviewer.validate(get(),explicit,bundle),null);
+  assert.equal(await reviewer.validate(get(),explicit,bundle),null);
+  const correction=reviewer.attempt(get(),'check',2)!;
+  assert.equal(correction.state,'reserved');
+  store.db.exec('SAVEPOINT invalid_reply');
+  try{
+    complete('check',JSON.stringify({candidate:'new',round:2,decisions:[]}));
+    await assert.rejects(reviewer.validate(get(),explicit,bundle),/неполный пакет/);
+    assert.equal(store.db.prepare("SELECT id FROM handoff_attempts WHERE role='check'").all().length,2);
+  }finally{
+    store.db.exec('ROLLBACK TO invalid_reply');
+    store.db.exec('RELEASE invalid_reply');
+  }
+  complete('check',JSON.stringify({candidate:'new',round:2,decisions}));
+  const checked=await reviewer.validate(get(),explicit,bundle);assert.match(checked!.finished.output,/2 hidden/);assert.match(checked!.finished.output,/WARN.*review-validator unavailable/);
+  assert.equal(checked!.decisions[1].assessment,'UNCLEAR');assert.equal(checked!.finished.review.items.length,0);
+  for(const [index,list,expected] of [[1,[],false],[2,[{...items[0],id:'other.marker',text:'Issue (confidence: low)'}],true]] as const){
+    const fixture={...bundle,sources:[{...bundle.sources[0],attempt:'other-'+index}],items:[...list]};
+    const result=await reviewer.validate(get(),{...explicit,settings:{...settings,check:false,coupling:true}},fixture);
+    if(!expected){
+      const raw=parseReplyGate(result!.finished.output);
+      assert.equal(raw.gate?.suggested_next?.command,'/aif-commit');assert.ok(raw.error);
+      assert.deepEqual(result!.bbReply.gate,{...raw.gate,suggested_next:{...raw.gate!.suggested_next,command:null}});
+      assert.equal(result!.bbReply.error,null);assert.equal(result!.bbReply.warning,null);
+      const stored=reviewer.read<typeof result>(get(),'review_finish',fixture.sources[0].attempt)!;
+      assert.equal(stored.finished.output,result!.finished.output);assert.deepEqual(stored.bbReply,result!.bbReply);
+      const trailing={...result!.finished,output:result!.finished.output+'\nextra'};
+      assert.ok(handoffReviewReply(trailing).error||handoffReviewReply(trailing).warning);
+    }else assert.equal(result!.bbReply.output,result!.finished.output);
+    assert.equal(result!.finished.output.includes('review-validation-failed'),expected);
+    assert.equal(store.db.prepare("SELECT id FROM handoff_attempts WHERE role='check'").all().length,2);
+  }
+  await runtime.sweep();assert.equal(dispatches,1);
+  const updated={...bundle,candidate:'changed',sources:[{...bundle.sources[0],attempt:'after-guard-edit'}],items:[]};
+  const moved=reviewer.move(get(),'fixture-new-candidate','guard',{candidate:'changed',reviewRound:3});
+  const retained=await reviewer.validate(moved,{...explicit,settings:{...settings,check:false},capture:async()=>'changed'},updated);
+  assert.ok(retained!.items.some(i=>i.id==='security.bad-auth' && i.text.endsWith('(confidence: low)')));
+  reviewer.move(get(),'fixture-restore','inspection',{candidate:'new',reviewRound:2});
+  for(const verdict of ['keep','modify']){
+    const d={...decision(items[0].id),verdict,assessment:'REAL',modified:'Уточнённая ошибка'};
+    assert.match(validatorText([items[0]],[d]).text,new RegExp('Verdict: '+verdict));
+  }
+  await assert.rejects(reviewer.validate(get(),{...explicit,capture:async()=>'other'},bundle),/изменил/);
+  const audit=reviewer.attempt(get(),'security',2)!;
+  for(const bad of ['PASS',report('review',files),report('security',files,[],'other'),report('security',files)+'\nextra']){
+    assert.throws(()=>reviewSource('security',{...audit,value:bad},get(),files,['1']));
+  }
+  await assert.rejects(reviewer.collect(get(),{...c,capture:async()=>'drift'}),/изменил/);
+  assert.equal(store.db.prepare("SELECT id FROM handoff_attempts WHERE role='coder'").all().length,0);
+});
+test('installed prepare receives exact snapshot diff including index-only bytes and Git-off uses no Git executable',async t=>{
+  const reviewRoot = await reviewProject(t);
+  const root=await mkdtemp(join(tmpdir(),'review-source-')),storage=await mkdtemp(join(tmpdir(),'review-vault-')),tools=await mkdtemp(join(tmpdir(),'review-tools-'));
+  t.after(async()=>{for(const dir of [root,storage,tools])await rm(dir,{recursive:true,force:true});});
+  const git=(...args:string[])=>execFileSync('git',['-C',root,...args]);
+  git('init','-qb','main');await writeFile(join(root,'tracked.js'),'original\n');git('add','.');git('-c','user.name=Test','-c','user.email=t@localhost','commit','-qm','base');
+  const log=join(tools,'called'),originalPath=process.env.PATH;
+  await writeFile(join(tools,'git'),'#!/bin/sh\necho called >> "'+log+'"\nexit 1\n');await chmod(join(tools,'git'),0o755);
+  for(const enabled of [true,false]){
+    if(!enabled)process.env.PATH=tools+delimiter+originalPath;
+    try{
+      const ctx={root,runId:randomUUID()},snap=async()=>(await captureCandidate({...ctx,git:enabled,exclude:[]},storage)).id;
+      const base=await snap();
+      if(enabled){await writeFile(join(root,'tracked.js'),'staged only\n');git('add','tracked.js');await writeFile(join(root,'tracked.js'),'original\n');}
+      await writeFile(join(root,'new-'+enabled+'.txt'),'bytes outside Files');
+      const candidate=await snap(),delta=await candidateDiff({...ctx,base,candidate},storage);
+      if(enabled){assert.match(delta.diff,/diff index "tracked.js"/);assert.match(delta.diff,/\+staged only/);}
+      assert.match(delta.diff,/bytes outside Files/);
+      const source={mode:'snapshot',base,candidate,files:delta.files,diff:{sha256:createHash('sha256').update(delta.diff).digest('hex')}};
+      const json=await reviewHelper({root:reviewRoot,operation:'prepare',payload:JSON.stringify({review:{items:[f]},project_context:'project',diff:delta.diff,source,validator:{available:false,read_only_enforced:false}})});
+      const prepared=JSON.parse(json);assert.deepEqual(prepared.source,source);assert.ok(prepared.task.prompt.includes(delta.diff));
+    }finally{process.env.PATH=originalPath;}
+  }
+  await assert.rejects(readFile(log),{code:'ENOENT'});
+});

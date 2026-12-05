@@ -92,7 +92,7 @@ export function lastGate(text: string, gate: string): { status: string; blocking
   } catch { return null; }
 }
 
-class Reader {
+export class Reader {
   readonly seen = new Map<string, string>();
   constructor(readonly root: string) {}
   async resolve(rel: string): Promise<string> {
@@ -223,6 +223,35 @@ async function upstream(repo: string, ref: string, signal?: AbortSignal): Promis
     result.version = str(pkg.version);
   } catch (e: any) { result.error = String(e.message).slice(0, 200); }
   return result;
+}
+
+export async function installedHandoffSkill(read: Reader, name: string) {
+  const meta = await read.json('.ai-factory.json') ?? {};
+  const installs = Array.isArray(meta.agents) ? meta.agents : [meta];
+  for (const id of ['codex','codex-app','universal']) {
+    const install = installs.find((item: any) => (item?.id ?? item?.agent) === id);
+    if (!install?.skillsDir) continue;
+    const rel = safeRelative(install.skillsDir + '/' + name);
+    const text = await read.skill(rel + '/SKILL.md', meta);
+    if (text) return { text, rel };
+  }
+  return null;
+}
+
+export async function handoffEntryFacts({ root, gitEnabled, inspectExplore = true }: { root: string; gitEnabled: boolean; inspectExplore?: boolean }) {
+  const branch = gitEnabled ? (await git(root, ['branch','--show-current'])) || null : null;
+  let skill: string | null = null;
+  if (inspectExplore) {
+    const read = new Reader(await fs.realpath(root));
+    skill = (await installedHandoffSkill(read,'aif-explore'))?.text ?? null;
+  }
+  return { explore: !!skill, grilling: !!skill?.includes('<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->'), branch };
+}
+
+export async function inheritedVerifyMode(root: string) {
+  const text = await new Reader(await fs.realpath(root)).read('.ai-factory/config.yaml');
+  const mode = text && parseYaml(text).workflow?.verify_mode;
+  return mode === 'strict' || mode === 'lenient' ? mode as 'strict' | 'lenient' : 'normal';
 }
 
 export async function collectSnapshot(input: HostInput, signal?: AbortSignal): Promise<Snapshot> {
