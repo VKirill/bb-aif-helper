@@ -1,0 +1,172 @@
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { z } from 'zod';
+import { briefSchema, reportBlock, type Brief, type Destination, type PlanOptions, type Manifest } from './handoff-plan-model.ts';
+import { settingsSchema, type Settings } from './handoff-settings.ts';
+import type { HandoffStore } from './handoff-store.ts';
+import type { HandoffRun } from './model.ts';
+import { threadTag } from './live-updates.ts';
+
+export type PlanningOperations = {
+  destination(run: HandoffRun, options: PlanOptions): Promise<Destination>;
+  prepare(run: HandoffRun, options: PlanOptions, destination: Destination): Promise<unknown>;
+  load(run: HandoffRun, options: PlanOptions, destination: Destination, brief: Brief): Promise<Manifest>;
+};
+type Packet = { brief: Brief; options: PlanOptions; destination: Destination };
+const answer = z.discriminatedUnion('kind',[
+  z.object({ kind: z.literal('written'), entry: z.string().min(1) }),
+  z.object({ kind: z.literal('question'), question: z.string().trim().min(1), options: z.array(z.string().min(1)) }),
+]);
+export const briefInstructions = 'Заверши интервью итоговым блоком Markdown handoff-brief с JSON. Поля slug (английское имя темы через дефис), goal, constraints[], outOfScope[], criteria[], decisions[{seq,quote,decision}], references[{seq,quote}], facts[], proposals[], unknowns[], research (путь RESEARCH.md или null), reconciliation (boolean). В criteria перечисли наблюдаемое поведение продукта, которое предстоит подтвердить на Verify. Назначенные владельцем проверки последующих этапов сохрани целиком в decisions и constraints с указанием роли: Review получает ту же сводку. Для ссылок возьми seq и точную цитату из журнала исходного треда BB. Разреши относительные ссылки владельца на предыдущие варианты и включи дословную цитату в references. Пока решений недостаточно, задай вопрос без блока.';
+
+export class HandoffPlanning {
+  constructor(private store: HandoffStore, private bb: BbPluginApi, private ops: PlanningOperations) {}
+  private get db() { return this.store.db; }
+
+  private value<T>(run: HandoffRun, kind: string, version: string): T | null {
+    const row = this.db.prepare('SELECT value FROM handoff_versions WHERE runId=? AND kind=? AND version=?').get(run.id,kind,version) as { value: string } | undefined;
+    return row ? JSON.parse(row.value) : null;
+  }
+  private save(run: HandoffRun, kind: string, version: string, value: unknown) {
+    this.db.prepare('INSERT OR IGNORE INTO handoff_versions VALUES (?,?,?,?)').run(run.id,kind,version,JSON.stringify(value));
+  }
+  private event(run: HandoffRun, decision: string, basis: string) {
+    return { runId: run.id, phase: run.phase, revision: run.revision, eventId: decision + '-' + run.revision, decision, basis };
+  }
+  improveContext(run: HandoffRun, write: (p: Packet,m: Manifest,after: Manifest['documents']) => Promise<Manifest>) {
+    const p = this.value<Packet>(run,'planning','packet');
+    if (!p) throw new Error('Пакет Run не найден.');
+    const row = this.db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as {value:string};
+    return { root:p.destination.checkout, branch:p.destination.branch, settings: settingsSchema.parse(JSON.parse(row.value)), brief:p.brief,
+      read: () => this.ops.load(run,p.options,p.destination,p.brief),
+      write: (m:Manifest, after:Manifest['documents']) => write(p,m,after) };
+  }
+  private async quotes(run: HandoffRun, brief: Brief) {
+    const want = [...brief.decisions,...brief.references];
+    if (/второй вариант|как выше|second option|as above/i.test(run.request) && !brief.references.length)
+      throw new Error('В сводке отсутствует цитата варианта из исходной переписки.');
+    const pending = new Set(want);
+    let cursor = 0;
+    while (pending.size) {
+      const rows = await this.bb.sdk.threads.events.list({ threadId: run.threadId, afterSeq: String(cursor), order: 'asc', limit: '100',
+        types: ['item/completed','client/turn/requested','system/userQuestion/lifecycle','system/interaction/lifecycle'] });
+      for (const row of rows) {
+        const owner = row.type === 'client/turn/requested' && row.data.initiator === 'user' && !row.data.senderThreadId && (!row.data.systemMessageKind || row.data.systemMessageKind === 'unlabeled');
+        const q = row.type === 'system/userQuestion/lifecycle' ? row.data : row.type === 'system/interaction/lifecycle' ? row.data.interaction : null;
+        const native = q?.resolution && 'kind' in q.resolution && q.resolution.kind === 'user_answer' ? Object.values(q.resolution.answers).flatMap(a => [...(a.selected ?? []), ...(a.freeText ? [a.freeText] : [])]).join('\n') : '';
+        const text = native || (owner && row.type === 'client/turn/requested' ? row.data.input.flatMap(p => p.type === 'text' && p.visibility !== 'agent-only' ? [p.text] : []).join('') :
+          row.type === 'item/completed' && row.data.item.type === 'agentMessage' && !row.data.item.parentToolCallId ? row.data.item.text : '');
+        for (const ref of pending) if (row.seq === ref.seq && text.includes(ref.quote) && (!('decision' in ref) || owner || native)) pending.delete(ref);
+      }
+      if (!pending.size) break;
+      if (rows.length < 100 || rows.at(-1)!.seq <= cursor) throw new Error('Цитата сводки не подтверждена журналом исходного треда.');
+      cursor = rows.at(-1)!.seq;
+    }
+  }
+
+  async advance(threadId: string) {
+    const run = this.store.latest(threadId);
+    if (!run || run.stopping || !['grilling','planning'].includes(run.phase) || run.planVersion) return;
+    const row = this.db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as { value: string };
+    const settings = settingsSchema.parse(JSON.parse(row.value));
+    if (!settings.planner) return;
+    try {
+      if (run.phase === 'grilling') await this.interview(run,settings);
+      else if (!settings.explore && !this.value(run,'planning','packet')) {
+        const brief: Brief = { slug: 'task-' + run.id, goal: run.request.trim() || run.contextRefs[0],
+          constraints: run.constraints, criteria: [], outOfScope: [], decisions: [], references: [], facts: [],
+          proposals: [], unknowns: [], research: null, reconciliation: false };
+        await this.preparePlan(run,settings,brief);
+      } else await this.plan(run,settings);
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : 'Не удалось подготовить план.';
+      if (run.revision === this.store.get(run.id).revision && run.reason !== reason)
+        this.store.transition(this.event(run,'planning_wait',reason),{ reason });
+    }
+    if (run.revision !== this.store.get(run.id).revision) this.bb.rpc.experimental_invalidate([threadTag(threadId)]);
+  }
+
+  private async interview(run: HandoffRun, s: Settings) {
+    if (run.question || run.reason === 'Отправленный выбор не совпал с выбором планировщика.') return;
+    const last = this.db.prepare("SELECT turnId,state FROM handoff_attempts WHERE runId=? AND role='grilling' ORDER BY rowid DESC LIMIT 1").get(run.id) as { state: string; turnId: string } | undefined;
+    if (last?.state !== 'completed') return;
+    const msg = this.db.prepare("SELECT value FROM handoff_messages WHERE runId=? AND json_valid(value) AND json_extract(value,'$.kind')='planner' AND json_extract(value,'$.turnId')=? ORDER BY rowid DESC LIMIT 1").get(run.id,last.turnId) as { value: string } | undefined;
+    const text = msg && JSON.parse(msg.value).text;
+    if (typeof text !== 'string' || !text.includes('```handoff-brief'))
+      throw new Error('Интервью завершилось без вопроса и итогового блока handoff-brief. Отправьте «Продолжи интервью» в этом чате.');
+    const brief = briefSchema.parse(reportBlock('handoff-brief',text));
+    await this.quotes(run,brief);
+    await this.preparePlan(run,s,brief);
+  }
+
+  private async preparePlan(run: HandoffRun, s: Settings, brief: Brief) {
+    const options: PlanOptions = { runId: run.id, mode: s.planMode, slug: brief.slug, git: s.git, createBranch: s.createPlanBranch,
+      baseBranch: s.baseBranch, prefix: s.branchPrefix, sourceBranch: run.branch };
+    const destination = await this.ops.destination(run,options);
+    this.db.transaction(() => {
+      const next = this.store.transition(this.event(run,'prepare_plan',destination.entry),{ phase: 'planning', base: destination.base, reason: null },undefined,destination);
+      if (next.phase === 'planning' && !next.reason) this.save(run,'planning','packet',{ brief,options,destination });
+    }).immediate();
+  }
+
+  private async plan(run: HandoffRun, s: Settings) {
+    if (run.question) return;
+    const p = this.value<Packet>(run,'planning','packet');
+    if (!p) throw new Error('Пакет планирования Run не найден.');
+    const attempt = this.db.prepare("SELECT a.id,a.state,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.role='planner' ORDER BY a.rowid DESC LIMIT 1")
+      .get(run.id) as { id: string; state: string; value: string | null } | undefined;
+    let feedback = '';
+    if (attempt) {
+      if (attempt.state !== 'completed' || !attempt.value) return;
+      const savedAnswer = this.value<string>(run,'answer',attempt.id);
+      if (savedAnswer) feedback = 'Владелец ответил на вопрос по текущему плану: ' + savedAnswer;
+      else {
+        try {
+          const result = answer.parse(reportBlock('handoff-plan',attempt.value));
+          if (result.kind === 'question') {
+            const latest = await this.bb.sdk.threads.events.list({ threadId: run.threadId, order: 'desc', limit: '1' });
+            this.db.transaction(() => {
+              this.save(run,'question_after',attempt.id,latest[0]?.seq ?? 0);
+              this.store.transition(this.event(run,'owner_question',attempt.id),{ question: [result.question,...result.options].join('\n'), reason: null });
+            }).immediate();
+            return;
+          }
+          if (result.entry !== p.destination.entry) throw new Error('Путь результата отличается от зарезервированного.');
+          const manifest = await this.ops.load(run,p.options,p.destination,p.brief);
+          this.db.transaction(() => {
+            this.save(run,'plan',manifest.version,manifest);
+            this.store.transition(this.event(run,'plan_format',manifest.version),{ planVersion: manifest.version, phase: s.improve ? 'improving' : 'plan_ready', reason: null });
+          }).immediate();
+          return;
+        } catch (e) { feedback = 'Исправь план или итоговый отчёт: ' + (e instanceof Error ? e.message : String(e)); }
+      }
+    } else await this.ops.prepare(run,p.options,p.destination);
+    const d = p.destination;
+    const prompt = [
+      '$aif-plan ' + s.planMode, 'HANDOFF_MODE=1', 'HANDOFF_TASK_ID=' + run.id,
+      ...(s.git ? ['HANDOFF_BRANCH_PREPARED=' + Number(d.prepared), ...(d.prepared ? ['HANDOFF_BRANCH_NAME=' + d.branch] : [])] : []),
+      'Эффективная конфигурация только этого вызова: ' + JSON.stringify({ git:{ enabled:s.git,create_branches:false },paths:{ plan:d.plan,plans:d.plans } }),
+      'Рабочая папка ' + d.checkout + '. Выбранное имя темы ' + p.options.slug + '. Сохрани результат в ' + d.entry + '.',
+      s.git ? 'Координатор подготовил ветку. Сохрани её и рабочую копию.' : 'Git отключён для всех действий и разведчиков.',
+      'Не запускай следующий этап, внешний MCP sync или отдельное согласование сводки. Для независимых технических вопросов используй настройки разведчиков BB Helper. Один вопрос каждому, вернуть факты с путями. План пишет планировщик.',
+      'Исходная переписка @thread:' + run.threadId + '. Вложения и ссылки: ' + JSON.stringify(run.contextRefs),
+      'Исходный запрос (дословно):\n' + run.request, s.explore ? 'Сводка и цитаты: ' + JSON.stringify(p.brief) : 'Начни планирование по исходному запросу и его вложениям.',
+      'Образец одной строки checklist: - [ ] Task 1: Название. Files: `src/file.ts`. Depends on none. Для зависимой задачи укажи, например, Depends on 1, 2.',
+      'Если процесс проекта назначает исполняемую проверку именно на Review, оформи её отдельным пунктом списка «- Review:» в Definition of Done. Внутри этого пункта укажи «Проверка: `команда`». Команды Verify оставь в своих пунктах.',
+      'Для проверки формата укажи цель, границы и вне объёма, ## Definition of Done с общими проверками. Для каждой Task N укажи Files и Depends on в checklist, локальную проверку и ожидаемый результат. Укажи точную исполняемую команду проверки отдельной строкой «Проверка: `команда`» или в блоке sh/bash в описании задачи. Сохрани Original Request.',
+      'В конце верни блок Markdown handoff-plan с JSON {"kind":"written","entry":"путь"} или {"kind":"question","question":"продуктовый выбор","options":["вариант"]}.',
+      feedback,
+    ].filter(Boolean).join('\n');
+    this.store.transition(this.event(run,'planner',attempt?.id ?? d.entry),{ reason: feedback || null, question: null },
+      { role:'planner',taskId:null,round:1,selection:s.planner!,message:prompt,resume:'resume_if_available' });
+  }
+
+  ownerAnswer(run: HandoffRun, text: string, seq: number) {
+    if (run.phase !== 'planning' || !run.question || !text.trim()) return;
+    const a = this.db.prepare("SELECT id FROM handoff_attempts WHERE runId=? AND role='planner' AND state='completed' ORDER BY rowid DESC LIMIT 1").get(run.id) as { id: string } | undefined;
+    if (!a || seq <= (this.value<number>(run,'question_after',a.id) ?? Infinity)) return;
+    this.db.transaction(() => {
+      this.save(run,'answer',a.id,text);
+      this.store.transition(this.event(run,'planning_answer',run.threadId + '#msg=' + seq),{ question: null, reason: null });
+    }).immediate();
+  }
+}
