@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { captureCandidate } from '../handoff-candidate.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm,readFile } from 'node:fs/promises';
@@ -38,14 +40,15 @@ test('checkpoint preserves foreign staged, unstaged and untracked files and work
   const git=(cwd:string,...args:string[])=>execFileSync('git',['-C',cwd,...args],{encoding:'utf8'}).trim();
   git(root,'init','-qb','main');git(root,'config','user.name','Test');git(root,'config','user.email','test@localhost');
   await writeFile(join(root,'base'),'base');git(root,'add','base');git(root,'commit','-qm','base');
+  git(root,'config','core.autocrlf','true');
   const sub=join(root,'part');await mkdir(sub);
-  await writeFile(join(sub,'plan.md'),'ours');
-  const docs=[{path:'plan.md',text:'ours'}],prepare=()=>checkpointGroup({root:sub,branch:'main',docs});
+  await writeFile(join(sub,'plan.md'),'ours\r\n');
+  const docs=[{path:'plan.md',text:'ours\r\n'}],prepare=()=>checkpointGroup({root:sub,branch:'main',docs});
   await writeFile(join(root,'other'),'outside');await assert.rejects(prepare,/other/);
   git(root,'add','other');await assert.rejects(prepare,/other/);assert.equal(git(root,'show',':other'),'outside');
   git(root,'commit','-qm','other');await writeFile(join(root,'base'),'changed');await assert.rejects(prepare,/base/);
   await writeFile(join(root,'base'),'base');await writeFile(join(sub,'plan.md'),'mixed');git(sub,'add','plan.md');
-  await writeFile(join(sub,'plan.md'),'ours');await assert.rejects(prepare,/staged/);
+  await writeFile(join(sub,'plan.md'),'ours\r\n');await assert.rejects(prepare,/staged/);
   git(sub,'add','plan.md');const {sha}=await prepare();assert.equal(sha,git(root,'rev-parse','HEAD'));assert.equal(git(root,'status','--porcelain'),'');
   assert.equal((await prepare()).sha,sha);
   for(const id of [1,2]){
@@ -54,9 +57,35 @@ test('checkpoint preserves foreign staged, unstaged and untracked files and work
     git(root,'worktree','add','-q','--detach',dir,sha);
     await writeFile(join(dir,'part','file'+id),'worker result '+id);
     git(dir,'add','-A');assert.equal(git(dir,'diff','--cached','--name-only'),'part/file'+id);
-    assert.equal(git(dir,'rev-parse','HEAD'),sha);assert.equal(await readFile(join(dir,'part/plan.md'),'utf8'),'ours');
+    assert.equal(git(dir,'rev-parse','HEAD'),sha);assert.equal(await readFile(join(dir,'part/plan.md'),'utf8'),'ours\r\n');
   }
 });
+test('next parallel group uses the proven previous work while preserving HEAD and unrelated edits',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'two-groups-')),storage=await mkdtemp(join(tmpdir(),'two-vault-'));
+  t.after(async()=>{for(const p of [root,storage])await rm(p,{recursive:true,force:true});});
+  const git=(...args:string[])=>execFileSync('git',['-C',root,...args],{encoding:'utf8'});
+  git('init','-qb','main');git('config','user.name','Test');git('config','user.email','t@localhost');git('config','core.autocrlf','true');
+  await writeFile(join(root,'code.txt'),'one\r\n');git('add','.');git('commit','-qm','base');
+  const docs=[{path:'plan.md',text:'[ ] first\r\n'}];
+  await writeFile(join(root,'plan.md'),docs[0].text);
+  const first=await checkpointGroup({root,docs,branch:'main'});
+  await writeFile(join(root,'code.txt'),'two\r\n');
+  const proof=[{diff:git('diff','--','code.txt')}],runId=randomUUID();
+  const snapshot=async()=>(await captureCandidate({root,runId,git:true,exclude:['plan.md']},storage)).id;
+  const accepted={runId,candidate:await snapshot(),proof};
+  docs[0].text='[x] first\r\n';await writeFile(join(root,'plan.md'),docs[0].text);
+  const prepare=()=>checkpointGroup({root,branch:'main',docs,accepted},storage);
+  const next=await prepare();
+  assert.equal(git('show',next.sha+':code.txt'),'two\n');
+  assert.equal(git('show',next.sha+':plan.md'),'[x] first\n');
+  assert.equal(git('rev-parse','HEAD').trim(),first.sha);assert.equal(git('show',':code.txt'),'one\n');
+  await writeFile(join(root,'other'),'owner');
+  await assert.rejects(prepare,/приёмки/);
+  accepted.candidate=await snapshot();
+  await assert.rejects(prepare,/неподтверждённые/);
+  assert.equal(await readFile(join(root,'other'),'utf8'),'owner');
+});
+
 for (const refusal of ['environment error', 'BB preflight refusal', 'delayed attachment then BB preflight refusal'] as const) test(`partial spawn preserves active workers and cancels unstarted siblings after ${refusal}`,async t=>{
   let h=createFakePluginHost({pluginId:'aif-chat',agentSkillIds:['aif-chat'],experimental_hostEntry:true});
   t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);

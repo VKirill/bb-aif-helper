@@ -17,8 +17,14 @@ type Fact={seq:number;command:string;output:string;exit:number};
 const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
 const criterion=z.object({id:z.string(),action:z.string().min(1),observation:z.string().trim().min(1),outcome:z.enum(['pass','defect','missing']),taskIds:z.array(z.number().int().positive()).optional()});
 const evidence=z.object({candidate:z.string(),plan:z.string(),criteria:z.array(criterion)});
-function documentCommand(m:Manifest){
-  return 'sha256sum -- '+m.documents.map(d=>shellArg(d.path)).join(' ');
+export function documentChecksum(paths: string[]) {
+  // Paths travel as data so the same command works in sh, cmd and PowerShell.
+  const encoded = Buffer.from(JSON.stringify(paths)).toString('base64');
+  const script = "for(const f of JSON.parse(Buffer.from(process.argv[1],'base64').toString()))console.log(require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync(f)).digest('hex')+'  '+f)";
+  return {command: 'node -e "' + script + '" ' + encoded, args:['-e',script,encoded]};
+}
+function documentCommand(m:Manifest) {
+  return documentChecksum(m.documents.map(d=>d.path)).command;
 }
 export function verifyCriteria(m:Manifest,brief:unknown){
   const checkout=checksByPhase(m.verification).verify;
@@ -66,7 +72,7 @@ function reworkTaskIds(m:Manifest,scopes:FixScope[]){
   return scope.taskIds.length&&!scope.unresolved.length?scope.taskIds:null;
 }
 
-export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'>,run:HandoffRun,m:Manifest,criteria:ReturnType<typeof verifyCriteria>,facts:Fact[]){
+export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {message?:string},run:HandoffRun,m:Manifest,criteria:ReturnType<typeof verifyCriteria>,facts:Fact[]){
   const parsed=parseReplyGate(text,{allowVerifyCommitSuggestion:true});
   const retry=(reason:string)=>({decision:run.verifyRound>=run.verifyLimit?'manual':'retry',reason} as const);
   if(parsed.error||parsed.warning||parsed.gate?.gate!=='verify')return retry(parsed.error??parsed.warning??'Нет итогового Verify gate.');
@@ -76,8 +82,9 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'>,run:Han
   const checksum=documentCommand(m);
   const latest=(command:string)=>facts.reduce<Fact|undefined>((last,fact)=>
     matchesCheckCommand(fact.command,command)&&(!last||fact.seq>last.seq)?fact:last,undefined);
-  const docs=latest(checksum);
-  if(!docs||docs.exit!==0||!m.documents.every(d=>docs.output.split(/\r?\n/).includes(hash(d.text)+'  '+d.path)))return retry('Нет подтверждения чтения всех документов Run.');
+  const legacy='sha256sum -- '+m.documents.map(d=>shellArg(d.path)).join(' ');
+  const docs=latest(checksum) ?? (attempt.message?.split('\n').includes(legacy)?latest(legacy):undefined);
+  if(!docs||docs.exit!==0||!m.documents.every(d=>docs.output.split(/\r?\n/).some(line=>line===hash(d.text)+'  '+d.path || line===hash(d.text)+' *'+d.path)))return retry('Нет подтверждения чтения всех документов Run.');
   const commands=[...new Set(criteria.flatMap(c=>c.commands))].filter(command=>!matchesCheckCommand(command,checksum));
   if(!commands.length)return retry('План не задаёт команд для независимой проверки обязательных критериев.');
   const recorded=new Map(commands.map(command=>[command,latest(command)]));

@@ -1,3 +1,4 @@
+import { HandoffAttemptError } from './handoff-store.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { type Group, type GroupContext, type Task,prepareGroup,reserveGroup,waivedTasks } from './handoff-execution.ts';
 import type { HandoffStore } from './handoff-store.ts';
@@ -133,6 +134,7 @@ export class HandoffResults {
         return;
       }
       const coder=attempts.find(a=>a.taskId===String(id)&&a.role==='coder');
+      if(coder?.state==='failed' && coder.turnId)throw new HandoffAttemptError(coder.id,'Кодер не завершил задачу.');
       if(!coder||['cancelled','failed'].includes(coder.state))continue;
       if(coder.state!=='completed')throw new Error('Не подтверждено завершение кодера '+id);
       const current=run.taskId===String(id)?run:this.store.transition(this.event(run,'select_task',String(id)),{taskId:String(id),reason:null});
@@ -171,7 +173,7 @@ export class HandoffResults {
       if(!receipt.candidate){receipt.candidate=await c.capture(m);record();}
       const delta=await c.diff(run.candidate??group.snapshot,receipt.candidate);
       if(!delta.files.length && !(rework && receipt.candidate===rework.candidate && await this.warningOnly(run,m,c,rework)))
-        throw new Error('Task '+t.id+' не содержит изменений.');
+        throw new HandoffAttemptError(coder.id,'Task '+t.id+' не содержит изменений.',!!receipt.applied);
       const check=attempts.find(a=>a.role==='task_check'&&a.taskId===String(t.id)&&a.rowid>coder.rowid);
       if(!check){
         if(!c.settings.coder)throw new Error('Не выбрана модель кодера.');
@@ -181,16 +183,17 @@ export class HandoffResults {
           ...commands,...criteria.map(({task})=>'Критерий Task '+task.id+': '+task.detail),'Изменённые файлы: '+delta.files.join(', '),delta.diff,'Если создан штатный отчёт, закончи ответ строкой HANDOFF_REPORT и относительным путём через пробел.'].join('\n')});
         return;
       }
+      if(check.state==='failed')throw new HandoffAttemptError(check.id,'Проверка задачи прервана.');
       if(check.state!=='completed')return;
       const facts=await this.evidence(check,c.root,commands);
-      if(facts.length!==commands.length)throw new Error('Task '+t.id+': не все команды подтверждены журналом BB.');
+      if(facts.length!==commands.length)throw new HandoffAttemptError(check.id,'Task '+t.id+': не все команды подтверждены журналом BB.');
       const output=this.db.prepare('SELECT value FROM handoff_results WHERE attemptId=?').get(check.id) as {value:string};
       const file=output.value.trimEnd().match(/(?:^|\n)HANDOFF_REPORT ([^\n]+)$/)?.[1];
       if(file && c.report){const report=await c.report(file);for(const fact of facts)fact.report=report;}
       receipt.checked=facts;record();
     }
     const failed=receipt.checked.find(f=>f.exitCode!==0);
-    if(failed)throw new Error('Task '+t.id+': код выхода '+failed.exitCode+' · '+failed.outputRef);
+    if(failed)throw new HandoffAttemptError(coder.id,'Task '+t.id+': код выхода '+failed.exitCode+' · '+failed.outputRef,!!receipt.applied);
     if(await c.capture(m)!==receipt.candidate)throw new Error('Кандидат изменился во время проверки Task '+t.id+'.');
     if(rework){
       this.db.transaction(()=>{

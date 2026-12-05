@@ -1,3 +1,4 @@
+import { documentChecksum } from '../handoff-gates.ts';
 import { installTestSkills } from './handoff-skill-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -102,7 +103,7 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
       aggregatedOutput:cmd.stdout+cmd.stderr}},turn);return cmd.status;
   };
   const reviewed:string[]=[],refreshed:(number|null)[]=[];
-  let handled=0,reloaded=false,asked=false,answered=false;
+  let handled=0,reloaded=false,asked=false,answered=false,invalidPeer=false,recovered=false,interrupted=false,plannerRetried=false;
   for(let n=0;n<100;n++){
     await runtime.sweep();await tick();const r=await get();if(r.phase==='done')break;
     if(r.question?.startsWith('Как расположить')&&!answered){
@@ -124,9 +125,22 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
       await assert.rejects(rpc('coordinatorAction',confirmation),/Состояние Run изменилось/);
       await reload();
     }
+    if((outcome as {manual?:boolean}).manual && invalidPeer && !recovered){
+      const paused=r.revision;
+      await reload();await tick();await tick();assert.equal((await get()).revision,paused);
+      await rpc('outcomeAction',{runId:r.id,revision:paused,action:'restart',comment:'Повтори заключение в требуемом формате.'});
+      recovered=true;
+    }
+    if((outcome as {manual?:boolean}).manual && interrupted && !plannerRetried){
+      assert.match(r.reason??'',/прервана/);
+      await rpc('outcomeAction',{runId:r.id,revision:r.revision,action:'restart',comment:'Продолжи планирование.'});
+      plannerRetried=true;
+    }
     if(handled===sent.length)continue;
     const {role,id,turn,prompt}=sent[handled++];
+    if(role==='peer' && !explore && !invalidPeer){invalidPeer=true;finish(id,turn,'invalid peer report');continue;}
     if(role==='planner'){
+      if(explore && !interrupted){interrupted=true;event(id,'turn/completed',{status:'interrupted'},turn);continue;}
       assert.ok(prompt.includes(request));
       assert.equal(prompt.includes(quote),explore);
       if(!asked){
@@ -169,9 +183,9 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
       }
       finish(id,turn,'Локальная проверка прошла.');
     }else if(role==='verify'){
-      const command="sha256sum -- '"+entry+"'";
+      const command=documentChecksum([entry]).command;
       assert.ok(prompt.includes(command));assert.equal(r.verifyRound,1);
-      assert.equal(native(id,turn,command,'sha256sum',['--',entry]),0);
+      assert.equal(native(id,turn,command,process.execPath,documentChecksum([entry]).args),0);
       assert.equal(native(id,turn,'node verify.cjs',process.execPath,['verify.cjs']),0);
       assert.equal(native(id,turn,"node 'verify.cjs'",process.execPath,['verify.cjs']),0);
       assert.equal(native(id,turn,'node verify-other.cjs',process.execPath,['verify-other.cjs']),0);
@@ -195,11 +209,11 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
   assert.equal(answered,true);
   const ledger=await readFile(join(root,entry),'utf8');
   assert.match(ledger,/\[ \] Task 3/);assert.match(ledger,/\[x\] Task 4/);
-  assert.deepEqual(sent.map(s=>s.role),['planner','planner','improve','peer','coder','task_check','coder','task_check','verify','review','coder','task_check','verify','review']);
+  assert.deepEqual(sent.map(s=>s.role),['planner',...(explore?['planner']:[]),'planner','improve','peer',...(!explore?['peer']:[]),'coder','task_check','coder','task_check','verify','review','coder','task_check','verify','review']);
   assert.equal(new Set(sent.filter(s=>['coder','verify','review'].includes(s.role)).map(s=>s.id)).size,7);
   assert.match((await rpc('handoffOutcome') as {summary:string}).summary,/not_required/);await tick();
   assert.equal((await rpc('handoffMode') as {mode:string}).mode,'off');assert.equal(await rpc('handoffStatus',{threadId:'neighbor'}),null);
-  begin(parent,'discuss','Обсудим результат');await tick();assert.equal((await get()).id,done.id);assert.equal(sent.length,14);
+  begin(parent,'discuss','Обсудим результат');await tick();assert.equal((await get()).id,done.id);assert.equal(sent.length,15);assert.equal(plannerRetried,explore);assert.equal(recovered,!explore);
   const attempts = new HandoffRuntime(new HandoffStore(h.bb.storage.database(),h.bb.log),h.bb).attempts(done.id);
   for(const a of attempts){assert.equal(JSON.parse(a.requested).model,'chosen');assert.equal(a.reportedModel,null);}
   t.diagnostic('SDK fixture '+done.id+'; R1 '+reviewed[0]+'; R2 '+reviewed[1]+'; node refresh.cjs exit '+refreshed.join(' → '));

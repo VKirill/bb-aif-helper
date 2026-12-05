@@ -1,3 +1,4 @@
+import { HandoffAttemptError } from './handoff-store.ts';
 import type { WorkerCopy } from './handoff-execution.ts';
 import { WORKTREE_PROVIDER_ID,worktreeInputs } from './worktree-provider.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
@@ -258,7 +259,7 @@ export class HandoffRuntime {
     const run = this.store.get(a.runId);
     if (a.state === 'reserved') {
       if (run.stopping) this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE id=? AND state='reserved'").run(a.id);
-      else if (a.reason !== spawnRejected) await this.dispatch(a, run);
+      else if (!this.store.recovery(run) && a.reason !== spawnRejected) await this.dispatch(a, run);
       return;
     }
     const t = await this.locate(a, run);
@@ -290,8 +291,11 @@ export class HandoffRuntime {
     this.db.prepare(`UPDATE handoff_attempts SET state='sent',threadId=?,environmentId=?,turnId=?,requestId=?,sessionId=?,effective=?,reportedModel=?,fallback=?,reason=? WHERE id=?`)
       .run(t.id,a.environmentId, trace.turnId, trace.requestId, trace.sessionId, trace.execution ? JSON.stringify({ ...trace.execution, providerId: t.providerId }) : null,
         trace.fallback?.to ?? null, trace.fallback ? JSON.stringify(trace.fallback) : null, reason, a.id);
-    if(reason && a.role==='verify' && trace.turnId && trace.status && !mismatch){
-      this.db.prepare("UPDATE handoff_attempts SET state='failed' WHERE id=? AND state='sent'").run(a.id);
+    if(reason && trace.turnId && trace.status){
+      this.db.transaction(()=>{
+        this.db.prepare("UPDATE handoff_attempts SET state='failed' WHERE id=? AND state='sent'").run(a.id);
+        if(a.role!=='verify')this.store.pause(this.store.get(run.id),new HandoffAttemptError(a.id,reason));
+      }).immediate();
       return;
     }
     if (reason) {

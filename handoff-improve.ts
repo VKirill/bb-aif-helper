@@ -1,3 +1,4 @@
+import { HandoffAttemptError } from './handoff-store.ts';
 import { z } from 'zod';
 import { reportBlock, type Manifest } from './handoff-plan-model.ts';
 import type { HandoffStore } from './handoff-store.ts';
@@ -164,29 +165,32 @@ export class HandoffImprove {
       this.send(run,c,current,r,false); return;
     }
     if (r.status==='choice' || r.status==='closed') return;
-    const row=this.db.prepare('SELECT a.state,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.role=? AND a.round=? AND a.planVersion=? ORDER BY a.rowid DESC LIMIT 1')
-      .get(run.id,r.status,n,r.version) as {state:string;value:string}|undefined;
+    const row=this.db.prepare('SELECT a.id,a.state,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.role=? AND a.round=? AND a.planVersion=? ORDER BY a.rowid DESC LIMIT 1')
+      .get(run.id,r.status,n,r.version) as {id:string;state:string;value:string}|undefined;
+    if(row?.state==='failed')throw new HandoffAttemptError(row.id,'Проверка плана прервана.');
     if (row?.state!=='completed' || !row.value) return;
-    if (r.status==='improve') {
-      const out=result.parse(reportBlock('handoff-improve',row.value));
-      if (out.version!==r.version) throw new Error('Отчёт Improve относится к другой версии.');
-      unique(out.proposals.map(p=>p.id));
-      r.proposals=out.proposals;
-      if (c.settings.peer) { this.send(run,c,current,r,true); return; }
-    } else {
-      const out=peerResult.parse(reportBlock('handoff-peer',row.value));
-      if (out.version!==r.version) throw new Error('Заключение peer относится к другой версии.');
-      r.proposals.push(...out.additions); unique(r.proposals.map(p=>p.id)); unique(out.opinions.map(o=>o.id));
-      if (r.proposals.length!==out.opinions.length || out.opinions.some(o=>!r!.proposals.some(p=>p.id===o.id))) throw new Error('Неполное заключение peer.');
-      r.opinions=out.opinions;
-      if (out.opinions.some(o=>o.verdict==='refine')) {
-        for (const o of out.opinions.filter(o=>o.verdict==='refine')) {
-          if (!o.revised || o.revised.id!==o.id) throw new Error('Peer не вернул уточнённую формулировку.');
-          r.proposals[r.proposals.findIndex(p=>p.id===o.id)]=o.revised;
+    try {
+      if (r.status==='improve') {
+        const out=result.parse(reportBlock('handoff-improve',row.value));
+        if (out.version!==r.version) throw new Error('Отчёт Improve относится к другой версии.');
+        unique(out.proposals.map(p=>p.id));
+        r.proposals=out.proposals;
+        if (c.settings.peer) { this.send(run,c,current,r,true); return; }
+      } else {
+        const out=peerResult.parse(reportBlock('handoff-peer',row.value));
+        if (out.version!==r.version) throw new Error('Заключение peer относится к другой версии.');
+        r.proposals.push(...out.additions); unique(r.proposals.map(p=>p.id)); unique(out.opinions.map(o=>o.id));
+        if (r.proposals.length!==out.opinions.length || out.opinions.some(o=>!r!.proposals.some(p=>p.id===o.id))) throw new Error('Неполное заключение peer.');
+        r.opinions=out.opinions;
+        if (out.opinions.some(o=>o.verdict==='refine')) {
+          for (const o of out.opinions.filter(o=>o.verdict==='refine')) {
+            if (!o.revised || o.revised.id!==o.id) throw new Error('Peer не вернул уточнённую формулировку.');
+            r.proposals[r.proposals.findIndex(p=>p.id===o.id)]=o.revised;
+          }
+          this.send(run,c,current,r,true); return;
         }
-        this.send(run,c,current,r,true); return;
       }
-    }
+    } catch (error) { throw new HandoffAttemptError(row.id,error); }
     this.offer(run,c,current,r);
   }
 }

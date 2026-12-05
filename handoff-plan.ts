@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import type { z } from 'zod';
-import { Reader, parseYaml, safeRelative } from './reader.ts';
+import { Reader, installedHandoffSkill, parseYaml, safeRelative } from './reader.ts';
 import { checkCommandsInMarkdown, markdownOutsideFences, parseCheckCommands } from './handoff-commands.ts';
 import { parsePlanTasksWithDetails } from './parallel-plan.ts';
 import { handoffWorkspace } from './handoff-workspace.ts';
@@ -83,16 +83,14 @@ function section(doc: string, heading: RegExp, preserveIndent = false) {
 }
 
 async function installedFormat(read: Reader) {
-  const meta = await read.json('.ai-factory.json');
-  const agent = (Array.isArray(meta?.agents) ? meta.agents : [meta]).find(a => ['codex','codex-app','universal'].includes(a?.id ?? a?.agent));
-  const rel = safeRelative((agent?.skillsDir ?? '') + '/aif-plan');
-  const skill = await read.skill(rel + '/SKILL.md',meta ?? {});
-  const dir = await realpath(path.join(read.root,rel));
-  const files = ['TASK-FORMAT','ULTRA-FORMAT'];
-  const hashes = await Promise.all(files.map(async name => digest(await read.read(path.relative(read.root,path.join(dir,'references',name + '.md'))) ?? '')));
-  if (!skill?.match(/^version: 1\.0\.0$/m) || hashes.join(':') !== 'cc9c4a4e1ddcb64dac5486cabc93d7f3609981c7b0c17336d73409e40696c46e:95f7c5269c154eba292912e8b0af1b855e5ec3ddf565502b88c255e9233104ef')
+  const skill = await installedHandoffSkill(read,'aif-plan');
+  if (!skill) throw new Error('В проекте отсутствует aif-plan.');
+  const dir = await realpath(path.join(read.root,skill.rel,'references'));
+  const formats = await Promise.all(['TASK-FORMAT','ULTRA-FORMAT'].map(async name =>
+    (await read.read(path.relative(read.root,path.join(dir,name + '.md')).split(path.sep).join('/')) ?? '').replace(/\r\n/g,'\n')));
+  if (!/^version: 1\.\d+\.\d+\s*$/m.test(skill.text) || !formats[0].includes('## Settings') || !formats[1].includes('## Phase Index'))
     throw new Error('Установленная версия шаблона aif-plan не поддерживается.');
-  return 'aif-plan/1.0.0:' + hashes.join(':');
+  return 'aif-plan/1.0.0:' + formats.map(digest).join(':');
 }
 
 export function taskCheckCommands(manifest: Manifest, tasks = manifest.tasks) {

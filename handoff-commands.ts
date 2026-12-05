@@ -197,6 +197,12 @@ export const shellArg = (value: string) => "'" + value.replaceAll("'", "'\\''") 
 
 export function matchesCheckCommand(actual: string, expected: string) {
   const doubleQuoted = '"' + expected.replace(/["\\$`]/g, '\\$&') + '"';
-  return actual === expected || ['/bin/bash -lc ', '/bin/sh -c '].some(prefix =>
-    actual === prefix + shellArg(expected) || actual === prefix + doubleQuoted);
+  if (actual === expected) return true;
+  const posix = /^(?:(?:\/bin\/|\/usr\/bin\/)?(?:ba|z)?sh) -(?:lc|c) (.+)$/s.exec(actual);
+  if (posix) return posix[1] === shellArg(expected) || posix[1] === doubleQuoted;
+  const windows = /^(?:"(?:[A-Z]:\\[^"]*\\)?(powershell|pwsh|cmd)\.exe"|(?:[A-Z]:\\[^\s"]*\\)?(powershell|pwsh|cmd)(?:\.exe)?) (.*)$/is.exec(actual);
+  if (!windows) return false;
+  const cmd = (windows[1] ?? windows[2]).toLowerCase() === 'cmd';
+  const suffix = (cmd ? /^(?:\/d )?(?:\/s )?\/c (.+)$/is : /^(?:(?:-NoProfile|-NoLogo|-NonInteractive) )*-Command (.+)$/is).exec(windows[3]);
+  return !!suffix && (suffix[1] === expected || suffix[1] === '"' + expected + '"');
 }

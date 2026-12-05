@@ -22,6 +22,9 @@ test('migration opens populated strict and Helper storage without importing stri
   const db = h.bb.storage.database();
   assert.equal(legacyMigrations.length, 14);
   h.bb.storage.migrate(db, legacyMigrations);
+  // Existing forks already created the legacy table; new Helper installations never need it.
+  assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name='strict_runs'").get(), undefined);
+  db.exec('CREATE TABLE strict_runs(id TEXT, project_id TEXT, base_root TEXT, base_sha TEXT)');
   db.prepare("INSERT INTO strict_runs(id,project_id,base_root,base_sha) VALUES ('old','project','/old','sha')").run();
   db.prepare("INSERT INTO project_modes VALUES ('project',1,1)").run();
   await plugin(h.bb);

@@ -71,6 +71,8 @@ test('fresh per-model read-only attempts share the verified candidate and aggreg
   assert.equal(packet!.sources[0].draft.observations,'Статический обзор снимка.\nПроверен вызывающий модуль.');
   let dispatches=0;
   const reviewRoot = await reviewProject(t);
+  await writeFile(join(reviewRoot,'.ai-factory.json'),JSON.stringify({agents:[{id:'universal',skillsDir:'.agents/skills'},{id:'codex',skillsDir:'.codex/skills'}]}));
+  await writeFile(join(reviewRoot,'.codex/skills/aif-review/references/check-workflow.mjs'),"throw Error('project JavaScript must not execute')");
   const helper=async(operation:'prepare'|'finish',payload:unknown)=>JSON.parse(await reviewHelper({root:reviewRoot,operation,payload:JSON.stringify(payload)}));
   const explicit={...c,settings:{...settings,check:true,coupling:true,checkModel:model('validator')},helper};
   const items:Finding[]=[packet!.items[0],{...packet!.items[0],id:'tests.weak',section:'suggestion',mandatory:true}];

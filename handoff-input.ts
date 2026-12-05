@@ -28,7 +28,8 @@ export class HandoffInput {
     const row = this.db.prepare('SELECT mode FROM handoff_modes WHERE threadId=?').get(threadId) as { mode: string } | undefined;
     return row ? JSON.parse(row.mode) : null;
   }
-  view(threadId: string): View { return this.read(threadId) ?? off; }
+  view(threadId: string): View { const mode=this.read(threadId);
+    return mode?.mode==='active' && mode.runId ? {...mode,interview:this.store.get(mode.runId).phase==='grilling'} : mode ?? off; }
   instructions(threadId: string) {
     const m = this.read(threadId);
     if (m && m.settings.explore !== false && (['arming','armed'].includes(m.mode) || (m.mode === 'active' && this.store.latest(threadId)?.phase === 'grilling'))) {

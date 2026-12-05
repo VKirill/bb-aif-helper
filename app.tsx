@@ -1556,7 +1556,7 @@ function HandoffRunCard() {
         <Input aria-label="Описание исправления" placeholder="Task N и описание исправления" value={comment} onChange={event=>setComment(event.target.value)} />
         {(current.phase==='done'?['approve_done','request_changes'] as const:['restart'] as const).map(action=>
           <Button key={action} variant="outline" disabled={action!=='approve_done'&&!comment.trim()} onClick={async()=>{
-            try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment});setError('');}
+            try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment});setComment('');setError('');}
             catch(e){setError(e instanceof Error?e.message:String(e));}
           }}>{{approve_done:'Подтвердить результат',request_changes:'Запросить изменения',restart:'Возобновить после разбора'}[action]}</Button>)}
         {error && <span role="alert">{error}</span>}
@@ -1579,7 +1579,7 @@ function HandoffRunCard() {
         <Input aria-label="Комментарий к плану" value={comment} onChange={event=>setComment(event.target.value)} />
         {([['start_implementation','Начать реализацию'],['request_replanning','Вернуть на планирование'],['fast_fix','Исправить план']] as const).map(([action,label])=>
           <Button key={action} variant="outline" disabled={action!=='start_implementation' && !comment.trim()} onClick={async()=>{
-            try { await rpc.call('readyAction',{threadId,runId:current.id,revision:current.revision,action,comment}); setError(''); }
+            try { await rpc.call('readyAction',{threadId,runId:current.id,revision:current.revision,action,comment}); setComment('');setError(''); }
             catch(e){setError(e instanceof Error?e.message:String(e));}
           }}>{label}</Button>)}
         {error && <span role="alert">{error}</span>}
@@ -1640,7 +1640,8 @@ function AifModeAction() {
   const selectionRequest = useRef(0);
   useEffect(() => {
     if (!threadId || !mode?.activation) return;
-    if (!['armed','active','off'].includes(mode.mode)) return;
+    if (mode.mode !== 'armed' && mode.mode !== 'off' && !(mode.mode === 'active' && mode.interview)) return;
+    if (!composer.selection) return;
     const restore = mode.mode === 'off';
     const key = mode.activation + (restore ? '-restore' : JSON.stringify(mode.planner));
     if (applied.current === key || (restore && !applied.current)) return;
@@ -1658,7 +1659,8 @@ function AifModeAction() {
       } catch (e) {
         if (!mounted.current || generation !== selectionRequest.current) return;
         setError(e instanceof Error ? e.message : String(e));
-        if (!restore) await rpc.call('stopHandoff', { threadId, toAif: false }).catch(() => {});
+        if (mode.mode==='armed' && mode.activation)
+          await rpc.call('stopHandoff',{threadId,toAif:false,armedActivation:mode.activation}).catch(()=>{});
       }
     })();
   }, [composer, mode, rpc, threadId]);

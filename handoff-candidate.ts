@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdir, readFile, writeFile, readdir, realpath, readlink, lstat, link, unlink, rename } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, readdir, realpath, readlink, lstat, link, unlink, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { Reader, safeRelative } from './reader.ts';
@@ -28,6 +28,12 @@ async function vault(root:string,runId:string,storage:string){
   if(!/^[a-f\d-]{36}$/i.test(runId))throw new Error('Некорректный ID Run.');
   const folder=path.join(storage,digest(await realpath(root)),runId);
   await mkdir(folder,{recursive:true,mode:0o700});return folder;
+}
+export async function releaseCandidateFiles(input:{root:string;runId:string},storage=storageRoot()) {
+  if(!/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(input.runId))throw new Error('Некорректный ID Run.');
+  const folder=path.join(storage,digest(await realpath(input.root)),input.runId);
+  await rm(folder,{recursive:true,force:true});
+  return {released:true as const};
 }
 async function persist(folder:string,name:string,data:Buffer|string){
   const dest=path.join(folder,name),tmp=dest+'.'+randomUUID();
@@ -187,7 +193,7 @@ export async function preparePatch(input:{root:string;worker:string;runId:string
       if(!meta)continue;
       const [mode,blob]=meta.split(' ');
       if(!['120000','100644','100755'].includes(mode))throw new Error('Неподдерживаемый тип объекта Git.');
-      const bytes=await git(top,['cat-file','blob',blob]);
+      const bytes=await git(top,mode==='120000'?['cat-file','blob',blob]:['cat-file','--filters','--path='+item.file,blob],idx);
       item.after={kind:mode==='120000'?'link':'file',mode:mode==='120000'?0o777:parseInt(mode,8)&0o777,hash:digest(bytes)};
     }
   } finally {await unlink(idx).catch(e=>{if(e.code!=='ENOENT')throw e;});}
@@ -209,6 +215,27 @@ export async function applyPatch(input:{root:string;runId:string;id:string;recov
   const actual=await Promise.all(p.paths.map(e=>imageAt(top,e.file)));
   if(!actual.every((image,i)=>match(image,p.paths[i].after)))throw new Error('Состояние файлов изменилось после переноса.');
   return {applied:true as const};
+}
+
+export async function proofTree(root:string,runId:string,proof:Proof,index:string,storage=storageRoot()) {
+  await applyProof(scalar(await git(root,['rev-parse','--show-toplevel'])),await vault(root,runId,storage),index,proof);
+}
+
+export type Proof=({diff:string}|{transfer:string})[];
+async function applyProof(top:string,folder:string,idx:string,proof:Proof) {
+  for(const source of proof){
+    let patch:string;
+    if('transfer' in source){
+      const transfer=await object<Patch>(folder,'transfer',source.transfer);
+      patch=path.join(folder,'patch-'+transfer.hash);
+      if(digest(await readFile(patch))!==transfer.hash)throw new Error('Патч исполнителя повреждён.');
+    }else{
+      const name='turn-diff-'+digest(source.diff);
+      await persist(folder,name,source.diff);patch=path.join(folder,name);
+    }
+    try{await git(top,['apply','--cached',patch],idx);}
+    catch{throw new Error('Не удалось подтвердить состав коммита по патчу кодера.');}
+  }
 }
 
 // The persisted commit object identifies an acknowledged commit even if the host reply was lost.
@@ -247,13 +274,16 @@ export async function commitCandidate(input:{root:string;runId:string;branch:str
         const initial=before.get(file);
         const entry=scalar(await git(root,['ls-tree','-z',end.head,'--',file])).split('\t')[0].split(' ');
         const mode=(i:Image)=>i.kind==='link'?'120000':(i.mode&0o111)?'100755':'100644';
-        if(initial?(!entry[2]||mode(initial)!==entry[0]||digest(await git(root,['cat-file','blob',entry[2]]))!==initial.hash):!!entry[2])
+        const blobId=async(image:Image,write:boolean)=>{
+          const blobFile=path.join(folder,'blob-'+image.hash);
+          if(digest(await readFile(blobFile))!==image.hash)throw new Error('Снимок повреждён.');
+          return scalar(await git(root,['hash-object',...(write?['-w']:[]),image.kind==='link'?'--no-filters':'--path='+file,blobFile]));
+        };
+        if(initial?(!entry[2]||mode(initial)!==entry[0]||await blobId(initial,false)!==entry[2]):!!entry[2])
           throw new Error('Путь содержал постороннюю правку до задачи: '+file);
         const next=after.get(file);
         if(next){
-          const blobFile=path.join(folder,'blob-'+next.hash);
-          if(digest(await readFile(blobFile))!==next.hash)throw new Error('Снимок повреждён.');
-          const oid=scalar(await git(root,['hash-object','-w','--no-filters',blobFile]));
+          const oid=await blobId(next,true);
           await git(root,['update-index','--add','--cacheinfo',mode(next),oid,file],idx);
         }else await git(root,['update-index','--force-remove','--',file],idx);
       }
@@ -261,19 +291,7 @@ export async function commitCandidate(input:{root:string;runId:string;branch:str
       // A project-wide snapshot also sees edits from other people. Rebuild the proposed tree from coder turns alone.
       await git(root,['read-tree',end.head],idx);
       const top=scalar(await git(root,['rev-parse','--show-toplevel']));
-      for(const source of input.proof){
-        let patch:string;
-        if('transfer' in source){
-          const transfer=await object<Patch>(folder,'transfer',source.transfer);
-          patch=path.join(folder,'patch-'+transfer.hash);
-          if(digest(await readFile(patch))!==transfer.hash)throw new Error('Патч исполнителя повреждён.');
-        }else{
-          const name='turn-diff-'+digest(source.diff);
-          await persist(folder,name,source.diff);patch=path.join(folder,name);
-        }
-        try{await git(top,['apply','--cached',patch],idx);}
-        catch{throw new Error('Не удалось подтвердить состав коммита по патчу кодера.');}
-      }
+      await applyProof(top,folder,idx,input.proof);
       if(scalar(await git(root,['write-tree'],idx))!==tree)throw new Error('Часть изменений не подтверждена журналом исполнителей.');
 
       const sha=scalar(await git(root,['commit-tree',tree,'-p',end.head,'-m','feat: complete Handoff '+input.runId,'-m','Candidate: '+input.candidate]));

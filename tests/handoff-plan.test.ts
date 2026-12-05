@@ -1,8 +1,10 @@
+import { testBash } from './handoff-test-shell.ts';
+import { documentChecksum } from '../handoff-gates.ts';
 import { installTestSkills } from './handoff-skill-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
-import { join, dirname } from 'node:path';
+import { join, dirname, posix } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync,spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -56,12 +58,12 @@ for (const mode of ['fast','full','ultra'] as const) test(mode + ' preserves a p
   const old = await planDestination({root,options:o});
   const doc = body(o);
   await write(root,old.entry,doc);
-  if (mode === 'ultra') await write(root,join(dirname(old.entry),phaseName),phase);
+  if (mode === 'ultra') await write(root,posix.join(posix.dirname(old.entry),phaseName),phase);
   const read = () => loadManifest({root,options:o,entry:old.entry,evidence});
   const a = await read();
   assert.equal(a.tasks[0].id,1); assert.equal(a.documents.length,mode === 'ultra' ? 2 : 1);
   assert.deepEqual(checkCommandsInMarkdown(a.tasks[0].detail),['node --check app.js']);
-  const checkFile=mode==='ultra'?join(dirname(old.entry),phaseName):old.entry;
+  const checkFile=mode==='ultra'?posix.join(posix.dirname(old.entry),phaseName):old.entry;
   const checkDoc=mode==='ultra'?phase:doc;
   await write(root,checkFile,checkDoc.replace('Проверка: `node --check app.js`','Проверить синтаксис.'));
   await assert.rejects(read,error=>error instanceof Error && error.message.includes(checkFile) && error.message.includes('команды проверки Task 1'));
@@ -76,15 +78,26 @@ for (const mode of ['fast','full','ultra'] as const) test(mode + ' preserves a p
   await assert.rejects(read,/granularity/);
   await write(root,old.entry,doc);
   if (mode === 'ultra') {
-    const file = join(dirname(old.entry),phaseName);
+    const file = posix.join(posix.dirname(old.entry),phaseName);
     await write(root,file,phase + '\nChanged last phase.');
     assert.notEqual((await read()).version,a.version);
     await write(root,file,phase + '\n' + phase); await assert.rejects(read,/связь Task/);
-    await write(root,file,phase); await write(root,join(dirname(old.entry),'phase-02-other.md'),phase);
+    await write(root,file,phase); await write(root,posix.join(posix.dirname(old.entry),'phase-02-other.md'),phase);
     await assert.rejects(read,/несвязанная/);
     await rm(join(root,file)); await assert.rejects(read,/отсутствует/);
   }
-  await write(root,'.codex/skills/aif-plan/references/TASK-FORMAT.md','unknown');
+  const formatPath='.codex/skills/aif-plan/references/TASK-FORMAT.md';
+  const reference=await readFile(join(root,formatPath),'utf8');
+  await write(root,formatPath,reference.replace(/\r?\n/g,'\r\n')+'\r\nUpdated commentary.\r\n');
+  await write(root,'.ai-factory.json',JSON.stringify({agents:[{id:'universal',skillsDir:'.agents/skills'},{id:'codex',skillsDir:'.codex/skills'}]}));
+  // Restore a complete plan before checking a compatible template upgrade.
+  await write(root,old.entry,doc);
+  if(mode==='ultra'){
+    await write(root,posix.join(posix.dirname(old.entry),phaseName),phase);
+    await rm(join(root,posix.dirname(old.entry),'phase-02-other.md'),{force:true});
+  }
+  await read();
+  await write(root,formatPath,'unknown');
   await assert.rejects(read,/не поддерживается/);
 });
 
@@ -117,7 +130,7 @@ test('shell verification blocks preserve conditionals and report independent che
   const m=await loadManifest({root,entry,options,evidence});
   const commands=checkCommandsInMarkdown(m.tasks[0].detail);
   assert.deepEqual(commands,[conditional,...independent,'node --version']);
-  const run=(command:string)=>spawnSync('/bin/bash',['-lc',command],{cwd:root,encoding:'utf8'}).status;
+  const run=(command:string)=>spawnSync(testBash,['-lc',command],{cwd:root,encoding:'utf8'}).status;
   assert.equal(run(independent.join('\n')),0);
   assert.deepEqual(commands.map(run),[0,7,0,0]);
 
@@ -161,7 +174,7 @@ test('Checks retains inline commands through prose and a fenced script until the
   const m=await loadManifest({root,entry,options,evidence});
   const commands=checkCommandsInMarkdown(m.tasks[0].detail);
   assert.deepEqual(commands,[green,script,red]);
-  assert.deepEqual(commands.map(command=>spawnSync('/bin/bash',['-lc',command],{cwd:root,encoding:'utf8'}).status),[0,0,1]);
+  assert.deepEqual(commands.map(command=>spawnSync(testBash,['-lc',command],{cwd:root,encoding:'utf8'}).status),[0,0,1]);
 });
 
 test('Markdown scopes a Checks item to its descendants and preserves its full command list',async t=>{
@@ -185,7 +198,7 @@ test('Markdown scopes a Checks item to its descendants and preserves its full co
   const m=await loadManifest({root,entry,options,evidence});
   const commands=checkCommandsInMarkdown(m.tasks[0].detail);
   assert.deepEqual(commands,['node --check check.cjs','node check.cjs','test ! -e optional-file']);
-  assert.deepEqual(commands.map(command=>spawnSync('/bin/bash',['-lc',command],{cwd:root,encoding:'utf8'}).status),[0,0,0]);
+  assert.deepEqual(commands.map(command=>spawnSync(testBash,['-lc',command],{cwd:root,encoding:'utf8'}).status),[0,0,0]);
 });
 
 test('Markdown keeps Checks scope across both CommonMark paragraph continuations',async t=>{
@@ -209,7 +222,7 @@ test('Markdown keeps Checks scope across both CommonMark paragraph continuations
     const m=await loadManifest({root,entry,options,evidence});
     const commands=checkCommandsInMarkdown(m.tasks[0].detail);
     assert.deepEqual(commands,[required,'node check.cjs']);
-    assert.deepEqual(commands.map(command=>spawnSync('/bin/bash',['-lc',command],{cwd:root,encoding:'utf8'}).status),[1,0]);
+    assert.deepEqual(commands.map(command=>spawnSync(testBash,['-lc',command],{cwd:root,encoding:'utf8'}).status),[1,0]);
   }
 });
 
@@ -238,7 +251,7 @@ for(const mode of ['fast','full'] as const) test(mode+' keeps checklist source s
       const commands=verifyCriteria(plan,brief).find(item=>item.id==='T1')?.required;
       assert.deepEqual(commands,required);
     }
-    const run=(command:string)=>spawnSync('/bin/bash',['-lc',command],{cwd:root,encoding:'utf8'}).status;
+    const run=(command:string)=>spawnSync(testBash,['-lc',command],{cwd:root,encoding:'utf8'}).status;
     assert.deepEqual(required.map(run),[0,0]);
     assert.equal(run('test -s excluded-file'),1);
   }
@@ -304,8 +317,8 @@ test('Verify ignores all command forms in excluded Markdown scopes and still req
     ({id:c.id,action:c.command??syntax,observation:'Проверен код выхода.',outcome:'pass'}))})
     +'\n'+report('aif-gate-result',{schema_version:1,gate:'verify',status:'pass',blocking:false,blockers:[],affected_files:[],
       suggested_next:{command:null,reason:null}});
-  const facts=()=>["sha256sum -- '"+entry+"'",syntax,behavior,release,...excluded].map((command,i)=>{
-    const observed=spawnSync('/bin/bash',['-lc',command],{cwd:root,encoding:'utf8'});
+  const facts=()=>[documentChecksum([entry]).command,syntax,behavior,release,...excluded].map((command,i)=>{
+    const observed=spawnSync(testBash,['-lc',command],{cwd:root,encoding:'utf8'});
     return {seq:i+1,command,output:observed.stdout,exit:observed.status!};
   });
   const failing=facts();
@@ -334,7 +347,7 @@ test('shell verification mode ends at sibling list items and headings',async t=>
     await write(root,entry,body(options).replace('Two elements after refresh.',text.join('\n')));
     return checkCommandsInMarkdown((await loadManifest({root,entry,options,evidence})).verification,true);
   };
-  const exec=(command:string)=>spawnSync('/bin/bash',['-lc',command],{cwd:root,encoding:'utf8'}).status;
+  const exec=(command:string)=>spawnSync(testBash,['-lc',command],{cwd:root,encoding:'utf8'}).status;
 
   const mixed=await load([separate,fence(split.join('\n')),'','2. Verify expected exit 7 in one shell script.',fence(handled)]);
   assert.deepEqual(mixed,[...split,handled]);
@@ -369,7 +382,7 @@ test('Markdown can declare separate checks using project executables',async t=>{
   const m=await loadManifest(input);
   const commands=checkCommandsInMarkdown(m.verification,true);
   assert.deepEqual(commands,checks);
-  const run=(command:string)=>spawnSync('/bin/bash',['-lc',command],{cwd:root,encoding:'utf8'}).status;
+  const run=(command:string)=>spawnSync(testBash,['-lc',command],{cwd:root,encoding:'utf8'}).status;
   assert.equal(run(checks.join('\n')),0);
   assert.deepEqual(commands.map(run),[1,0]);
   for(const grouped of [checks,['false','true']]){
@@ -400,7 +413,7 @@ test('verification fences preserve heredocs, handled failures, and shared shell 
     .replace('Two elements after refresh.',fence(heredoc,'  '));
   await write(root,entry,doc);
   const m=await loadManifest({root,entry,options,evidence});
-  const run=(command:string)=>spawnSync('/bin/bash',['-lc',command],{cwd:root,encoding:'utf8'});
+  const run=(command:string)=>spawnSync(testBash,['-lc',command],{cwd:root,encoding:'utf8'});
   for(const markdown of [m.tasks[0].detail,m.verification]){
     const [command]=checkCommandsInMarkdown(markdown);
     const result=run(command);
@@ -431,7 +444,7 @@ for(const mode of ['fast','full','ultra'] as const) test(mode+' ignores Markdown
   const taskCommands=checkCommandsInMarkdown(m.tasks[0].detail);
   assert.deepEqual(taskCommands,expected);
   assert.deepEqual(checkCommandsInMarkdown(m.verification,true),[script]);
-  const result=spawnSync('/bin/bash',['-lc',taskCommands[1]],{cwd:root,encoding:'utf8'});
+  const result=spawnSync(testBash,['-lc',taskCommands[1]],{cwd:root,encoding:'utf8'});
   assert.equal(result.status,1);
   assert.equal(result.stdout,'## Fixture heading\n## Task 99: fixture\n');
 });
@@ -618,7 +631,7 @@ for(const exit of [0,1])for(const withReport of [false,true])test('manual fast_f
     const output=spawnSync(process.execPath,['--check','app.js'],{cwd:root,encoding:'utf8'});
     row('item/completed',{item:{type:'commandExecution',cwd:root,command:'node --check app.js',exitCode:output.status,status:exit?'failed':'completed',aggregatedOutput:output.stdout+output.stderr}},'check');
     if(exit){
-      const wrapper=spawnSync('/bin/bash',['-lc','node','--check','app.js'],{cwd:root,encoding:'utf8'});
+      const wrapper=spawnSync(testBash,['-lc','node','--check','app.js'],{cwd:root,encoding:'utf8'});
       assert.equal(wrapper.status,0);
       row('item/completed',{item:{type:'commandExecution',cwd:root,command:'/bin/bash -lc node --check app.js',
         exitCode:wrapper.status,status:'completed',aggregatedOutput:wrapper.stdout+wrapper.stderr}},'check');

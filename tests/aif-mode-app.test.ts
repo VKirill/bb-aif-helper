@@ -203,6 +203,20 @@ test('the enabled mode button uses its own orange fill with a white factory icon
   } finally { slot.lifecycle.unmount(); }
 });
 
+test('opening an active background Run leaves the composer selection and Run alone',async()=>{
+  const stops:unknown[]=[];
+  const selected={providerId:'codex',model:'current',reasoningLevel:'high'};
+  const slot=renderSlot(modeAction,{},{
+    composer:{scope:{kind:'thread',threadId:'owner'},selection:selected},
+    rpc:{aifMode:()=>modeView(false),handoffMode:()=>({mode:'active',activation:'existing',planner:{...selected,model:'other'},previous:selected,reason:null,localAif:null}),
+      stopHandoff:input=>{stops.push(input);}}
+  });
+  try {
+    await waitFor(()=>assert.equal(slot.getByRole('button',{name:'Режим Handoff'}).getAttribute('aria-pressed'),'true'));
+    assert.equal(slot.inspection.composer.selection?.model,'current');
+    assert.deepEqual(stops,[]);
+  } finally {slot.unmount();}
+});
 test('Handoff activation preserves other mentions and attachments; only switching to Factory requires confirmation', async () => {
   const prior = { providerId: 'codex' as const, model: 'prior', reasoningLevel: 'high' };
   const planner = { ...prior, model: 'planner' };

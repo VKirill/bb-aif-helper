@@ -39,11 +39,12 @@ export const hostContract = defineRpcContract({
   reviewHelper:{input:z.object({root:z.string(),operation:z.enum(['prepare','finish']),payload:z.string()}),output:z.string()},
   saveTaskReport:{input:runFolder.extend({file:z.string()}),output:z.object({file:z.string(),hash:z.string()})},
   commitCandidate:{input:runFolder.extend({base:z.string(),candidate:z.string(),branch:z.string().min(1),proof:z.array(z.union([z.object({diff:z.string()}),z.object({transfer:z.string()})]))}),output:z.object({status:z.enum(['committed','no_changes']),sha:z.string().nullable()})},
+  releaseCandidateFiles:{input:runFolder,output:z.object({released:z.literal(true)})},
   captureCandidate:{input:runFolder.extend({git:z.boolean(),exclude:z.array(z.string())}),output:z.object({id:z.string(),head:z.string().nullable()})},
   candidateDiff:{input:runFolder.extend({base:z.string(),candidate:z.string()}),output:z.object({files:z.array(z.string()),deleted:z.array(z.string()),diff:z.string(),base:z.string(),candidate:z.string()})},
   preparePatch:{input:runFolder.extend({worker:z.string(),attempt:z.string(),sha:z.string(),exclude:z.array(z.string())}),output:z.object({id:z.string(),files:z.array(z.string())})},
   applyPatch:{input:runFolder.extend({id:z.string(),recover:z.boolean()}),output:z.object({applied:z.literal(true)})},
-  checkpointGroup: { input:z.object({root:z.string(),docs:z.array(documentSchema),branch:z.string().min(1)}),output:z.object({sha:z.string()}) },
+  checkpointGroup: { input:z.object({root:z.string(),docs:z.array(documentSchema),branch:z.string().min(1),accepted:z.object({runId:z.string().uuid(),candidate:z.string(),proof:z.array(z.union([z.object({diff:z.string()}),z.object({transfer:z.string()})]))}).optional()}),output:z.object({sha:z.string()}) },
   planDestination: { input: rootPlan, output: destinationSchema },
   preparePlanBranch: { input: rootPlan.extend({ destination: destinationSchema }), output: z.object({ ok: z.literal(true) }) },
   loadManifest: { input: rootPlan.extend({ entry: z.string(), evidence: evidenceSchema }), output: manifestSchema },
@@ -79,6 +80,7 @@ export const hostSignals = {
 };
 export const handoffModeView = z.object({
   mode: z.enum(['off','pending_if_busy','arming','armed','active','stopping']), activation: z.string().nullable(),
+  interview: z.boolean().optional(),
   research: researchSchema.extend({ offered: z.boolean(), environmentId: z.string() }).optional(),
   reason: z.string().nullable(), planner: roleSelection.nullable(), previous: roleSelection.nullable(), localAif: z.boolean().nullable(),
 });
@@ -102,7 +104,7 @@ export const rpcContract = defineRpcContract({
   handoffMode: { input: suggestionRequestSchema, output: handoffModeView, tags: input => [threadTag(input.threadId)] },
   setThreadResearch: { input: suggestionRequestSchema.extend({ activation: z.string(), patch: researchSchema.partial() }), output: handoffModeView },
   enableHandoff: { input: suggestionRequestSchema.extend({ previous: roleSelection.nullable() }), output: handoffModeView },
-  stopHandoff: { input: suggestionRequestSchema.extend({ toAif: z.boolean() }), output: handoffModeView },
+  stopHandoff: { input: suggestionRequestSchema.extend({ toAif: z.boolean(), armedActivation:z.string().optional() }), output: handoffModeView },
   handoffSettings: { input: suggestionRequestSchema.extend({ scope: scopeSchema }), output: settingsView,
     tags: input => ['handoff-settings', threadTag(input.threadId)] },
   setHandoffSettings: { input: suggestionRequestSchema.extend({ scope: scopeSchema, patch: profileSchema, inherit: settingsSchema.keyof().optional() }), output: settingsView },

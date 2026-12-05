@@ -225,19 +225,25 @@ async function upstream(repo: string, ref: string, signal?: AbortSignal): Promis
   return result;
 }
 
+export async function installedHandoffSkill(read: Reader, name: string) {
+  const meta = await read.json('.ai-factory.json') ?? {};
+  const installs = Array.isArray(meta.agents) ? meta.agents : [meta];
+  for (const id of ['codex','codex-app','universal']) {
+    const install = installs.find((item: any) => (item?.id ?? item?.agent) === id);
+    if (!install?.skillsDir) continue;
+    const rel = safeRelative(install.skillsDir + '/' + name);
+    const text = await read.skill(rel + '/SKILL.md', meta);
+    if (text) return { text, rel };
+  }
+  return null;
+}
+
 export async function handoffEntryFacts({ root, gitEnabled, inspectExplore = true }: { root: string; gitEnabled: boolean; inspectExplore?: boolean }) {
   const branch = gitEnabled ? (await git(root, ['branch','--show-current'])) || null : null;
   let skill: string | null = null;
   if (inspectExplore) {
     const read = new Reader(await fs.realpath(root));
-    const meta = await read.json('.ai-factory.json') ?? {};
-    const installs = Array.isArray(meta.agents) ? meta.agents : [meta];
-    for (const id of ['codex','codex-app','universal']) {
-      const install = installs.find((item: any) => (item?.id ?? item?.agent) === id);
-      if (!install?.skillsDir) continue;
-      skill = await read.skill(install.skillsDir + '/aif-explore/SKILL.md',meta);
-      if (skill) break;
-    }
+    skill = (await installedHandoffSkill(read,'aif-explore'))?.text ?? null;
   }
   return { explore: !!skill, grilling: !!skill?.includes('<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->'), branch };
 }
