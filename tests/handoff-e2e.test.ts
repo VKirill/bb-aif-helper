@@ -136,6 +136,10 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
       await rpc('outcomeAction',{runId:r.id,revision:r.revision,action:'restart',comment:'Продолжи планирование.'});
       plannerRetried=true;
     }
+    if(!explore && r.phase==='review' && (outcome as {manual?:boolean}).manual){
+      assert.match(r.reason??'',/refresh\.cjs/);
+      await rpc('outcomeAction',{runId:r.id,revision:r.revision,action:'restart',comment:'Исправь Task 1: refresh.cjs'});
+    }
     if(handled===sent.length)continue;
     const {role,id,turn,prompt}=sent[handled++];
     if(role==='peer' && !explore && !invalidPeer){invalidPeer=true;finish(id,turn,'invalid peer report');continue;}
@@ -194,13 +198,13 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
       finish(id,turn,block('handoff-verify',{candidate:r.candidate,plan:r.planVersion,criteria:[...(explore ? ['B1'] : []),'T1','T2','plan','C1'].map(id=>({
         id,action:id==='T2'?'node verify-other.cjs':id==='T1'?"node 'verify.cjs'":'node verify.cjs',observation:id==='T2'?'Значение равно 7.':'При открытии две карточки.',outcome:'pass'}))})+'\n'+block('aif-gate-result',gate));
     }else if(role==='review'){
-      reviewed.push(r.candidate!);assert.equal(r.reviewRound,reviewed.length);
+      reviewed.push(r.candidate!);assert.equal(r.reviewRound,explore?reviewed.length:1);
       assert.match(prompt,/Команды, назначенные планом на Review/);
       assert.equal(r.taskId,reviewed.length===1?'2':'1');
       const exit=native(id,turn,'node refresh.cjs',process.execPath,['refresh.cjs']);refreshed.push(exit);
-      const items=exit?[{id:'refresh',section:'critical',text:'После refresh пропадает вторая карточка',files:['app.cjs'],input:'обновление',expected:'2',actual:'1',impact:'потеря карточки',evidence:'node refresh.cjs',mandatory:true,basisFiles:['app.cjs']}]:[];
+      const items=exit&&explore?[{id:'refresh',section:'critical',text:'После refresh пропадает вторая карточка',files:['app.cjs'],input:'обновление',expected:'2',actual:'1',impact:'потеря карточки',evidence:'node refresh.cjs',mandatory:true,basisFiles:['app.cjs']}]:[];
       finish(id,turn,block('handoff-review',{candidate:r.candidate,round:r.reviewRound,observations:'Проверено обновление экрана.',items,resolved:exit?[]:[{id:'review.refresh',evidence:'node refresh.cjs завершился с кодом 0: после обновления две карточки',basisFiles:['app.cjs']}],
-        changes:[{file:'app.cjs',taskId:'1',reason:'Формирование карточек',behavior:true},{file:'other.cjs',taskId:'2',reason:'Независимое значение',behavior:true}]})+'\n'+block('aif-gate-result',{schema_version:1,gate:'review',status:exit?'fail':'pass',blocking:!!exit,
+        changes:[{file:'app.cjs',taskId:'1',reason:'Формирование карточек',behavior:true},{file:'other.cjs',taskId:'2',reason:'Независимое значение',behavior:true}]})+'\n'+block('aif-gate-result',{schema_version:1,gate:'review',status:items.length?'fail':'pass',blocking:!!items.length,
           blockers:items.map(i=>({id:i.id,severity:'error',summary:i.text})),affected_files:['app.cjs']}));
     }else assert.fail(role);
   }

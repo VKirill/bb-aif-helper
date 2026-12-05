@@ -217,20 +217,17 @@ export async function applyPatch(input:{root:string;runId:string;id:string;recov
   return {applied:true as const};
 }
 
-export async function proofTree(root:string,runId:string,base:string,proof:Proof,index:string,storage=storageRoot()) {
+export async function proofTree({root,runId,base,proof}:{root:string;runId:string;base:string;proof:Proof},current:string,index:string,storage=storageRoot()) {
   const folder=await vault(root,runId,storage);
   const {head}=await object<Snapshot>(folder,'snapshot',base);
   if(!head)throw new Error('В исходном снимке выполнения отсутствует Git HEAD.');
   const top=scalar(await git(root,['rev-parse','--show-toplevel']));
-  const current=scalar(await git(top,['rev-parse','HEAD']));
   await git(top,['merge-base','--is-ancestor',head,current]);
   // Replay the complete ledger from its original HEAD, even after an owner commit.
   await git(top,['read-tree',head],index);
-  await applyProof(top,folder,index,proof);
+  const touched=await applyProof(top,folder,index,proof,current!==head);
   if(current===head)return;
-  const changed=['diff','--no-renames','--name-only','-z'];
-  const proven=new Set((await git(top,[...changed,'--cached',head],index)).toString().split('\0'));
-  const other=(await git(top,[...changed,head,current])).toString().split('\0').filter(file=>file && !proven.has(file));
+  const other=(await git(top,['diff','--no-renames','--name-only','-z',head,current])).toString().split('\0').filter(file=>file && !touched.has(file));
   if(other.length){
     const list=index+'.paths';
     await writeFile(list,other.join('\0')+'\0',{flag:'wx'});
@@ -240,7 +237,8 @@ export async function proofTree(root:string,runId:string,base:string,proof:Proof
 }
 
 export type Proof=({diff:string}|{transfer:string})[];
-async function applyProof(top:string,folder:string,idx:string,proof:Proof) {
+async function applyProof(top:string,folder:string,idx:string,proof:Proof,trackPaths:boolean) {
+  const touched=new Set<string>();
   for(const source of proof){
     let patch:string;
     if('transfer' in source){
@@ -251,9 +249,15 @@ async function applyProof(top:string,folder:string,idx:string,proof:Proof) {
       const name='turn-diff-'+digest(source.diff);
       await persist(folder,name,source.diff);patch=path.join(folder,name);
     }
+    const previous=trackPaths?scalar(await git(top,['write-tree'],idx)):null;
     try{await git(top,['apply','--cached',patch],idx);}
     catch{throw new Error('Не удалось подтвердить состав коммита по патчу кодера.');}
+    if(previous){
+      const files=await git(top,['diff','--cached','--name-only','--no-renames','-z',previous],idx);
+      for(const file of files.toString().split('\0'))if(file)touched.add(file);
+    }
   }
+  return touched;
 }
 
 // The persisted commit object identifies an acknowledged commit even if the host reply was lost.
@@ -271,7 +275,9 @@ export async function commitCandidate(input:{root:string;runId:string;branch:str
   const lock=indexFile+'.lock';
   const dirty=new Set([...(base.staged??[]),...(end.staged??[])].map(s=>s.file));
   const before=new Map(base.entries.map(e=>[e.file,e.image])),after=new Map(end.entries.map(e=>[e.file,e.image]));
-  const paths=[...new Set([...before.keys(),...after.keys()])].filter(f=>JSON.stringify(before.get(f))!==JSON.stringify(after.get(f)));
+  const paths=new Set([...before.keys(),...after.keys()]);
+  for(const file of paths)if(JSON.stringify(before.get(file))===JSON.stringify(after.get(file)))paths.delete(file);
+  const diffPaths=['--name-only','--relative','--no-renames','-z'];
   const verifyFiles=async()=>{
     for(const f of paths)if(JSON.stringify(await imageAt(root,f))!==JSON.stringify(after.get(f)??null))throw new Error('Файл изменился после Review: '+f);
   };
@@ -280,44 +286,44 @@ export async function commitCandidate(input:{root:string;runId:string;branch:str
   if(!saved){
     const snapshot=await captureCandidate({root,runId:input.runId,git:true,exclude:end.excluded},storage);
     if(snapshot.id!==input.candidate)throw new Error('Рабочая копия изменилась перед коммитом.');
-    if(!paths.length){
-      if(JSON.stringify(base.staged)!==JSON.stringify(end.staged))throw new Error('Неоднозначные изменения в индексе.');
-      return {status:'no_changes' as const,sha:null};
-    }
+    if(!paths.size && JSON.stringify(base.staged)!==JSON.stringify(end.staged))throw new Error('Неоднозначные изменения в индексе.');
     const idx=path.join(folder,'build-'+randomUUID());
     try{
+      const top=scalar(await git(root,['rev-parse','--show-toplevel']));
+      const prefix=(await git(root,['rev-parse','--show-prefix'])).toString().replace(/\r?\n$/,'');
+      await proofTree(input,end.head,idx,storage);
+      const provenTree=scalar(await git(root,['write-tree'],idx));
+      const remaining=(await git(root,['diff','--cached',...diffPaths,end.head,'--','.'],idx)).toString().split('\0').filter(Boolean);
+      for(const file of remaining)paths.add(file);
       await git(root,['read-tree',end.head],idx);
       for(const file of paths){
         if(dirty.has(file))throw new Error('Путь содержит staged-правки: '+file);
         const initial=before.get(file);
-        const entry=scalar(await git(root,['ls-tree','-z',end.head,'--',file])).split('\t')[0].split(' ');
+        const entry=scalar(await git(root,['ls-tree','-z',base.head,'--',file])).split('\t')[0].split(' ');
         const mode=(i:Image)=>i.kind==='link'?'120000':(i.mode&0o111)?'100755':'100644';
         const blobId=async(image:Image,write:boolean)=>{
           const blobFile=path.join(folder,'blob-'+image.hash);
           if(digest(await readFile(blobFile))!==image.hash)throw new Error('Снимок повреждён.');
-          return scalar(await git(root,['hash-object',...(write?['-w']:[]),image.kind==='link'?'--no-filters':'--path='+file,blobFile]));
+          return scalar(await git(top,['hash-object',...(write?['-w']:[]),image.kind==='link'?'--no-filters':'--path='+prefix+file,blobFile]));
         };
         if(initial?(!entry[2]||mode(initial)!==entry[0]||await blobId(initial,false)!==entry[2]):!!entry[2])
           throw new Error('Путь содержал постороннюю правку до задачи: '+file);
         const next=after.get(file);
         if(next){
           const oid=await blobId(next,true);
-          await git(root,['update-index','--add','--cacheinfo',mode(next),oid,file],idx);
+          await git(top,['update-index','--add','--cacheinfo',mode(next),oid,prefix+file],idx);
         }else await git(root,['update-index','--force-remove','--',file],idx);
       }
       const tree=scalar(await git(root,['write-tree'],idx));
-      // A project-wide snapshot also sees edits from other people. Rebuild the proposed tree from coder turns alone.
-      await git(root,['read-tree',end.head],idx);
-      const top=scalar(await git(root,['rev-parse','--show-toplevel']));
-      await applyProof(top,folder,idx,input.proof);
-      if(scalar(await git(root,['write-tree'],idx))!==tree)throw new Error('Часть изменений не подтверждена журналом исполнителей.');
+      if(provenTree!==tree)throw new Error('Часть изменений не подтверждена журналом исполнителей.');
+      if(!remaining.length)return {status:'no_changes' as const,sha:null};
 
       const sha=scalar(await git(root,['commit-tree',tree,'-p',end.head,'-m','feat: complete Handoff '+input.runId,'-m','Candidate: '+input.candidate]));
       const original=await readFile(indexFile);
       const nextIdx=idx+'-next';
       try{
         await writeFile(nextIdx,original,{flag:'wx',mode:0o600});
-        await git(root,['restore','--staged','--source='+sha,'--',...paths],nextIdx);
+        await git(root,['restore','--staged','--source='+sha,'--',...remaining],nextIdx);
         const nextBytes=await readFile(nextIdx),nextHash=digest(nextBytes);
         await persist(folder,'index-'+nextHash,nextBytes);
         await persist(folder,'commit-'+input.candidate,JSON.stringify({sha,indexHash:digest(original),nextHash}));
@@ -326,8 +332,10 @@ export async function commitCandidate(input:{root:string;runId:string;branch:str
     }finally{await unlink(idx).catch(e=>{if(e.code!=='ENOENT')throw e;});}
   }
   if(!saved)throw new Error('Нет записи подготовленного коммита.');
-  await verifyFiles();
   const sha=saved.sha,current=await head();
+  const committed=await git(root,['diff',...diffPaths,end.head,sha,'--','.']);
+  for(const file of committed.toString().split('\0'))if(file)paths.add(file);
+  await verifyFiles();
   if(current!==end.head && current!==sha)throw new Error('HEAD изменился после Review.');
   if(current===sha && digest(await readFile(indexFile))===saved.nextHash)return {status:'committed' as const,sha};
   const bytes=await readFile(path.join(folder,'index-'+saved.nextHash));

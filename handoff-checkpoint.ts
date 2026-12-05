@@ -38,7 +38,7 @@ export async function checkpointGroup({root,docs,branch,accepted}: {root:string;
     const tmp=await mkdtemp(path.join(tmpdir(),'handoff-group-'));
     try {
       const expected=path.join(tmp,'proof');
-      await proofTree(root,accepted.runId,accepted.base,accepted.proof,expected,storage);
+      await proofTree({root,...accepted},base,expected,storage);
       const staged=(await cmd(top,['diff','--cached','--no-renames','--name-only','-z',base])).split('\0').filter(Boolean);
       for(const file of staged) {
         if(!owned.has(file) || await indexedOid(file)!==await cleanOid(file))throw new Error('Посторонняя staged-правка: '+file);

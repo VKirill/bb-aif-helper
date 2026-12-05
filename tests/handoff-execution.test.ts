@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { captureCandidate } from '../handoff-candidate.ts';
+import { captureCandidate,commitCandidate } from '../handoff-candidate.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm,readFile } from 'node:fs/promises';
@@ -97,11 +97,28 @@ test('next parallel group uses the proven previous work while preserving HEAD an
   assert.equal(git('rev-parse',mixed.sha+'^').trim(),owner);
   assert.equal(git('rev-parse','HEAD').trim(),owner);
   assert.equal(git('show',':code.txt'),'two\n');
+  // Both edits cancel relative to the original tree, but differ from the owner's commit.
+  git('add','code.txt');git('commit','-qm','second group');
+  await writeFile(join(root,'code.txt'),'one\r\n');
+  proof.push({diff:git('diff','--','code.txt')});accepted.candidate=await snapshot();
+  const reverted=await prepare();assert.equal(git('show',reverted.sha+':code.txt'),'one\n');
+  assert.equal(git('show','HEAD:code.txt'),'three\n');
+  await writeFile(join(root,'new-file'),'temporary');git('add','new-file');
+  proof.push({diff:git('diff','--cached','--','new-file')});git('commit','-qm','new file');
+  await rm(join(root,'new-file'));proof.push({diff:git('diff','--','new-file')});accepted.candidate=await snapshot();
+  assert.equal(git('ls-tree',(await prepare()).sha,'--','new-file'),'');
+  assert.equal(git('show','HEAD:new-file'),'temporary');
   await writeFile(join(root,'other'),'owner');
   await assert.rejects(prepare,/приёмки/);
   accepted.candidate=await snapshot();
   await assert.rejects(prepare,/неподтверждённые/);
   assert.equal(await readFile(join(root,'other'),'utf8'),'owner');
+  await rm(join(root,'other'));accepted.candidate=await snapshot();
+  const commit=()=>commitCandidate({root,branch:'main',...accepted},storage);
+  const result=await commit();assert.equal(result.status,'committed');
+  assert.deepEqual(git('diff','--name-only','HEAD^','HEAD').trim().split('\n'),['code.txt','new-file']);
+  assert.equal(git('show','HEAD:owner-note'),'committed independently');
+  assert.deepEqual(await commit(),result);
 });
 
 for (const refusal of ['environment error', 'BB preflight refusal', 'delayed attachment then BB preflight refusal'] as const) test(`partial spawn preserves active workers and cancels unstarted siblings after ${refusal}`,async t=>{

@@ -203,6 +203,13 @@ export function matchesCheckCommand(actual: string, expected: string) {
   const windows = /^(?:"(?:[A-Z]:\\[^"]*\\)?(powershell|pwsh|cmd)\.exe"|(?:[A-Z]:\\[^\s"]*\\)?(powershell|pwsh|cmd)(?:\.exe)?) (.*)$/is.exec(actual);
   if (!windows) return false;
   const cmd = (windows[1] ?? windows[2]).toLowerCase() === 'cmd';
-  const suffix = (cmd ? /^(?:\/d )?(?:\/s )?\/c (.+)$/is : /^(?:(?:-NoProfile|-NoLogo|-NonInteractive) )*-Command (.+)$/is).exec(windows[3]);
-  return !!suffix && (suffix[1] === expected || suffix[1] === '"' + expected + '"');
+  const suffix = (cmd ? /^(?:\/d )?(?:\/s )?\/c (.+)$/is
+    : /^(?:(?:-NoProfile|-NoLogo|-NonInteractive|-ExecutionPolicy (?:AllSigned|Bypass|Default|RemoteSigned|Restricted|Undefined|Unrestricted)) )*-Command (.+)$/is).exec(windows[3]);
+  if(!suffix)return false;
+  const payload=suffix[1];
+  if(payload===expected || payload==='"'+expected+'"')return true;
+  if(cmd)return false;
+  const quotedArg='"'+expected.replace(/(\\*)"/g,'$1$1\\"').replace(/\\+$/,'$&$&')+'"';
+  return payload===quotedArg || payload==="'"+expected.replaceAll("'","''")+"'"
+    || payload==='"'+expected.replace(/[`"$]/g,'`$&')+'"';
 }

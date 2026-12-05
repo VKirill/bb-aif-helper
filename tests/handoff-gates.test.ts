@@ -4,6 +4,7 @@ import { documentChecksum } from '../handoff-gates.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash,randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { mkdtemp,writeFile,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -232,5 +233,38 @@ test('shell wrappers preserve the complete required command',()=>{
     assert.ok(matchesCheckCommand(actual,command),actual);
     assert.equal(matchesCheckCommand(actual.replace(command,command+' && echo different'),command),false);
   }
+  const checksum=documentChecksum(['plan.md']).command;
+  for(const wrapped of [
+    "pwsh -NoLogo -ExecutionPolicy RemoteSigned -Command '"+checksum.replaceAll("'","''")+"'",
+    'powershell.exe -NoProfile -Command "'+checksum.replaceAll('"','\\"')+'"',
+    'pwsh -Command "'+checksum.replaceAll('"','`"')+'"',
+  ]){
+    assert.ok(matchesCheckCommand(wrapped,checksum),wrapped);
+    assert.equal(matchesCheckCommand(wrapped+'; echo extra',checksum),false);
+  }
+  if(process.platform==='win32'){
+    const check=documentChecksum(['package.json']);
+    const observed=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-Command',check.command],{encoding:'utf8'});
+    assert.equal(observed.status,0,observed.error?.message??observed.stderr);
+    assert.equal(observed.stdout.trim(),createHash('sha256').update(readFileSync('package.json')).digest('hex')+'  package.json');
+  }
   assert.equal(matchesCheckCommand('/bin/bash -lc node verify.cjs',command),false);
+});
+
+test('commit proof keeps the interrupted main-checkout turn and excludes untransferred workers',async t=>{
+  const h=createFakePluginHost({pluginId:'aif-chat',agentSkillIds:['aif-chat'],experimental_hostEntry:true});
+  t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
+  const db=h.bb.storage.database(),store=new HandoffStore(db,h.bb.log),ledger=new HandoffVerify(store,h.bb);
+  const run=store.start({threadId:'owner',hostId:'host',projectId:'p',environmentId:'main',branch:'main',settings:{},request:'test',contextRefs:[],constraints:[],messageId:'start'});
+  db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(run.id);
+  for(const [id,env,state] of [['first','main','failed'],['worker','other','failed'],['retry','main','completed']]){
+    db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,turnId,message)
+      VALUES (?,?,'coder','1',1,?,'{}',?,'never',?,'turn','work')`).run(id,run.id,state,env,id);
+  }
+  db.prepare("INSERT INTO handoff_versions VALUES (?,'task_result','retry','{}')").run(run.id);
+  h.harness.sdk.stub('threads.events.list',({threadId}:{threadId:string})=>[
+    {type:'turn/diff/updated',scope:{kind:'turn',turnId:'turn'},seq:1,data:{diff:threadId+' diff'}},
+    {type:'turn/diff/updated',scope:{kind:'turn',turnId:'other'},seq:2,data:{diff:'unrelated'}}
+  ]);
+  assert.deepEqual(await ledger.commitProof(run,h.bb),[{diff:'first diff'},{diff:'retry diff'}]);
 });

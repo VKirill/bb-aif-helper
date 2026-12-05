@@ -305,14 +305,17 @@ export class HandoffReview extends GateLedger{
     if(!packet)return;
     const result=await this.validate(run,c,packet);
     if(!result)return;
-    const verdict=reviewVerdict(result.bbReply,result.items,result.decisions,run.reviewRound,run.reviewLimit);
+    let verdict=reviewVerdict(result.bbReply,result.items,result.decisions,run.reviewRound,run.reviewLimit);
     const key=packet.sources[0].attempt;
     const m=await c.read();
     if(m.version!==run.planVersion||await c.capture(m)!==packet.candidate)throw new Error('Версия изменилась во время Review.');
     if(verdict.decision==='incomplete')throw new HandoffAttemptError(key,verdict.reason);
+    const failed=packet.sources.flatMap(s=>s.checks??[]).find(f=>f.exit!==0);
+    if(failed && verdict.decision==='accepted'){
+      verdict={decision:run.reviewRound<run.reviewLimit?'rework_requested':'manual_review_required',
+        reason:'Обязательная команда Review завершилась с кодом '+failed.exit+': '+failed.command};
+    }
     if(verdict.decision==='accepted'){
-      const failed=packet.sources.flatMap(s=>s.checks??[]).find(f=>f.exit!==0);
-      if(failed)throw new Error('Обязательная команда Review завершилась с кодом '+failed.exit+': '+failed.command);
       const intent={base:packet.base,candidate:packet.candidate,key,reason:verdict.reason,sources:packet.sources.map(s=>s.attempt),
         warnings:[...result.finished.warnings,...result.finished.review.items.map(f=>f.id+' '+f.text)]};
       this.save(run,'accepting',packet.candidate,intent);
@@ -329,6 +332,7 @@ export class HandoffReview extends GateLedger{
         if(blockerIds.has(item.id)||result.bbReply.gate?.status==='warn')open.set(item.id,item);
       }
       const scopes=[...open.values()].map(item=>({id:item.id,taskIds:item.taskIds,files:item.files.length?item.files:item.basisFiles}));
+      if(failed && !scopes.length && !blockers.length)scopes.push({id:failed.command,taskIds:undefined,files:[]});
       for(const blocker of blockers){
         if(!open.has(blocker.id))scopes.push({id:blocker.id,taskIds:undefined,files:blocker.file?[blocker.file]:[]});
       }

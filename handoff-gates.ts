@@ -146,11 +146,20 @@ export class GateLedger {
       .get(run.id,run.candidate,run.planVersion,role,round) as GateAttempt|undefined;
   }
   async commitProof(run:HandoffRun,bb:BbPluginApi){
-    const rows=this.db.prepare("SELECT a.threadId,a.turnId,v.value FROM handoff_attempts a JOIN handoff_versions v ON v.runId=a.runId AND v.kind='task_result' AND v.version=a.id WHERE a.runId=? AND a.role='coder' AND a.state='completed' ORDER BY a.rowid").all(run.id) as {threadId:string;turnId:string;value:string}[];
+    const rows=this.db.prepare(`SELECT a.threadId,a.turnId,v.value FROM handoff_attempts a
+      LEFT JOIN handoff_versions v ON v.runId=a.runId AND v.kind='task_result' AND v.version=a.id
+      WHERE a.runId=? AND a.role='coder' AND a.threadId IS NOT NULL AND a.turnId IS NOT NULL AND
+        ((a.state='completed' AND v.value IS NOT NULL) OR
+         (a.state='failed' AND a.environmentId=? AND EXISTS (
+           SELECT 1 FROM handoff_attempts retry JOIN handoff_versions result ON result.runId=retry.runId
+             AND result.kind='task_result' AND result.version=retry.id
+           WHERE retry.runId=a.runId AND retry.taskId=a.taskId AND retry.role='coder'
+             AND retry.state='completed' AND retry.rowid>a.rowid)))
+      ORDER BY a.rowid`).all(run.id,run.environmentId) as {threadId:string;turnId:string;value:string|null}[];
     const proof:({transfer:string}|{diff:string})[]=[];
     for(const row of rows){
-      const receipt=JSON.parse(row.value);
-      if(receipt.applied&&receipt.patch){proof.push({transfer:receipt.patch});continue;}
+      const receipt=row.value?JSON.parse(row.value):null;
+      if(receipt?.applied&&receipt.patch){proof.push({transfer:receipt.patch});continue;}
       let cursor=0,diff='';
       for(;;){
         const events=await bb.sdk.threads.events.list({threadId:row.threadId,types:['turn/diff/updated'],order:'asc',afterSeq:String(cursor),limit:'100'});

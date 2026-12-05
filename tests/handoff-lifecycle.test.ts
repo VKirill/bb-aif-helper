@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp,readFile,rm,writeFile } from 'node:fs/promises';
+import { mkdir,mkdtemp,readFile,rm,writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureCandidate,commitCandidate,releaseCandidateFiles,candidateDiff } from '../handoff-candidate.ts';
@@ -59,6 +59,27 @@ test('explicit local commit preserves foreign stage, rejects overlapping changes
   assert.equal(git('rev-list','--count','HEAD'),'2');assert.equal(git('show','HEAD:app'),'done');assert.equal(git('show','HEAD:extra'),'new');
   assert.equal(git('show',':owner'),'staged');assert.equal(await readFile(join(root,'owner'),'utf8'),'working');assert.equal(git('show','HEAD:owner'),'base');
 });
+for(const sub of ['', 'nested'])test('final commit includes only remaining work after owner commit in '+(sub||'root'),async t=>{
+  const repo=await mkdtemp(join(tmpdir(),'handoff-final-')),storage=await mkdtemp(join(tmpdir(),'handoff-store-'));
+  t.after(async()=>{for(const dir of [repo,storage])await rm(dir,{recursive:true,force:true});});
+  const root=join(repo,sub);await mkdir(root,{recursive:true});
+  const git=(...args:string[])=>execFileSync('git',['-C',root,...args],{encoding:'utf8'});
+  git('init','-qb','main',repo);git('config','user.name','Test');git('config','user.email','t@localhost');
+  for(const name of ['a','b'])await writeFile(join(root,name),'original\n');
+  git('add','.');git('commit','-qm','base');
+  const scope={root,runId:randomUUID()},snap=async()=>(await captureCandidate({...scope,git:true,exclude:[]},storage)).id;
+  const base=await snap(),proof:{diff:string}[]=[];
+  await writeFile(join(root,'a'),'first\n');proof.push({diff:git('diff')});git('commit','-qam','owner');
+  const parent=git('rev-parse','HEAD');
+  const commit=async()=>commitCandidate({...scope,branch:'main',base,candidate:await snap(),proof},storage);
+  assert.equal((await commit()).status,'no_changes');
+  await writeFile(join(root,'b'),'second\n');proof.push({diff:git('diff')});
+  assert.equal((await commit()).status,'committed');
+  assert.equal(git('rev-parse','HEAD^'),parent);
+  assert.equal(git('diff','--relative','--name-only','HEAD^','HEAD'),'b\n');
+  assert.equal(git('status','--porcelain'),'');
+});
+
 test('done is terminal, explicit review restart and owner changes reserve the same task and start fresh counters',async t=>{
   let h=createFakePluginHost({pluginId:'aif-chat',experimental_hostEntry:true,agentSkillIds:['aif-chat']});t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
   let store=new HandoffStore(h.bb.storage.database(),h.bb.log),review=new HandoffReview(store,h.bb);
