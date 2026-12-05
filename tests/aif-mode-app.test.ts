@@ -21,13 +21,14 @@ const modeView = (on: boolean, configured: boolean | null = true, needsActivatio
 const pillMentions = (draft: { mentions: readonly any[] }) =>
   draft.mentions.filter(m => m.kind === 'plugin' && m.provider === 'aif-mode' && m.id === 'aif-mode');
 
-async function chooseMode(slot: any, mode: 'Выкл' | 'AI Factory' | 'Handoff') {
+const workflowView = (mode: 'off' | 'aif' | 'handoff', projectId = 'proj_test') => ({
+  projectId, mode, scopeKey: `project:${projectId}`, scopeLevel: 'project' as const, scopeLabel: projectId, inherited: false, projectMode: mode,
+});
+
+async function clickMode(slot: any) {
   const trigger = await slot.findByRole('button', { name: 'Режим работы AI Factory' }) as HTMLButtonElement;
   await waitFor(() => assert.equal(trigger.disabled, false));
-  if (trigger.getAttribute('aria-expanded') !== 'true') fireEvent.click(trigger);
-  const item = await slot.findByRole('menuitemradio', { name: mode }) as HTMLButtonElement;
-  await waitFor(() => assert.equal(item.disabled, false));
-  fireEvent.click(item);
+  fireEvent.click(trigger);
   return trigger;
 }
 
@@ -50,14 +51,14 @@ test('thread without AI Factory opens the workflow tab instead of toggling the m
     experimental_panel: { openTab: (options: any) => { opened.push(options); return true; } },
   });
   try {
-    await chooseMode(slot, 'AI Factory');
+    await clickMode(slot);
     await waitFor(() => assert.equal(opened.length, 1));
     assert.deepEqual(opened[0], { tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } });
     assert.equal(slot.inspection.rpcCalls.filter(c => c.method === 'setAifMode').length, 0);
   } finally { slot.lifecycle.unmount(); }
 });
 
-test('thread toggle calls setAifMode and reflects the active mode state', async () => {
+test('thread toggle calls setAifMode and reflects the pressed state', async () => {
   const calls: unknown[] = [];
   const slot = renderSlot(modeAction, {}, {
     composer: { scope: { kind: 'thread', threadId: 'thr_test' } },
@@ -67,10 +68,12 @@ test('thread toggle calls setAifMode and reflects the active mode state', async 
   try {
     const button = await slot.findByRole('button', { name: 'Режим работы AI Factory' }) as HTMLButtonElement;
     await waitFor(() => assert.equal(button.disabled, false));
+    assert.equal(button.getAttribute('aria-pressed'), 'false');
     assert.equal(button.getAttribute('data-mode'), 'off');
-    await chooseMode(slot, 'AI Factory');
-    await waitFor(() => assert.deepEqual(calls, [{ threadId: 'thr_test', on: true, remember: true }]));
-    await waitFor(() => assert.equal(button.getAttribute('data-mode'), 'aif'));
+    fireEvent.click(button);
+    await waitFor(() => assert.deepEqual(calls, [{ threadId: 'thr_test', on: true }]));
+    await waitFor(() => assert.equal(button.getAttribute('aria-pressed'), 'true'));
+    assert.equal(button.getAttribute('data-mode'), 'aif');
   } finally { slot.lifecycle.unmount(); }
 });
 
@@ -96,38 +99,37 @@ test('the app never inserts the AI Factory tag by itself; a typed one leaves a c
   } finally { typed.lifecycle.unmount(); }
 });
 
-test('touching the mode selector keeps the composer focused and selects each mode once while working', async () => {
+test('touching the mode icon keeps the composer focused and toggles once while working', async () => {
   const prior = { providerId: 'codex', model: 'prior', reasoningLevel: 'high' };
-  const slot = renderSlot(modeAction, {}, {
-    composer: { scope: { kind: 'thread', threadId: 'owner' }, isRunning: true, selection: prior },
-    rpc: {
-      aifMode: () => modeView(false),
-      setAifMode: () => modeView(true),
-      handoffMode: () => ({ mode: 'off' }),
-      enableHandoff: () => ({ mode: 'armed' }),
-    },
-  });
   const editor = document.createElement('textarea');
   document.body.append(editor);
   try {
-    editor.focus();
-    const trigger = await slot.findByRole('button', { name: 'Режим работы AI Factory' }) as HTMLButtonElement;
-    await waitFor(() => assert.equal(trigger.disabled, false));
-    for (const [label, method] of [['AI Factory', 'setAifMode'], ['Handoff', 'enableHandoff']] as const) {
-      const down = new dom.window.MouseEvent('pointerdown', { bubbles: true, cancelable: true });
-      Object.defineProperty(down, 'pointerType', { value: 'touch' });
-      assert.equal(fireEvent(trigger, down), false, 'keep focus on the editor during touch');
-      fireEvent.click(trigger);
-      const item = await slot.findByRole('menuitemradio', { name: label }) as HTMLButtonElement;
-      const itemDown = new dom.window.MouseEvent('pointerdown', { bubbles: true, cancelable: true });
-      Object.defineProperty(itemDown, 'pointerType', { value: 'touch' });
-      assert.equal(fireEvent(item, itemDown), false, 'keep focus on the editor during menu touch');
-      assert.equal(slot.inspection.rpcCalls.filter(call => call.method === method).length, 0);
-      fireEvent.click(item);
-      await waitFor(() => assert.equal(slot.inspection.rpcCalls.filter(call => call.method === method).length, 1));
-      assert.equal(document.activeElement, editor);
+    for (const [pref, method] of [['off', 'setAifMode'], ['handoff', 'enableHandoff']] as const) {
+      const slot = renderSlot(modeAction, {}, {
+        composer: { scope: { kind: 'thread', threadId: 'owner' }, isRunning: true, selection: prior },
+        rpc: {
+          aifMode: () => modeView(false),
+          workflowMode: () => workflowView(pref),
+          setAifMode: () => modeView(true),
+          handoffMode: () => ({ mode: 'off' }),
+          enableHandoff: () => ({ mode: 'armed' }),
+        },
+      });
+      try {
+        editor.focus();
+        const button = await slot.findByRole('button', { name: 'Режим работы AI Factory' }) as HTMLButtonElement;
+        await waitFor(() => assert.equal(button.disabled, false));
+        if (pref === 'handoff') await waitFor(() => assert.match(button.title, /Handoff/));
+        const down = new dom.window.MouseEvent('pointerdown', { bubbles: true, cancelable: true });
+        Object.defineProperty(down, 'pointerType', { value: 'touch' });
+        assert.equal(fireEvent(button, down), false, 'keep focus on the editor during touch');
+        assert.equal(slot.inspection.rpcCalls.filter(call => call.method === method).length, 0);
+        fireEvent.click(button);
+        await waitFor(() => assert.equal(slot.inspection.rpcCalls.filter(call => call.method === method).length, 1));
+        assert.equal(document.activeElement, editor);
+      } finally { slot.lifecycle.unmount(); }
     }
-  } finally { editor.remove(); slot.lifecycle.unmount(); }
+  } finally { editor.remove(); }
 });
 
 test('mobile mode selector stays above the composer in both layouts with a single button', async () => {
@@ -169,8 +171,8 @@ test('turning the mode off removes the pill from the draft', async () => {
   try {
     const button = await slot.findByRole('button', { name: 'Режим работы AI Factory' }) as HTMLButtonElement;
     await waitFor(() => assert.equal(button.getAttribute('data-mode'), 'aif'));
-    await chooseMode(slot, 'Выкл');
-    await waitFor(() => assert.deepEqual(calls, [{ threadId: 'thr_test', on: false, remember: true }]));
+    fireEvent.click(button);
+    await waitFor(() => assert.deepEqual(calls, [{ threadId: 'thr_test', on: false }]));
     await waitFor(() => assert.equal(slot.inspection.composer.text, ''));
     assert.equal(pillMentions(slot.inspection.composer.draft).length, 0);
   } finally { slot.lifecycle.unmount(); }
@@ -237,10 +239,10 @@ test('opening an active background Run leaves the composer selection and Run alo
   } finally { slot.unmount(); }
 });
 
-test('Handoff activation preserves other mentions and attachments; only switching to Factory requires confirmation', async () => {
+test('Handoff activation preserves other mentions and attachments; stopping an active run asks confirmation', async () => {
   const prior = { providerId: 'codex' as const, model: 'prior', reasoningLevel: 'high' };
   const planner = { ...prior, model: 'planner' };
-  let mode = 'off';
+  let mode: 'off' | 'armed' | 'active' = 'off';
   const stops: unknown[] = [];
   const read = () => ({ mode, activation: mode === 'off' ? null : 'activation', planner, previous: prior, localAif: null, reason: null });
   const attachment = { type: 'localFile' as const, path: 'input.txt', name: 'input.txt' };
@@ -248,39 +250,61 @@ test('Handoff activation preserves other mentions and attachments; only switchin
   const other = { ...pill, from:12,to:17,id:'data',provider:'another',label:'data' };
   const slot = renderSlot(modeAction, {}, {
     composer: { scope: { kind:'thread',threadId:'owner' }, text:'@AI Factory @data', mentions:[pill,other], attachments:[attachment], selection:prior },
-    rpc: { aifMode: () => modeView(false), handoffMode: read,
-      enableHandoff: () => { mode = 'armed'; return read(); }, stopHandoff: input => { stops.push(input); mode = 'off'; return read(); } },
+    rpc: {
+      aifMode: () => modeView(false),
+      workflowMode: () => workflowView('handoff'),
+      handoffMode: read,
+      enableHandoff: () => { mode = 'armed'; return read(); },
+      stopHandoff: input => { stops.push(input); mode = 'off'; return read(); },
+    },
   });
   const body = within(dom.window.document.body);
   try {
-    const trigger = await chooseMode(slot, 'Handoff');
+    const trigger = await slot.findByRole('button', { name: 'Режим работы AI Factory' }) as HTMLButtonElement;
+    await waitFor(() => assert.match(trigger.title, /Handoff/));
+    fireEvent.click(trigger);
     await waitFor(() => assert.equal(slot.inspection.composer.draft.text,' @data'));
     assert.equal(slot.inspection.composer.draft.mentions[0].from,1);
     assert.deepEqual(slot.inspection.composer.draft.attachments,[attachment]);
-    await chooseMode(slot, 'AI Factory');
-    fireEvent.click(await body.findByRole('button',{ name:'Продолжить Handoff' }));
-    assert.deepEqual(stops,[]);
-    await chooseMode(slot, 'AI Factory');
-    await body.findByRole('dialog');
-    fireEvent.click(await body.findByRole('button',{ name:'Close' }));
-    await waitFor(() => assert.equal(body.queryByRole('dialog'),null));
-    assert.deepEqual(stops,[]);
-    await chooseMode(slot, 'AI Factory');
-    await body.findByRole('dialog');
-    fireEvent.keyDown(dom.window.document,{ key:'Escape' });
-    await waitFor(() => assert.equal(body.queryByRole('dialog'),null));
-    assert.deepEqual(stops,[]);
-    await chooseMode(slot, 'AI Factory');
-    fireEvent.click(await body.findByRole('button',{ name:'Остановить Handoff и перейти в AI Factory' }));
-    await waitFor(() => assert.deepEqual(stops,[{threadId:'owner',toAif:true}]));
-    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'),'off'));
-    await chooseMode(slot, 'Handoff');
-    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'),'handoff'));
-    await chooseMode(slot, 'Выкл');
-    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'),'off'));
-    assert.equal(body.queryByRole('dialog'),null);
-    assert.deepEqual(stops,[{threadId:'owner',toAif:true},{threadId:'owner',toAif:false}]);
+    assert.equal(trigger.getAttribute('data-mode'), 'handoff');
+    // Armed (not yet started) stops in one click without dialog.
+    fireEvent.click(trigger);
+    await waitFor(() => assert.deepEqual(stops, [{ threadId: 'owner', toAif: false, remember: false }]));
+    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'off'));
+    assert.equal(body.queryByRole('dialog'), null);
+
+    // Active running Handoff asks confirmation before stopping.
+    mode = 'active';
+    fireEvent.click(trigger); // re-arm/refetch won't be called if we mount active directly:
   } finally { slot.lifecycle.unmount(); }
+
+  mode = 'active';
+  const activeStops: unknown[] = [];
+  const activeSlot = renderSlot(modeAction, {}, {
+    composer: { scope: { kind: 'thread', threadId: 'owner' }, selection: prior },
+    rpc: {
+      aifMode: () => modeView(false),
+      workflowMode: () => workflowView('handoff'),
+      handoffMode: read,
+      stopHandoff: input => { activeStops.push(input); mode = 'off'; return read(); },
+    },
+  });
+  try {
+    const trigger = await activeSlot.findByRole('button', { name: 'Режим работы AI Factory' }) as HTMLButtonElement;
+    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'handoff'));
+    fireEvent.click(trigger);
+    fireEvent.click(await body.findByRole('button', { name: 'Продолжить Handoff' }));
+    assert.deepEqual(activeStops, []);
+    fireEvent.click(trigger);
+    await body.findByRole('dialog');
+    fireEvent.keyDown(dom.window.document, { key: 'Escape' });
+    await waitFor(() => assert.equal(body.queryByRole('dialog'), null));
+    assert.deepEqual(activeStops, []);
+    fireEvent.click(trigger);
+    fireEvent.click(await body.findByRole('button', { name: 'Остановить Handoff' }));
+    await waitFor(() => assert.deepEqual(activeStops, [{ threadId: 'owner', toAif: false, remember: false }]));
+    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'off'));
+  } finally { activeSlot.lifecycle.unmount(); }
 });
 
 test('mid-thread AI Factory activation card submits plan with @AI Factory or attaches mention for text', async () => {
@@ -384,42 +408,20 @@ test('armed Handoff offers Explore for this thread only when menu research is of
   } finally { slot.lifecycle.unmount(); }
 });
 
-test('new-thread hands arm and cancel only this draft while keeping its text', async () => {
+test('new-thread hands arm from remembered Handoff mode and cancel cleanly while keeping draft text', async () => {
   const previous = {providerId:'codex',model:'old',reasoningLevel:'low'} as const;
   const draft = {id:'12345678-0000-4000-8000-000000000001',projectId:'proj',selected:previous,previous,
     offered:false,research:{explore:true,grilling:true,exploreModel:previous}};
   const slot = renderSlot(modeAction,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj'},text:'Моя задача',selection:previous},
-    rpc:{aifMode:()=>modeView(true),prepareHandoffDraft:()=>draft,handoffDraft:()=>draft}});
+    rpc:{aifMode:()=>modeView(false),workflowMode:()=>workflowView('handoff','proj'),prepareHandoffDraft:()=>draft,handoffDraft:()=>draft}});
   try {
-    const trigger = await chooseMode(slot, 'Handoff');
+    const trigger = await slot.findByRole('button', { name: 'Режим работы AI Factory' });
     await waitFor(()=>assert.equal(trigger.getAttribute('data-mode'),'handoff',slot.container.textContent+' '+JSON.stringify(slot.inspection.composer.draft)));
     assert.equal((slot.inspection.composer.draft.mentions[0] as {id:string}).id,'draft/'+draft.id);
-    await chooseMode(slot, 'Выкл');
-    await waitFor(()=>assert.equal(trigger.getAttribute('data-mode'),'aif'));
-    assert.equal(slot.inspection.composer.draft.text.trim(),'Моя задача');
-    assert.equal(slot.inspection.composer.draft.mentions.length,0);
-  } finally { slot.lifecycle.unmount(); }
-});
-
-
-test('new-thread Handoff switches to Factory for this draft without changing the project', async () => {
-  const previous = {providerId:'codex',model:'old',reasoningLevel:'low'} as const;
-  const draft = {id:'12345678-0000-4000-8000-000000000001',projectId:'proj',selected:{...previous,model:'planner'},previous,
-    offered:false,research:{explore:false,grilling:false,exploreModel:null}};
-  const slot = renderSlot(modeAction,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj'},text:'Моя задача',selection:previous},
-    rpc:{aifMode:()=>modeView(false),prepareHandoffDraft:()=>draft,handoffDraft:()=>draft}});
-  try {
-    const trigger = await chooseMode(slot, 'Handoff');
-    await waitFor(()=>assert.equal(trigger.getAttribute('data-mode'),'handoff'));
-    await chooseMode(slot, 'AI Factory');
-    const body = within(dom.window.document.body);
-    fireEvent.click(await body.findByRole('button',{name:'Остановить Handoff и перейти в AI Factory'}));
-    await waitFor(()=>assert.equal(trigger.getAttribute('data-mode'),'aif'));
-    assert.equal(slot.inspection.rpcCalls.filter(call=>call.method==='setAifMode').length,0);
-    assert.deepEqual(slot.inspection.composer.draft.mentions.map(m=>m.kind==='plugin' ? m.id : null),['factory/'+draft.id]);
-    await chooseMode(slot, 'Выкл');
+    fireEvent.click(trigger);
     await waitFor(()=>assert.equal(trigger.getAttribute('data-mode'),'off'));
     assert.equal(slot.inspection.composer.draft.text.trim(),'Моя задача');
+    assert.equal(slot.inspection.composer.draft.mentions.length,0);
   } finally { slot.lifecycle.unmount(); }
 });
 
@@ -445,18 +447,20 @@ test('cancelled Handoff ignores a late research update from the other composer s
   const pair = {component:()=>createElement(Fragment,null,createElement(modeAction.component,{}),createElement(banner.component,{}))};
   let release!: () => void;
   const delayed = new Promise<void>(resolve=>{release = resolve;});
-  const slot = renderSlot(pair,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj'},text:'task',selection:priorHandoffSelection},rpc:{
-    aifMode:()=>modeView(false),handoffDraft:()=>initialHandoffDraft,prepareHandoffDraft:async ({research}:any)=>{
-      if (!research) return initialHandoffDraft;
+  const draftForCancel = { ...initialHandoffDraft, projectId: 'proj-cancel' };
+  const slot = renderSlot(pair,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj-cancel'},text:'task',selection:priorHandoffSelection},rpc:{
+    aifMode:()=>modeView(false),workflowMode:()=>workflowView('handoff','proj-cancel'),handoffDraft:()=>draftForCancel,prepareHandoffDraft:async ({research}:any)=>{
+      if (!research) return draftForCancel;
       await delayed;
-      return {...initialHandoffDraft,id:'12345678-0000-4000-8000-000000000002',selected:{...priorHandoffSelection,model:'explore'}};
+      return {...draftForCancel,id:'12345678-0000-4000-8000-000000000002',selected:{...priorHandoffSelection,model:'explore'}};
     },
   }});
   try {
-    const trigger = await chooseMode(slot, 'Handoff');
+    const trigger = await slot.findByRole('button', { name: 'Режим работы AI Factory' });
+    await waitFor(()=>assert.equal(trigger.getAttribute('data-mode'),'handoff'));
     fireEvent.click(await slot.findByLabelText('Исследование для этого треда'));
     await waitFor(()=>assert.equal(slot.inspection.rpcCalls.filter(call=>call.method==='prepareHandoffDraft').length,2));
-    await chooseMode(slot, 'Выкл');
+    fireEvent.click(trigger);
     await waitFor(()=>assert.equal(trigger.getAttribute('data-mode'),'off'));
     await act(async()=>release());
     assert.equal(trigger.getAttribute('data-mode'),'off');
@@ -468,17 +472,18 @@ test('cancelled Handoff ignores a late research update from the other composer s
 test('quick Handoff cancellation restores the prior model before draft RPC resolves', async () => {
   let release!: () => void;
   const delayed = new Promise<void>(resolve=>{release = resolve;});
-  const slot = renderSlot(modeAction,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj'},text:'task',selection:priorHandoffSelection},rpc:{
-    aifMode:()=>modeView(false),prepareHandoffDraft:()=>initialHandoffDraft,handoffDraft:async ()=>{
+  const draftForQuick = { ...initialHandoffDraft, projectId: 'proj-quick' };
+  const slot = renderSlot(modeAction,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj-quick'},text:'task',selection:priorHandoffSelection},rpc:{
+    aifMode:()=>modeView(false),workflowMode:()=>workflowView('handoff','proj-quick'),prepareHandoffDraft:()=>draftForQuick,handoffDraft:async ()=>{
       await delayed;
-      return initialHandoffDraft;
+      return draftForQuick;
     },
   }});
   try {
-    const trigger = await chooseMode(slot, 'Handoff');
+    const trigger = await slot.findByRole('button', { name: 'Режим работы AI Factory' });
     await waitFor(()=>assert.equal(trigger.getAttribute('data-mode'),'handoff'));
     assert.equal(slot.inspection.composer.selection?.model,'plan');
-    await chooseMode(slot, 'Выкл');
+    fireEvent.click(trigger);
     await waitFor(()=>assert.equal(trigger.getAttribute('data-mode'),'off'));
     assert.equal(slot.inspection.composer.selection?.model,'old');
     assert.equal(slot.inspection.composer.selection?.reasoningLevel,'low');
@@ -505,16 +510,16 @@ test('new Handoff protects its pending route and applies it after BB restores a 
   let finishResearch!: () => void;
   const initial = new Promise<void>(resolve=>{finishInitial = resolve;});
   const researchUpdate = new Promise<void>(resolve=>{finishResearch = resolve;});
-  const next = {...initialHandoffDraft,id:'12345678-0000-4000-8000-000000000002',
-    research:{...initialHandoffDraft.research,explore:true},selected:{...priorHandoffSelection,model:'explore'}};
-  const slot = renderSlot(pair,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj'},text:'task',selection:priorHandoffSelection},rpc:{
-    aifMode:()=>modeView(false),handoffDraft:({id}:any)=>id===next.id ? next : initialHandoffDraft,
-    prepareHandoffDraft:async ({research}:any)=>{await (research ? researchUpdate : initial); return research ? next : initialHandoffDraft;},
+  const draftRefused = { ...initialHandoffDraft, projectId: 'proj-refused' };
+  const next = {...draftRefused,id:'12345678-0000-4000-8000-000000000002',
+    research:{...draftRefused.research,explore:true},selected:{...priorHandoffSelection,model:'explore'}};
+  const slot = renderSlot(pair,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj-refused'},text:'task',selection:priorHandoffSelection},rpc:{
+    aifMode:()=>modeView(false),workflowMode:()=>workflowView('handoff','proj-refused'),handoffDraft:({id}:any)=>id===next.id ? next : draftRefused,
+    prepareHandoffDraft:async ({research}:any)=>{await (research ? researchUpdate : initial); return research ? next : draftRefused;},
   }});
   const markerIds = () => slot.inspection.composer.draft.mentions.map(m=>m.kind==='plugin' ? m.id : '');
   try {
-    await chooseMode(slot, 'Handoff');
-    assert.match(markerIds().join(' '),/^preparing\//);
+    await waitFor(()=>assert.match(markerIds().join(' '),/^preparing\//));
     await act(async()=>finishInitial());
     fireEvent.click(await slot.findByLabelText('Исследование для этого треда'));
     assert.equal(markerIds()[0],'draft/'+initialHandoffDraft.id);
@@ -575,14 +580,19 @@ test('new-thread composer auto-arms Handoff from remembered section mode and doe
     assert.equal(slot.inspection.composer.selection?.model, 'plan');
     assert.equal(savedModes.length, 0, 'auto-arming must not rewrite remembered mode');
 
-    // Manual selection turns Handoff off, saves 'off', restores prior model, and never re-arms in a loop.
-    await chooseMode(slot, 'Выкл');
+    // Manual click turns Handoff off on this draft without wiping Settings Handoff preference, restores prior model, and never re-arms in a loop.
+    fireEvent.click(trigger);
     await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'off'));
-    await waitFor(() => assert.deepEqual(savedModes, [{ projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/ett22.ru', mode: 'off' }]));
+    assert.equal(savedModes.length, 0);
     assert.equal(slot.inspection.composer.selection?.model, 'old');
     await act(async () => {});
     assert.equal(trigger.getAttribute('data-mode'), 'off');
     assert.equal(slot.inspection.rpcCalls.filter(c => c.method === 'prepareHandoffDraft').length, 1);
+
+    // Clicking the icon again re-arms Handoff immediately because preferredActiveMode stayed 'handoff'.
+    fireEvent.click(trigger);
+    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'handoff'));
+    assert.equal(slot.inspection.rpcCalls.filter(c => c.method === 'prepareHandoffDraft').length, 2);
   } finally { slot.lifecycle.unmount(); }
 });
 
@@ -720,4 +730,80 @@ test('Settings shows Планировщик and expanded Цикл Handoff when m
     assert.equal(collapseBtn.getAttribute('aria-expanded'), 'true');
     await cycle.findByRole('group', { name: 'Уровень плана' });
   } finally { aifSlot.lifecycle.unmount(); window.sessionStorage.clear(); }
+});
+
+test('single ON/OFF icon turns armed thread Handoff off with remember:false so preference stays handoff', async () => {
+  const stopCalls: unknown[] = [];
+  let hMode: { mode: string; activation: string | null; reason: null; planner: null; previous: null; localAif: null } = { mode: 'armed', activation: 'act_1', reason: null, planner: null, previous: null, localAif: null };
+  const slot = renderSlot(modeAction, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_keep_h' }, selection: priorHandoffSelection },
+    rpc: {
+      aifMode: () => modeView(false),
+      workflowMode: () => workflowView('handoff'),
+      handoffMode: () => hMode,
+      stopHandoff: (input: any) => {
+        stopCalls.push(input);
+        hMode = { ...hMode, mode: 'off', activation: null };
+        return hMode;
+      },
+    },
+  });
+  try {
+    const trigger = await slot.findByRole('button', { name: 'Режим работы AI Factory' });
+    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'handoff'));
+    fireEvent.click(trigger);
+    await waitFor(() => assert.equal(stopCalls.length, 1));
+    assert.deepEqual(stopCalls[0], { threadId: 'thr_keep_h', toAif: false, remember: false });
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('AifActivationCard preserves existing draft text when starting plan and shows submit errors', async () => {
+  const { createElement, useLayoutEffect } = await import('react');
+  const { useComposer } = await import('@get-bb/plugin-sdk/app');
+  const banner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
+  let captured = '';
+  function Wrapper() {
+    const c = useComposer();
+    useLayoutEffect(() => { if (c.text.includes('/aif-plan')) captured = c.text; }, [c.text]);
+    return createElement(banner.component, {});
+  }
+  const slot = renderSlot({ component: Wrapper }, {}, {
+    pluginId: 'aif-chat',
+    composer: {
+      scope: { kind: 'thread', threadId: 'thr_act' },
+      text: 'Учти мобильную вёрстку',
+    },
+    rpc: {
+      aifMode: () => ({ projectId: 'proj_test', on: true, configured: true, needsActivation: true }),
+      handoffMode: () => ({ mode: 'off', activation: null, reason: null, planner: null, previous: null, localAif: null }),
+      handoffStatus: () => null,
+    },
+  });
+  try {
+    const startBtn = await slot.findByRole('button', { name: 'Сделать план (/aif-plan)' });
+    fireEvent.click(startBtn);
+    await waitFor(() => assert.equal(slot.inspection.composer.submits.length, 1));
+    assert.match(captured, /^@AI Factory /);
+    assert.match(captured, /\/aif-plan/);
+    assert.match(captured, /Учти мобильную вёрстку$/);
+  } finally { slot.lifecycle.unmount(); }
+
+  const errSlot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: {
+      scope: { kind: 'thread', threadId: 'thr_act_err' },
+      submittingBlockedReason: 'Отправка временно заблокирована',
+    },
+    rpc: {
+      aifMode: () => ({ projectId: 'proj_test', on: true, configured: true, needsActivation: true }),
+      handoffMode: () => ({ mode: 'off', activation: null, reason: null, planner: null, previous: null, localAif: null }),
+      handoffStatus: () => null,
+    },
+  });
+  try {
+    fireEvent.click(await errSlot.findByRole('button', { name: 'Сделать план (/aif-plan)' }));
+    await errSlot.findByRole('alert');
+    assert.match(errSlot.getByRole('alert').textContent!, /Отправка временно заблокирована/);
+  } finally { errSlot.lifecycle.unmount(); }
 });

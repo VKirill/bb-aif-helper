@@ -471,3 +471,43 @@ test('Handoff settings support mixed BB providers, service tiers and runtime-cor
   assert.equal(saved.effective.coder.serviceTier, 'fast');
   assert.deepEqual(checkCommands(saved.effective), { verify: '/aif-verify', review: '$aif-review' });
 });
+
+test('empty or partial project config.yaml git overrides do not shadow globalProfile git defaults', async t => {
+  let hostGitOverrides: Partial<ProjectGit> = {};
+  const h = createFakePluginHost({
+    pluginId: 'aif-chat',
+    agentSkillIds: ['aif-chat'],
+    experimental_hostEntry: true,
+    experimental_callHostRpc: async call => {
+      if (call.method === 'handoffConfig') return 'normal';
+      if (call.method === 'handoffGitConfig') return structuredClone(hostGitOverrides);
+      if (call.method === 'delegation') return null;
+      throw new Error(`unexpected host rpc ${call.method}`);
+    },
+  });
+  t.after(() => h.harness.lifecycle.dispose());
+  h.harness.sdk.stub('threads.get', () => makeThreadResponse({ id: 'thr', projectId: 'proj_g', environmentId: 'env', providerId: 'codex', status: 'idle' }));
+  h.harness.sdk.stub('environments.get', () => ({ id: 'env', projectId: 'proj_g', hostId: 'host', path: '/proj', status: 'ready', lifecycle: { phase: 'active' } }));
+  h.harness.sdk.stub('providers.models', async () => ({
+    providers: [{ id: 'codex', available: true }],
+    models: [{ id: 'alpha', model: 'alpha', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+  }));
+  await plugin(h.bb);
+  await h.harness.behavior.callRpc('setHandoffSettings', {
+    threadId: 'thr',
+    scope: 'global',
+    patch: { baseBranch: 'master', createPlanBranch: true },
+  });
+  const withoutConfig = await h.harness.behavior.callRpc('handoffSettings', { threadId: 'thr', scope: 'project' }) as any;
+  assert.equal(withoutConfig.effective.baseBranch, 'master');
+  assert.equal(withoutConfig.effective.createPlanBranch, true);
+  assert.equal(withoutConfig.inheritedGit.baseBranch, 'master');
+  assert.equal(withoutConfig.inheritedGit.createPlanBranch, true);
+
+  hostGitOverrides = { baseBranch: 'develop' };
+  const partialConfig = await h.harness.behavior.callRpc('handoffSettings', { threadId: 'thr', scope: 'project' }) as any;
+  assert.equal(partialConfig.effective.baseBranch, 'develop');
+  assert.equal(partialConfig.effective.createPlanBranch, true);
+  assert.equal(partialConfig.inheritedGit.baseBranch, 'develop');
+  assert.equal(partialConfig.inheritedGit.createPlanBranch, true);
+});

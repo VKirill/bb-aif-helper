@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { DelegationChoice, DelegationState } from './delegation.ts';
+import type { DelegationChoice, DelegationState } from './model.ts';
 
 export const roleNames = {
   exploreModel: 'Исследователь (Explore)', coder: 'Кодер', planner: 'Планировщик', improveModel: 'Улучшение плана', reviewer: 'Проверяющий (Review)',
@@ -36,7 +36,6 @@ export const settingsSchema = z.object({
   createPlanBranch: z.boolean(), skipPushPrompt: z.boolean(),
 }).strict();
 export const GIT_SETTING_KEYS = ['git', 'baseBranch', 'createPlanBranch', 'branchPrefix', 'skipPushPrompt'] as const;
-export const SHARED_DELEGATION_KEYS = ['coder', 'parallel', 'verifier', 'reviewer'] as const;
 export const projectGitSchema = settingsSchema.pick({
   git: true,
   baseBranch: true,
