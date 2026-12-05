@@ -16,12 +16,12 @@ export function Section({ id, title, aside, label, className, highlight = false,
   const asideNode = aside ? <div className="ml-auto flex shrink-0 items-center gap-1.5 whitespace-nowrap">{aside}</div> : null;
   if (surface === 'panel') {
     return <section id={id} aria-label={label} className={cn('flex min-w-0 scroll-mt-4 flex-col gap-2', className)}>
-      {(title || aside) && <div className="flex min-w-0 items-center justify-between gap-2 px-4">
+      {(title || aside) && <div className="flex min-w-0 items-center justify-between gap-2 px-2.5 @md/aif:px-4">
         {title && <h3 className={cn('m-0 min-w-0 text-xs', highlight ? 'font-medium text-foreground' : 'text-muted-foreground')}>{title}</h3>}
         {asideNode}
       </div>}
       {/* highlight: a section that needs action now gets the accent ring until it is done. */}
-      <div className={cn('flex min-w-0 flex-col gap-3 rounded-xl bg-card px-4 py-3', highlight && 'ring-2 ring-primary/50')}>{children}</div>
+      <div className={cn('flex min-w-0 flex-col gap-3 rounded-xl bg-card px-2.5 py-2.5 @md/aif:px-4 @md/aif:py-3', highlight && 'ring-2 ring-primary/50')}>{children}</div>
     </section>;
   }
   return <section id={id} aria-label={label} className={cn('flex min-w-0 flex-col gap-3 rounded-lg border bg-card p-4', highlight ? 'border-primary/50' : 'border-border', className)}>
@@ -82,6 +82,7 @@ export function SegmentedControl<T extends string | number>({
   ariaLabel,
   compact = false,
   disabled = false,
+  translate,
   className,
 }: {
   value: T;
@@ -90,15 +91,17 @@ export function SegmentedControl<T extends string | number>({
   ariaLabel: string;
   compact?: boolean;
   disabled?: boolean;
+  translate?: 'yes' | 'no';
   className?: string;
 }) {
   return (
     <div
       role="group"
       aria-label={ariaLabel}
+      translate={translate}
       className={cn(
         'gap-0.5 rounded-lg bg-muted p-0.5',
-        compact ? 'inline-flex items-center' : 'grid grid-flow-col auto-cols-fr',
+        compact ? 'inline-flex shrink-0 items-center' : 'grid grid-flow-col auto-cols-fr',
         className,
       )}
     >
@@ -115,8 +118,8 @@ export function SegmentedControl<T extends string | number>({
               if (!itemDisabled) onChange(opt.value);
             }}
             className={cn(
-              'inline-flex cursor-pointer items-center justify-center whitespace-nowrap rounded-md px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50',
-              compact ? 'h-7 px-2.5' : 'h-8 px-3',
+              'inline-flex cursor-pointer items-center justify-center whitespace-nowrap rounded-md text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50',
+              compact ? 'h-7 px-2 @md/aif:px-2.5' : 'h-8 px-2.5 @md/aif:px-3',
               active
                 ? 'bg-background font-semibold text-foreground shadow-xs'
                 : 'font-medium text-muted-foreground hover:text-foreground',
@@ -213,7 +216,7 @@ export function DisclosureRow({
       aria-expanded={open}
       disabled={disabled}
       onClick={onToggle}
-      className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-3 py-2.5 text-left text-foreground transition-colors hover:text-foreground/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+      className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 py-2.5 text-left text-foreground transition-colors hover:text-foreground/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 @md/aif:gap-3"
     >
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="text-sm font-medium leading-snug">{title}</span>
@@ -253,7 +256,7 @@ export function DisclosureRow({
         trigger
       )}
       {open && children && (
-        <div className="-mx-4 mt-1 border-t border-border bg-muted/30 px-4 py-2.5">
+        <div className="-mx-2.5 mt-1 border-t border-border bg-muted/30 px-2.5 py-2.5 @md/aif:-mx-4 @md/aif:px-4">
           {children}
         </div>
       )}

@@ -507,12 +507,12 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     {preparationVisible && <><h3>Подготовка проекта</h3>{setupContent}</>}
   </section>;
   return <section aria-label="AI Factory workflow" className={cn(
-    'aif-card @container/aif flex min-w-0 flex-col text-sm text-foreground [overflow-wrap:anywhere]',
+    'aif-card @container/aif flex min-w-0 flex-col text-sm text-foreground break-words',
     !delegation && 'aif-card-inline',
     compact ? (delegation ? 'gap-3' : 'overflow-hidden') : !delegation ? 'my-2 overflow-hidden rounded-xl border border-border bg-card' : 'my-3 gap-4 rounded-xl border border-border bg-card p-4',
   )}>
     {delegation ? (
-      <header className="sticky -top-3 z-10 -mx-3 -mt-3 flex min-h-8 flex-wrap items-center gap-2 border-b border-border bg-background/90 px-3 py-3 backdrop-blur">
+      <header className="sticky -top-2 z-10 -mx-1.5 -mt-2 flex min-h-8 flex-wrap items-center gap-2 border-b border-border bg-background/90 px-2.5 py-2.5 backdrop-blur sm:-top-3 sm:-mx-3 sm:-mt-3 sm:px-3 sm:py-3">
         <span className="grid size-6 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground"><FactoryIcon className="size-3.5" /></span>
         <strong className="text-base font-semibold tracking-tight whitespace-nowrap">AI Factory</strong>
         {snapshot && snapshot.profile !== 'upstream' && <Badge variant="secondary" className="min-w-0 truncate font-medium">{profileNames[snapshot.profile]}</Badge>}
@@ -1080,17 +1080,15 @@ function ModelChoice({ role, saved, providerName, environmentId, busy, locked: l
       <Icon name="ChevronRight" className={cn('size-4 shrink-0 text-muted-foreground transition-transform duration-200', editing && 'rotate-90')} />
     </button>
     {role === 'implement' && saved.mode === 'bb' && !editing && <div className="flex min-h-10 flex-col justify-center gap-1 pt-1">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <RowHint hint={PARALLEL_HINT} showHint={showHints}>
-            <span className="w-fit text-sm leading-snug">Параллельно</span>
-          </RowHint>
-          {showHints && <span className="text-[11px] leading-snug text-primary/80">{PARALLEL_HINT}</span>}
-        </span>
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+        <RowHint hint={PARALLEL_HINT} showHint={showHints}>
+          <span className="shrink-0 whitespace-nowrap text-sm leading-snug">Параллельно</span>
+        </RowHint>
         <SegmentedControl compact value={parallel ?? 1}
           options={[{ value: 1, label: 'Выкл' }, { value: 2, label: '2' }, { value: 3, label: '3' }, { value: 4, label: '4' }]}
           onChange={v => setParallel(v === 1 ? null : v)} ariaLabel="Параллельность" disabled={locked || busy} />
       </div>
+      {showHints && <span className="text-[11px] leading-snug text-primary/80">{PARALLEL_HINT}</span>}
     </div>}
     {editing && <>
       <div role="radiogroup" aria-label={text.group} className="grid grid-cols-2 gap-0.5 rounded-lg bg-muted p-0.5">
@@ -1409,38 +1407,39 @@ function HandoffSettingsForm({
       className="flex min-w-0 flex-col gap-3"
     >
       <div className="min-w-0 divide-y divide-border">
-        <div className="flex min-h-11 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2.5 first:pt-0">
-          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <div className="flex min-h-11 min-w-0 flex-col justify-center gap-1 py-2.5 first:pt-0">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
             <RowHint hint="Lite — быстро, Full — с проверками, Max — глубоко" showHint={showHints}>
-              <span className="w-fit text-sm font-medium leading-snug">Уровень</span>
+              <span className="shrink-0 whitespace-nowrap text-sm font-medium leading-snug">Уровень</span>
             </RowHint>
-            {showHints && <span className="text-[11px] leading-snug text-primary/80">Lite — быстро, Full — с проверками, Max — глубоко</span>}
-          </span>
-          <SegmentedControl
-            compact
-            value={s.planMode}
-            options={[{ value: 'fast', label: 'Lite' }, { value: 'full', label: 'Full' }, { value: 'ultra', label: 'Max' }]}
-            onChange={v => change('planMode', v)}
-            ariaLabel="Уровень плана"
-            disabled={data.locked || saving}
-          />
+            <SegmentedControl
+              compact
+              translate="no"
+              value={s.planMode}
+              options={[{ value: 'fast', label: 'Lite' }, { value: 'full', label: 'Full' }, { value: 'ultra', label: 'Max' }]}
+              onChange={v => change('planMode', v)}
+              ariaLabel="Уровень плана"
+              disabled={data.locked || saving}
+            />
+          </div>
+          {showHints && <span className="text-[11px] leading-snug text-primary/80">Lite — быстро, Full — с проверками, Max — глубоко</span>}
         </div>
 
-        <div className="flex min-h-11 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2.5">
-          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <div className="flex min-h-11 min-w-0 flex-col justify-center gap-1 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
             <RowHint hint="Авто — ведёт цикл сам, По шагам — ждёт подтверждения" showHint={showHints}>
-              <span className="w-fit text-sm font-medium leading-snug">Управление</span>
+              <span className="shrink-0 whitespace-nowrap text-sm font-medium leading-snug">Управление</span>
             </RowHint>
-            {showHints && <span className="text-[11px] leading-snug text-primary/80">Авто — ведёт цикл сам, По шагам — ждёт подтверждения</span>}
-          </span>
-          <SegmentedControl
-            compact
-            value={s.control}
-            options={[{ value: 'automatic', label: 'Авто' }, { value: 'manual', label: 'По шагам' }]}
-            onChange={v => change('control', v)}
-            ariaLabel="Управление"
-            disabled={frozen || saving}
-          />
+            <SegmentedControl
+              compact
+              value={s.control}
+              options={[{ value: 'automatic', label: 'Авто' }, { value: 'manual', label: 'По шагам' }]}
+              onChange={v => change('control', v)}
+              ariaLabel="Управление"
+              disabled={frozen || saving}
+            />
+          </div>
+          {showHints && <span className="text-[11px] leading-snug text-primary/80">Авто — ведёт цикл сам, По шагам — ждёт подтверждения</span>}
         </div>
 
         <DisclosureRow
@@ -1583,8 +1582,8 @@ function HandoffSettingsForm({
           onToggle={() => toggleStage('git')}
         >
           <div className="flex min-w-0 flex-col divide-y divide-border">
-            <div className="flex min-h-11 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2">
-              <span className="text-sm font-medium leading-snug">Параметры Git</span>
+            <div className="flex min-h-11 min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 py-2">
+              <span className="shrink-0 whitespace-nowrap text-sm font-medium leading-snug">Параметры Git</span>
               <SegmentedControl
                 compact
                 value={gitCustom ? 'custom' : 'project'}
@@ -2161,7 +2160,7 @@ function CardVisibility({ cardId, threadId, initialTarget, phase, openFile, onSu
   return state === 'current' ? <WorkflowCard threadId={threadId} initialTarget={initialTarget} phase={phase} openFile={openFile} inline /> : null;
 }
 function ContextCard({ threadId }: ExperimentalThreadContextCardProps) { return <WorkflowCard threadId={threadId} compact />; }
-function WorkflowPanel({ threadId, environment }: ExperimentalThreadTabProps) { return <SurfaceProvider value="panel"><div className="aif-panel h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain bg-muted/40 @container/aif px-3 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))]"><WorkflowCard key={threadId} threadId={threadId} environmentId={environment?.id ?? null} compact delegation /></div></SurfaceProvider>; }
+function WorkflowPanel({ threadId, environment }: ExperimentalThreadTabProps) { return <SurfaceProvider value="panel"><div className="aif-panel h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain bg-muted/40 @container/aif px-1.5 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-3 sm:pt-3"><WorkflowCard key={threadId} threadId={threadId} environmentId={environment?.id ?? null} compact delegation /></div></SurfaceProvider>; }
 function SuggestedCommands() {
   const composer = useComposer();
   return composer.scope.kind === 'thread' ? <SuggestionBar key={composer.scope.threadId} threadId={composer.scope.threadId} composer={composer} composerBusy={composer.isRunning || composer.isSubmitting} /> : null;
@@ -2323,7 +2322,7 @@ function WorkflowModeSection({ threadId, showHints = false }: { threadId: string
         className="cursor-pointer text-xs font-medium text-primary hover:underline disabled:pointer-events-none disabled:opacity-50">Как в проекте</button>
     : undefined;
   return <Section label="Режим работы" title="Режим работы" aside={resetAction}>
-    <SegmentedControl value={data.mode}
+    <SegmentedControl value={data.mode} translate="no"
       options={[{ value: 'off', label: 'Выкл' }, { value: 'aif', label: 'AI Factory' }, { value: 'handoff', label: 'Handoff' }]}
       onChange={m => void choose(m)} ariaLabel="Режим работы по умолчанию" disabled={saving} />
     <p className="m-0 text-xs text-muted-foreground">{scopeLine}</p>
