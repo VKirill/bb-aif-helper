@@ -233,6 +233,13 @@ test('server inherits project Git and delegation roles, supports inheritKeys, an
     },
     projectGit,
   );
+  // Global Git overrides must not shadow explicit project .ai-factory/config.yaml defaults on project scope.
+  await save('global', { git: true, baseBranch: 'global-only', branchPrefix: 'global/' });
+  const withGlobalGit = await read('project');
+  assert.equal(withGlobalGit.gitInherited, true);
+  assert.equal(withGlobalGit.effective.git, projectGit.git);
+  assert.equal(withGlobalGit.effective.baseBranch, projectGit.baseBranch);
+  assert.equal(withGlobalGit.effective.branchPrefix, projectGit.branchPrefix);
   assert.deepEqual(initial.effective.coder, { providerId: 'codex', model: 'alpha', reasoningLevel: 'high', serviceTier: 'fast' });
   assert.equal(initial.effective.parallel, 3);
   assert.deepEqual(initial.effective.verifier, { providerId: 'codex', model: 'beta', reasoningLevel: 'medium' });
@@ -315,8 +322,9 @@ test('workflow settings panel reloads a saved value and reveals nested role cont
   const { snapshot } = await import('./fixtures.ts');
   const app = await loadPluginApp(() => import('../app.tsx'));
   const tab = app.tabs.find(tab => tab.id === 'workflow')!;
-  let overrides: Profile = {};
+  let overrides: Profile = { planner: { providerId: 'codex', model: 'alpha', reasoningLevel: 'high', serviceTier: 'fast' } };
   let mode: 'off' | 'handoff' = 'off';
+  let failInheritOnce = false;
   const setCalls: any[] = [];
   const view = () => ({
     effective: resolveSettings(null, DEFAULT_PROJECT_GIT, overrides),
@@ -331,9 +339,19 @@ test('workflow settings panel reloads a saved value and reveals nested role cont
   const mount = () => renderSlot(tab as any, { threadId: 'owner', environment: { id: 'env' } }, { rpc: {
     status: () => snapshot(),
     workflowMode: () => ({ mode, scopeLevel: 'project', scopeLabel: 'p', inherited: false, projectMode: mode }),
+    delegation: () => ({
+      choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' },
+      verify: { mode: 'self' }, review: { mode: 'self' }, configured: true, foreign: null, error: null,
+      providers: [{ id: 'codex', name: 'Codex' }], children: [], defaults: null, appliedDefaults: null,
+      checkersEnabled: { verify: false, review: false },
+    }),
     handoffSettings: view,
     setHandoffSettings: (input: any) => {
       setCalls.push(input);
+      if (failInheritOnce && Array.isArray(input.inheritKeys)) {
+        failInheritOnce = false;
+        throw new Error('Ошибка сброса Git');
+      }
       overrides = { ...overrides, ...input.patch };
       if (Array.isArray(input.inheritKeys)) {
         for (const key of input.inheritKeys) delete (overrides as any)[key];
@@ -355,6 +373,7 @@ test('workflow settings panel reloads a saved value and reveals nested role cont
     fireEvent.click(await slot.findByRole('tab', { name: /Настройки/ }));
     assert.ok(await slot.findByRole('button', { name: /^Explore\b/ }));
     assert.equal(slot.queryByRole('button', { name: /Параметры цикла/ }), null);
+    assert.ok(await slot.findByText('Codex · alpha · high · fast'));
 
     const hintsBtn = slot.getByRole('button', { name: 'Показать подсказки к настройкам' });
     assert.equal(hintsBtn.getAttribute('aria-pressed'), 'false');
@@ -379,7 +398,7 @@ test('workflow settings panel reloads a saved value and reveals nested role cont
 
     const form = slot.getByRole('form', { name: 'Цикл Handoff' });
     fireEvent.click(within(form).getByRole('button', { name: 'Сохранить' }));
-    await waitFor(() => assert.deepEqual(overrides, { explore: true, grilling: true, improve: true, peer: true }));
+    await waitFor(() => assert.deepEqual(overrides, { planner: { providerId: 'codex', model: 'alpha', reasoningLevel: 'high', serviceTier: 'fast' }, explore: true, grilling: true, improve: true, peer: true }));
     await waitFor(() => assert.equal(within(form).queryByRole('button', { name: 'Сохранить' }), null));
 
     fireEvent.click(slot.getByLabelText('Включить этап исследования'));
@@ -400,7 +419,13 @@ test('workflow settings panel reloads a saved value and reveals nested role cont
     fireEvent.click(within(gitSource).getByRole('button', { name: 'Свои' }));
     fireEvent.click(await slot.findByLabelText(/Включить Git/));
     fireEvent.click(within(form).getByRole('button', { name: 'Сохранить' }));
-    await waitFor(() => assert.deepEqual(overrides, { explore: true, grilling: true, improve: true, peer: true, verifyLimit: 4, git: false }));
+    await waitFor(() => assert.deepEqual(overrides, { planner: { providerId: 'codex', model: 'alpha', reasoningLevel: 'high', serviceTier: 'fast' }, explore: true, grilling: true, improve: true, peer: true, verifyLimit: 4, git: false }));
+
+    failInheritOnce = true;
+    fireEvent.click(within(gitSource).getByRole('button', { name: 'Из проекта' }));
+    await waitFor(() => assert.ok(slot.getByText('Ошибка сброса Git')));
+    assert.equal(within(gitSource).getByRole('button', { name: 'Свои' }).getAttribute('aria-pressed'), 'true');
+    assert.equal(isGitInherited(overrides), false);
 
     fireEvent.click(within(gitSource).getByRole('button', { name: 'Из проекта' }));
     await waitFor(() => {

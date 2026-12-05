@@ -1,6 +1,6 @@
 import { Input } from '@/components/ui/input';
 import { useIsCompactViewport } from '@/components/ui/hooks/use-compact-viewport';
-import { DEFAULT_PROJECT_GIT, GIT_SETTING_KEYS, type Research, profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
+import { GIT_SETTING_KEYS, type Research, profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { definePluginApp, useRpc, experimental_useRpcQuery, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
@@ -975,7 +975,7 @@ function PlannerRow({ threadId, environmentId, busy, providerName, showHints = f
     : query.error
       ? 'Не удалось загрузить'
       : saved
-        ? [providerName(saved.providerId), saved.model, saved.reasoningLevel].filter(Boolean).join(' · ')
+        ? [providerName(saved.providerId), saved.model, saved.reasoningLevel, saved.serviceTier && saved.serviceTier !== 'default' ? saved.serviceTier : null].filter(Boolean).join(' · ')
         : 'Выбрать модель';
 
   async function save() {
@@ -1272,7 +1272,6 @@ function HandoffSettingsForm({
   const [stagesOpen, setStagesOpen] = useState({ explore: false, improve: false, checks: false, git: false });
   const data = query.data;
   const gitInherited = data?.gitInherited ?? true;
-  const inheritedGit = data?.inheritedGit ?? DEFAULT_PROJECT_GIT;
   const [gitCustom, setGitCustom] = useState(!gitInherited);
   useEffect(() => {
     setGitCustom(!gitInherited);
@@ -1357,6 +1356,7 @@ function HandoffSettingsForm({
         });
         await query.refetch();
       } catch (e) {
+        setGitCustom(!gitInherited);
         setError(e instanceof Error ? e.message : String(e));
       } finally {
         setSaving(false);
@@ -1599,8 +1599,8 @@ function HandoffSettingsForm({
             </div>
             {gitModeInherited ? (
               <p className="m-0 py-2 text-xs text-muted-foreground">
-                {inheritedGit.git
-                  ? `Базовая ветка ${inheritedGit.baseBranch} · ${inheritedGit.createPlanBranch ? 'отдельная ветка для плана' : 'текущая ветка'} · ${inheritedGit.skipPushPrompt ? 'без запроса push' : 'запрос push'} (из .ai-factory/config.yaml)`
+                {s.git
+                  ? `Базовая ветка ${s.baseBranch} · ${s.createPlanBranch ? 'отдельная ветка для плана' : 'текущая ветка'} · ${s.skipPushPrompt ? 'без запроса push' : 'запрос push'} (из .ai-factory/config.yaml)`
                   : 'Git отключён в .ai-factory/config.yaml'}
               </p>
             ) : (

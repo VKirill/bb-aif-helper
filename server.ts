@@ -885,8 +885,8 @@ export default async function plugin(bb: BbPluginApi) {
     const layers: Profile[] = scope === 'global'
       ? [globalProfile]
       : scope === 'project'
-        ? [inheritedGit, globalProfile, delegationToHandoffLayer(delegation), projectProfile!]
-        : [inheritedGit, globalProfile, delegationToHandoffLayer(delegation), projectProfile!, overrides];
+        ? [globalProfile, inheritedGit, delegationToHandoffLayer(delegation), projectProfile!]
+        : [globalProfile, inheritedGit, delegationToHandoffLayer(delegation), projectProfile!, overrides];
     const gitInherited = isGitInherited(overrides);
     const latest = handoff.latest(threadId);
     const active = latest && !['done','verified','stopped'].includes(latest.phase) ? latest : null;
