@@ -288,6 +288,12 @@ export default async function plugin(bb: BbPluginApi) {
   bb.experimental_hooks.on('message.dispatch', async ctx => {
     const markers = ctx.input.blocks.flatMap(p => p.type === 'text' ? p.mentions.map(m => m.resource) : [])
       .filter(r => r.kind === 'plugin' && r.pluginId === 'aif-chat');
+    if (markers.some(r => r.kind === 'plugin' && r.itemId === `${AIF_MENTION.provider}:${AIF_MENTION.id}`)) {
+      threadHasAifContext.add(ctx.thread.id);
+      if (threadNeedsActivation.delete(ctx.thread.id)) {
+        bb.rpc.experimental_invalidate([threadTag(ctx.thread.id)]);
+      }
+    }
     if (markers.some(r=>r.kind === 'plugin' && r.itemId.startsWith('handoff:preparing/')))
       return {action:'reject',message:handoffPreparing};
     const marker = markers.find(r => r.kind === 'plugin' && /^handoff:(draft|factory)\//.test(r.itemId));
@@ -1073,9 +1079,13 @@ export default async function plugin(bb: BbPluginApi) {
       return `Применены модели по умолчанию: ${parts.join(', ')}`;
     });
   }
+  const threadAifOverrides = new Map<string, boolean>();
+  const threadHasAifContext = new Set<string>();
+  const threadNeedsActivation = new Set<string>();
   async function aifModeView(threadId: string | undefined, projectId: string, on: boolean) {
     const configured = threadId ? await status({ threadId, target: '', phase: 'unknown' }).then(s => s.configured).catch(() => null) : null;
-    return { projectId, on, configured };
+    const needsActivation = Boolean(threadId && on && threadNeedsActivation.has(threadId));
+    return { projectId, on, configured, ...(needsActivation ? { needsActivation: true } : {}) };
   }
   const chipScoreCache = new Map<string, Record<string, number>>();
   const chipScoreInflight = new Set<string>();
@@ -1329,9 +1339,10 @@ export default async function plugin(bb: BbPluginApi) {
       const failure = (mode.mode === 'off' && !mode.activation ? db.prepare('SELECT error FROM handoff_drafts WHERE threadId=?').get(threadId) : undefined) as {error:string}|undefined;
       return failure?.error ? {...mode,reason:failure.error} : mode;
     },
-    enableHandoff: ({ threadId, previous }) => serial('handoff:' + threadId, async () => {
+    enableHandoff: ({ threadId, previous, remember }) => serial('handoff:' + threadId, async () => {
       const result = await entry.enable(threadId, previous);
-      if (result.mode !== 'off') {
+      threadNeedsActivation.delete(threadId);
+      if (result.mode !== 'off' && remember !== false) {
         const resolved = await resolveWorkflowScope({ threadId }).catch(() => null);
         if (resolved) {
           saveWorkflowModeRecord(resolved.scope.scopeKey, resolved.scope.projectId, 'handoff', resolved.scope.scopeLevel === 'project');
@@ -1602,7 +1613,8 @@ export default async function plugin(bb: BbPluginApi) {
     aifMode: async input => {
       const { threadId, scope } = await resolveWorkflowScope(input);
       const modeOn = readEffectiveMode(scope).mode === 'aif';
-      const on = threadId ? !entry.suppressesAif(threadId) && (entry.view(threadId).localAif ?? modeOn) : modeOn;
+      const override = threadId ? threadAifOverrides.get(threadId) : undefined;
+      const on = threadId ? !entry.suppressesAif(threadId) && (override ?? entry.view(threadId).localAif ?? modeOn) : modeOn;
       return aifModeView(threadId, scope.projectId, on);
     },
     setAifMode: input => serial(`aif-mode:${input.projectId ?? input.threadId}`, async () => {
@@ -1610,9 +1622,24 @@ export default async function plugin(bb: BbPluginApi) {
       const changeMode = async () => {
         if (threadId) {
           if (entry.suppressesAif(threadId)) throw new Error('Сначала подтвердите остановку Handoff.');
+          if (!input.on) {
+            threadNeedsActivation.delete(threadId);
+          } else if (!threadHasAifContext.has(threadId)) {
+            try {
+              const prior = await bb.sdk.threads.events.list({ threadId, types: ['client/turn/requested'], order: 'asc', limit: '1' });
+              if (prior.length > 0) threadNeedsActivation.add(threadId);
+            } catch {}
+          }
           const failed = draftByThread.get(threadId) as DraftBinding | undefined;
+          if (input.remember === false) {
+            threadAifOverrides.set(threadId, input.on);
+            bb.rpc.experimental_invalidate([threadTag(threadId)]);
+            return;
+          }
+          threadAifOverrides.delete(threadId);
           if (entry.view(threadId).localAif !== null || failed?.error) {
-            entry.setLocalAif(threadId,input.on,failed?.id);
+            entry.setLocalAif(threadId, input.on, failed?.id);
+            bb.rpc.experimental_invalidate([threadTag(threadId)]);
             return;
           }
         }
@@ -1620,7 +1647,7 @@ export default async function plugin(bb: BbPluginApi) {
         bb.log.info(`aif-chat: aif-mode set scope=${scope.scopeKey} on=${input.on}`);
         bb.rpc.experimental_invalidate([projectTag(scope.projectId), ...(threadId ? [threadTag(threadId)] : [])]);
       };
-      if (threadId) await serial('handoff:'+threadId,changeMode);
+      if (threadId) await serial('handoff:' + threadId, changeMode);
       else await changeMode();
       return aifModeView(threadId, scope.projectId, input.on);
     }),
@@ -1789,10 +1816,15 @@ export default async function plugin(bb: BbPluginApi) {
         readStoredWorkflowMode,
         getMode(ctx.project.id),
       );
-      modeOn = active.localAif ?? (binding?.route === 'factory' || resolved.mode === 'aif');
+      const override = threadAifOverrides.get(ctx.thread.id);
+      modeOn = override ?? active.localAif ?? (binding?.route === 'factory' || resolved.mode === 'aif');
     } catch (error) { bb.log.warn(`aif-chat: aif-mode read failed projectId=${ctx.project.id}: ${error instanceof Error ? error.message : String(error)}`); }
-    const mode = shouldContribute({ enabled, modeOn, parentThreadId: ctx.thread.parentThreadId }) ? '\n\n' + aifModeInstructions() : '';
-    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.' + mode + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.' };
+    if (!shouldContribute({ enabled, modeOn, parentThreadId: ctx.thread.parentThreadId })) {
+      return { tools: [], skills: [], instructions: '' };
+    }
+    threadHasAifContext.add(ctx.thread.id);
+    threadNeedsActivation.delete(ctx.thread.id);
+    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.\n\n' + aifModeInstructions() + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.' };
   });
   bb.ui.registerMentionProvider({
     id: 'handoff', label: 'Handoff', search: () => [],

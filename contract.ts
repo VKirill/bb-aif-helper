@@ -19,7 +19,12 @@ export const delegationViewSchema = delegationStateSchema.extend({
   appliedDefaults: z.string().nullable(),
   checkersEnabled: checkerToggleSchema,
 });
-export const aifModeViewSchema = z.object({ projectId: z.string(), on: z.boolean(), configured: z.boolean().nullable() });
+export const aifModeViewSchema = z.object({
+  projectId: z.string(),
+  on: z.boolean(),
+  configured: z.boolean().nullable(),
+  needsActivation: z.boolean().optional(),
+});
 export const workflowModeSchema = z.enum(WORKFLOW_MODES);
 export const workflowModeScopeInput = z.object({
   threadId: z.string().min(1).max(200).optional(),
@@ -127,7 +132,7 @@ export const rpcContract = defineRpcContract({
   handoffDraft: {input:z.object({projectId:z.string(),id:z.string()}),output:draftView.nullable()},
   handoffMode: { input: suggestionRequestSchema, output: handoffModeView, tags: input => [threadTag(input.threadId)] },
   setThreadResearch: { input: suggestionRequestSchema.extend({ activation: z.string(), patch: researchSchema.partial() }), output: handoffModeView },
-  enableHandoff: { input: suggestionRequestSchema.extend({ previous: roleSelection.nullable() }), output: handoffModeView },
+  enableHandoff: { input: suggestionRequestSchema.extend({ previous: roleSelection.nullable(), remember: z.boolean().optional() }), output: handoffModeView },
   stopHandoff: { input: suggestionRequestSchema.extend({ toAif: z.boolean(), armedActivation: z.string().optional() }), output: handoffModeView },
   handoffSettings: { input: suggestionRequestSchema.extend({ scope: scopeSchema }), output: settingsView,
     tags: input => ['handoff-settings', threadTag(input.threadId)] },
@@ -169,7 +174,7 @@ export const rpcContract = defineRpcContract({
     data: z.object({ source: z.literal('aif-chat'), sourceKey: z.string(), commandId: z.string(), fingerprint: z.string(), gate: gateResultSchema.nullable() }).optional() }) },
   aifMode: { input: workflowModeScopeInput, output: aifModeViewSchema, experimental_retryable: true,
     tags: (input, output) => [projectTag(output.projectId), ...(input.threadId ? [threadTag(input.threadId)] : [])] },
-  setAifMode: { input: workflowModeScopeInput.extend({ on: z.boolean() }).strict(), output: aifModeViewSchema },
+  setAifMode: { input: workflowModeScopeInput.extend({ on: z.boolean(), remember: z.boolean().optional() }).strict(), output: aifModeViewSchema },
   workflowMode: { input: workflowModeScopeInput, output: workflowModeViewSchema, experimental_retryable: true,
     tags: (input, output) => [projectTag(output.projectId), ...(input.threadId ? [threadTag(input.threadId)] : [])] },
   setWorkflowMode: { input: workflowModeScopeInput.extend({ mode: workflowModeSchema.nullable(), targetScope: z.enum(['auto', 'project', 'section']).optional() }).strict(), output: workflowModeViewSchema },

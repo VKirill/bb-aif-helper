@@ -1344,29 +1344,45 @@ test('«В работе» lists child threads on navigation and hides when there
   } finally { idle.lifecycle.unmount(); }
 });
 
-test('«В работе» renders active and completed child threads in inline and context cards', async () => {
+test('«В работе» shows active threads immediately, collapses completed ones, and caps expanded history at 5 with show-more', async () => {
   const s = data();
   const children = [
     { id: 'thr_active', title: 'Активная задача', status: 'active', providerId: 'codex', updatedAt: '2026-11-17T00:00:00Z', worktree: false, execution: null, fallback: null, mismatch: null },
-    { id: 'thr_done', title: 'Завершённая задача', status: 'idle', providerId: 'codex', updatedAt: '2026-11-17T00:00:01Z', worktree: false, execution: null, fallback: null, mismatch: null },
+    ...Array.from({ length: 7 }, (_, i) => ({
+      id: `thr_done_${i + 1}`,
+      title: `Завершённая задача ${i + 1}`,
+      status: 'idle',
+      providerId: 'codex',
+      updatedAt: `2026-11-17T00:00:0${i + 1}Z`,
+      worktree: false,
+      execution: null,
+      fallback: null,
+      mismatch: null,
+    })),
   ];
   const rpc = { status: () => s, delegation: () => delegView({ children }) };
   const inlineCard = renderSlot(app.messageDirectives[0], props, { rpc });
   try {
     const section = within(await inlineCard.findByRole('region', { name: 'В работе' }));
     assert(section.getByText('Активная задача'));
-    assert(section.getByText('Завершённая задача'));
     assert(section.getByText(/работает/));
-    assert(section.getByText(/готово/));
+    assert.equal(section.queryByText('Завершённая задача 1'), null);
+    fireEvent.click(section.getByRole('button', { name: /Завершённые задачи/ }));
+    assert(section.getByText('Завершённая задача 1'));
+    assert(section.getByText('Завершённая задача 5'));
+    assert.equal(section.queryByText('Завершённая задача 6'), null);
+    fireEvent.click(section.getByRole('button', { name: 'Показать ещё 2' }));
+    assert(section.getByText('Завершённая задача 6'));
+    assert(section.getByText('Завершённая задача 7'));
   } finally { inlineCard.lifecycle.unmount(); }
 
   const contextCard = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_ctx_working' } as any, { rpc });
   try {
     const section = within(await contextCard.findByRole('region', { name: 'В работе' }));
     assert(section.getByText('Активная задача'));
-    assert(section.getByText('Завершённая задача'));
-    assert(section.getByText(/работает/));
-    assert(section.getByText(/готово/));
+    assert.equal(section.queryByText('Завершённая задача 1'), null);
+    fireEvent.click(section.getByRole('button', { name: /Завершённые задачи/ }));
+    assert(section.getByText('Завершённая задача 1'));
   } finally { contextCard.lifecycle.unmount(); }
 });
 

@@ -34,29 +34,29 @@ const agentContext = (parentThreadId: string | null = null, projectId = 'proj_te
   makePluginAgentConfigurationContext({ project: { id: projectId }, thread: { parentThreadId } });
 const turnRow = (seq: number) => ({ seq, type: 'client/turn/requested', data: { input: [] } });
 
-test('mode instructions reach only top-level threads of an enabled project', async () => {
+test('mode instructions reach only top-level threads of an enabled project and contribute zero tokens when off', async () => {
   const h = await setup();
   try {
     const provider = h.harness.inspection.registrations.agentConfigurationProvider!;
     assert(provider, 'configure provider registered');
-    assert.deepEqual(provider(agentContext()).skills, ['aif-chat', 'aif-scout']);
-    assert(!provider(agentContext()).instructions?.includes('## AI Factory mode'));
+    // When mode is OFF, zero system instructions, tools, or skills are loaded.
+    assert.deepEqual(provider(agentContext()), { tools: [], skills: [], instructions: '' });
     await h.harness.behavior.callRpc('setAifMode', { projectId: 'proj_test', on: true });
     const enabled = provider(agentContext());
+    assert.deepEqual(enabled.tools, ['aif_chat_status']);
     assert.deepEqual(enabled.skills, ['aif-chat', 'aif-scout']);
     assert(enabled.instructions?.includes('## AI Factory mode'));
     assert(enabled.instructions?.includes('/aif-scout'));
     assert(enabled.instructions?.includes('offer `/aif-scout "<topic>"` as a next step'));
-    assert(!provider(agentContext('thr_parent')).instructions?.includes('/aif-scout "<topic>"'));
-    assert(!provider(agentContext('thr_parent')).instructions?.includes('## AI Factory mode'));
-    assert(!provider(agentContext(null, 'proj_other')).instructions?.includes('## AI Factory mode'));
+    assert.deepEqual(provider(agentContext('thr_parent')), { tools: [], skills: [], instructions: '' });
+    assert.deepEqual(provider(agentContext(null, 'proj_other')), { tools: [], skills: [], instructions: '' });
     await h.harness.behavior.setSettings({ enabled: false });
     assert.equal(provider(agentContext()).instructions, '');
     assert.deepEqual(provider(agentContext()).skills, []);
   } finally { await h.harness.lifecycle.dispose(); }
 });
 
-test('aifMode and setAifMode require exactly one target; the view carries no pill flag', async () => {
+test('aifMode and setAifMode require exactly one target and flag mid-thread activation when turning on after prior turns', async () => {
   const h = await setup();
   try {
     const rpc = h.harness.behavior.callRpc.bind(h.harness.behavior);
@@ -64,16 +64,22 @@ test('aifMode and setAifMode require exactly one target; the view carries no pil
     await assert.rejects(rpc('aifMode', { threadId: 'thr_test', projectId: 'proj_test' }));
     await assert.rejects(rpc('setAifMode', { on: true }));
     await assert.rejects(rpc('setAifMode', { threadId: 'thr_test', projectId: 'proj_test', on: true }));
-    // The owner asked for no «AI Factory» tag in the chat input: turning the mode on in a running chat inserts nothing.
     h.setEvents([turnRow(1)]);
     let view = await rpc('setAifMode', { threadId: 'thr_test', on: true }) as any;
-    assert.deepEqual(view, { projectId: 'proj_test', on: true, configured: true });
+    assert.deepEqual(view, { projectId: 'proj_test', on: true, configured: true, needsActivation: true });
     view = await rpc('setAifMode', { threadId: 'thr_test', on: false }) as any;
     assert.equal(view.on, false);
+    assert.equal(view.needsActivation, undefined);
     view = await rpc('aifMode', { projectId: 'proj_test' }) as any;
     assert.deepEqual(view, { projectId: 'proj_test', on: false, configured: null });
     view = await rpc('aifMode', { threadId: 'thr_test' }) as any;
     assert.equal(view.configured, true);
+    // Thread-local remember:false does not overwrite project default.
+    view = await rpc('setAifMode', { threadId: 'thr_test', on: true, remember: false }) as any;
+    assert.equal(view.on, true);
+    assert.equal(view.needsActivation, true);
+    const projView = await rpc('aifMode', { projectId: 'proj_test' }) as any;
+    assert.equal(projView.on, false);
   } finally { await h.harness.lifecycle.dispose(); }
 });
 
