@@ -217,8 +217,26 @@ export async function applyPatch(input:{root:string;runId:string;id:string;recov
   return {applied:true as const};
 }
 
-export async function proofTree(root:string,runId:string,proof:Proof,index:string,storage=storageRoot()) {
-  await applyProof(scalar(await git(root,['rev-parse','--show-toplevel'])),await vault(root,runId,storage),index,proof);
+export async function proofTree(root:string,runId:string,base:string,proof:Proof,index:string,storage=storageRoot()) {
+  const folder=await vault(root,runId,storage);
+  const {head}=await object<Snapshot>(folder,'snapshot',base);
+  if(!head)throw new Error('В исходном снимке выполнения отсутствует Git HEAD.');
+  const top=scalar(await git(root,['rev-parse','--show-toplevel']));
+  const current=scalar(await git(top,['rev-parse','HEAD']));
+  await git(top,['merge-base','--is-ancestor',head,current]);
+  // Replay the complete ledger from its original HEAD, even after an owner commit.
+  await git(top,['read-tree',head],index);
+  await applyProof(top,folder,index,proof);
+  if(current===head)return;
+  const changed=['diff','--no-renames','--name-only','-z'];
+  const proven=new Set((await git(top,[...changed,'--cached',head],index)).toString().split('\0'));
+  const other=(await git(top,[...changed,head,current])).toString().split('\0').filter(file=>file && !proven.has(file));
+  if(other.length){
+    const list=index+'.paths';
+    await writeFile(list,other.join('\0')+'\0',{flag:'wx'});
+    try{await git(top,['restore','--staged','--source='+current,'--pathspec-from-file='+list,'--pathspec-file-nul'],index);}
+    finally{await unlink(list);}
+  }
 }
 
 export type Proof=({diff:string}|{transfer:string})[];

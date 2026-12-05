@@ -11,7 +11,7 @@ import { proofTree, captureCandidate, type Proof } from './handoff-candidate.ts'
 const exec = promisify(execFile);
 
 // Check the entire repository even when the BB project uses only one subdirectory.
-export async function checkpointGroup({root,docs,branch,accepted}: {root:string;docs:Manifest['documents'];branch:string;accepted?:{runId:string;candidate:string;proof:Proof}},storage?:string) {
+export async function checkpointGroup({root,docs,branch,accepted}: {root:string;docs:Manifest['documents'];branch:string;accepted?:{runId:string;base:string;candidate:string;proof:Proof}},storage?:string) {
   const cmd = async (cwd:string,args:string[],index?:string) => (await exec('git',['--no-optional-locks','--literal-pathspecs','-C',cwd,...args],
     { timeout:30000,maxBuffer:16<<20,env:index ? {...process.env,GIT_INDEX_FILE:index}:process.env })).stdout;
   const top=(await cmd(root,['rev-parse','--show-toplevel'])).trim();
@@ -38,8 +38,7 @@ export async function checkpointGroup({root,docs,branch,accepted}: {root:string;
     const tmp=await mkdtemp(path.join(tmpdir(),'handoff-group-'));
     try {
       const expected=path.join(tmp,'proof');
-      await cmd(top,['read-tree',base],expected);
-      await proofTree(root,accepted.runId,accepted.proof,expected,storage);
+      await proofTree(root,accepted.runId,accepted.base,accepted.proof,expected,storage);
       const staged=(await cmd(top,['diff','--cached','--no-renames','--name-only','-z',base])).split('\0').filter(Boolean);
       for(const file of staged) {
         if(!owned.has(file) || await indexedOid(file)!==await cleanOid(file))throw new Error('Посторонняя staged-правка: '+file);

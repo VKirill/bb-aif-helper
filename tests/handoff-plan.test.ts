@@ -382,14 +382,18 @@ test('Markdown can declare separate checks using project executables',async t=>{
   const m=await loadManifest(input);
   const commands=checkCommandsInMarkdown(m.verification,true);
   assert.deepEqual(commands,checks);
-  const run=(command:string)=>spawnSync(testBash,['-lc',command],{cwd:root,encoding:'utf8'}).status;
-  assert.equal(run(checks.join('\n')),0);
-  assert.deepEqual(commands.map(run),[1,0]);
+  const checkExit=(command:string,expected:number)=>{
+    const result=spawnSync(testBash,['-s'],{input:command,cwd:root,encoding:'utf8'});
+    assert.equal(result.status,expected,[command,result.error?.message,result.stderr].filter(Boolean).join('\n'));
+  };
+  checkExit(checks.join('\n'),0);
+  checkExit(commands[0],1);
+  checkExit(commands[1],0);
   for(const grouped of [checks,['false','true']]){
     await write(root,entry,doc.replace(block(checks),block(grouped,together)));
     const serial=checkCommandsInMarkdown((await loadManifest(input)).verification,true);
     assert.deepEqual(serial,[grouped.join('\n')]);
-    assert.deepEqual(serial.map(run),[0]);
+    checkExit(serial[0],0);
   }
   await write(root,entry,doc.replace(block(checks),block(['false','rc=$?','test "$rc" -eq 1'])));
   await assert.rejects(loadManifest(input),/отдельн.*shell/i);

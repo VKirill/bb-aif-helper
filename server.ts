@@ -178,10 +178,13 @@ export default async function plugin(bb: BbPluginApi) {
       patch:(worker:string,attempt:string,sha:string,m:Manifest)=>host.call('preparePatch',{...scope,worker,attempt,sha,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId}),
       apply:(id:string,recover:boolean)=>host.call('applyPatch',{...scope,id,recover},{hostId:run.hostId}),
       checkpoint:async(docs: Parameters<typeof context.write>[1])=>{
-      const {root,hostId}=await planHost(run);
-      if(!context.branch)throw new Error('Ветка Run не определена.');
-      return (await host.call('checkpointGroup',{root,docs,branch:context.branch,accepted:run.candidate?{runId:run.id,candidate:run.candidate,proof:await reviewer.commitProof(run,bb)}:undefined},{hostId})).sha;
-    }};
+        const {root,hostId}=await planHost(run);
+        if(!context.branch)throw new Error('Ветка Run не определена.');
+        const base=reviewer.read<string>(run,'execution','base');
+        if(run.candidate && !base)throw new Error('Нет сохранённого снимка Run.');
+        const accepted=run.candidate && base ? {runId:run.id,base,candidate:run.candidate,proof:await reviewer.commitProof(run,bb)} : undefined;
+        return (await host.call('checkpointGroup',{root,docs,branch:context.branch,accepted},{hostId})).sha;
+      }};
   }
   const refreshEntry = (threadId: string) => serial('handoff:' + threadId, async () => {
     await entry.refresh(threadId);

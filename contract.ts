@@ -44,7 +44,7 @@ export const hostContract = defineRpcContract({
   candidateDiff:{input:runFolder.extend({base:z.string(),candidate:z.string()}),output:z.object({files:z.array(z.string()),deleted:z.array(z.string()),diff:z.string(),base:z.string(),candidate:z.string()})},
   preparePatch:{input:runFolder.extend({worker:z.string(),attempt:z.string(),sha:z.string(),exclude:z.array(z.string())}),output:z.object({id:z.string(),files:z.array(z.string())})},
   applyPatch:{input:runFolder.extend({id:z.string(),recover:z.boolean()}),output:z.object({applied:z.literal(true)})},
-  checkpointGroup: { input:z.object({root:z.string(),docs:z.array(documentSchema),branch:z.string().min(1),accepted:z.object({runId:z.string().uuid(),candidate:z.string(),proof:z.array(z.union([z.object({diff:z.string()}),z.object({transfer:z.string()})]))}).optional()}),output:z.object({sha:z.string()}) },
+  checkpointGroup: { input:z.object({root:z.string(),docs:z.array(documentSchema),branch:z.string().min(1),accepted:z.object({runId:z.string().uuid(),base:z.string(),candidate:z.string(),proof:z.array(z.union([z.object({diff:z.string()}),z.object({transfer:z.string()})]))}).optional()}),output:z.object({sha:z.string()}) },
   planDestination: { input: rootPlan, output: destinationSchema },
   preparePlanBranch: { input: rootPlan.extend({ destination: destinationSchema }), output: z.object({ ok: z.literal(true) }) },
   loadManifest: { input: rootPlan.extend({ entry: z.string(), evidence: evidenceSchema }), output: manifestSchema },
