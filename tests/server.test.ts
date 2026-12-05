@@ -68,6 +68,29 @@ test('Handoff reads an empty thread without dispatching', async () => {
   } finally { await h.harness.lifecycle.dispose(); }
 });
 
+test('Antigravity reply chips use project skills advertised for the active environment', async () => {
+  const h = await setup();
+  const f = await fixture();
+  try {
+    await f.write('.ai-factory.json', { version: '2.21.0', agents: [
+      { id: 'claude', skillsDir: '.claude/skills', installedSkills: [] },
+      { id: 'codex', skillsDir: '.codex/skills', installedSkills: [] },
+    ] });
+    h.harness.sdk.stub('threads.get', async () => makeThreadResponse({ id: 'thr_test', environmentId: 'env_test', projectId: 'proj_test', providerId: 'acp-antigravity', status: 'idle' }));
+    h.harness.sdk.stub('projects.commands', async args => {
+      assert.deepEqual(args, { projectId: 'proj_test', environmentId: 'env_test', provider: 'acp-antigravity' });
+      return { commands: [
+        { name: 'aif-implement', source: 'skill', origin: 'project', description: null, argumentHint: null },
+        { name: 'aif-plan', source: 'skill', origin: 'user', description: null, argumentHint: null },
+      ] };
+    });
+    h.setCollectHook(args => collectSnapshot({ ...args, root: f.root }));
+    h.setOutput('Запустите `/aif-implement` или `/aif-plan`.');
+    const view = await h.harness.behavior.callRpc('suggestions', { threadId: 'thr_test' }) as any;
+    assert.deepEqual(view.items.map((i: any) => [i.command, i.available]), [['/aif-implement', true]]);
+  } finally { await h.harness.lifecycle.dispose(); await f.cleanup(); }
+});
+
 test('preparation visibility is shared within a project and scoped by folder in the personal project', async () => {
   const h = await setup();
   try {

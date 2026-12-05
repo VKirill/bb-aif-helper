@@ -309,8 +309,11 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     agent = shared.find((v: any) => v.id === sibling) ?? shared.find((v: any) => v.id === 'universal');
     if (agent) s.diagnostics.push(`Для ${input.runtime} используется общая установка ${agent.id} в .agents/skills.`);
   }
-  if (!agent && installs.length === 1) { agent = installs[0]; s.runtime = String(agent.id); }
-  if (!agent && installs.length > 1) s.diagnostics.push('Для текущего runtime установка не найдена: выберите runtime в настройках плагина.');
+  if (!agent && input.providerSkills === undefined && installs.length === 1) { agent = installs[0]; s.runtime = String(agent.id); }
+  if (!agent && s.configured && input.providerSkills?.length) {
+    s.skills.push(...input.providerSkills);
+    s.diagnostics.push(`Для ${input.runtime} использованы проектные навыки из каталога BB.`);
+  } else if (!agent && installs.length) s.diagnostics.push('Для текущего runtime установка не найдена: выберите runtime в настройках плагина.');
   const requestedSkills = Array.isArray(agent?.installedSkills) ? agent.installedSkills.filter((v: unknown) => typeof v === 'string') : [];
   // Resolve actual skill files. Registration alone is not enough for a runnable action.
   if (agent && str(agent.skillsDir)) {
@@ -650,6 +653,7 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
       files: [...read.seen].sort(), untracked: [...extra.seen].sort() }));
   } catch { s.inputsFingerprint = null; }
   s.fingerprint = hash(JSON.stringify([s.fingerprint, s.inputsFingerprint, s.preparation]));
+  if (!agent && s.skills.length) s.fingerprint = hash(JSON.stringify([s.fingerprint, s.skills]));
   s.readiness = s.profile === 'invalid' ? [] : readinessSteps(readinessFacts, []);
   s.actions = workflowActions(s);
   return snapshotSchema.parse(s);

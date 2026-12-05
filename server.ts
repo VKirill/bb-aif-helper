@@ -481,8 +481,16 @@ export default async function plugin(bb: BbPluginApi) {
           return true;
         });
         try {
+          let providerSkills: string[] | undefined;
+          if (config.runtime === 'auto' && runtime.startsWith('acp-')) {
+            try {
+              const { commands } = await bb.sdk.projects.commands({ projectId: thread.projectId, environmentId: environment.id, provider: runtime });
+              providerSkills = [...new Set(commands.filter(c => c.source === 'skill' && c.origin === 'project' && !c.pluginId
+                && c.name.length <= 100 && /^aif(?:-[a-z0-9]+)*$/.test(c.name)).map(c => c.name))].sort().slice(0, 120);
+            } catch { providerSkills = []; }
+          }
           const collected = await host.call('collect', { root: environment.path!, target, phase: 'unknown', runtime, sourceRepo: config.sourceRepo,
-            checkUpdates: checkRemote, cachedVersions: local, upstreamRepo: config.upstreamRepo, upstreamRef: config.upstreamRef }, { hostId: environment.hostId });
+            ...(providerSkills && { providerSkills }), checkUpdates: checkRemote, cachedVersions: local, upstreamRepo: config.upstreamRepo, upstreamRef: config.upstreamRef }, { hostId: environment.hostId });
           if (!local) {
             const at = Date.now();
             db.prepare('INSERT INTO local_versions (key, at, value) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET at=excluded.at, value=excluded.value')
