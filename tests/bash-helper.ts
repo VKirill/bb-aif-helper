@@ -19,7 +19,7 @@ function resolveBash(): { exe: string; extraPath: string | null } {
     if (trimmed) roots.push(path.dirname(path.dirname(trimmed)));
   }
   for (const root of roots) {
-    for (const rel of ['bin\\bash.exe', 'usr\\bin\\bash.exe']) {
+    for (const rel of ['usr\\bin\\bash.exe', 'bin\\bash.exe']) {
       const exe = path.join(root, rel);
       if (existsSync(exe)) {
         const usrBin = path.join(root, 'usr', 'bin');
@@ -32,11 +32,15 @@ function resolveBash(): { exe: string; extraPath: string | null } {
 
 export function runBash(args: string[], options?: Omit<SpawnSyncOptionsWithStringEncoding, 'encoding'>) {
   const { exe, extraPath } = resolveBash();
-  // On Windows, -lc runs /etc/profile which can alter PATH/PWD; -c preserves cwd and Node in PATH.
-  const normalizedArgs = process.platform === 'win32' && args[0] === '-lc' ? ['-c', ...args.slice(1)] : args;
   const baseEnv = options?.env ?? process.env;
   const env = extraPath
     ? { ...baseEnv, PATH: `${extraPath}${path.delimiter}${baseEnv.PATH ?? baseEnv.Path ?? ''}` }
     : baseEnv;
+  // On Windows, passing multi-line scripts via argv can get split/truncated by CreateProcess/MSYS2;
+  // feed single-script -c/-lc invocations over stdin with `-s` instead.
+  if (process.platform === 'win32' && args.length === 2 && (args[0] === '-c' || args[0] === '-lc') && options?.input === undefined) {
+    return spawnSync(exe, ['-s'], { ...options, env, input: args[1] + '\n', encoding: 'utf8' });
+  }
+  const normalizedArgs = process.platform === 'win32' && args[0] === '-lc' ? ['-c', ...args.slice(1)] : args;
   return spawnSync(exe, normalizedArgs, { ...options, env, encoding: 'utf8' });
 }

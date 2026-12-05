@@ -87,7 +87,7 @@ for (const branch of ['main', null]) test(`shared workspace waits across restart
   t.after(() => rm(root, { force: true, recursive: true }));
   const checkout = join(root, 'checkout');
   await mkdir(checkout);
-  await symlink(checkout, join(root, 'alias'));
+  await symlink(checkout, join(root, 'alias'), process.platform === 'win32' ? 'junction' : 'dir');
   const artifact = '.ai-factory/PLAN.md';
   const workspace = await handoffWorkspace({ root: checkout, artifact });
   assert.deepEqual(await handoffWorkspace({ root: join(root, 'alias'), artifact }), workspace);

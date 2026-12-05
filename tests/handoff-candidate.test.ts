@@ -28,8 +28,15 @@ test('content snapshots include new, moved, dirty and binary files and keep repo
   await mkdir(join(root,'coverage'));await writeFile(join(root,'coverage/report.xml'),'<test/>');
   const report=await saveTaskReport({...scope,file:'coverage/report.xml'},storage);
   assert.match(report.hash,/^[a-f0-9]{64}$/);assert.equal(await capture(),candidate);
-  await symlink(join(root,'.env'),join(root,'report'));
-  for(const file of ['../main/.env','.env','report'])await assert.rejects(saveTaskReport({...scope,file},storage));
+  let linkedReport = true;
+  try { await symlink(join(root, '.env'), join(root, 'report'), 'file'); }
+  catch (e: any) {
+    if (process.platform === 'win32' && e.code === 'EPERM') linkedReport = false;
+    else throw e;
+  }
+  for (const file of linkedReport ? ['../main/.env', '.env', 'report'] : ['../main/.env', '.env']) {
+    await assert.rejects(saveTaskReport({ ...scope, file }, storage));
+  }
 });
 test('binary patch, replay, independent working copies and atomic collision preserve the owner index',async t=>{
   const {root,dir,storage,runId}=await workspace(t);
