@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp,readFile,rm,writeFile } from 'node:fs/promises';
+import { mkdir,mkdtemp,readFile,rm,writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { captureCandidate,commitCandidate } from '../handoff-candidate.ts';
+import { captureCandidate,commitCandidate,releaseCandidateFiles,candidateDiff } from '../handoff-candidate.ts';
 import { handoffReviewReply,reviewVerdict,savedCommitOutcome,HandoffReview,type Finding } from '../handoff-review.ts';
 import { HandoffStore } from '../handoff-store.ts';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
@@ -40,7 +40,8 @@ test('explicit local commit preserves foreign stage, rejects overlapping changes
   t.after(async()=>{for(const dir of [root,storage])await rm(dir,{recursive:true,force:true});});
   const git=(...args:string[])=>execFileSync('git',['-C',root,...args],{encoding:'utf8'}).trim();
   git('init','-qb','main');git('config','user.name','Test');git('config','user.email','t@localhost');
-  for(const f of ['app','owner','shared'])await writeFile(join(root,f),'base');git('add','.');git('commit','-qm','base');
+  git('config','core.autocrlf','true');
+  for(const f of ['app','owner','shared'])await writeFile(join(root,f),f==='app'?'base\r\n':'base');git('add','.');git('commit','-qm','base');
   await writeFile(join(root,'owner'),'staged');git('add','owner');await writeFile(join(root,'owner'),'working');
   await writeFile(join(root,'shared'),'owner edit');
   const scope={root,runId:randomUUID()},snap=async()=>(await captureCandidate({...scope,git:true,exclude:[]},storage)).id;
@@ -48,7 +49,7 @@ test('explicit local commit preserves foreign stage, rejects overlapping changes
   const base=await snap(),commit=(candidate:string)=>commitCandidate({...scope,branch:'main',base,candidate,proof},storage);
   assert.equal((await commit(base)).status,'no_changes');
   await writeFile(join(root,'shared'),'owner plus coder');const invalid=await snap();await assert.rejects(commit(invalid),/постороннюю/);
-  await writeFile(join(root,'shared'),'owner edit');await writeFile(join(root,'app'),'done');await writeFile(join(root,'extra'),'new');
+  await writeFile(join(root,'shared'),'owner edit');await writeFile(join(root,'app'),'done\r\n');await writeFile(join(root,'extra'),'new');
   const candidate=await snap();await assert.rejects(commit(candidate),/не подтверждена/);
   const index=join(storage,'proof.index');
   const isolated=(...args:string[])=>execFileSync('git',['-C',root,...args],{env:{...process.env,GIT_INDEX_FILE:index},encoding:'utf8'});
@@ -58,6 +59,27 @@ test('explicit local commit preserves foreign stage, rejects overlapping changes
   assert.equal(git('rev-list','--count','HEAD'),'2');assert.equal(git('show','HEAD:app'),'done');assert.equal(git('show','HEAD:extra'),'new');
   assert.equal(git('show',':owner'),'staged');assert.equal(await readFile(join(root,'owner'),'utf8'),'working');assert.equal(git('show','HEAD:owner'),'base');
 });
+for(const sub of ['', 'nested'])test('final commit includes only remaining work after owner commit in '+(sub||'root'),async t=>{
+  const repo=await mkdtemp(join(tmpdir(),'handoff-final-')),storage=await mkdtemp(join(tmpdir(),'handoff-store-'));
+  t.after(async()=>{for(const dir of [repo,storage])await rm(dir,{recursive:true,force:true});});
+  const root=join(repo,sub);await mkdir(root,{recursive:true});
+  const git=(...args:string[])=>execFileSync('git',['-C',root,...args],{encoding:'utf8'});
+  git('init','-qb','main',repo);git('config','user.name','Test');git('config','user.email','t@localhost');
+  for(const name of ['a','b'])await writeFile(join(root,name),'original\n');
+  git('add','.');git('commit','-qm','base');
+  const scope={root,runId:randomUUID()},snap=async()=>(await captureCandidate({...scope,git:true,exclude:[]},storage)).id;
+  const base=await snap(),proof:{diff:string}[]=[];
+  await writeFile(join(root,'a'),'first\n');proof.push({diff:git('diff')});git('commit','-qam','owner');
+  const parent=git('rev-parse','HEAD');
+  const commit=async()=>commitCandidate({...scope,branch:'main',base,candidate:await snap(),proof},storage);
+  assert.equal((await commit()).status,'no_changes');
+  await writeFile(join(root,'b'),'second\n');proof.push({diff:git('diff')});
+  assert.equal((await commit()).status,'committed');
+  assert.equal(git('rev-parse','HEAD^'),parent);
+  assert.equal(git('diff','--relative','--name-only','HEAD^','HEAD'),'b\n');
+  assert.equal(git('status','--porcelain'),'');
+});
+
 test('done is terminal, explicit review restart and owner changes reserve the same task and start fresh counters',async t=>{
   let h=createFakePluginHost({pluginId:'aif-chat',experimental_hostEntry:true,agentSkillIds:['aif-chat']});t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
   let store=new HandoffStore(h.bb.storage.database(),h.bb.log),review=new HandoffReview(store,h.bb);
@@ -136,4 +158,17 @@ test('owner can route an ambiguous Verify finding to a specific task from the ma
   assert.equal(store.get(r.id).taskId,'1');
   const attempt=store.db.prepare("SELECT taskId,message FROM handoff_attempts WHERE role='coder'").get() as {taskId:string;message:string};
   assert.equal(attempt.taskId,'1');assert.match(attempt.message,/app1\.js/);assert.doesNotMatch(attempt.message,/app2\.js/);
+});
+
+test('terminal cleanup releases only the specified Run and can be replayed',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'cleanup-project-')),storage=await mkdtemp(join(tmpdir(),'cleanup-store-'));
+  t.after(async()=>{for(const p of [root,storage])await rm(p,{recursive:true,force:true});});
+  await writeFile(join(root,'file'),'source');
+  const first={root,runId:randomUUID()},other={root,runId:randomUUID()};
+  const snap=async(scope:typeof first)=>(await captureCandidate({...scope,git:false,exclude:[]},storage)).id;
+  const a=await snap(first),b=await snap(other);
+  await releaseCandidateFiles(first,storage);await releaseCandidateFiles(first,storage);
+  await assert.rejects(candidateDiff({...first,base:a,candidate:a},storage),{code:'ENOENT'});
+  assert.deepEqual((await candidateDiff({...other,base:b,candidate:b},storage)).files,[]);
+  assert.equal(await readFile(join(root,'file'),'utf8'),'source');
 });

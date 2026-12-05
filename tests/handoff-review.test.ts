@@ -1,3 +1,4 @@
+import { reviewProject } from './handoff-skill-fixture.ts';
 import test from 'node:test';
 import { mkdtemp,writeFile,rm,chmod,readFile } from 'node:fs/promises';
 import { join,delimiter } from 'node:path';
@@ -69,7 +70,10 @@ test('fresh per-model read-only attempts share the verified candidate and aggreg
   const packet=await reviewer.collect(get(),c);assert.equal(packet!.items[0].id,'security.bad-auth');assert.equal(packet!.sources.length,3);
   assert.equal(packet!.sources[0].draft.observations,'Статический обзор снимка.\nПроверен вызывающий модуль.');
   let dispatches=0;
-  const helper=async(operation:'prepare'|'finish',payload:unknown)=>JSON.parse(await reviewHelper({root:'tests/fixtures/handoff-skills',operation,payload:JSON.stringify(payload)}));
+  const reviewRoot = await reviewProject(t);
+  await writeFile(join(reviewRoot,'.ai-factory.json'),JSON.stringify({agents:[{id:'universal',skillsDir:'.agents/skills'},{id:'codex',skillsDir:'.codex/skills'}]}));
+  await writeFile(join(reviewRoot,'.codex/skills/aif-review/references/check-workflow.mjs'),"throw Error('project JavaScript must not execute')");
+  const helper=async(operation:'prepare'|'finish',payload:unknown)=>JSON.parse(await reviewHelper({root:reviewRoot,operation,payload:JSON.stringify(payload)}));
   const explicit={...c,settings:{...settings,check:true,coupling:true,checkModel:model('validator')},helper};
   const items:Finding[]=[packet!.items[0],{...packet!.items[0],id:'tests.weak',section:'suggestion',mandatory:true}];
   const bundle={...packet!,items,sources:packet!.sources.map(s=>s.role==='review'?{...s,checks:[{command:'node release.cjs',seq:37,exit:1,output:'MODULE_NOT_FOUND'}]}:s)};
@@ -138,6 +142,7 @@ test('fresh per-model read-only attempts share the verified candidate and aggreg
   assert.equal(store.db.prepare("SELECT id FROM handoff_attempts WHERE role='coder'").all().length,0);
 });
 test('installed prepare receives exact snapshot diff including index-only bytes and Git-off uses no Git executable',async t=>{
+  const reviewRoot = await reviewProject(t);
   const root=await mkdtemp(join(tmpdir(),'review-source-')),storage=await mkdtemp(join(tmpdir(),'review-vault-')),tools=await mkdtemp(join(tmpdir(),'review-tools-'));
   t.after(async()=>{for(const dir of [root,storage,tools])await rm(dir,{recursive:true,force:true});});
   const git=(...args:string[])=>execFileSync('git',['-C',root,...args]);
@@ -155,7 +160,7 @@ test('installed prepare receives exact snapshot diff including index-only bytes 
       if(enabled){assert.match(delta.diff,/diff index "tracked.js"/);assert.match(delta.diff,/\+staged only/);}
       assert.match(delta.diff,/bytes outside Files/);
       const source={mode:'snapshot',base,candidate,files:delta.files,diff:{sha256:createHash('sha256').update(delta.diff).digest('hex')}};
-      const json=await reviewHelper({root:'tests/fixtures/handoff-skills',operation:'prepare',payload:JSON.stringify({review:{items:[f]},project_context:'project',diff:delta.diff,source,validator:{available:false,read_only_enforced:false}})});
+      const json=await reviewHelper({root:reviewRoot,operation:'prepare',payload:JSON.stringify({review:{items:[f]},project_context:'project',diff:delta.diff,source,validator:{available:false,read_only_enforced:false}})});
       const prepared=JSON.parse(json);assert.deepEqual(prepared.source,source);assert.ok(prepared.task.prompt.includes(delta.diff));
     }finally{process.env.PATH=originalPath;}
   }

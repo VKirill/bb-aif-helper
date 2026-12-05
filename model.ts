@@ -81,6 +81,7 @@ export const runSchema = requestSchema.extend({ fingerprint: z.string().length(6
 }).strict();
 export const hostInputSchema = z.object({ root: z.string().min(1).max(4096), target: z.string().max(1000), phase: phaseSchema,
   runtime: z.string().max(100), sourceRepo: z.string().max(4096), checkUpdates: z.boolean(),
+  providerSkills: z.array(z.string().max(100).regex(/^aif(?:-[a-z0-9]+)*$/)).max(120).optional(),
   upstreamRepo: z.string().regex(/^[\w.-]+\/[\w.-]+$/), upstreamRef: z.string().max(200),
   cachedVersions: z.object({ versions: snapshotSchema.shape.versions, checkedAt: z.string() }).nullable().default(null),
 }).strict();

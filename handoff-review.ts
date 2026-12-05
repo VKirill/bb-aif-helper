@@ -1,3 +1,4 @@
+import { HandoffAttemptError } from './handoff-store.ts';
 import { createHash } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
@@ -156,18 +157,21 @@ export class HandoffReview extends GateLedger{
           ...(role==='tests'?[]:['Сразу после handoff-review заверши черновик отдельным блоком Markdown aif-gate-result. Укажи schema_version=1, gate='+role+', status, blocking, blockers и affected_files по своим фактическим результатам. Для WARN объясни оставшийся риск в observations. Статус отражает результат твоей проверки текущего кандидата. Проверку замечаний и итоговое решение выполнит координатор.'])].join('\n');
         this.move(run,'start_'+role,String(run.reviewRound),{reason:null},{role,taskId:run.taskId,round:run.reviewRound,selection,message,resume:'never'});return null;
       }
+      if(attempt.state==='failed')throw new HandoffAttemptError(attempt.id,'Проверяющий не завершил работу.');
       if(attempt.state!=='completed')return null;
-      const source=reviewSource(role,attempt,run,delta.files,taskIds);
-      if(role==='review'&&reviewChecks.length){
-        const facts=(await gateFacts(this.bb,attempt,c.root)).reverse();
-        source.checks=reviewChecks.map(command=>{
-          const fact=facts.find(row=>matchesCheckCommand(row.command,command));
-          if(!fact)throw new Error('В журнале Review отсутствует команда: '+command);
-          const output=fact.output.length<=8000?fact.output:fact.output.slice(0,4000)+'\n…\n'+fact.output.slice(-4000);
-          return {command,seq:fact.seq,exit:fact.exit,output};
-        });
-      }
-      sources.push(source);
+      try {
+        const source=reviewSource(role,attempt,run,delta.files,taskIds);
+        if(role==='review'&&reviewChecks.length){
+          const facts=(await gateFacts(this.bb,attempt,c.root)).reverse();
+          source.checks=reviewChecks.map(command=>{
+            const fact=facts.find(row=>matchesCheckCommand(row.command,command));
+            if(!fact)throw new Error('В журнале Review отсутствует команда: '+command);
+            const output=fact.output.length<=8000?fact.output:fact.output.slice(0,4000)+'\n…\n'+fact.output.slice(-4000);
+            return {command,seq:fact.seq,exit:fact.exit,output};
+          });
+        }
+        sources.push(source);
+      } catch(error) {throw new HandoffAttemptError(attempt.id,error);}
     }
     await this.material(run,c);
     const items=sources.flatMap(source=>source.draft.items.map(f=>({...f,id:source.role+'.'+f.id})));
@@ -223,6 +227,7 @@ export class HandoffReview extends GateLedger{
       if(!c.settings.check)result={outcome:'validator tool boundary not enforced by this runtime'};
       else {
         const a=this.attempt(run,'check',run.reviewRound);
+        if(a?.state==='failed')throw new HandoffAttemptError(a.id,'Перепроверка прервана.');
         if(a && a.state!=='completed')return null;
         let feedback='';
         if(a){
@@ -231,7 +236,7 @@ export class HandoffReview extends GateLedger{
             decisions=native.decisions;
             result={outcome:'success',text:native.text};
           } catch(error) {
-            if(this.db.prepare("SELECT 1 FROM handoff_events WHERE runId=? AND decision='retry_check' AND basis=?").get(run.id,key))throw error;
+            if(this.db.prepare("SELECT 1 FROM handoff_events WHERE runId=? AND decision='retry_check' AND basis=?").get(run.id,key))throw new HandoffAttemptError(a.id,error);
             feedback='Предыдущая попытка не прошла проверку: '+(error instanceof Error?error.message:String(error));
           }
         }
@@ -300,14 +305,17 @@ export class HandoffReview extends GateLedger{
     if(!packet)return;
     const result=await this.validate(run,c,packet);
     if(!result)return;
-    const verdict=reviewVerdict(result.bbReply,result.items,result.decisions,run.reviewRound,run.reviewLimit);
+    let verdict=reviewVerdict(result.bbReply,result.items,result.decisions,run.reviewRound,run.reviewLimit);
     const key=packet.sources[0].attempt;
     const m=await c.read();
     if(m.version!==run.planVersion||await c.capture(m)!==packet.candidate)throw new Error('Версия изменилась во время Review.');
-    if(verdict.decision==='incomplete')throw new Error(verdict.reason);
+    if(verdict.decision==='incomplete')throw new HandoffAttemptError(key,verdict.reason);
+    const failed=packet.sources.flatMap(s=>s.checks??[]).find(f=>f.exit!==0);
+    if(failed && verdict.decision==='accepted'){
+      verdict={decision:run.reviewRound<run.reviewLimit?'rework_requested':'manual_review_required',
+        reason:'Обязательная команда Review завершилась с кодом '+failed.exit+': '+failed.command};
+    }
     if(verdict.decision==='accepted'){
-      const failed=packet.sources.flatMap(s=>s.checks??[]).find(f=>f.exit!==0);
-      if(failed)throw new Error('Обязательная команда Review завершилась с кодом '+failed.exit+': '+failed.command);
       const intent={base:packet.base,candidate:packet.candidate,key,reason:verdict.reason,sources:packet.sources.map(s=>s.attempt),
         warnings:[...result.finished.warnings,...result.finished.review.items.map(f=>f.id+' '+f.text)]};
       this.save(run,'accepting',packet.candidate,intent);
@@ -324,6 +332,7 @@ export class HandoffReview extends GateLedger{
         if(blockerIds.has(item.id)||result.bbReply.gate?.status==='warn')open.set(item.id,item);
       }
       const scopes=[...open.values()].map(item=>({id:item.id,taskIds:item.taskIds,files:item.files.length?item.files:item.basisFiles}));
+      if(failed && !scopes.length && !blockers.length)scopes.push({id:failed.command,taskIds:undefined,files:[]});
       for(const blocker of blockers){
         if(!open.has(blocker.id))scopes.push({id:blocker.id,taskIds:undefined,files:blocker.file?[blocker.file]:[]});
       }

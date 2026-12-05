@@ -1,11 +1,14 @@
+import { testBash } from './handoff-test-shell.ts';
+import { matchesCheckCommand,shellArg } from '../handoff-commands.ts';
+import { documentChecksum } from '../handoff-gates.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash,randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { mkdtemp,writeFile,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { runBash } from './bash-helper.ts';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
 import { HandoffStore } from '../handoff-store.ts';
@@ -24,7 +27,7 @@ test('Verify keeps checkout checks and leaves an explicitly assigned list item t
   assert.deepEqual(verifyCriteria(plan,brief).flatMap(c=>c.command?[c.command]:[]),['node --test','node smoke.cjs']);
 });
 const sum=(s:string)=>createHash('sha256').update(s).digest('hex');
-const facts=[{seq:5,command:"sha256sum -- 'PLAN.md' 'phase.md'",output:m.documents.map(d=>sum(d.text)+'  '+d.path).join('\n'),exit:0},
+const facts=[{seq:5,command:documentChecksum(m.documents.map(d=>d.path)).command,output:m.documents.map(d=>sum(d.text)+'  '+d.path).join('\n'),exit:0},
   {seq:6,command:'node --check extra.js',output:'',exit:0}];
 const gate=(status:string,role='verify')=>({schema_version:1,gate:role,status,blocking:status==='fail',
   blockers:status==='fail'?[{id:'syntax',severity:'error',summary:'Ошибка синтаксиса'}]:[],affected_files:['extra.js']});
@@ -38,7 +41,7 @@ test('Verify only advances the bound revision with terminal gate and all mandato
       const r={candidate:'snapshot',verifyLimit:2,verifyRound:round} as HandoffRun;
       const decide=(s:string,f=facts)=>verifyOutcome(s,{id:'attempt'},r,m,criteria,f).decision;
       const retry=round===1?'retry':'manual';assert.equal(decide(output(status)),round===1?early:last);
-      assert.equal(decide(output(status),[{...facts[0],command:`/bin/bash -lc "${facts[0].command}"`},facts[1]]),round===1?early:last);
+      assert.equal(decide(output(status),[{...facts[0],command:"/bin/bash -lc "+shellArg(facts[0].command)},facts[1]]),round===1?early:last);
       for(const s of ['PASS',output(status)+'\nextra',output(status).replace('"verify"','"review"'),output(status).replace('"schema_version":1','invalid'),
         output(status,'other'),output(status,'snapshot',true)])assert.equal(decide(s),retry);
       assert.equal(decide(output(status),[facts[0]]),retry);
@@ -92,7 +95,7 @@ test('Verify refuses an unquoted shell wrapper that did not run the required com
   const response=fence('handoff-verify',{candidate:run.candidate,plan:plan.version,
     criteria:required.map(c=>({id:c.id,action:c.command??facts[1].command,observation:'Получен код выхода.',outcome:'pass'}))})
     +'\n'+fence('aif-gate-result',gate('pass'));
-  const invoke=(script:string,args:string[])=>runBash(['-lc',script,...args]);
+  const invoke=(script:string,args:string[])=>spawnSync(testBash,['-lc',script,...args],{encoding:'utf8'});
   const unquoted=invoke('node',['-e','process.exit(7)']);
   const quoted=invoke(command,[]);
   assert.equal(unquoted.status,0);assert.equal(quoted.status,7);
@@ -170,7 +173,7 @@ test('Verify requires nested check lists and recognizes commands described by th
   const green='test -s package.json';
   const red='test -s missing-probe-3687';
   const run={candidate:'snapshot',verifyLimit:2,verifyRound:1} as HandoffRun;
-  const observed=(command:string,seq:number)=>({seq,command,output:'',exit:runBash(['-lc',command]).status!});
+  const observed=(command:string,seq:number)=>({seq,command,output:'',exit:spawnSync(testBash,['-lc',command],{encoding:'utf8'}).status!});
   const greenFact=observed(green,6),redFact=observed(red,7);
   assert.equal(greenFact.exit,0);
   assert.equal(redFact.exit,1);
@@ -221,6 +224,50 @@ test('new unlisted file at unchanged HEAD or outside Git reaches native check an
     assert.equal(store.db.prepare("SELECT id FROM handoff_attempts WHERE role='coder'").all().length,0);
     await assert.rejects(verify.advance(store.get(r.id),{...c,read:async()=>({...m,version:'different-phase'})}),/изменил/);
   }
+});
+
+test('shell wrappers preserve the complete required command',()=>{
+  const command='node verify.cjs';
+  for(const actual of ["zsh -lc 'node verify.cjs'",'cmd.exe /d /s /c "node verify.cjs"',
+    '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command "node verify.cjs"']){
+    assert.ok(matchesCheckCommand(actual,command),actual);
+    assert.equal(matchesCheckCommand(actual.replace(command,command+' && echo different'),command),false);
+  }
+  const checksum=documentChecksum(['plan.md']).command;
+  for(const wrapped of [
+    "pwsh -NoLogo -ExecutionPolicy RemoteSigned -Command '"+checksum.replaceAll("'","''")+"'",
+    'powershell.exe -NoProfile -Command "'+checksum.replaceAll('"','\\"')+'"',
+    'pwsh -Command "'+checksum.replaceAll('"','`"')+'"',
+  ]){
+    assert.ok(matchesCheckCommand(wrapped,checksum),wrapped);
+    assert.equal(matchesCheckCommand(wrapped+'; echo extra',checksum),false);
+  }
+  if(process.platform==='win32'){
+    const check=documentChecksum(['package.json']);
+    const observed=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-Command',check.command],{encoding:'utf8'});
+    assert.equal(observed.status,0,observed.error?.message??observed.stderr);
+    assert.equal(observed.stdout.trim(),createHash('sha256').update(readFileSync('package.json')).digest('hex')+'  package.json');
+  }
+  assert.equal(matchesCheckCommand('/bin/bash -lc node verify.cjs',command),false);
+});
+
+test('commit proof keeps the interrupted main-checkout turn and excludes untransferred workers',async t=>{
+  const h=createFakePluginHost({pluginId:'aif-chat',agentSkillIds:['aif-chat'],experimental_hostEntry:true});
+  t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
+  const db=h.bb.storage.database(),store=new HandoffStore(db,h.bb.log),ledger=new HandoffVerify(store,h.bb);
+  const run=store.start({threadId:'owner',hostId:'host',projectId:'p',environmentId:'main',branch:'main',settings:{},request:'test',contextRefs:[],constraints:[],messageId:'start'});
+  db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(run.id);
+  for(const [id,env,state] of [['first','main','failed'],['worker','other','failed'],['retry','main','completed']]){
+    db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,turnId,message)
+      VALUES (?,?,'coder','1',1,?,'{}',?,'never',?,'turn','work')`).run(id,run.id,state,env,id);
+  }
+  db.prepare("UPDATE handoff_attempts SET candidate='previous' WHERE runId=?").run(run.id);
+  db.prepare("INSERT INTO handoff_versions VALUES (?,'task_result','retry',?)").run(run.id,JSON.stringify({startSnapshot:'group-start'}));
+  h.harness.sdk.stub('threads.events.list',({threadId}:{threadId:string})=>[
+    {type:'turn/diff/updated',scope:{kind:'turn',turnId:'turn'},seq:1,data:{diff:threadId+' diff'}},
+    {type:'turn/diff/updated',scope:{kind:'turn',turnId:'other'},seq:2,data:{diff:'unrelated'}}
+  ]);
+  assert.deepEqual(await ledger.commitProof(run,h.bb),[{diff:'first diff',snapshot:'previous'},{diff:'retry diff',snapshot:'group-start'}]);
 });
 
 test('sameWorkspaceDir normalizes macOS /private symlinks and Windows paths, and Verify accepts Node checksum fallback', async () => {

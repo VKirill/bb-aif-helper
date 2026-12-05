@@ -40,6 +40,13 @@ CREATE TABLE handoff_finding_events (runId TEXT NOT NULL REFERENCES handoff_runs
   PRIMARY KEY(runId,findingId,revision));
 CREATE TABLE handoff_reservations (hostId TEXT NOT NULL, path TEXT NOT NULL, runId TEXT NOT NULL REFERENCES handoff_runs, PRIMARY KEY(hostId,path));`;
 
+export class HandoffAttemptError extends Error {
+  constructor(readonly attemptId:string, error:unknown, readonly inCheckout=false) {
+    super(error instanceof Error ? error.message : String(error));
+  }
+}
+type Recovery = {attemptId?:string; inCheckout?:boolean; reason:string};
+
 export class HandoffStore {
   constructor(readonly db: Database, private log: BbPluginApi['log']) {}
 
@@ -55,6 +62,44 @@ export class HandoffStore {
     const run = this.decode(this.db.prepare('SELECT value FROM handoff_runs WHERE id=?').get(id));
     if (!run) throw new Error('Run не найден.');
     return run;
+  }
+
+  recovery(run:HandoffRun):Recovery|null {
+    const row=this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='recovery' AND version=?")
+      .get(run.id,String(run.revision)) as {value:string}|undefined;
+    return row?JSON.parse(row.value):null;
+  }
+
+  pause(run:HandoffRun,error:unknown) {
+    this.db.transaction(()=>{
+      if(run.stopping || this.get(run.id).revision!==run.revision || this.recovery(run))return;
+      const reason=error instanceof Error?error.message:String(error);
+      const next=this.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'pause-'+run.revision,decision:'manual_recovery',basis:reason},{reason});
+      const recovery:Recovery={reason,...(error instanceof HandoffAttemptError?{attemptId:error.attemptId,inCheckout:error.inCheckout}:{})};
+      this.db.prepare("INSERT INTO handoff_versions VALUES (?,'recovery',?,?)").run(run.id,String(next.revision),JSON.stringify(recovery));
+    }).immediate();
+  }
+
+  resume(run:HandoffRun,comment:string) {
+    const recovery=this.recovery(run);
+    if(!recovery || !comment.trim() || run.stopping)throw new Error('Для возобновления нужен актуальный остановленный этап и комментарий.');
+    this.db.transaction(()=>{
+      const previous=recovery.attemptId && this.db.prepare("SELECT * FROM handoff_attempts WHERE runId=? AND id=? AND state IN ('failed','completed')").get(run.id,recovery.attemptId) as
+        {id:string;role:AttemptSpec['role'];round:number;taskId:string|null;requested:string;environmentId:string;message:string}|undefined;
+      if(recovery.attemptId && !previous)throw new Error('Попытка уже изменилась.');
+      const next=this.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'resume-'+run.revision,decision:'resume_phase',basis:comment},{reason:null},previous?{
+        role:previous.role,round:previous.round,taskId:previous.taskId,selection:JSON.parse(previous.requested),resume:'never',
+        environmentId:recovery.inCheckout?run.environmentId:previous.environmentId,
+        message:previous.message.replace(/^\/plan /,'').replace(/\n<!-- handoff-attempt:[\w-]+ -->$/,'')+
+          '\nПредыдущая попытка: '+recovery.reason+'\nКомментарий владельца: '+comment+
+          (recovery.inCheckout?'\nИсправь результат в текущей основной рабочей папке Run. Перенос в неё уже завершён.':'')
+      }:undefined);
+      if(!previous)return;
+      const {id}=this.db.prepare("SELECT id FROM handoff_attempts WHERE runId=? ORDER BY rowid DESC LIMIT 1").get(run.id) as {id:string};
+      this.db.prepare("UPDATE handoff_versions SET value=json_set(value,'$.attemptId',?) WHERE runId=? AND kind='ready' AND version='pending' AND json_extract(value,'$.attemptId')=?")
+        .run(id,next.id,previous.id);
+      if(recovery.inCheckout)this.db.prepare("INSERT INTO handoff_versions VALUES (?,'task_result',?,?)").run(run.id,id,JSON.stringify({applied:true}));
+    }).immediate();
   }
 
   start(input: Start) {

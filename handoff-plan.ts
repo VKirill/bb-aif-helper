@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import type { z } from 'zod';
-import { findSkillInstall, Reader, parseYaml, safeRelative } from './reader.ts';
+import { Reader, installedHandoffSkill, parseYaml, safeRelative } from './reader.ts';
 import { checkCommandsInMarkdown, markdownOutsideFences, parseCheckCommands } from './handoff-commands.ts';
 import { parsePlanTasksWithDetails } from './parallel-plan.ts';
 import { handoffWorkspace } from './handoff-workspace.ts';
@@ -83,19 +83,16 @@ function section(doc: string, heading: RegExp, preserveIndent = false) {
 }
 
 async function installedFormat(read: Reader) {
-  const meta = await read.json('.ai-factory.json');
-  const found = await findSkillInstall(read, meta, 'aif-plan');
-  if (!found) throw new Error('Установленная версия шаблона aif-plan не поддерживается.');
-  const dir = await realpath(path.join(read.root, found.dir));
-  const [taskFormat, ultraFormat] = await Promise.all([
-    read.read(path.relative(read.root, path.join(dir, 'references', 'TASK-FORMAT.md'))),
-    read.read(path.relative(read.root, path.join(dir, 'references', 'ULTRA-FORMAT.md'))),
-  ]);
-  const validTask = !!taskFormat && /##\s+Tasks/i.test(taskFormat) && /Files:|Depends on/i.test(taskFormat);
-  const validUltra = !!ultraFormat && /index\.md/i.test(ultraFormat) && /aif:plan-mode:ultra/i.test(ultraFormat);
-  if (!validTask || !validUltra) throw new Error('Установленная версия шаблона aif-plan не поддерживается.');
-  const version = found.skill.match(/^version:\s*([^\r\n]+)$/m)?.[1]?.trim() ?? '1.0.0';
-  return `aif-plan/${version}:${digest(taskFormat)}:${digest(ultraFormat)}`;
+  const skill = await installedHandoffSkill(read, 'aif-plan');
+  if (!skill) throw new Error('В проекте отсутствует aif-plan.');
+  const dir = await realpath(path.join(read.root, skill.rel, 'references'));
+  const [taskFormat, ultraFormat] = await Promise.all(['TASK-FORMAT', 'ULTRA-FORMAT'].map(async name =>
+    (await read.read(path.relative(read.root, path.join(dir, name + '.md')).split(path.sep).join('/')) ?? '').replace(/\r\n/g, '\n')));
+  const validTask = !!taskFormat && (/##\s+Settings/i.test(taskFormat) || (/##\s+Tasks/i.test(taskFormat) && /Files:|Depends on/i.test(taskFormat)));
+  const validUltra = !!ultraFormat && (/##\s+Phase Index/i.test(ultraFormat) || (/index\.md/i.test(ultraFormat) && /aif:plan-mode:ultra/i.test(ultraFormat)));
+  if (!/^version:\s*1\.\d+\.\d+\s*$/m.test(skill.text) || !validTask || !validUltra)
+    throw new Error('Установленная версия шаблона aif-plan не поддерживается.');
+  return 'aif-plan/1.0.0:' + digest(taskFormat) + ':' + digest(ultraFormat);
 }
 
 export function taskCheckCommands(manifest: Manifest, tasks = manifest.tasks) {

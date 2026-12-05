@@ -1,3 +1,4 @@
+import type { Proof } from './handoff-candidate.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -17,8 +18,14 @@ type Fact={seq:number;command:string;output:string;exit:number};
 const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
 const criterion=z.object({id:z.string(),action:z.string().min(1),observation:z.string().trim().min(1),outcome:z.enum(['pass','defect','missing']),taskIds:z.array(z.number().int().positive()).optional()});
 const evidence=z.object({candidate:z.string(),plan:z.string(),criteria:z.array(criterion)});
-function documentCommand(m:Manifest){
-  return 'sha256sum -- '+m.documents.map(d=>shellArg(d.path)).join(' ');
+export function documentChecksum(paths: string[]) {
+  // Paths travel as data so the same command works in sh, cmd and PowerShell.
+  const encoded = Buffer.from(JSON.stringify(paths)).toString('base64');
+  const script = "for(const f of JSON.parse(Buffer.from(process.argv[1],'base64').toString()))console.log(require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync(f)).digest('hex')+'  '+f)";
+  return {command: 'node -e "' + script + '" ' + encoded, args:['-e',script,encoded]};
+}
+function documentCommand(m:Manifest) {
+  return documentChecksum(m.documents.map(d=>d.path)).command;
 }
 function documentNodeCommand(m:Manifest){
   const files=JSON.stringify(m.documents.map(d=>d.path));
@@ -70,7 +77,7 @@ function reworkTaskIds(m:Manifest,scopes:FixScope[]){
   return scope.taskIds.length&&!scope.unresolved.length?scope.taskIds:null;
 }
 
-export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'>,run:HandoffRun,m:Manifest,criteria:ReturnType<typeof verifyCriteria>,facts:Fact[]){
+export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {message?:string},run:HandoffRun,m:Manifest,criteria:ReturnType<typeof verifyCriteria>,facts:Fact[]){
   const parsed=parseReplyGate(text,{allowVerifyCommitSuggestion:true});
   const retry=(reason:string)=>({decision:run.verifyRound>=run.verifyLimit?'manual':'retry',reason} as const);
   if(parsed.error||parsed.warning||parsed.gate?.gate!=='verify')return retry(parsed.error??parsed.warning??'Нет итогового Verify gate.');
@@ -81,7 +88,9 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'>,run:Han
   const nodeChecksum=documentNodeCommand(m);
   const latest=(command:string)=>facts.reduce<Fact|undefined>((last,fact)=>
     matchesCheckCommand(fact.command,command)&&(!last||fact.seq>last.seq)?fact:last,undefined);
-  const docs=[latest(checksum),latest(nodeChecksum)].filter((f):f is Fact=>!!f).sort((a,b)=>b.seq-a.seq)[0];
+  const legacy='sha256sum -- '+m.documents.map(d=>shellArg(d.path)).join(' ');
+  const docs=[latest(checksum),latest(nodeChecksum),attempt.message?.split('\n').includes(legacy)?latest(legacy):undefined]
+    .filter((f):f is Fact=>!!f).sort((a,b)=>b.seq-a.seq)[0];
   const checksumLines=docs?new Set(docs.output.split(/\r?\n/)):new Set<string>();
   const matchedDoc=(d:Manifest['documents'][number])=>{
     const sum=hash(d.text);
@@ -149,11 +158,22 @@ export class GateLedger {
       .get(run.id,run.candidate,run.planVersion,role,round) as GateAttempt|undefined;
   }
   async commitProof(run:HandoffRun,bb:BbPluginApi){
-    const rows=this.db.prepare("SELECT a.threadId,a.turnId,v.value FROM handoff_attempts a JOIN handoff_versions v ON v.runId=a.runId AND v.kind='task_result' AND v.version=a.id WHERE a.runId=? AND a.role='coder' AND a.state='completed' ORDER BY a.rowid").all(run.id) as {threadId:string;turnId:string;value:string}[];
-    const proof:({transfer:string}|{diff:string})[]=[];
+    const rows=this.db.prepare(`SELECT a.threadId,a.turnId,a.candidate,v.value FROM handoff_attempts a
+      LEFT JOIN handoff_versions v ON v.runId=a.runId AND v.kind='task_result' AND v.version=a.id
+      WHERE a.runId=? AND a.role='coder' AND a.threadId IS NOT NULL AND a.turnId IS NOT NULL AND
+        ((a.state='completed' AND v.value IS NOT NULL) OR
+         (a.state='failed' AND a.environmentId=? AND EXISTS (
+           SELECT 1 FROM handoff_attempts retry JOIN handoff_versions result ON result.runId=retry.runId
+             AND result.kind='task_result' AND result.version=retry.id
+           WHERE retry.runId=a.runId AND retry.taskId=a.taskId AND retry.role='coder'
+             AND retry.state='completed' AND retry.rowid>a.rowid)))
+      ORDER BY a.rowid`).all(run.id,run.environmentId) as {threadId:string;turnId:string;candidate:string|null;value:string|null}[];
+    const proof:Proof=[];
     for(const row of rows){
-      const receipt=JSON.parse(row.value);
-      if(receipt.applied&&receipt.patch){proof.push({transfer:receipt.patch});continue;}
+      const receipt=row.value?JSON.parse(row.value):null;
+      const snapshot=receipt?.startSnapshot??row.candidate;
+      const origin=snapshot?{snapshot}:{};
+      if(receipt?.applied&&receipt.patch){proof.push({...origin,transfer:receipt.patch});continue;}
       let cursor=0,diff='';
       for(;;){
         const events=await bb.sdk.threads.events.list({threadId:row.threadId,types:['turn/diff/updated'],order:'asc',afterSeq:String(cursor),limit:'100'});
@@ -161,7 +181,7 @@ export class GateLedger {
         if(events.length<100)break;
         const next=events.at(-1)!.seq;if(next<=cursor)throw new Error('Неполный журнал изменений кодера.');cursor=next;
       }
-      if(diff)proof.push({diff});
+      if(diff)proof.push({...origin,diff});
     }
     return proof;
   }

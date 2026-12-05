@@ -1,8 +1,9 @@
+import { documentChecksum } from '../handoff-gates.ts';
+import { installTestSkills } from './handoff-skill-fixture.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { runBash } from './bash-helper.ts';
-import { mkdtemp,mkdir,cp,rm,writeFile,readFile,realpath } from 'node:fs/promises';
+import { mkdtemp,mkdir,rm,writeFile,readFile } from 'node:fs/promises';
 import { dirname,join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createFakePluginHost,makeThreadResponse } from '@get-bb/plugin-sdk/testing';
@@ -16,11 +17,10 @@ import type { HandoffRun } from '../model.ts';
 
 const block=(tag:string,data:unknown)=>'```'+tag+'\n'+JSON.stringify(data)+'\n```';
 for (const explore of [true,false]) test(`one Enter through Improve, peer, two independent Reviews and done across reloads, Explore=${explore}`,async t=>{
-  const root=await realpath(await mkdtemp(join(tmpdir(),'handoff-e2e-'))),storage=await mkdtemp(join(tmpdir(),'handoff-evidence-'));
+  const root=await mkdtemp(join(tmpdir(),'handoff-e2e-')),storage=await mkdtemp(join(tmpdir(),'handoff-evidence-'));
   t.after(async()=>{for(const dir of [root,storage])await rm(dir,{recursive:true,force:true});});
   await mkdir(join(root,'.ai-factory'));await writeFile(join(root,'.ai-factory/config.yaml'),'git:\n  enabled: false\n');
-  await writeFile(join(root,'.ai-factory.json'),JSON.stringify({agents:[{id:'codex',skillsDir:'.codex/skills'}]}));
-  for(const name of ['aif-plan','aif-review'])await cp('tests/fixtures/handoff-skills/.codex/skills/'+name,join(root,'.codex/skills',name),{recursive:true,dereference:true});
+  await installTestSkills(root, 'aif-plan', 'aif-review');
   for(const [name,refresh] of [['verify','false'],['refresh','true']])await writeFile(join(root,name+'.cjs'),
     "require('node:assert/strict').equal(require('./app.cjs')("+refresh+").length, 2);");
   await writeFile(join(root,'verify-other.cjs'),"require('node:assert/strict').equal(require('./other.cjs'), 7);");
@@ -103,7 +103,7 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
       aggregatedOutput:cmd.stdout+cmd.stderr}},turn);return cmd.status;
   };
   const reviewed:string[]=[],refreshed:(number|null)[]=[];
-  let handled=0,reloaded=false,asked=false,answered=false;
+  let handled=0,reloaded=false,asked=false,answered=false,invalidPeer=false,recovered=false,interrupted=false,plannerRetried=false;
   for(let n=0;n<100;n++){
     await runtime.sweep();await tick();const r=await get();if(r.phase==='done')break;
     if(r.question?.startsWith('Как расположить')&&!answered){
@@ -125,9 +125,26 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
       await assert.rejects(rpc('coordinatorAction',confirmation),/Состояние Run изменилось/);
       await reload();
     }
+    if((outcome as {manual?:boolean}).manual && invalidPeer && !recovered){
+      const paused=r.revision;
+      await reload();await tick();await tick();assert.equal((await get()).revision,paused);
+      await rpc('outcomeAction',{runId:r.id,revision:paused,action:'restart',comment:'Повтори заключение в требуемом формате.'});
+      recovered=true;
+    }
+    if((outcome as {manual?:boolean}).manual && interrupted && !plannerRetried){
+      assert.match(r.reason??'',/прервана/);
+      await rpc('outcomeAction',{runId:r.id,revision:r.revision,action:'restart',comment:'Продолжи планирование.'});
+      plannerRetried=true;
+    }
+    if(!explore && r.phase==='review' && (outcome as {manual?:boolean}).manual){
+      assert.match(r.reason??'',/refresh\.cjs/);
+      await rpc('outcomeAction',{runId:r.id,revision:r.revision,action:'restart',comment:'Исправь Task 1: refresh.cjs'});
+    }
     if(handled===sent.length)continue;
     const {role,id,turn,prompt}=sent[handled++];
+    if(role==='peer' && !explore && !invalidPeer){invalidPeer=true;finish(id,turn,'invalid peer report');continue;}
     if(role==='planner'){
+      if(explore && !interrupted){interrupted=true;event(id,'turn/completed',{status:'interrupted'},turn);continue;}
       assert.ok(prompt.includes(request));
       assert.equal(prompt.includes(quote),explore);
       if(!asked){
@@ -170,10 +187,9 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
       }
       finish(id,turn,'Локальная проверка прошла.');
     }else if(role==='verify'){
-      const command="sha256sum -- '"+entry+"'";
+      const command=documentChecksum([entry]).command;
       assert.ok(prompt.includes(command));assert.equal(r.verifyRound,1);
-      const sumCmd=runBash(['-c',command],{cwd:root});assert.equal(sumCmd.error,undefined);assert.equal(sumCmd.status,0);
-      event(id,'item/completed',{item:{type:'commandExecution',cwd:root,command,exitCode:sumCmd.status,status:'completed',aggregatedOutput:sumCmd.stdout+sumCmd.stderr}},turn);
+      assert.equal(native(id,turn,command,process.execPath,documentChecksum([entry]).args),0);
       assert.equal(native(id,turn,'node verify.cjs',process.execPath,['verify.cjs']),0);
       assert.equal(native(id,turn,"node 'verify.cjs'",process.execPath,['verify.cjs']),0);
       assert.equal(native(id,turn,'node verify-other.cjs',process.execPath,['verify-other.cjs']),0);
@@ -182,13 +198,13 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
       finish(id,turn,block('handoff-verify',{candidate:r.candidate,plan:r.planVersion,criteria:[...(explore ? ['B1'] : []),'T1','T2','plan','C1'].map(id=>({
         id,action:id==='T2'?'node verify-other.cjs':id==='T1'?"node 'verify.cjs'":'node verify.cjs',observation:id==='T2'?'Значение равно 7.':'При открытии две карточки.',outcome:'pass'}))})+'\n'+block('aif-gate-result',gate));
     }else if(role==='review'){
-      reviewed.push(r.candidate!);assert.equal(r.reviewRound,reviewed.length);
+      reviewed.push(r.candidate!);assert.equal(r.reviewRound,explore?reviewed.length:1);
       assert.match(prompt,/Команды, назначенные планом на Review/);
       assert.equal(r.taskId,reviewed.length===1?'2':'1');
       const exit=native(id,turn,'node refresh.cjs',process.execPath,['refresh.cjs']);refreshed.push(exit);
-      const items=exit?[{id:'refresh',section:'critical',text:'После refresh пропадает вторая карточка',files:['app.cjs'],input:'обновление',expected:'2',actual:'1',impact:'потеря карточки',evidence:'node refresh.cjs',mandatory:true,basisFiles:['app.cjs']}]:[];
+      const items=exit&&explore?[{id:'refresh',section:'critical',text:'После refresh пропадает вторая карточка',files:['app.cjs'],input:'обновление',expected:'2',actual:'1',impact:'потеря карточки',evidence:'node refresh.cjs',mandatory:true,basisFiles:['app.cjs']}]:[];
       finish(id,turn,block('handoff-review',{candidate:r.candidate,round:r.reviewRound,observations:'Проверено обновление экрана.',items,resolved:exit?[]:[{id:'review.refresh',evidence:'node refresh.cjs завершился с кодом 0: после обновления две карточки',basisFiles:['app.cjs']}],
-        changes:[{file:'app.cjs',taskId:'1',reason:'Формирование карточек',behavior:true},{file:'other.cjs',taskId:'2',reason:'Независимое значение',behavior:true}]})+'\n'+block('aif-gate-result',{schema_version:1,gate:'review',status:exit?'fail':'pass',blocking:!!exit,
+        changes:[{file:'app.cjs',taskId:'1',reason:'Формирование карточек',behavior:true},{file:'other.cjs',taskId:'2',reason:'Независимое значение',behavior:true}]})+'\n'+block('aif-gate-result',{schema_version:1,gate:'review',status:items.length?'fail':'pass',blocking:!!items.length,
           blockers:items.map(i=>({id:i.id,severity:'error',summary:i.text})),affected_files:['app.cjs']}));
     }else assert.fail(role);
   }
@@ -197,11 +213,11 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
   assert.equal(answered,true);
   const ledger=await readFile(join(root,entry),'utf8');
   assert.match(ledger,/\[ \] Task 3/);assert.match(ledger,/\[x\] Task 4/);
-  assert.deepEqual(sent.map(s=>s.role),['planner','planner','improve','peer','coder','task_check','coder','task_check','verify','review','coder','task_check','verify','review']);
+  assert.deepEqual(sent.map(s=>s.role),['planner',...(explore?['planner']:[]),'planner','improve','peer',...(!explore?['peer']:[]),'coder','task_check','coder','task_check','verify','review','coder','task_check','verify','review']);
   assert.equal(new Set(sent.filter(s=>['coder','verify','review'].includes(s.role)).map(s=>s.id)).size,7);
   assert.match((await rpc('handoffOutcome') as {summary:string}).summary,/not_required/);await tick();
   assert.equal((await rpc('handoffMode') as {mode:string}).mode,'off');assert.equal(await rpc('handoffStatus',{threadId:'neighbor'}),null);
-  begin(parent,'discuss','Обсудим результат');await tick();assert.equal((await get()).id,done.id);assert.equal(sent.length,14);
+  begin(parent,'discuss','Обсудим результат');await tick();assert.equal((await get()).id,done.id);assert.equal(sent.length,15);assert.equal(plannerRetried,explore);assert.equal(recovered,!explore);
   const attempts = new HandoffRuntime(new HandoffStore(h.bb.storage.database(),h.bb.log),h.bb).attempts(done.id);
   for(const a of attempts){assert.equal(JSON.parse(a.requested).model,'chosen');assert.equal(a.reportedModel,null);}
   t.diagnostic('SDK fixture '+done.id+'; R1 '+reviewed[0]+'; R2 '+reviewed[1]+'; node refresh.cjs exit '+refreshed.join(' → '));

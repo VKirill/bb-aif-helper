@@ -2,6 +2,7 @@ import { Input } from '@/components/ui/input';
 import { useIsCompactViewport } from '@/components/ui/hooks/use-compact-viewport';
 import { GIT_SETTING_KEYS, type Research, profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import { definePluginApp, useRpc, experimental_useRpcQuery, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
 import { CHECKER_ROLES, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
@@ -2185,9 +2186,15 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
         const result = await rpc.call('runSuggestion', { ...input, fingerprint: data.fingerprint, requestId: crypto.randomUUID() });
         if (result.stale || !result.command) { if (mounted.current) setNotice(result.message); return; }
         const next = chipDraft(composer.draft, result.command, id);
-        composer.replace({ text: next.text, mentions: next.mentions });
-        if (next.submit) await composer.submit({ experimental_mode: 'queue-if-active', experimental_data: result.data ?? null });
-        else composer.focus();
+        const draft = { text: next.text, mentions: next.mentions };
+        if (next.submit) {
+          // BB's submit guard reads the rendered composer state as well as the current draft.
+          flushSync(() => composer.replace(draft));
+          await composer.submit({ experimental_mode: 'queue-if-active', experimental_data: result.data ?? null });
+        } else {
+          composer.replace(draft);
+          composer.focus();
+        }
         await rpc.call('dismissSuggestion', input);
         if (mounted.current && !next.submit) setNotice(result.message);
       }
@@ -2546,7 +2553,7 @@ function HandoffRunCard() {
         <Input aria-label="Описание исправления" placeholder="Task N и описание исправления" value={comment} onChange={event=>setComment(event.target.value)} />
         {(current.phase==='done'?['approve_done','request_changes'] as const:['restart'] as const).map(action=>
           <Button key={action} variant="outline" disabled={action!=='approve_done'&&!comment.trim()} onClick={async()=>{
-            try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment});setError('');}
+            try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment});setComment('');setError('');}
             catch(e){setError(e instanceof Error?e.message:String(e));}
           }}>{{approve_done:'Подтвердить результат',request_changes:'Запросить изменения',restart:'Возобновить после разбора'}[action]}</Button>)}
         {error && <span role="alert">{error}</span>}
@@ -2569,7 +2576,7 @@ function HandoffRunCard() {
         <Input aria-label="Комментарий к плану" value={comment} onChange={event=>setComment(event.target.value)} />
         {([['start_implementation','Начать реализацию'],['request_replanning','Вернуть на планирование'],['fast_fix','Исправить план']] as const).map(([action,label])=>
           <Button key={action} variant="outline" disabled={action!=='start_implementation' && !comment.trim()} onClick={async()=>{
-            try { await rpc.call('readyAction',{threadId,runId:current.id,revision:current.revision,action,comment}); setError(''); }
+            try { await rpc.call('readyAction',{threadId,runId:current.id,revision:current.revision,action,comment}); setComment('');setError(''); }
             catch(e){setError(e instanceof Error?e.message:String(e));}
           }}>{label}</Button>)}
         {error && <span role="alert">{error}</span>}
@@ -2670,7 +2677,8 @@ function AifModeAction() {
   };
   useEffect(() => {
     if (!threadId || !mode?.activation) return;
-    if (!['armed','active','off'].includes(mode.mode)) return;
+    if (mode.mode !== 'armed' && mode.mode !== 'off' && !(mode.mode === 'active' && mode.interview)) return;
+    if (!composer.selection) return;
     const restore = mode.mode === 'off';
     const key = mode.activation + (restore ? '-restore' : JSON.stringify(mode.planner));
     if (applied.current === key || (restore && !applied.current)) return;
@@ -2690,7 +2698,8 @@ function AifModeAction() {
       } catch (e) {
         if (!mounted.current || generation !== selectionRequest.current) return;
         setError(e instanceof Error ? e.message : String(e));
-        if (!restore) await rpc.call('stopHandoff', { threadId, toAif: false }).catch(() => {});
+        if (mode.mode === 'armed' && mode.activation)
+          await rpc.call('stopHandoff', { threadId, toAif: false, armedActivation: mode.activation }).catch(() => {});
       }
     })();
   }, [composer, mode, rpc, threadId]);

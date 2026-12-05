@@ -244,13 +244,18 @@ export async function findSkillInstall(read: Reader, meta: Record<string, any> |
   return null;
 }
 
+export async function installedHandoffSkill(read: Reader, name: string) {
+  const meta = await read.json('.ai-factory.json') ?? {};
+  const found = await findSkillInstall(read, meta, name);
+  return found ? { text: found.skill, rel: found.dir } : null;
+}
+
 export async function handoffEntryFacts({ root, gitEnabled, inspectExplore = true }: { root: string; gitEnabled: boolean; inspectExplore?: boolean }) {
   const branch = gitEnabled ? (await git(root, ['branch','--show-current'])) || null : null;
   let skill: string | null = null;
   if (inspectExplore) {
     const read = new Reader(await fs.realpath(root));
-    const meta = await read.json('.ai-factory.json') ?? {};
-    skill = (await findSkillInstall(read, meta, 'aif-explore'))?.skill ?? null;
+    skill = (await installedHandoffSkill(read, 'aif-explore'))?.text ?? null;
   }
   return { explore: !!skill, grilling: !!skill?.includes('<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->'), branch };
 }
@@ -285,7 +290,6 @@ export async function inheritedGitConfig(root: string): Promise<ProjectGit> {
     skipPushPrompt: typeof raw.skip_push_after_commit === 'boolean' ? raw.skip_push_after_commit : DEFAULT_PROJECT_GIT.skipPushPrompt,
   });
 }
-
 export async function collectSnapshot(input: HostInput, signal?: AbortSignal): Promise<Snapshot> {
   const root = await fs.realpath(input.root);
   if (!(await fs.stat(root)).isDirectory()) throw new Error('Рабочая папка недоступна.');
@@ -341,8 +345,11 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     agent = shared.find((v: any) => v.id === sibling) ?? shared.find((v: any) => v.id === 'universal');
     if (agent) s.diagnostics.push(`Для ${input.runtime} используется общая установка ${agent.id} в .agents/skills.`);
   }
-  if (!agent && installs.length === 1) { agent = installs[0]; s.runtime = String(agent.id); }
-  if (!agent && installs.length > 1) s.diagnostics.push('Для текущего runtime установка не найдена: выберите runtime в настройках плагина.');
+  if (!agent && input.providerSkills === undefined && installs.length === 1) { agent = installs[0]; s.runtime = String(agent.id); }
+  if (!agent && s.configured && input.providerSkills?.length) {
+    s.skills.push(...input.providerSkills);
+    s.diagnostics.push(`Для ${input.runtime} использованы проектные навыки из каталога BB.`);
+  } else if (!agent && installs.length) s.diagnostics.push('Для текущего runtime установка не найдена: выберите runtime в настройках плагина.');
   const requestedSkills = Array.isArray(agent?.installedSkills) ? agent.installedSkills.filter((v: unknown) => typeof v === 'string') : [];
   // Resolve actual skill files. Registration alone is not enough for a runnable action.
   if (agent && str(agent.skillsDir)) {
@@ -693,6 +700,7 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
       files: [...read.seen].sort(), untracked: [...extra.seen].sort() }));
   } catch { s.inputsFingerprint = null; }
   s.fingerprint = hash(JSON.stringify([s.fingerprint, s.inputsFingerprint, s.preparation]));
+  if (!agent && s.skills.length) s.fingerprint = hash(JSON.stringify([s.fingerprint, s.skills]));
   s.readiness = s.profile === 'invalid' ? [] : readinessSteps(readinessFacts, []);
   s.actions = workflowActions(s);
   return snapshotSchema.parse(s);

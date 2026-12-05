@@ -7,10 +7,6 @@ import { PLUGIN_SKILLS } from '../model.ts';
 import { HandoffStore } from '../handoff-store.ts';
 import { handoffEntryFacts } from '../reader.ts';
 
-test('installed project skill contains the grilling extension', async () => {
-  assert.deepEqual(await handoffEntryFacts({ root: 'tests/fixtures/handoff-skills', gitEnabled: false }), { explore: true, grilling: true, branch: null });
-});
-
 test('direct planning ignores Explore files; research uses the Codex installation regardless of manifest order', async t => {
   const {mkdtemp,mkdir,writeFile,rm} = await import('node:fs/promises');
   const {tmpdir} = await import('node:os');
@@ -22,7 +18,9 @@ test('direct planning ignores Explore files; research uses the Codex installatio
   const folder = join(root,'.codex/skills/aif-explore');
   await mkdir(folder,{recursive:true});
   await writeFile(join(folder,'SKILL.md'),'# Explore');
-  assert.equal((await handoffEntryFacts({root,gitEnabled:false})).explore,true);
+  assert.deepEqual(await handoffEntryFacts({root,gitEnabled:false}),{explore:true,grilling:false,branch:null});
+  await writeFile(join(folder,'SKILL.md'),'# Explore\n<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->');
+  assert.deepEqual(await handoffEntryFacts({root,gitEnabled:false}),{explore:true,grilling:true,branch:null});
   await writeFile(join(root,'.ai-factory.json'),JSON.stringify({agents:[agents[1]]}));
   await writeFile(join(folder,'SKILL.md'),'x'.repeat(1024*1024+1));
   assert.deepEqual(await handoffEntryFacts({root,gitEnabled:false,inspectExplore:false}),{explore:false,grilling:false,branch:null});
@@ -33,11 +31,12 @@ test('handoffEntryFacts discovers Claude-only AI Factory installations without r
   const {mkdtemp,mkdir,writeFile,rm} = await import('node:fs/promises');
   const {tmpdir} = await import('node:os');
   const {join} = await import('node:path');
-  const root = await mkdtemp(join(tmpdir(),'handoff-claude-entry-'));
+  const root = await mkdtemp(join(tmpdir(),'handoff-entry-claude-'));
   t.after(() => rm(root,{recursive:true,force:true}));
   await writeFile(join(root,'.ai-factory.json'),JSON.stringify({agents:[{id:'claude',skillsDir:'.claude/skills'}]}));
-  await mkdir(join(root,'.claude/skills/aif-explore'),{recursive:true});
-  await writeFile(join(root,'.claude/skills/aif-explore/SKILL.md'),'# Explore\n<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->');
+  const folder = join(root,'.claude/skills/aif-explore');
+  await mkdir(folder,{recursive:true});
+  await writeFile(join(folder,'SKILL.md'),'# Explore\n<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->');
   assert.deepEqual(await handoffEntryFacts({root,gitEnabled:false}),{explore:true,grilling:true,branch:null});
 });
 

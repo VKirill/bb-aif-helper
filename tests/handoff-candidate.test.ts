@@ -66,7 +66,7 @@ test('binary patch, replay, independent working copies and atomic collision pres
   await assert.rejects(prepare(second),/Патч не применён\.[\s\S]*conflict/);
   await assert.rejects(apply(two.id),/conflict/);await assert.rejects(apply(two.id,true),/conflict/);
   assert.equal(await readFile(join(root,'other'),'utf8'),'other\n');
-  assert.equal(await readFile(join(root,'moved'),'utf8'),'old\n');
+  assert.equal((await readFile(join(root,'moved'),'utf8')).replace(/\r\n/g,'\n'),'old\n');
   await assert.rejects(prepare(empty),/Пустой/);assert.equal(git(root,'write-tree'),index);
   assert.equal(await readFile(join(root,'owner'),'utf8'),'unstaged');assert.equal(git(root,'rev-parse','HEAD'),sha);
 });

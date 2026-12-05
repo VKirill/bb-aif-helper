@@ -1,5 +1,5 @@
 import { reviewHelper } from './handoff-review-helper.ts';
-import { commitCandidate,saveTaskReport,captureCandidate,candidateDiff,preparePatch,applyPatch } from './handoff-candidate.ts';
+import { releaseCandidateFiles,commitCandidate,saveTaskReport,captureCandidate,candidateDiff,preparePatch,applyPatch } from './handoff-candidate.ts';
 import { checkpointGroup } from './handoff-checkpoint.ts';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -95,9 +95,10 @@ export default experimental_defineHostEntry({
     commitCandidate:input=>commitCandidate(input),
     reviewHelper,
     saveTaskReport:input=>saveTaskReport(input),
+    releaseCandidateFiles:input=>releaseCandidateFiles(input),
     captureCandidate:input=>captureCandidate(input),candidateDiff:input=>candidateDiff(input),
     preparePatch:input=>preparePatch(input),applyPatch:input=>applyPatch(input),
-    checkpointGroup, handoffEntryFacts,
+    checkpointGroup:input=>checkpointGroup(input), handoffEntryFacts,
     handoffConfig: ({ root }) => inheritedVerifyMode(root),
     handoffGitConfig: ({ root }) => inheritedGitConfig(root),
     handoffWorkspace,

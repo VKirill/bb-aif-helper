@@ -58,10 +58,10 @@ export function Callout({ tone = 'info', role, children }: { tone?: 'info' | 'er
 }
 
 /** BB buttons take no `title`: hints go through BB's tooltip. The span keeps hints on disabled buttons. */
-export function Hint({ text, className, children }: { text?: string; className?: string; children: ReactElement }) {
+export function Hint({ text, className, children, direct = false }: { text?: string; className?: string; children: ReactElement; direct?: boolean }) {
   if (!text) return children;
   return <TooltipProvider delayDuration={300}><Tooltip>
-    <TooltipTrigger asChild><span className={cn('inline-flex max-w-full', className)}>{children}</span></TooltipTrigger>
+    <TooltipTrigger asChild>{direct ? children : <span className={cn('inline-flex max-w-full', className)}>{children}</span>}</TooltipTrigger>
     <TooltipContent className="whitespace-pre-line">{text}</TooltipContent>
   </Tooltip></TooltipProvider>;
 }

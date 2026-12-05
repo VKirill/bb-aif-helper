@@ -1,3 +1,5 @@
+import { documentChecksum } from '../handoff-gates.ts';
+import { reviewProject } from './handoff-skill-fixture.ts';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -44,11 +46,12 @@ async function fixture(t: TestContext, verifyLimit=3) {
     { phase: 'verify', taskId: '2', candidate: 'old', planVersion: m.version, verifyRound: 1 },
     undefined, { checkout: '/p', artifact: '/p/PLAN.md', exists: false });
   let candidate = 'old';
+  const reviewRoot = await reviewProject(t);
   const context = { root: '/p', settings, brief, read: async () => m, capture: async () => candidate,
     write: async () => { throw new Error('Ledger is closed'); }, diff: async () => ({ files, diff: 'полный diff' }),
     patch: async () => ({id:''}), apply: async () => {},
     helper: async (operation: 'prepare'|'finish', payload: unknown) =>
-      JSON.parse(await reviewHelper({ root: 'tests/fixtures/handoff-skills', operation, payload: JSON.stringify(payload) })) };
+      JSON.parse(await reviewHelper({ root: reviewRoot, operation, payload: JSON.stringify(payload) })) };
   function complete(role: string, value: string, turnId=role) {
     const attempt = store.db.prepare('SELECT * FROM handoff_attempts WHERE runId=? AND role=? ORDER BY rowid DESC LIMIT 1')
       .get(run.id, role) as { id: string; taskId: string; candidate: string; planVersion: string };
@@ -124,7 +127,7 @@ test('only a fully evidenced nonblocking Verify warning can recheck an unchanged
     const verdict=fence('aif-gate-result',{schema_version:1,gate:'verify',status:blocking?'fail':'warn',blocking,
       blockers:blocking?[{id:'bug',severity:'error',file:files[0],summary:'Дефект'}]:[],affected_files:[files[0]]});
     f.complete('verify',report+'\n'+verdict);
-    f.events('verify',{command:"sha256sum -- 'PLAN.md'",output:createHash('sha256').update(m.documents[0].text).digest('hex')+'  PLAN.md'},...commands.map(command=>({command})));
+    f.events('verify',{command:documentChecksum(["PLAN.md"]).command,output:createHash('sha256').update(m.documents[0].text).digest('hex')+'  PLAN.md'},...commands.map(command=>({command})));
     await f.verifier.advance(f.current(),f.context);
     f.complete('coder','Содержимое кандидата осталось прежним.');
     const c={...f.context,diff:async()=>({diff:'',files:[]})};
@@ -145,7 +148,7 @@ for (const ambiguous of [false, true]) test(`Verify keeps every independent defe
       observation: 'Проверено поведение '+criterion.id, outcome: criterion.id==='T1'?'defect':'pass' })) });
   f.complete('verify', response+'\n'+gate('verify', [defect('T1', 'Дефект первого критерия', files[0]),
     defect('independent', 'Самостоятельный блокер второго задания', ambiguous?undefined:files[1])]));
-  f.events('verify', { command: "sha256sum -- 'PLAN.md'", output: createHash('sha256').update(m.documents[0].text).digest('hex')+'  PLAN.md' },
+  f.events('verify', { command: documentChecksum(["PLAN.md"]).command, output: createHash('sha256').update(m.documents[0].text).digest('hex')+'  PLAN.md' },
     ...commands.map(command => ({command})));
   await f.verifier.advance(f.current(), f.context);
   if (ambiguous) {
