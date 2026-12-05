@@ -1645,3 +1645,28 @@ test('a watch loss long after a successful retry gets its own retry', async (t) 
     stop();
   } finally { await h.harness.lifecycle.dispose(); }
 });
+
+test('plugin startup migrates cleanly on databases created by the PR #5 strict_runs migration sequence', async () => {
+  const h = createFakePluginHost({ pluginId: 'aif-chat', agentSkillIds: ['aif-chat'], experimental_hostEntry: true });
+  try {
+    const db = h.bb.storage.database();
+    h.bb.storage.migrate(db, [
+      'CREATE TABLE IF NOT EXISTS status_cache (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS local_versions (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS project_modes (project_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL)',
+      'CREATE TABLE strict_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, base_root TEXT NOT NULL, base_sha TEXT NOT NULL, current_package TEXT)',
+      'CREATE TABLE strict_run_plan_packages (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES strict_runs(id), value TEXT NOT NULL)',
+      'CREATE TABLE strict_run_reviews (id TEXT PRIMARY KEY, package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), value TEXT NOT NULL)',
+      'CREATE TABLE strict_run_acceptances (id TEXT PRIMARY KEY, package_id TEXT NOT NULL UNIQUE REFERENCES strict_run_plan_packages(id), review_id TEXT NOT NULL UNIQUE REFERENCES strict_run_reviews(id), value TEXT NOT NULL)',
+      'CREATE TABLE strict_run_progress (package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), task_id TEXT NOT NULL, PRIMARY KEY (package_id, task_id))',
+      'CREATE TABLE strict_run_change_requests (id TEXT PRIMARY KEY, package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), value TEXT NOT NULL)',
+      'ALTER TABLE strict_runs ADD COLUMN host_id TEXT',
+      'ALTER TABLE strict_runs ADD COLUMN block_reason TEXT',
+      'CREATE TABLE strict_run_baselines (acceptance_id TEXT NOT NULL REFERENCES strict_run_acceptances(id), task_id TEXT NOT NULL, probe TEXT NOT NULL, baseline TEXT NOT NULL, PRIMARY KEY (acceptance_id, task_id))',
+      'CREATE TABLE strict_run_leases (key TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES strict_runs(id), attempt INTEGER NOT NULL, value TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT, reason TEXT, UNIQUE(run_id, attempt))',
+      "CREATE UNIQUE INDEX strict_run_active_lease ON strict_run_leases (run_id) WHERE state <> 'revoked'",
+    ]);
+    await plugin(h.bb);
+    assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_modes'").get());
+  } finally { await h.harness.lifecycle.dispose(); }
+});
