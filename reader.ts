@@ -10,6 +10,7 @@ import { BUILD_FILES, DOCKER_FILES, readinessSteps, type ReadinessFacts } from '
 import { BASIC_PLAN_ROOTS, usesBasicWorkflow, isCompletedPlan } from './basic-workflow.ts';
 import { planVerification } from './plan-verification.ts';
 import { planSettings, supportsAif222 } from './aif222.ts';
+import { DEFAULT_PROJECT_GIT, projectGitSchema, type ProjectGit } from './handoff-settings.ts';
 
 const exec = promisify(execFile);
 const MAX_FILE = 1024 * 1024;
@@ -258,6 +259,31 @@ export async function inheritedVerifyMode(root: string) {
   const text = await new Reader(await fs.realpath(root)).read('.ai-factory/config.yaml');
   const mode = text && parseYaml(text).workflow?.verify_mode;
   return mode === 'strict' || mode === 'lenient' ? mode as 'strict' | 'lenient' : 'normal';
+}
+
+export async function inheritedGitConfig(root: string): Promise<ProjectGit> {
+  const text = await new Reader(await fs.realpath(root)).read('.ai-factory/config.yaml');
+  if (!text) return { ...DEFAULT_PROJECT_GIT };
+  let parsed: Record<string, any>;
+  try {
+    parsed = parseYaml(text);
+  } catch {
+    return { ...DEFAULT_PROJECT_GIT };
+  }
+  const raw = parsed.git;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_PROJECT_GIT };
+  const baseRaw = typeof raw.base_branch === 'string' ? raw.base_branch.trim() : '';
+  const baseParsed = baseRaw ? projectGitSchema.shape.baseBranch.safeParse(baseRaw) : null;
+  const prefixParsed = typeof raw.branch_prefix === 'string'
+    ? projectGitSchema.shape.branchPrefix.safeParse(raw.branch_prefix)
+    : null;
+  return projectGitSchema.parse({
+    git: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_PROJECT_GIT.git,
+    baseBranch: baseParsed?.success ? baseParsed.data : DEFAULT_PROJECT_GIT.baseBranch,
+    createPlanBranch: typeof raw.create_branches === 'boolean' ? raw.create_branches : DEFAULT_PROJECT_GIT.createPlanBranch,
+    branchPrefix: prefixParsed?.success ? prefixParsed.data : DEFAULT_PROJECT_GIT.branchPrefix,
+    skipPushPrompt: typeof raw.skip_push_after_commit === 'boolean' ? raw.skip_push_after_commit : DEFAULT_PROJECT_GIT.skipPushPrompt,
+  });
 }
 
 export async function collectSnapshot(input: HostInput, signal?: AbortSignal): Promise<Snapshot> {

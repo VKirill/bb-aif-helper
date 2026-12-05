@@ -1,6 +1,6 @@
 import { Input } from '@/components/ui/input';
 import { useIsCompactViewport } from '@/components/ui/hooks/use-compact-viewport';
-import { type Research, profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
+import { DEFAULT_PROJECT_GIT, GIT_SETTING_KEYS, type Research, profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { definePluginApp, useRpc, experimental_useRpcQuery, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
@@ -10,7 +10,7 @@ import { parseReplyGate } from './gate.ts';
 import { checkHelp, rowActions, supplementaryChecks, toolHelp } from './check-actions.ts';
 import { updateInVersionDetails, VERSION_TTL } from './versions.ts';
 import { contextSetupInDetails } from './workflow.ts';
-import { chipDraft, isCommandDraft } from './suggestions.ts';
+import { chipDraft, compactSuggestionLabel, isCommandDraft } from './suggestions.ts';
 import { AIF_MENTION, type WorkflowMode } from './aif-mode.ts';
 import { isBasicPlanPath, usesBasicWorkflow, isCompletedPlan } from './basic-workflow.ts';
 import { mountPlanPresentation } from './plan-presentation.ts';
@@ -24,7 +24,7 @@ import { Progress } from '@/components/ui/progress';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Icon } from '@/components/ui/icon';
 import { cn } from '@/lib/utils';
-import { Callout, Disclosure, Hint, Section, StatusDot, SurfaceProvider, useSurface, type Tone } from '@/components/aif/layout';
+import { Callout, Disclosure, DisclosureRow, FlagToggleRow, Hint, NumberStepper, RowHint, Section, SegmentedControl, StatusDot, SurfaceProvider, useSurface, type Tone } from '@/components/aif/layout';
 import './aif-chat.css';
 
 const phaseNames: Record<Phase, string> = { unknown: 'Контекст задачи', explore: 'Исследование', plan: 'Планирование', improve: 'Уточнение плана', implement: 'Выполнение плана', verify: 'Проверка', fix: 'Исправление замечаний', done: 'Финализация' };
@@ -215,10 +215,14 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const [savingPreparation, setSavingPreparation] = useState(false);
   const [localPreparationVisible, setLocalPreparationVisible] = useState<boolean | null>(null);
   const [updatesOpen, setUpdatesOpen] = useState(false);
+  const [inlineTasksOpen, setInlineTasksOpen] = useState(false);
+  const [readinessOpen, setReadinessOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const preparationId = useId();
   const updatesId = useId();
   const updatesDetails = useRef<HTMLDetailsElement>(null);
   const [network, setNetwork] = useState(false);
+  const [showSettingHints, setShowSettingHints] = useState(false);
   const [view, setViewState] = useState<'nav' | 'settings'>(() => {
     if (!delegation) return 'nav';
     try { return window.sessionStorage.getItem(`aif-view:${threadId}`) === 'settings' ? 'settings' : 'nav'; } catch { return 'nav'; }
@@ -230,11 +234,18 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const mounted = useRef(true);
   const sendingRef = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  useEffect(() => { setTarget(initialTarget); setNewTask(false); setShowCompleted(false); setResearchOpen(false); setResearchTask(''); setResearchError(''); setScoutOpen(false); setScoutTask(''); setScoutError(''); setLocalPreparationVisible(null); }, [initialTarget, threadId]);
+  useEffect(() => { setTarget(initialTarget); setNewTask(false); setShowCompleted(false); setInlineTasksOpen(false); setResearchOpen(false); setResearchTask(''); setResearchError(''); setScoutOpen(false); setScoutTask(''); setScoutError(''); setLocalPreparationVisible(null); }, [initialTarget, threadId]);
   // BB's shared query cache: cards with the same input share one read; tag invalidation refreshes it, nothing polls.
   // A new task reads without the finished plan and phase; the server answers selectionReset for a plan that is gone.
   const statusInput = newTask ? { threadId, target: '', phase: 'unknown' as Phase, newTask: true } : { threadId, target, phase };
   const query = experimental_useRpcQuery({ contract: rpcContract, method: 'status', input: statusInput });
+  const workflowModeQuery = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: 'workflowMode',
+    input: { threadId },
+    enabled: delegation && view === 'settings' && !!threadId,
+  });
+  const activeMode: WorkflowMode = workflowModeQuery.data?.mode ?? 'off';
   // A failed read must not leave stale, still-clickable actions on screen.
   const [readFailed, setReadFailed] = useState('');
   useEffect(() => { setReadFailed(''); }, [query.data]);
@@ -389,9 +400,47 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const coreReady = !snapshot || !snapshot.readiness.length || readinessCoreComplete(snapshot.readiness);
   const openReadiness = () => {
     setView('settings');
+    setReadinessOpen(true);
     // Wait for the settings view to render, then bring the highlighted block into view.
     requestAnimationFrame(() => document.getElementById('aif-readiness')?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }));
   };
+  const setupActions = snapshot?.actions.filter(a => a.group === 'setup' && (a.id === 'quality-setup' || a.id === 'ci-setup')) ?? [];
+  const toolActions = snapshot?.actions.filter(a => a.group === 'setup' && toolHelp[a.id]) ?? [];
+  const readinessDoneCount = snapshot?.readiness.filter(s => s.state === 'done').length ?? 0;
+  const readinessTotalCount = snapshot?.readiness.length ?? 0;
+  const versionLabel = snapshot ? (snapshot.versions.installed ?? snapshot.versions.globalCli) : null;
+  const versionHint = snapshot ? [
+    `CLI: ${snapshot.versions.globalCli ?? 'не найден'}`,
+    `Проект: ${snapshot.versions.installed ?? 'не указан'}`,
+    snapshot.extensions.length ? `Расширения: ${snapshot.extensions.map(e => `${e.name} ${e.installedVersion ?? e.recordedVersion ?? '?'}`).join(', ')}` : null,
+    showUpdateIndicator ? 'Доступно обновление' : null,
+  ].filter(Boolean).join(' · ') : '';
+  const inlineStateText = snapshot
+    ? snapshot.pendingQuestions
+      ? `ожидаю ответы: ${snapshot.pendingQuestions}`
+      : snapshot.pendingConfirmation
+        ? 'ожидается подтверждение пользователя'
+        : snapshot.pendingConfirmation === null
+          ? 'ожидание подтверждения не проверено'
+          : busy
+            ? 'В работе'
+            : snapshot.threadState === 'error'
+              ? 'Ошибка'
+              : 'Свободен'
+    : '';
+  const toggleUpdatesDetails = () => {
+    const details = updatesDetails.current;
+    if (!details) return;
+    details.open = !details.open;
+    if (details.open) details.querySelector('summary')?.focus();
+  };
+  const nextActions = snapshot ? [...snapshot.actions.filter(a => a.group === 'next' && !(newResearch && a.id === 'basic-explore')).slice(0, 3), ...(scoutAction ? [scoutAction] : [])] : [];
+  const maintenanceItems = snapshot ? snapshot.actions.filter(a => a.group === 'maintenance' && !updates.includes(a) && !contextSetupInDetails(snapshot, a.id) && !(hasPreparation && (a.id === 'setup-context' || a.id === 'basic-install')) && !(delegation && a.id === 'setup-context')) : [];
+  const toolsSummary = snapshot
+    ? showUpdateIndicator
+      ? 'Есть обновление'
+      : [versionLabel, snapshot.extensions.length ? `${snapshot.extensions.length} расш.` : `${setupActions.length + toolActions.length} ком.`].filter(Boolean).join(' · ')
+    : '';
   const settingsAttention = !!snapshot && (snapshot.profile === 'invalid' || !coreReady ||
     snapshot.actions.some(a => a.group === 'maintenance' && a.available && updateInVersionDetails(snapshot, a.id)));
   const versionsLine = snapshot && <dl className="aif-versions" aria-label="Версии AI Factory">
@@ -406,149 +455,330 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       </dl>;
   // The transcript card hides while the agent waits for the user; the tab and context card keep their state visible.
   if (inline && (loading && !snapshot || snapshot && (snapshot.pendingConfirmation || snapshot.pendingQuestions))) return null;
-  return <section aria-label="AI Factory workflow" className={cn('aif-card flex min-w-0 flex-col gap-4 text-sm text-foreground [overflow-wrap:anywhere]',
-    compact ? '' : 'my-3 rounded-xl border border-border bg-card p-4')}>
-    <header className={cn('flex min-h-8 flex-wrap items-center gap-2', delegation && 'sticky -top-3 z-10 -mx-3 -mt-3 border-b border-border bg-background/90 px-3 py-3 backdrop-blur')}>
-      <span className="grid size-6 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground"><FactoryIcon className="size-3.5" /></span>
-      <strong className="text-base font-semibold tracking-tight whitespace-nowrap">AI Factory</strong>
-      {snapshot && snapshot.profile !== 'upstream' && <Badge variant="secondary" className="min-w-0 truncate font-medium">{profileNames[snapshot.profile]}</Badge>}
-      {delegation && <div role="tablist" aria-label="Раздел панели" className="gap-0.5 rounded-lg bg-muted p-0.5 @max-md/aif:order-last @max-md/aif:basis-full @max-md/aif:grid @max-md/aif:grid-cols-2 @md/aif:ml-auto @md/aif:flex">
-        {(['nav', 'settings'] as const).map(v => <button key={v} type="button" role="tab" aria-selected={view === v} onClick={() => setView(v)}
-          className={cn('h-8 cursor-pointer whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring',
-            view === v ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground')}>
-          {v === 'nav' ? 'Навигация' : 'Настройки'}{v === 'settings' && settingsAttention && <><span aria-hidden="true" className="ml-1 inline-block size-1.5 rounded-full bg-primary" /><span className="sr-only">, есть что проверить</span></>}
-        </button>)}
-      </div>}
-      <span className={cn('flex items-center gap-2', delegation ? '@max-md/aif:ml-auto' : 'ml-auto')}>
-        {hasPreparation && (!delegation || view === 'nav') && <Hint text={preparationVisible ? 'Скрыть шаги подготовки проекта' : 'Показать шаги подготовки проекта'}><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground"
-          disabled={savingPreparation} aria-label={preparationVisible ? 'Скрыть подготовку проекта' : 'Показать подготовку проекта'}
-          aria-expanded={preparationVisible} aria-controls={preparationId} onClick={() => void togglePreparation(!preparationVisible)}>
-          <Icon name="ListTodo" className="size-4" aria-hidden="true" />
-        </Button></Hint>}
-        {snapshot && <Hint text={showUpdateIndicator ? 'Версии и расширения · доступно обновление' : 'Показать версии AI Factory и установленные расширения'}><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground data-[update=true]:text-primary"
-          aria-label="Версии и обновления" aria-expanded={updatesOpen} aria-controls={updatesId} data-update={showUpdateIndicator || undefined}
-          onClick={() => {
-            const details = updatesDetails.current;
-            if (!details) {
-              setView('settings');
-              requestAnimationFrame(() => { if (updatesDetails.current) updatesDetails.current.open = true; });
-              return;
-            }
-            details.open = !details.open;
-            if (details.open) details.querySelector('summary')?.focus();
-          }}><Icon name="PackageReceive" className="size-4" aria-hidden="true" /></Button></Hint>}
-        <Hint text="Перечитать задачи и проверки; версии CLI/Git и GitHub кэшируются на сутки"><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground" onClick={() => void refresh(false, true)}
-          aria-label="Обновить статус AI Factory"><Icon name="RotateCcw" className="size-4" /></Button></Hint>
-      </span>
-    </header>
-    {loading && <div role="status" aria-label="Читаю локальный статус…" className="h-24 animate-pulse rounded-lg bg-muted motion-reduce:animate-none" />}
-    {error && <Callout tone="error" role="alert">{error}</Callout>}
-    {notice && <Callout role="status">{notice}</Callout>}
-    {snapshot && <>
-      {!delegation && versionsLine}
-      {snapshot.profile === 'invalid' && (!delegation || view === 'nav') && <Callout tone="error" role="alert">
-        <span className="flex flex-wrap items-center justify-between gap-2">
-          <span>{snapshot.diagnostics[0] ?? 'Проверьте конфигурацию проекта.'}</span>
-          {(!!target || snapshot.diagnostics.some(d => /выбранный план|несколько планов|target|артефакт/i.test(d))) && <Button type="button" size="sm" variant="outline" disabled={resettingSelection} onClick={() => void resetSelection()}>
-            {resettingSelection ? 'Сбрасываю…' : 'Сбросить выбор'}
-          </Button>}
-        </span>
-      </Callout>}
-      {hasPreparation && (!delegation || view === 'nav') && <section id={preparationId} className="aif-preparation" aria-label="Подготовка проекта" hidden={!preparationVisible}>
-        {preparationVisible && <><h3>Подготовка проекта</h3>{setupContent}</>}
-      </section>}
-
-
-      {delegation && view === 'nav' && !hasPreparation && !coreReady && <Section label="Подготовка проекта" highlight>
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="min-w-0 flex-1">
-            <p className="m-0 text-sm font-medium">Проект не подготовлен к AI Factory</p>
-            <p className="m-0 text-xs text-muted-foreground">Основных шагов осталось: {snapshot.readiness.filter(s => !s.skippable && s.state !== 'done').length} из {snapshot.readiness.filter(s => !s.skippable).length}</p>
-          </div>
-          <Button type="button" size="sm" onClick={openReadiness}>Подготовить</Button>
+  const taskChecklist = tasks.length
+    ? <ul className="m-0 flex list-none flex-col gap-1.5 p-0">{tasks.map((t, i) => <li key={`${t.id}-${i}`} className="grid grid-cols-[16px_minmax(0,1fr)] gap-2 text-xs">
+        <span role="img" aria-label={t.outcome === 'skipped' ? 'Пропущена по плану' : t.done ? 'Выполнена по плану' : 'Не выполнена'} className="mt-px">
+          <Icon name={t.outcome === 'skipped' ? 'Minus' : t.done ? 'CircleCheck' : 'Circle'} aria-hidden="true" className={cn('size-4', t.done ? 'text-primary' : 'text-muted-foreground')} /></span>
+        <span className={t.done ? 'text-muted-foreground' : ''}>{t.title}{t.kind === 'commit' && <span className="text-muted-foreground"> · коммит</span>}{t.outcome === 'skipped' && <span className="text-muted-foreground"> · пропущено по плану</span>}</span></li>)}</ul>
+    : <p className="m-0 text-xs text-muted-foreground">Чекбоксы задач не найдены; прогресс неизвестен.</p>;
+  const researchForm = researchOpen && researchAction && <form aria-label="Описание исследования" className="flex flex-col gap-2" onSubmit={event => {
+    event.preventDefault();
+    if (!researchTask.trim() || busy || sending || !researchAction.available) return;
+    void run(researchAction, researchTask.trim());
+  }}>
+    <label className="flex flex-col gap-1 text-xs text-muted-foreground">Что исследовать?
+      <textarea autoFocus required maxLength={RESEARCH_TASK_MAX_LENGTH} rows={4} value={researchTask} disabled={sending || busy}
+        placeholder="Опишите вопрос, проблему или укажите ссылку на задачу" onChange={event => setResearchTask(event.target.value)}
+        className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50" />
+    </label>
+    <p className="m-0 text-xs text-muted-foreground">До {RESEARCH_TASK_MAX_LENGTH} символов. Исследование изучает задачу и код, не меняя файлы.</p>
+    {researchError && <Callout tone="error" role="alert">{researchError}</Callout>}
+    <div className="flex flex-wrap gap-2">
+      <Button type="submit" size="sm" disabled={!researchTask.trim() || sending || busy || !researchAction.available}><ActionIcon id="explore" />Начать исследование</Button>
+      <Button type="button" size="sm" variant="outline" disabled={sending} onClick={() => { setResearchOpen(false); setResearchTask(''); setResearchError(''); }}>Отмена</Button>
+    </div>
+  </form>;
+  const scoutForm = scoutOpen && scoutAction && <form aria-label="Вопрос для внешней разведки" className="flex flex-col gap-2" onSubmit={event => {
+    event.preventDefault();
+    if (!scoutTask.trim() || busy || sending || !scoutAction.available) return;
+    void run(scoutAction, scoutTask.trim());
+  }}>
+    <label className="flex flex-col gap-1 text-xs text-muted-foreground">Что выяснить в интернете?
+      <textarea autoFocus required maxLength={RESEARCH_TASK_MAX_LENGTH} rows={4} value={scoutTask} disabled={sending || busy}
+        placeholder="Опишите вопрос, спорный выбор или тему, по которой нужно собрать мнения, опыт и факты" onChange={event => setScoutTask(event.target.value)}
+        className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50" />
+    </label>
+    <p className="m-0 text-xs text-muted-foreground">До {RESEARCH_TASK_MAX_LENGTH} символов. Разведчики соберут мнения, опыт, противоречия и критерии выбора в .ai-factory/scout/.</p>
+    {scoutError && <Callout tone="error" role="alert">{scoutError}</Callout>}
+    <div className="flex flex-wrap gap-2">
+      <Button type="submit" size="sm" disabled={!scoutTask.trim() || sending || busy || !scoutAction.available}><ActionIcon id="scout" />Запустить разведку</Button>
+      <Button type="button" size="sm" variant="outline" disabled={sending} onClick={() => { setScoutOpen(false); setScoutTask(''); setScoutError(''); }}>Отмена</Button>
+    </div>
+  </form>;
+  const invalidCallout = snapshot?.profile === 'invalid' && <Callout tone="error" role="alert">
+    <span className="flex flex-wrap items-center justify-between gap-2">
+      <span>{snapshot.diagnostics[0] ?? 'Проверьте конфигурацию проекта.'}</span>
+      {(!!target || snapshot.diagnostics.some(d => /выбранный план|несколько планов|target|артефакт/i.test(d))) && <Button type="button" size="sm" variant="outline" disabled={resettingSelection} onClick={() => void resetSelection()}>
+        {resettingSelection ? 'Сбрасываю…' : 'Сбросить выбор'}
+      </Button>}
+    </span>
+  </Callout>;
+  const preparationSection = hasPreparation && <section id={preparationId} className="aif-preparation" aria-label="Подготовка проекта" hidden={!preparationVisible}>
+    {preparationVisible && <><h3>Подготовка проекта</h3>{setupContent}</>}
+  </section>;
+  return <section aria-label="AI Factory workflow" className={cn(
+    'aif-card @container/aif flex min-w-0 flex-col text-sm text-foreground [overflow-wrap:anywhere]',
+    !delegation && 'aif-card-inline',
+    compact ? (delegation ? 'gap-3' : 'overflow-hidden') : !delegation ? 'my-2 overflow-hidden rounded-xl border border-border bg-card' : 'my-3 gap-4 rounded-xl border border-border bg-card p-4',
+  )}>
+    {delegation ? (
+      <header className="sticky -top-3 z-10 -mx-3 -mt-3 flex min-h-8 flex-wrap items-center gap-2 border-b border-border bg-background/90 px-3 py-3 backdrop-blur">
+        <span className="grid size-6 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground"><FactoryIcon className="size-3.5" /></span>
+        <strong className="text-base font-semibold tracking-tight whitespace-nowrap">AI Factory</strong>
+        {snapshot && snapshot.profile !== 'upstream' && <Badge variant="secondary" className="min-w-0 truncate font-medium">{profileNames[snapshot.profile]}</Badge>}
+        <div role="tablist" aria-label="Раздел панели" className="gap-0.5 rounded-lg bg-muted p-0.5 @max-md/aif:order-last @max-md/aif:basis-full @max-md/aif:grid @max-md/aif:grid-cols-2 @md/aif:ml-auto @md/aif:flex">
+          {(['nav', 'settings'] as const).map(v => <button key={v} type="button" role="tab" aria-selected={view === v} onClick={() => setView(v)}
+            className={cn('h-8 cursor-pointer whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring',
+              view === v ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground')}>
+            {v === 'nav' ? 'Навигация' : 'Настройки'}{v === 'settings' && settingsAttention && <><span aria-hidden="true" className="ml-1 inline-block size-1.5 rounded-full bg-primary" /><span className="sr-only">, есть что проверить</span></>}
+          </button>)}
         </div>
-      </Section>}
-
-      {(!delegation || view === 'nav') && <Section label="Текущий этап" title="Сейчас">
-        <p className="m-0 flex flex-wrap items-center gap-2" title={snapshot.phaseSource}>
-          <StatusDot tone={busy ? 'live' : snapshot.threadState === 'error' ? 'error' : 'idle'} />
-          <span className="font-medium">{phaseNames[snapshot.phase]} <span className="font-normal text-muted-foreground">· {stateText}</span></span>
-        </p>
-        {usesBasicWorkflow(snapshot) && <p aria-label="Базовый workflow" className="m-0 text-xs text-muted-foreground">Без AI Factory доступен встроенный flow: исследование → Plan BB → выполнение → проверка → коммит. «Составить план» включает штатный режим Plan. Установка — отдельная кнопка.</p>}
-        {sessionBriefBlocked(snapshot) && <div aria-label="Блокировка SessionBrief"><Callout tone="error" role="status">SessionBrief: {snapshot.sessionBrief!.status.toUpperCase()} · из чата. Выполнение остановлено. Синхронизируйте выбранный change, затем пересоберите SessionBrief. Актуальность контекста проверяет владелец workflow.</Callout></div>}
-        {snapshot.fixDefaults && <p className="m-0 text-xs text-muted-foreground">Fix: <code>{snapshot.fixDefaults.mode}</code> · learning patch: {snapshot.fixDefaults.patch ? 'включён' : 'выключен'} · настройки применяет aif-fix</p>}
-        {snapshot.candidates.length > 0 && <label className="flex flex-col gap-1 text-xs text-muted-foreground">План / change
-          <select aria-label="Выбранный план или change" value={snapshot.target?.path ?? target} onChange={e => { setTarget(e.target.value); setNewTask(false); setNotice(''); }}
-            className="h-9 w-full cursor-pointer rounded-md border border-input bg-transparent px-3 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring">
-            {!snapshot.target && <option value="">Выберите задачу</option>}
-            {!showCompleted && snapshot.target && hiddenPlans.some(t => t.path === snapshot.target!.path) && <option value={snapshot.target.path} hidden>{snapshot.target.title} · завершён</option>}
-            {visiblePlans.map(t => <option key={t.path} value={t.path} title={t.path}>{t.title}{t.progress ? ` · выполнено ${t.progress.completed} из ${t.progress.total}` : ''}{t.closed ? ' · закрыт' : ''} · {t.kind}</option>)}
-          </select></label>}
-        {hiddenPlans.length > 0 && <label htmlFor={`aif-show-completed-${threadId}`} className="flex w-fit cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-          <Checkbox id={`aif-show-completed-${threadId}`} checked={showCompleted} onCheckedChange={v => setShowCompleted(v === true)} />Показать завершённые ({hiddenPlans.length})</label>}
-        {snapshot.target && <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-baseline justify-between gap-3"><strong className="font-medium">{snapshot.target.title}</strong>
-            <span className="text-xs text-muted-foreground tabular-nums">{completed}/{tasks.length} задач</span></div>
-          {snapshot.target.verification?.verified && <p className="m-0 text-xs text-muted-foreground" title="Отметка владельца проверки в файле плана">План отмечен проверенным</p>}
-          <Progress aria-label="Выполнение задач плана" value={tasks.length ? completed / tasks.length * 100 : 0} className="h-1.5 bg-muted" />
-          {snapshot.target.settings && Object.values(snapshot.target.settings).some(Boolean) && <p aria-label="Настройки плана" className="m-0 text-xs text-muted-foreground">Коммиты: <code>{snapshot.target.settings.commitStrategy ?? 'не указано'}</code> · Метод: <code>{snapshot.target.settings.methodology ?? 'не указан'}</code>{snapshot.target.settings.tddGranularity && <> · TDD: <code>{snapshot.target.settings.tddGranularity}</code></>}</p>}
-          <Disclosure summary="Задачи плана">
-            {tasks.length ? <ul className="m-0 flex list-none flex-col gap-1.5 p-0">{tasks.map((t, i) => <li key={`${t.id}-${i}`} className="grid grid-cols-[16px_minmax(0,1fr)] gap-2 text-xs">
-              <span role="img" aria-label={t.outcome === 'skipped' ? 'Пропущена по плану' : t.done ? 'Выполнена по плану' : 'Не выполнена'} className="mt-px">
-                <Icon name={t.outcome === 'skipped' ? 'Minus' : t.done ? 'CircleCheck' : 'Circle'} aria-hidden="true" className={cn('size-4', t.done ? 'text-primary' : 'text-muted-foreground')} /></span>
-              <span className={t.done ? 'text-muted-foreground' : ''}>{t.title}{t.kind === 'commit' && <span className="text-muted-foreground"> · коммит</span>}{t.outcome === 'skipped' && <span className="text-muted-foreground"> · пропущено по плану</span>}</span></li>)}</ul>
-              : <p className="m-0 text-xs text-muted-foreground">Чекбоксы задач не найдены; прогресс неизвестен.</p>}
-          </Disclosure>
-        </div>}
-        {snapshot.chatPlan && !snapshot.target && <div aria-label="План из чата" className="flex flex-col gap-1">
-          <strong className="font-medium">{snapshot.chatPlan.title}</strong>
-          <p className="m-0 text-xs text-muted-foreground">{snapshot.chatPlan.accepted ? 'Выполнение плана запрошено' : 'План предложен · ожидает запуска'} · сообщение #{snapshot.chatPlan.seq}. Прогресс задач и результаты проверок не подтверждены.</p>
-        </div>}
-        {renderActions([...snapshot.actions.filter(a => a.group === 'next' && !(newResearch && a.id === 'basic-explore')).slice(0, 3), ...(scoutAction ? [scoutAction] : [])])}
-        {newResearch && <div role="group" aria-label="Новая задача">{renderActions([researchAction!])}</div>}
-        {researchOpen && researchAction && <form aria-label="Описание исследования" className="flex flex-col gap-2" onSubmit={event => {
-          event.preventDefault();
-          if (!researchTask.trim() || busy || sending || !researchAction.available) return;
-          void run(researchAction, researchTask.trim());
-        }}>
-          <label className="flex flex-col gap-1 text-xs text-muted-foreground">Что исследовать?
-            <textarea autoFocus required maxLength={RESEARCH_TASK_MAX_LENGTH} rows={4} value={researchTask} disabled={sending || busy}
-              placeholder="Опишите вопрос, проблему или укажите ссылку на задачу" onChange={event => setResearchTask(event.target.value)}
-              className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50" />
-          </label>
-          <p className="m-0 text-xs text-muted-foreground">До {RESEARCH_TASK_MAX_LENGTH} символов. Исследование изучает задачу и код, не меняя файлы.</p>
-          {researchError && <Callout tone="error" role="alert">{researchError}</Callout>}
-          <div className="flex flex-wrap gap-2">
-            <Button type="submit" size="sm" disabled={!researchTask.trim() || sending || busy || !researchAction.available}><ActionIcon id="explore" />Начать исследование</Button>
-            <Button type="button" size="sm" variant="outline" disabled={sending} onClick={() => { setResearchOpen(false); setResearchTask(''); setResearchError(''); }}>Отмена</Button>
+        <span className="flex items-center gap-2 @max-md/aif:ml-auto">
+          {view === 'settings' && <Hint text={showSettingHints ? 'Скрыть подсказки' : 'Показать пояснения ко всем пунктам'}>
+            <button type="button" aria-pressed={showSettingHints} aria-label="Показать подсказки к настройкам"
+              onClick={() => setShowSettingHints(v => !v)}
+              className={cn(
+                'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-md transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                showSettingHints
+                  ? 'h-7 border border-primary/30 bg-primary/10 px-2 text-xs font-medium text-primary'
+                  : 'size-8 text-muted-foreground hover:bg-state-hover hover:text-foreground',
+              )}>
+              <InfoIcon />
+              {showSettingHints && <span>Подсказки</span>}
+            </button>
+          </Hint>}
+          {hasPreparation && view === 'nav' && <Hint text={preparationVisible ? 'Скрыть шаги подготовки проекта' : 'Показать шаги подготовки проекта'}><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground"
+            disabled={savingPreparation} aria-label={preparationVisible ? 'Скрыть подготовку проекта' : 'Показать подготовку проекта'}
+            aria-expanded={preparationVisible} aria-controls={preparationId} onClick={() => void togglePreparation(!preparationVisible)}>
+            <Icon name="ListTodo" className="size-4" aria-hidden="true" />
+          </Button></Hint>}
+          {snapshot && <Hint text={showUpdateIndicator ? 'Версии и расширения · доступно обновление' : 'Показать версии AI Factory и установленные расширения'}><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground data-[update=true]:text-primary"
+            aria-label="Версии и обновления" aria-expanded={toolsOpen} aria-controls={updatesId} data-update={showUpdateIndicator || undefined}
+            onClick={() => {
+              if (view !== 'settings') {
+                setView('settings');
+                setToolsOpen(true);
+                requestAnimationFrame(() => document.getElementById(updatesId)?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }));
+              } else {
+                setToolsOpen(v => !v);
+              }
+            }}><Icon name="PackageReceive" className="size-4" aria-hidden="true" /></Button></Hint>}
+          <Hint text="Перечитать задачи и проверки; версии CLI/Git и GitHub кэшируются на сутки"><Button type="button" variant="ghost" size="icon" className="size-8 text-muted-foreground" onClick={() => void refresh(false, true)}
+            aria-label="Обновить статус AI Factory"><Icon name="RotateCcw" className="size-4" /></Button></Hint>
+        </span>
+      </header>
+    ) : (
+      <header className="flex items-center justify-between gap-2 border-b border-border px-3 py-2 @md/aif:px-3.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="grid size-[22px] shrink-0 place-items-center rounded-md bg-primary text-primary-foreground"><FactoryIcon className="size-3.5" /></span>
+          <strong className="text-sm font-semibold tracking-tight whitespace-nowrap">AI Factory</strong>
+          {snapshot && versionLabel && (
+            <Hint text={versionHint}>
+              <button
+                type="button"
+                aria-expanded={updatesOpen}
+                aria-controls={updatesId}
+                onClick={toggleUpdatesDetails}
+                className={cn(
+                  'cursor-pointer rounded border px-1.5 py-0.5 text-[11px] font-medium tabular-nums whitespace-nowrap transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                  showUpdateIndicator
+                    ? 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/15'
+                    : 'border-border bg-muted/60 text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {versionLabel}
+              </button>
+            </Hint>
+          )}
+          {snapshot && snapshot.profile !== 'upstream' && (
+            <Badge variant="secondary" className="min-w-0 truncate px-1.5 py-0 text-[11px] font-medium">
+              {profileNames[snapshot.profile]}
+            </Badge>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          {snapshot && (
+            <span
+              title={stateText}
+              className={cn(
+                'inline-flex max-w-[14rem] items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap',
+                busy
+                  ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                  : snapshot.threadState === 'error'
+                    ? 'bg-destructive/10 text-destructive'
+                    : 'bg-muted text-muted-foreground',
+              )}
+            >
+              <StatusDot tone={busy ? 'live' : snapshot.threadState === 'error' ? 'error' : 'idle'} />
+              <span className="min-w-0 truncate">{inlineStateText}</span>
+            </span>
+          )}
+          {hasPreparation && <Hint text={preparationVisible ? 'Скрыть шаги подготовки проекта' : 'Показать шаги подготовки проекта'}><Button type="button" variant="ghost" size="icon" className="size-7 text-muted-foreground"
+            disabled={savingPreparation} aria-label={preparationVisible ? 'Скрыть подготовку проекта' : 'Показать подготовку проекта'}
+            aria-expanded={preparationVisible} aria-controls={preparationId} onClick={() => void togglePreparation(!preparationVisible)}>
+            <Icon name="ListTodo" className="size-3.5" aria-hidden="true" />
+          </Button></Hint>}
+          {snapshot && <Hint text={showUpdateIndicator ? 'Версии и расширения · доступно обновление' : 'Показать версии AI Factory и установленные расширения'}><Button type="button" variant="ghost" size="icon" className="size-7 text-muted-foreground data-[update=true]:text-primary"
+            aria-label="Версии и обновления" aria-expanded={updatesOpen} aria-controls={updatesId} data-update={showUpdateIndicator || undefined}
+            onClick={toggleUpdatesDetails}><Icon name="PackageReceive" className="size-3.5" aria-hidden="true" /></Button></Hint>}
+          <Hint text="Перечитать задачи и проверки; версии CLI/Git и GitHub кэшируются на сутки"><Button type="button" variant="ghost" size="icon" className="size-7 text-muted-foreground" onClick={() => void refresh(false, true)}
+            aria-label="Обновить статус AI Factory"><Icon name="RotateCcw" className="size-3.5" /></Button></Hint>
+        </div>
+      </header>
+    )}
+    {loading && (delegation
+      ? <div role="status" aria-label="Читаю локальный статус…" className="h-24 animate-pulse rounded-lg bg-muted motion-reduce:animate-none" />
+      : <div className="px-3 py-2.5 @md/aif:px-3.5"><div role="status" aria-label="Читаю локальный статус…" className="h-20 animate-pulse rounded-lg bg-muted motion-reduce:animate-none" /></div>)}
+    {error && (delegation
+      ? <Callout tone="error" role="alert">{error}</Callout>
+      : <div className="px-3 pt-2.5 @md/aif:px-3.5"><Callout tone="error" role="alert">{error}</Callout></div>)}
+    {notice && (delegation
+      ? <Callout role="status">{notice}</Callout>
+      : <div className="px-3 pt-2.5 @md/aif:px-3.5"><Callout role="status">{notice}</Callout></div>)}
+    {snapshot && <>
+      {delegation && view === 'nav' && <>
+        {invalidCallout}
+        {preparationSection}
+        {!hasPreparation && !coreReady && <Section label="Подготовка проекта" highlight>
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="m-0 text-sm font-medium">Проект не подготовлен к AI Factory</p>
+              <p className="m-0 text-xs text-muted-foreground">Основных шагов осталось: {snapshot.readiness.filter(s => !s.skippable && s.state !== 'done').length} из {snapshot.readiness.filter(s => !s.skippable).length}</p>
+            </div>
+            <Button type="button" size="sm" onClick={openReadiness}>Подготовить</Button>
           </div>
-        </form>}
-        {scoutOpen && scoutAction && <form aria-label="Вопрос для внешней разведки" className="flex flex-col gap-2" onSubmit={event => {
-          event.preventDefault();
-          if (!scoutTask.trim() || busy || sending || !scoutAction.available) return;
-          void run(scoutAction, scoutTask.trim());
-        }}>
-          <label className="flex flex-col gap-1 text-xs text-muted-foreground">Что выяснить в интернете?
-            <textarea autoFocus required maxLength={RESEARCH_TASK_MAX_LENGTH} rows={4} value={scoutTask} disabled={sending || busy}
-              placeholder="Опишите вопрос, спорный выбор или тему, по которой нужно собрать мнения, опыт и факты" onChange={event => setScoutTask(event.target.value)}
-              className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50" />
-          </label>
-          <p className="m-0 text-xs text-muted-foreground">До {RESEARCH_TASK_MAX_LENGTH} символов. Разведчики соберут мнения, опыт, противоречия и критерии выбора в .ai-factory/scout/.</p>
-          {scoutError && <Callout tone="error" role="alert">{scoutError}</Callout>}
-          <div className="flex flex-wrap gap-2">
-            <Button type="submit" size="sm" disabled={!scoutTask.trim() || sending || busy || !scoutAction.available}><ActionIcon id="scout" />Запустить разведку</Button>
-            <Button type="button" size="sm" variant="outline" disabled={sending} onClick={() => { setScoutOpen(false); setScoutTask(''); setScoutError(''); }}>Отмена</Button>
-          </div>
-        </form>}
-        {(() => { const items = snapshot.actions.filter(a => a.group === 'maintenance' && !updates.includes(a) && !contextSetupInDetails(snapshot, a.id) && !(hasPreparation && (a.id === 'setup-context' || a.id === 'basic-install')) && !(delegation && a.id === 'setup-context'));
-          return items.length ? <div className="aif-maintenance" role="group" aria-label="Обновление и настройка AI Factory">{renderActions(items)}</div> : null; })()}
-        {!delegation && !hasPreparation && snapshot.actions.some(a => contextSetupInDetails(snapshot, a.id)) && <Disclosure className="aif-context-setup" summary="Настройка контекста проекта">
-          <p className="m-0 text-xs text-muted-foreground">Выполнение плана уже начато. Настройка контекста запускается отдельно и не продолжает выбранный план.</p>
-          {renderActions(snapshot.actions.filter(a => contextSetupInDetails(snapshot, a.id)))}
-        </Disclosure>}
-      </Section>}
+        </Section>}
+        <Section label="Текущий этап" title="Сейчас">
+          <p className="m-0 flex flex-wrap items-center gap-2" title={snapshot.phaseSource}>
+            <StatusDot tone={busy ? 'live' : snapshot.threadState === 'error' ? 'error' : 'idle'} />
+            <span className="font-medium">{phaseNames[snapshot.phase]} <span className="font-normal text-muted-foreground">· {stateText}</span></span>
+          </p>
+          {usesBasicWorkflow(snapshot) && <p aria-label="Базовый workflow" className="m-0 text-xs text-muted-foreground">Без AI Factory доступен встроенный flow: исследование → Plan BB → выполнение → проверка → коммит. «Составить план» включает штатный режим Plan. Установка — отдельная кнопка.</p>}
+          {sessionBriefBlocked(snapshot) && <div aria-label="Блокировка SessionBrief"><Callout tone="error" role="status">SessionBrief: {snapshot.sessionBrief!.status.toUpperCase()} · из чата. Выполнение остановлено. Синхронизируйте выбранный change, затем пересоберите SessionBrief. Актуальность контекста проверяет владелец workflow.</Callout></div>}
+          {snapshot.fixDefaults && <p className="m-0 text-xs text-muted-foreground">Fix: <code>{snapshot.fixDefaults.mode}</code> · learning patch: {snapshot.fixDefaults.patch ? 'включён' : 'выключен'} · настройки применяет aif-fix</p>}
+          {snapshot.candidates.length > 0 && <label className="flex flex-col gap-1 text-xs text-muted-foreground">План / change
+            <select aria-label="Выбранный план или change" value={snapshot.target?.path ?? target} onChange={e => { setTarget(e.target.value); setNewTask(false); setNotice(''); }}
+              className="h-9 w-full cursor-pointer rounded-md border border-input bg-transparent px-3 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring">
+              {!snapshot.target && <option value="">Выберите задачу</option>}
+              {!showCompleted && snapshot.target && hiddenPlans.some(t => t.path === snapshot.target!.path) && <option value={snapshot.target.path} hidden>{snapshot.target.title} · завершён</option>}
+              {visiblePlans.map(t => <option key={t.path} value={t.path} title={t.path}>{t.title}{t.progress ? ` · выполнено ${t.progress.completed} из ${t.progress.total}` : ''}{t.closed ? ' · закрыт' : ''} · {t.kind}</option>)}
+            </select></label>}
+          {hiddenPlans.length > 0 && <label htmlFor={`aif-show-completed-${threadId}`} className="flex w-fit cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+            <Checkbox id={`aif-show-completed-${threadId}`} checked={showCompleted} onCheckedChange={v => setShowCompleted(v === true)} />Показать завершённые ({hiddenPlans.length})</label>}
+          {snapshot.target && <div className="flex flex-col gap-2">
+            <div className="flex flex-wrap items-baseline justify-between gap-3"><strong className="font-medium">{snapshot.target.title}</strong>
+              <span className="text-xs text-muted-foreground tabular-nums">{completed}/{tasks.length} задач</span></div>
+            {snapshot.target.verification?.verified && <p className="m-0 text-xs text-muted-foreground" title="Отметка владельца проверки в файле плана">План отмечен проверенным</p>}
+            <Progress aria-label="Выполнение задач плана" value={tasks.length ? completed / tasks.length * 100 : 0} className="h-1.5 bg-muted" />
+            {snapshot.target.settings && Object.values(snapshot.target.settings).some(Boolean) && <p aria-label="Настройки плана" className="m-0 text-xs text-muted-foreground">Коммиты: <code>{snapshot.target.settings.commitStrategy ?? 'не указано'}</code> · Метод: <code>{snapshot.target.settings.methodology ?? 'не указан'}</code>{snapshot.target.settings.tddGranularity && <> · TDD: <code>{snapshot.target.settings.tddGranularity}</code></>}</p>}
+            <Disclosure summary="Задачи плана">{taskChecklist}</Disclosure>
+          </div>}
+          {snapshot.chatPlan && !snapshot.target && <div aria-label="План из чата" className="flex flex-col gap-1">
+            <strong className="font-medium">{snapshot.chatPlan.title}</strong>
+            <p className="m-0 text-xs text-muted-foreground">{snapshot.chatPlan.accepted ? 'Выполнение плана запрошено' : 'План предложен · ожидает запуска'} · сообщение #{snapshot.chatPlan.seq}. Прогресс задач и результаты проверок не подтверждены.</p>
+          </div>}
+          {renderActions(nextActions)}
+          {newResearch && <div role="group" aria-label="Новая задача">{renderActions([researchAction!])}</div>}
+          {researchForm}
+          {scoutForm}
+          {maintenanceItems.length > 0 && <div className="aif-maintenance" role="group" aria-label="Обновление и настройка AI Factory">{renderActions(maintenanceItems)}</div>}
+        </Section>
+      </>}
 
-      {(!delegation || view === 'nav') && snapshot.configured && <WorkingSection threadId={threadId} />}
+      {!delegation && (
+        <div className="flex min-w-0 flex-col gap-2.5 px-3 py-2.5 @md/aif:px-3.5 @md/aif:py-3">
+          {invalidCallout}
+          {preparationSection}
+          <div className="flex flex-col gap-2 @md/aif:flex-row @md/aif:items-center @md/aif:justify-between @md/aif:gap-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <span className="text-[13px] font-semibold leading-snug text-foreground" title={snapshot.phaseSource}>
+                {phaseNames[snapshot.phase]}
+              </span>
+              {snapshot.fixDefaults && (
+                <Hint text={`Fix: ${snapshot.fixDefaults.mode} · learning patch: ${snapshot.fixDefaults.patch ? 'включён' : 'выключен'} · настройки применяет aif-fix`}>
+                  <span
+                    aria-label={`Fix: ${snapshot.fixDefaults.mode}, learning patch: ${snapshot.fixDefaults.patch ? 'включён' : 'выключен'}`}
+                    className="inline-flex items-center gap-1 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground whitespace-nowrap"
+                  >
+                    Fix · {snapshot.fixDefaults.mode}{snapshot.fixDefaults.patch ? ' · patch' : ''}
+                    <span className="sr-only"> · learning patch: {snapshot.fixDefaults.patch ? 'включён' : 'выключен'}</span>
+                  </span>
+                </Hint>
+              )}
+            </div>
+            {snapshot.candidates.length > 0 && (
+              <div className="flex min-w-0 items-center gap-1.5">
+                <select
+                  aria-label="Выбранный план или change"
+                  value={snapshot.target?.path ?? target}
+                  onChange={e => { setTarget(e.target.value); setNewTask(false); setNotice(''); }}
+                  className="h-8 w-full @md/aif:w-auto @md/aif:max-w-[260px] cursor-pointer rounded-md border border-input bg-muted/30 px-2.5 text-xs font-medium text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  {!snapshot.target && <option value="">Выберите задачу</option>}
+                  {!showCompleted && snapshot.target && hiddenPlans.some(t => t.path === snapshot.target!.path) && (
+                    <option value={snapshot.target.path} hidden>{snapshot.target.title} · завершён</option>
+                  )}
+                  {visiblePlans.map(t => (
+                    <option key={t.path} value={t.path} title={t.path}>
+                      {t.title}{t.progress ? ` · ${t.progress.completed}/${t.progress.total}` : ''}{t.closed ? ' · закрыт' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+          {hiddenPlans.length > 0 && (
+            <label htmlFor={`aif-show-completed-${threadId}`} className="flex w-fit cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              <Checkbox id={`aif-show-completed-${threadId}`} checked={showCompleted} onCheckedChange={v => setShowCompleted(v === true)} />
+              Показать завершённые ({hiddenPlans.length})
+            </label>
+          )}
+          {usesBasicWorkflow(snapshot) && <p aria-label="Базовый workflow" className="m-0 text-xs text-muted-foreground">Без AI Factory доступен встроенный flow: исследование → Plan BB → выполнение → проверка → коммит. «Составить план» включает штатный режим Plan. Установка — отдельная кнопка.</p>}
+          {sessionBriefBlocked(snapshot) && <div aria-label="Блокировка SessionBrief"><Callout tone="error" role="status">SessionBrief: {snapshot.sessionBrief!.status.toUpperCase()} · из чата. Выполнение остановлено. Синхронизируйте выбранный change, затем пересоберите SessionBrief. Актуальность контекста проверяет владелец workflow.</Callout></div>}
+          {snapshot.chatPlan && !snapshot.target && <div aria-label="План из чата" className="flex flex-col gap-1">
+            <strong className="text-xs font-medium">{snapshot.chatPlan.title}</strong>
+            <p className="m-0 text-xs text-muted-foreground">{snapshot.chatPlan.accepted ? 'Выполнение плана запрошено' : 'План предложен · ожидает запуска'} · сообщение #{snapshot.chatPlan.seq}. Прогресс задач и результаты проверок не подтверждены.</p>
+          </div>}
+          {snapshot.target && (
+            <div className="flex flex-col gap-1.5">
+              {snapshot.candidates.length === 0 && <strong className="text-xs font-medium text-foreground">{snapshot.target.title}</strong>}
+              <Progress aria-label="Выполнение задач плана" value={tasks.length ? completed / tasks.length * 100 : 0} className="h-1 bg-muted" />
+              {(snapshot.target.verification?.verified || (snapshot.target.settings && Object.values(snapshot.target.settings).some(Boolean))) && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+                  {snapshot.target.verification?.verified && <span title="Отметка владельца проверки в файле плана">План отмечен проверенным</span>}
+                  {snapshot.target.settings && Object.values(snapshot.target.settings).some(Boolean) && (
+                    <span aria-label="Настройки плана">
+                      Коммиты: <code>{snapshot.target.settings.commitStrategy ?? 'не указано'}</code> · Метод: <code>{snapshot.target.settings.methodology ?? 'не указан'}</code>
+                      {snapshot.target.settings.tddGranularity && <> · TDD: <code>{snapshot.target.settings.tddGranularity}</code></>}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+          {(snapshot.target || nextActions.length > 0) && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {snapshot.target ? (
+                <button
+                  type="button"
+                  aria-expanded={inlineTasksOpen}
+                  onClick={() => setInlineTasksOpen(v => !v)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded text-xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <Icon name="ChevronRight" className={cn('size-3.5 shrink-0 transition-transform duration-200', inlineTasksOpen && 'rotate-90')} aria-hidden="true" />
+                  <span>Задачи плана · <span className="tabular-nums">{completed}/{tasks.length}</span></span>
+                </button>
+              ) : <span />}
+              {nextActions.length > 0 && <div className="ml-auto">{renderActions(nextActions)}</div>}
+            </div>
+          )}
+          {snapshot.target && inlineTasksOpen && (
+            <div className="-mx-3 mt-0.5 border-t border-border bg-muted/30 px-3 py-2.5 @md/aif:-mx-3.5 @md/aif:px-3.5">
+              {taskChecklist}
+            </div>
+          )}
+          {newResearch && <div role="group" aria-label="Новая задача">{renderActions([researchAction!])}</div>}
+          {researchForm}
+          {scoutForm}
+          {maintenanceItems.length > 0 && <div className="aif-maintenance" role="group" aria-label="Обновление и настройка AI Factory">{renderActions(maintenanceItems)}</div>}
+          {!hasPreparation && snapshot.actions.some(a => contextSetupInDetails(snapshot, a.id)) && <Disclosure className="aif-context-setup" summary="Настройка контекста проекта">
+            <p className="m-0 text-xs text-muted-foreground">Выполнение плана уже начато. Настройка контекста запускается отдельно и не продолжает выбранный план.</p>
+            {renderActions(snapshot.actions.filter(a => contextSetupInDetails(snapshot, a.id)))}
+          </Disclosure>}
+        </div>
+      )}
+
+      {(!delegation || view === 'nav') && snapshot.configured && <WorkingSection threadId={threadId} compactInline={!delegation} />}
 
       {delegation && view === 'nav' && snapshot.configured && <CheckerToggleSection threadId={threadId} />}
 
@@ -556,43 +786,95 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         <CheckPanel checks={snapshot.checks} actions={snapshot.actions} renderAction={renderAction}
           openReport={openFile ? path => { if (!openFile(path)) setError('???????? ????? ?????????? ? ???? ???????????.'); } : undefined} />}
 
-      {delegation && view === 'settings' && <>
-        <WorkflowModeSection threadId={threadId} />
-        {snapshot.readiness.length > 0 && <ReadinessSection snapshot={snapshot} run={run} busy={busy} sending={sending} setReadinessSkip={setReadinessSkip} />}
-        {snapshot.configured && <DelegationSection threadId={threadId} environmentId={environmentId} busy={busy} />}
-        {snapshot.configured && <HandoffSettings threadId={threadId} environmentId={environmentId} />}
-        <ChipScoringSection threadId={threadId} />
-        <Disclosure summary="Настройка инструментов">{renderActions(snapshot.actions.filter(a => a.group === 'setup' && (a.id === 'quality-setup' || a.id === 'ci-setup')))}</Disclosure>
-        <ToolsSection actions={snapshot.actions.filter(a => a.group === 'setup' && toolHelp[a.id])} renderAction={renderAction} />
-      </>}
+      {(() => {
+        const versionsDetailsBody = <>
+          {versionsLine}
+          {renderActions(updates)}
+          {snapshot.versionsCheckedAt && <p className="m-0 text-xs text-muted-foreground">Версии CLI/Git: снимок от {new Date(snapshot.versionsCheckedAt).toLocaleString('ru')}. Плановая проверка — раз в сутки.</p>}
+          <dl className="m-0 grid grid-cols-[minmax(96px,1fr)_minmax(0,2fr)] gap-x-3 gap-y-2 text-xs [&_dd]:m-0 [&_dt]:text-muted-foreground [&_small]:block [&_small]:text-muted-foreground">
+            <dt>Глобальный CLI</dt><dd>{snapshot.versions.globalCli ?? 'Не найден'}{snapshot.versions.globalSource && <small>{snapshot.versions.globalSource}</small>}</dd>
+            <dt>Установка проекта</dt><dd>{snapshot.versions.installed ?? 'Не указана'} · {snapshot.runtime}</dd>
+            <dt>Исходники Git</dt><dd>{snapshot.versions.sourceVersion ?? 'Checkout не задан'}{snapshot.versions.sourceSha && <small>{snapshot.versions.sourceSha}</small>}
+              {snapshot.versions.sourceWorktreeVersion && snapshot.versions.sourceWorktreeVersion !== snapshot.versions.sourceVersion && <small>Рабочее дерево: {snapshot.versions.sourceWorktreeVersion}</small>}</dd>
+            <dt>Git upstream</dt><dd>{snapshot.upstream.version ?? 'Не проверен'}{snapshot.upstream.ref && ` · ${snapshot.upstream.ref} @${snapshot.upstream.sha?.slice(0, 7)}`}
+              {snapshot.upstream.checkedAt && <small>Проверено {new Date(snapshot.upstream.checkedAt).toLocaleString()}</small>}{snapshot.upstream.error && <small>{snapshot.upstream.error}</small>}</dd>
+          </dl>
+          <div className="flex flex-wrap items-center gap-2">
+            <Hint text={nextVersionCheck > Date.now() ? `Следующая проверка доступна ${new Date(nextVersionCheck).toLocaleString('ru')}` : 'Проверить upstream; результат сохраняется на сутки'}><Button type="button" variant="outline" size="sm" disabled={network || nextVersionCheck > Date.now()}
+              onClick={async () => { setNetwork(true); try { await refresh(true); } finally { if (mounted.current) setNetwork(false); } }}><Icon name="RefreshCw" className="size-3.5" aria-hidden="true" />{network ? 'Проверяю GitHub…' : 'Проверить версию в GitHub'}</Button></Hint>
+            {nextVersionCheck > Date.now() && <span className="text-xs text-muted-foreground">Следующая проверка GitHub — {new Date(nextVersionCheck).toLocaleString('ru')}.</span>}
+          </div>
+          {snapshot.extensions.length ? <ul className="m-0 flex list-none flex-col gap-3 p-0 text-xs">{snapshot.extensions.map(e => <li key={e.name}><strong className="font-medium">{e.name}</strong> {e.installedVersion ?? 'файлы отсутствуют'} <span className="text-muted-foreground">· {e.state}</span>
+            <small className="block text-muted-foreground">Записано: {e.recordedVersion ?? 'не указано'} · {e.source}</small>{e.contributions.length > 0 && <small className="block text-muted-foreground">Настроенные injections: {e.contributions.join(', ')}. Это не подтверждение загрузки в текущую сессию.</small>}</li>)}</ul>
+            : <p className="m-0 text-xs text-muted-foreground">Расширения не зарегистрированы в этом проекте.</p>}
+        </>;
+        return <>
+          {delegation && view === 'settings' && <>
+            <WorkflowModeSection threadId={threadId} showHints={showSettingHints} />
+            {snapshot.configured && <DelegationSection threadId={threadId} environmentId={environmentId} busy={busy} showPlanner={activeMode === 'handoff'} showHints={showSettingHints} />}
+            {snapshot.configured && <HandoffSettings threadId={threadId} environmentId={environmentId} activeMode={activeMode} showHints={showSettingHints} />}
+            <Section label="Дополнительно" title="Дополнительно">
+              <div className="flex min-w-0 flex-col divide-y divide-border">
+                <ChipScoringRow threadId={threadId} showHints={showSettingHints} />
+                {snapshot.readiness.length > 0 && (
+                  <div id="aif-readiness" className="scroll-mt-4">
+                    <DisclosureRow
+                      title="Подготовка проекта"
+                      summary={coreReady ? 'Готово' : `${readinessDoneCount} из ${readinessTotalCount}`}
+                      summaryAccent={!coreReady}
+                      hint="Шаги настройки AI Factory и окружения проекта"
+                      showHint={showSettingHints}
+                      open={readinessOpen}
+                      onToggle={() => setReadinessOpen(v => !v)}
+                    >
+                      <ReadinessSection snapshot={snapshot} run={run} busy={busy} sending={sending} setReadinessSkip={setReadinessSkip} embedded />
+                    </DisclosureRow>
+                  </div>
+                )}
+                <div id={updatesId} className="scroll-mt-4">
+                  <DisclosureRow
+                    title="Инструменты и версии"
+                    summary={toolsSummary}
+                    summaryAccent={Boolean(showUpdateIndicator)}
+                    hint="Настройка проверок, редкие команды и версии CLI"
+                    showHint={showSettingHints}
+                    open={toolsOpen}
+                    onToggle={() => setToolsOpen(v => !v)}
+                  >
+                    <div role="region" aria-label="Инструменты и версии" className="flex flex-col gap-3">
+                      {setupActions.length > 0 && (
+                        <div className="flex flex-col gap-1.5">
+                          <span className="text-xs font-medium text-muted-foreground">Настройка инструментов</span>
+                          {renderActions(setupActions)}
+                        </div>
+                      )}
+                      <ToolsSection actions={toolActions} renderAction={renderAction} embedded />
+                      {versionsDetailsBody}
+                    </div>
+                  </DisclosureRow>
+                </div>
+              </div>
+            </Section>
+          </>}
 
-      {(!delegation || view === 'settings') && <details id={updatesId} ref={updatesDetails} className="aif-details aif-disclosure" onToggle={event => setUpdatesOpen(event.currentTarget.open)}>
-        <summary>Версии и расширения{snapshot.extensions.length ? ` · ${snapshot.extensions.length}` : ''}</summary>
-        <div className="aif-disclosure-body">
-        {delegation && versionsLine}
-        {renderActions(updates)}
-        {snapshot.versionsCheckedAt && <p className="m-0 text-xs text-muted-foreground">Версии CLI/Git: снимок от {new Date(snapshot.versionsCheckedAt).toLocaleString('ru')}. Плановая проверка — раз в сутки.</p>}
-        <dl className="m-0 grid grid-cols-[minmax(96px,1fr)_minmax(0,2fr)] gap-x-3 gap-y-2 text-xs [&_dd]:m-0 [&_dt]:text-muted-foreground [&_small]:block [&_small]:text-muted-foreground">
-          <dt>Глобальный CLI</dt><dd>{snapshot.versions.globalCli ?? 'Не найден'}{snapshot.versions.globalSource && <small>{snapshot.versions.globalSource}</small>}</dd>
-          <dt>Установка проекта</dt><dd>{snapshot.versions.installed ?? 'Не указана'} · {snapshot.runtime}</dd>
-          <dt>Исходники Git</dt><dd>{snapshot.versions.sourceVersion ?? 'Checkout не задан'}{snapshot.versions.sourceSha && <small>{snapshot.versions.sourceSha}</small>}
-            {snapshot.versions.sourceWorktreeVersion && snapshot.versions.sourceWorktreeVersion !== snapshot.versions.sourceVersion && <small>Рабочее дерево: {snapshot.versions.sourceWorktreeVersion}</small>}</dd>
-          <dt>Git upstream</dt><dd>{snapshot.upstream.version ?? 'Не проверен'}{snapshot.upstream.ref && ` · ${snapshot.upstream.ref} @${snapshot.upstream.sha?.slice(0, 7)}`}
-            {snapshot.upstream.checkedAt && <small>Проверено {new Date(snapshot.upstream.checkedAt).toLocaleString()}</small>}{snapshot.upstream.error && <small>{snapshot.upstream.error}</small>}</dd>
-        </dl>
-        <div className="flex flex-wrap items-center gap-2">
-          <Hint text={nextVersionCheck > Date.now() ? `Следующая проверка доступна ${new Date(nextVersionCheck).toLocaleString('ru')}` : 'Проверить upstream; результат сохраняется на сутки'}><Button type="button" variant="outline" size="sm" disabled={network || nextVersionCheck > Date.now()}
-            onClick={async () => { setNetwork(true); try { await refresh(true); } finally { if (mounted.current) setNetwork(false); } }}><Icon name="RefreshCw" className="size-3.5" aria-hidden="true" />{network ? 'Проверяю GitHub…' : 'Проверить версию в GitHub'}</Button></Hint>
-          {nextVersionCheck > Date.now() && <span className="text-xs text-muted-foreground">Следующая проверка GitHub — {new Date(nextVersionCheck).toLocaleString('ru')}.</span>}
-        </div>
-        {snapshot.extensions.length ? <ul className="m-0 flex list-none flex-col gap-3 p-0 text-xs">{snapshot.extensions.map(e => <li key={e.name}><strong className="font-medium">{e.name}</strong> {e.installedVersion ?? 'файлы отсутствуют'} <span className="text-muted-foreground">· {e.state}</span>
-          <small className="block text-muted-foreground">Записано: {e.recordedVersion ?? 'не указано'} · {e.source}</small>{e.contributions.length > 0 && <small className="block text-muted-foreground">Настроенные injections: {e.contributions.join(', ')}. Это не подтверждение загрузки в текущую сессию.</small>}</li>)}</ul>
-          : <p className="m-0 text-xs text-muted-foreground">Расширения не зарегистрированы в этом проекте.</p>}
-        </div>
-      </details>}
-      {snapshot.diagnostics.length > 0 && <Disclosure className="aif-disclosure" summary={`Примечания · ${snapshot.diagnostics.length}`}>
-        <ul className="m-0 flex list-none flex-col gap-2 p-0 text-xs text-muted-foreground">{snapshot.diagnostics.map((d, i) => <li key={i}>{d}</li>)}</ul>
-      </Disclosure>}
+          {!delegation && <details id={updatesId} ref={updatesDetails} className="aif-details group border-t border-border px-3 py-1.5 text-xs @md/aif:px-3.5" onToggle={event => setUpdatesOpen(event.currentTarget.open)}>
+            <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+              <Icon name="ChevronRight" className="size-3.5 shrink-0 transition-transform duration-200 group-open:rotate-90" aria-hidden="true" />
+              <span>Версии и расширения{snapshot.extensions.length ? ` · ${snapshot.extensions.length}` : ''}</span>
+            </summary>
+            <div className="mt-2.5 flex flex-col gap-3 pb-1">
+              {versionsDetailsBody}
+            </div>
+          </details>}
+        </>;
+      })()}
+      {snapshot.diagnostics.length > 0 && (delegation
+        ? <Disclosure className="aif-disclosure" summary={`Примечания · ${snapshot.diagnostics.length}`}>
+            <ul className="m-0 flex list-none flex-col gap-2 p-0 text-xs text-muted-foreground">{snapshot.diagnostics.map((d, i) => <li key={i}>{d}</li>)}</ul>
+          </Disclosure>
+        : <Disclosure className="border-t border-border px-3 py-1.5 text-xs @md/aif:px-3.5" summary={<span className="text-xs font-medium text-muted-foreground">{`Примечания · ${snapshot.diagnostics.length}`}</span>}>
+            <ul className="m-0 flex list-none flex-col gap-2 p-0 text-xs text-muted-foreground">{snapshot.diagnostics.map((d, i) => <li key={i}>{d}</li>)}</ul>
+          </Disclosure>)}
       <footer className="aif-footer">
         <span className="aif-footer-source">
           <Icon name="Clock" className="aif-button-icon" aria-hidden="true" />
@@ -621,35 +903,144 @@ const pickerSeed: PickerValue = { providerId: 'codex', model: '', reasoningLevel
 const roleText = {
   implement: { title: 'Код', group: 'Кто пишет код',
     saved: '/aif-implement будет передавать задачи выбранной модели.', self: 'Код снова пишет агент этого чата.',
+    shortHint: 'Модель для выполнения задач плана (/aif-implement)',
     note: 'Хранится в .ai-factory.json → phases.implement. /aif-implement отдаёт каждую задачу дочернему треду на этой модели, затем сам проверяет diff и отмечает задачу в плане.' },
   research: { title: 'Разведчик 1', group: 'Кто исследует код',
     saved: 'Разведчики AI Factory будут запускаться дочерними тредами на выбранной модели.', self: 'Разведку снова делают встроенные помощники агента.',
+    shortHint: 'Архитектура и затронутые модули',
     note: 'Работает в /aif-plan, /aif-fix, /aif-qa. Разведчик 1 — архитектура и затронутые модули; если навык просит одного разведчика, это он. Хранится в .ai-factory/skill-context/global-skill-context.md. Разведчики идут дочерними тредами параллельно, агент собирает их отчёты.' },
   research2: { title: 'Разведчик 2', group: 'Кто ищет шаблоны',
     saved: 'Разведчик 2 будет работать на выбранной модели.', self: 'Разведчик 2 снова работает как разведчик 1.',
-    selfLabel: 'Как разведчик 1', selfBadge: 'как разведчик 1', note: 'Ищет шаблоны и соглашения в коде.' },
+    selfLabel: 'Как разведчик 1', selfBadge: 'как разведчик 1',
+    shortHint: 'Шаблоны и соглашения в коде',
+    note: 'Ищет шаблоны и соглашения в коде.' },
   research3: { title: 'Разведчик 3', group: 'Кто ищет связи',
     saved: 'Разведчик 3 будет работать на выбранной модели.', self: 'Разведчик 3 снова работает как разведчик 1.',
-    selfLabel: 'Как разведчик 1', selfBadge: 'как разведчик 1', note: 'Ищет зависимости и связи. Разведчик 3 берёт и всех следующих, если навык просит больше трёх.' },
+    selfLabel: 'Как разведчик 1', selfBadge: 'как разведчик 1',
+    shortHint: 'Зависимости, связи и дополнительные углы поиска',
+    note: 'Ищет зависимости и связи. Разведчик 3 берёт и всех следующих, если навык просит больше трёх.' },
   verify: { title: 'Проверка', group: 'Кто проверяет реализацию',
     saved: '/aif-verify будет запускаться в чистом субтреде на выбранной модели.', self: 'Проверку /aif-verify снова делает агент этого чата.',
+    shortHint: 'Независимая проверка полноты по плану (/aif-verify)',
     note: 'Независимая проверка полноты реализации по плану (/aif-verify). Запускается в чистом субтреде в той же рабочей папке (без отдельной копии), затем отчёт и aif-gate-result возвращаются в этот чат. Хранится в .ai-factory/skill-context/aif-verify/SKILL.md.' },
   review: { title: 'Ревью', group: 'Кто делает code review',
     saved: '/aif-review будет запускаться в чистом субтреде на выбранной модели.', self: 'Code review (/aif-review) снова делает агент этого чата.',
+    shortHint: 'Независимое code review изменений (/aif-review)',
     note: 'Независимое ревью коммита, ветки, PR или текущих изменений (/aif-review). Работает из кнопок панели и при ручном вводе команды в чате. Запускается в чистом субтреде в той же рабочей папке, затем отчёт и aif-gate-result возвращаются в этот чат. Хранится в .ai-factory/skill-context/aif-review/SKILL.md.' },
-} as const satisfies Record<DelegationRole, { title: string; group: string; saved: string; self: string; note: string; selfLabel?: string; selfBadge?: string }>;
+} as const satisfies Record<DelegationRole, { title: string; group: string; saved: string; self: string; shortHint: string; note: string; selfLabel?: string; selfBadge?: string }>;
 
-const PARALLEL_HELP = 'Независимые задачи плана идут одновременно, каждая в своей копии проекта на этой модели. Между группами координатор делает локальный коммит без push. Задачи, которые правят один и тот же файл, всё равно идут по очереди, поэтому план ускоряется не всегда.';
+const PARALLEL_HINT = 'Независимые задачи плана идут одновременно в отдельных копиях проекта';
+const PLANNER_HINT = 'Модель для составления плана в режиме Handoff';
 
-/** One-line role row; the «Этот агент / Другая модель» editor opens on «Изменить» and saves through setDelegation. */
-function ModelChoice({ role, saved, providerName, environmentId, busy, locked: lockedOuter, onSave }: {
-  role: DelegationRole; saved: DelegationChoice; providerName: (id: string | null) => string | null; environmentId: string | null; busy: boolean; locked: boolean;
+const toPlannerPicker = (p: NonNullable<Settings['planner']>): PickerValue => ({
+  providerId: p.providerId,
+  model: p.model,
+  reasoningLevel: (p.reasoningLevel ?? 'medium') as PickerValue['reasoningLevel'],
+  ...(p.serviceTier ? { serviceTier: p.serviceTier as PickerValue['serviceTier'] } : {}),
+});
+
+function PlannerRow({ threadId, environmentId, busy, providerName, showHints = false }: {
+  threadId: string;
+  environmentId: string | null;
+  busy: boolean;
+  providerName: (id: string | null) => string | null;
+  showHints?: boolean;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const query = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: 'handoffSettings',
+    input: { threadId, scope: 'project' },
+  });
+  const saved = query.data?.effective.planner ?? null;
+  const savedKey = JSON.stringify(saved);
+  const [editing, setEditing] = useState(false);
+  const [pick, setPick] = useState<PickerValue | null>(saved ? toPlannerPicker(saved) : null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => { setPick(saved ? toPlannerPicker(saved) : null); }, [savedKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const nextPlanner: Settings['planner'] = pick?.model ? {
+    providerId: pick.providerId,
+    model: pick.model,
+    reasoningLevel: pick.reasoningLevel ?? null,
+    ...(pick.serviceTier && pick.serviceTier !== 'default' ? { serviceTier: pick.serviceTier } : {}),
+  } : null;
+  const dirty = !!nextPlanner && JSON.stringify(nextPlanner) !== savedKey;
+  const locked = saving || Boolean(query.data?.locked) || Boolean(query.data?.started);
+  const subtitle = query.isLoading && !query.data
+    ? 'Загрузка…'
+    : query.error
+      ? 'Не удалось загрузить'
+      : saved
+        ? [providerName(saved.providerId), saved.model, saved.reasoningLevel].filter(Boolean).join(' · ')
+        : 'Выбрать модель';
+
+  async function save() {
+    if (!nextPlanner || saving) return;
+    setSaving(true);
+    setSaveError('');
+    try {
+      await rpc.call('setHandoffSettings', { threadId, scope: 'project', patch: { planner: nextPlanner } });
+      await query.refetch();
+      if (mounted.current) {
+        toast.success('Модель планировщика сохранена.');
+        setEditing(false);
+      }
+    } catch (e) {
+      if (mounted.current) setSaveError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (mounted.current) setSaving(false);
+    }
+  }
+
+  function cancel() {
+    setPick(saved ? toPlannerPicker(saved) : null);
+    setSaveError('');
+    setEditing(false);
+  }
+
+  return <div className="flex min-w-0 flex-col gap-2 py-2.5 first:pt-0 last:pb-0">
+    <button type="button" aria-label="Изменить: Планировщик" aria-expanded={editing} disabled={locked || !query.data}
+      onClick={() => {
+        if (editing) { cancel(); return; }
+        if (!pick) setPick(saved ? toPlannerPicker(saved) : pickerSeed);
+        setEditing(true);
+      }}
+      className={cn('flex min-h-11 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md text-left outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-60')}>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <RowHint hint={PLANNER_HINT} showHint={showHints}>
+          <span className="w-fit text-sm font-medium leading-snug">Планировщик</span>
+        </RowHint>
+        <span className="block truncate text-xs text-muted-foreground">{subtitle}</span>
+        {showHints && <span className="text-[11px] leading-snug text-primary/80">{PLANNER_HINT}</span>}
+      </span>
+      <Icon name="ChevronRight" className={cn('size-4 shrink-0 text-muted-foreground transition-transform duration-200', editing && 'rotate-90')} />
+    </button>
+    {editing && <>
+      {pick && <div className="flex min-w-0 flex-col gap-1">
+        <span className="text-xs text-muted-foreground">Провайдер и модель</span>
+        <ProviderModelPicker value={pick} onChange={setPick} disabled={locked} align="start"
+          routing={environmentId ? { kind: 'environment', environmentId } : undefined} className="max-w-full" />
+      </div>}
+      {saveError && <Callout tone="error" role="alert">{saveError}</Callout>}
+      <div className="flex flex-wrap gap-2">
+        <Hint text={busy ? 'Дождитесь, пока агент закончит текущую работу' : 'Сохранить выбор в проекте'}><Button type="button" size="sm" disabled={locked || busy || !dirty} onClick={() => void save()}>{saving ? 'Сохраняю…' : 'Сохранить'}</Button></Hint>
+        <Button type="button" size="sm" variant="outline" disabled={saving} onClick={cancel}>Отменить</Button>
+      </div>
+    </>}
+  </div>;
+}
+
+/** One-line role row; the «Этот агент / Другая модель» editor opens on click and saves through setDelegation. */
+function ModelChoice({ role, saved, providerName, environmentId, busy, locked: lockedOuter, showHints = false, onSave }: {
+  role: DelegationRole; saved: DelegationChoice; providerName: (id: string | null) => string | null; environmentId: string | null; busy: boolean; locked: boolean; showHints?: boolean;
   onSave: (choice: DelegationChoice) => Promise<void>;
 }) {
-  const text: { title: string; group: string; saved: string; self: string; note: string; selfLabel?: string; selfBadge?: string } = roleText[role];
+  const text: { title: string; group: string; saved: string; self: string; shortHint: string; note: string; selfLabel?: string; selfBadge?: string } = roleText[role];
   const [editing, setEditing] = useState(false);
-  const [help, setHelp] = useState(false);
-  const [parallelHelp, setParallelHelp] = useState(false);
   const [mode, setMode] = useState<'self' | 'bb'>(saved.mode);
   const [pick, setPick] = useState<PickerValue | null>(saved.mode === 'bb' ? toPicker(saved) : null);
   const [saving, setSaving] = useState(false);
@@ -676,29 +1067,31 @@ function ModelChoice({ role, saved, providerName, environmentId, busy, locked: l
     void onSave({ ...saved, parallel: n });
   }
   return <div className="flex min-w-0 flex-col gap-2 py-2.5 first:pt-0 last:pb-0">
-    {/* Stretched button: the whole row opens the editor, while «?» sits right after the title without nesting buttons. */}
-    <div className={cn('relative flex min-h-11 min-w-0 items-center gap-2', locked && 'opacity-60')}>
-      <button type="button" aria-label={`Изменить: ${text.title}`} aria-expanded={editing} disabled={locked}
-        onClick={() => (editing ? cancel() : setEditing(true))}
-        className="absolute -inset-x-1 inset-y-0 cursor-pointer rounded-md outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default" />
-      <span className="pointer-events-none flex min-w-0 flex-1 flex-col">
-        <span className="text-sm font-medium">{text.title}{text.note && <span className="pointer-events-auto relative z-10">
-          <HelpMark label={`Подробнее: ${text.title}`} open={help} onToggle={() => setHelp(!help)} /></span>}</span>
+    <button type="button" aria-label={`Изменить: ${text.title}`} aria-expanded={editing} disabled={locked}
+      onClick={() => (editing ? cancel() : setEditing(true))}
+      className={cn('flex min-h-11 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md text-left outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-60')}>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <RowHint hint={text.shortHint} showHint={showHints}>
+          <span className="w-fit text-sm font-medium leading-snug">{text.title}</span>
+        </RowHint>
         <span className="block truncate text-xs text-muted-foreground">{savedLabel}</span>
+        {showHints && text.shortHint && <span className="text-[11px] leading-snug text-primary/80">{text.shortHint}</span>}
       </span>
-      <Icon name="ChevronRight" className={cn('pointer-events-none size-4 shrink-0 text-muted-foreground transition-transform', editing && 'rotate-90')} />
-    </div>
-    {role === 'implement' && saved.mode === 'bb' && !editing && <div className="flex min-h-11 flex-col justify-center gap-1 py-2.5">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="min-w-0 flex-1 text-sm">Параллельно<HelpMark label="Подробнее: Параллельно" open={parallelHelp} onToggle={() => setParallelHelp(!parallelHelp)} /></span>
-        <div className="flex gap-1" role="group" aria-label="Параллельность">
-          {([['Выкл', null], ['2', 2], ['3', 3], ['4', 4]] as const).map(([label, n]) =>
-            <Button key={label} type="button" size="sm" variant={parallel === n ? 'secondary' : 'outline'} aria-pressed={parallel === n} disabled={locked || busy} onClick={() => setParallel(n)}>{label}</Button>)}
-        </div>
+      <Icon name="ChevronRight" className={cn('size-4 shrink-0 text-muted-foreground transition-transform duration-200', editing && 'rotate-90')} />
+    </button>
+    {role === 'implement' && saved.mode === 'bb' && !editing && <div className="flex min-h-10 flex-col justify-center gap-1 pt-1">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <RowHint hint={PARALLEL_HINT} showHint={showHints}>
+            <span className="w-fit text-sm leading-snug">Параллельно</span>
+          </RowHint>
+          {showHints && <span className="text-[11px] leading-snug text-primary/80">{PARALLEL_HINT}</span>}
+        </span>
+        <SegmentedControl compact value={parallel ?? 1}
+          options={[{ value: 1, label: 'Выкл' }, { value: 2, label: '2' }, { value: 3, label: '3' }, { value: 4, label: '4' }]}
+          onChange={v => setParallel(v === 1 ? null : v)} ariaLabel="Параллельность" disabled={locked || busy} />
       </div>
-      {parallelHelp && <p className="m-0 text-xs text-muted-foreground">{PARALLEL_HELP}</p>}
     </div>}
-    {help && text.note && <p className="m-0 text-xs text-muted-foreground">{text.note}</p>}
     {editing && <>
       <div role="radiogroup" aria-label={text.group} className="grid grid-cols-2 gap-0.5 rounded-lg bg-muted p-0.5">
         {(['self', 'bb'] as const).map(m => <button key={m} type="button" role="radio" aria-checked={mode === m} disabled={locked}
@@ -720,11 +1113,110 @@ function ModelChoice({ role, saved, providerName, environmentId, busy, locked: l
 }
 
 const handoffSettingRow = 'flex min-h-11 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2 text-sm';
-const handoffSelect = 'min-h-8 max-w-full rounded-md border border-input bg-background px-2 text-sm text-foreground';
 
-function HandoffSettings({ threadId, environmentId }: { threadId: string; environmentId: string | null }) {
+const HANDOFF_CYCLE_KEYS = [
+  'planMode', 'control',
+  'explore', 'exploreModel', 'grilling',
+  'improve', 'improveModel', 'improveLimit', 'peer', 'peerModel',
+  'verifyLimit', 'reviewLimit', 'strict', 'check', 'checkModel', 'coupling', 'tests', 'testsModel', 'security', 'securityModel',
+  'git', 'baseBranch', 'createPlanBranch', 'branchPrefix', 'skipPushPrompt',
+] as const satisfies readonly (keyof Settings)[];
+
+function formatModelSelection(current: Settings[ModelRole]): string {
+  if (!current) return 'Выбрать модель';
+  const providerLabel = current.providerId === 'codex'
+    ? 'Codex'
+    : current.providerId === 'claude-code'
+      ? 'Claude Code'
+      : current.providerId;
+  return [
+    providerLabel,
+    current.model,
+    current.reasoningLevel,
+    current.serviceTier && current.serviceTier !== 'default' ? current.serviceTier : null,
+  ].filter(Boolean).join(' · ');
+}
+
+function StageModelRow({
+  label,
+  value,
+  hint,
+  showHints = false,
+  open,
+  disabled,
+  environmentId,
+  onToggle,
+  onChange,
+}: {
+  label: string;
+  value: Settings[ModelRole];
+  hint?: string;
+  showHints?: boolean;
+  open: boolean;
+  disabled: boolean;
+  environmentId: string | null;
+  onToggle: () => void;
+  onChange: (next: Settings[ModelRole]) => void;
+}) {
+  return (
+    <div className="flex min-w-0 flex-col gap-2 py-2">
+      <button
+        type="button"
+        aria-label={label}
+        aria-expanded={open}
+        disabled={disabled}
+        onClick={onToggle}
+        className="flex min-h-11 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md text-left outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <RowHint hint={hint} showHint={showHints}>
+            <span className="w-fit text-sm font-medium leading-snug">{label}</span>
+          </RowHint>
+          <span className="block truncate text-xs text-muted-foreground">{formatModelSelection(value)}</span>
+          {showHints && hint && <span className="text-[11px] leading-snug text-primary/80">{hint}</span>}
+        </span>
+        <Icon name="ChevronRight" className={cn('size-4 shrink-0 text-muted-foreground transition-transform duration-200', open && 'rotate-90')} />
+      </button>
+      {open && (
+        <div className="flex min-w-0 flex-col gap-1 pb-1">
+          <span className="text-xs text-muted-foreground">Провайдер и модель</span>
+          <ProviderModelPicker
+            className="max-w-full"
+            align="start"
+            disabled={disabled}
+            value={value ? {
+              providerId: value.providerId,
+              model: value.model,
+              reasoningLevel: value.reasoningLevel as PickerValue['reasoningLevel'],
+              ...(value.serviceTier ? { serviceTier: value.serviceTier } : {}),
+            } : pickerSeed}
+            routing={environmentId ? { kind: 'environment', environmentId } : undefined}
+            onChange={pick => onChange({
+              providerId: pick.providerId,
+              model: pick.model,
+              reasoningLevel: pick.reasoningLevel ?? null,
+              ...(pick.serviceTier ? { serviceTier: pick.serviceTier } : {}),
+            })}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function HandoffSettings({
+  threadId,
+  environmentId,
+  activeMode = 'handoff',
+  showHints = false,
+}: {
+  threadId: string;
+  environmentId: string | null;
+  activeMode?: WorkflowMode;
+  showHints?: boolean;
+}) {
   const [scope, setScope] = useState<Scope>('project');
-  return <HandoffSettingsForm key={scope + threadId} {...{ threadId, environmentId, scope }} setScope={setScope} />;
+  return <HandoffSettingsForm key={scope + threadId} {...{ threadId, environmentId, scope, activeMode, showHints }} setScope={setScope} />;
 }
 
 function ResearchControls({value, environmentId, thread = false, change}: {
@@ -754,139 +1246,458 @@ function ResearchControls({value, environmentId, thread = false, change}: {
   </>;
 }
 
-function HandoffSettingsForm({ threadId, environmentId, scope, setScope }: {
-  threadId: string; environmentId: string | null; scope: Scope; setScope: (scope: Scope) => void;
+function HandoffSettingsForm({
+  threadId,
+  environmentId,
+  scope,
+  setScope,
+  activeMode = 'handoff',
+  showHints = false,
+}: {
+  threadId: string;
+  environmentId: string | null;
+  scope: Scope;
+  setScope: (scope: Scope) => void;
+  activeMode?: WorkflowMode;
+  showHints?: boolean;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const query = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffSettings', input: { threadId, scope } });
   const [patch, setPatch] = useState<Profile>({});
-  const [errorSection,setErrorSection] = useState('');
-  const [optionHelp,setOptionHelp] = useState('');
   const formId = useId();
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
-  const [helpRole, setHelpRole] = useState<ModelRole | null>(null);
   const [editRole, setEditRole] = useState<ModelRole | null>(null);
+  const [cycleExpanded, setCycleExpanded] = useState(false);
+  const [stagesOpen, setStagesOpen] = useState({ explore: false, improve: false, checks: false, git: false });
   const data = query.data;
-  const scopeRow = <label className={handoffSettingRow}>Уровень настроек
-    <select className={handoffSelect} value={scope} disabled={saving} onChange={e => setScope(e.target.value as Scope)}>
-      <option value="global">Общие</option><option value="project">Проект</option><option value="task">Текущий Run</option>
+  const gitInherited = data?.gitInherited ?? true;
+  const inheritedGit = data?.inheritedGit ?? DEFAULT_PROJECT_GIT;
+  const [gitCustom, setGitCustom] = useState(!gitInherited);
+  useEffect(() => {
+    setGitCustom(!gitInherited);
+  }, [gitInherited]);
+
+  const showCycleBody = activeMode === 'handoff' || cycleExpanded;
+  const scopeSelect = showCycleBody ? (
+    <select
+      aria-label="Уровень настроек"
+      className="h-7 max-w-full cursor-pointer rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      value={scope}
+      disabled={saving}
+      onChange={e => setScope(e.target.value as Scope)}
+    >
+      <option value="global">Общие</option>
+      <option value="project">Проект</option>
+      <option value="task">Текущий Run</option>
     </select>
-  </label>;
-  if (!data) return <Section label="Handoff" title="Настройки Handoff">{scopeRow}
-    <p role="status" className="text-xs text-muted-foreground">{query.error?.message ?? 'Загрузка настроек…'}</p>
-  </Section>;
+  ) : undefined;
+
+  if (!data) {
+    const loadingBody = <p role="status" className="m-0 text-xs text-muted-foreground">{query.error?.message ?? 'Загрузка настроек…'}</p>;
+    return (
+      <Section label="Цикл Handoff" title="Цикл Handoff" aside={scopeSelect}>
+        {activeMode !== 'handoff' ? (
+          <DisclosureRow
+            title="Параметры цикла"
+            summary={query.error ? 'Не загружено' : 'Загрузка…'}
+            hint="Настройки автоматического цикла Handoff"
+            showHint={showHints}
+            open={cycleExpanded}
+            onToggle={() => setCycleExpanded(v => !v)}
+          >
+            {loadingBody}
+          </DisclosureRow>
+        ) : loadingBody}
+      </Section>
+    );
+  }
+
   const s = { ...data.effective, ...patch };
   const change = <K extends keyof Settings>(key: K, value: Settings[K]) => setPatch(current => ({ ...current, [key]: value }));
   const frozen = data.started;
-  function clear(keys: readonly (keyof Settings)[]) {
+  const clear = (keys: readonly (keyof Settings)[]) => {
     setPatch(current => Object.fromEntries(Object.entries(current).filter(([key]) => !keys.includes(key as keyof Settings))));
-  }
-  async function save(keys: readonly (keyof Settings)[], section: string) {
-    if (saving) return;
-    setSaving(true); setError(''); setErrorSection(section);
+  };
+  const dirtyKeys = HANDOFF_CYCLE_KEYS.filter(
+    key => key in patch && JSON.stringify(patch[key]) !== JSON.stringify(data.effective[key]),
+  );
+
+  async function save(keys: readonly (keyof Settings)[]) {
+    if (saving || !keys.length) return;
+    setSaving(true);
+    setError('');
     try {
-      await rpc.call('setHandoffSettings', { threadId, scope, patch: profileSchema.parse(Object.fromEntries(keys.map(key => [key, patch[key]]))) });
-      await query.refetch(); clear(keys);
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-    finally { setSaving(false); }
+      await rpc.call('setHandoffSettings', {
+        threadId,
+        scope,
+        patch: profileSchema.parse(Object.fromEntries(keys.map(key => [key, patch[key]]))),
+      });
+      await query.refetch();
+      clear(keys);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
   }
-  function toggle(key: 'improve' | 'peer' | 'strict' | 'check' | 'coupling' | 'tests' | 'security' | 'git' | 'createPlanBranch' | 'skipPushPrompt', label: string) {
-    const explanations = {
-      improve:'После планирования агент ищет пробелы и уточняет план.',peer:'Отдельный рецензент оценивает предложения Improve.',
-      strict:'Запускает Verify в строгом режиме.',check:'Отдельная модель перепроверяет замечания Review.',
-      coupling:'Review дополнительно проверяет влияние изменений на связанные модули.', tests:'Дополнительный рецензент оценивает пользу и корректность тестов.',
-      security:'Дополнительный рецензент проверяет риски безопасности.',git:'Использовать Git для веток и сравнения изменений.',
-      createPlanBranch:'Создавать отдельную ветку при планировании.',skipPushPrompt:'Пропустить предложение отправить локальный коммит в удалённый репозиторий.',
-    };
-    return <div><div className={handoffSettingRow}><span><label htmlFor={formId+key}>{label}</label><HelpMark label={`Подробнее: ${label}`} open={optionHelp === key}
-      onToggle={() => setOptionHelp(optionHelp === key ? '' : key)} /></span>
-      <input id={formId+key} aria-label={label} className="size-4 shrink-0 accent-primary" type="checkbox" checked={s[key]} onChange={e => change(key, e.target.checked)} />
-    </div>{optionHelp === key && <p className="m-0 pb-2 text-xs text-muted-foreground">{explanations[key]}</p>}</div>;
+
+  async function switchGitToProject() {
+    setGitCustom(false);
+    clear(GIT_SETTING_KEYS);
+    if (!gitInherited) {
+      setSaving(true);
+      setError('');
+      try {
+        await rpc.call('setHandoffSettings', {
+          threadId,
+          scope,
+          patch: {},
+          inheritKeys: [...GIT_SETTING_KEYS],
+        });
+        await query.refetch();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setSaving(false);
+      }
+    }
   }
-  function limit(key: 'improveLimit' | 'verifyLimit' | 'reviewLimit', title: string) {
-    return <label className={handoffSettingRow}>{title} <Input className="h-8 w-16 text-center" type="number" min={1} required value={Number.isNaN(s[key]) ? '' : s[key]}
-      onChange={e => change(key, e.target.valueAsNumber)} /></label>;
-  }
-  function picker(role: ModelRole) {
-    const current = s[role];
-    const levels: Record<string, string> = { low: 'низкий', medium: 'средний', high: 'высокий', xhigh: 'очень высокий' };
-    const selection = current ? [current.providerId === 'codex' ? 'Codex' : current.providerId, current.model, current.reasoningLevel && (levels[current.reasoningLevel] ?? current.reasoningLevel), current.serviceTier && current.serviceTier !== 'default' ? current.serviceTier : null].filter(Boolean).join(' · ') : 'Выбрать модель';
-    return <div key={role} className="min-w-0 py-1">
-      <div className="relative flex min-h-11 min-w-0 items-center gap-2">
-        <button type="button" className="absolute inset-0 rounded-md focus-visible:ring-1 focus-visible:ring-ring"
-          aria-label={roleNames[role]} aria-expanded={editRole === role} onClick={() => setEditRole(editRole === role ? null : role)} />
-        <span className="pointer-events-none flex min-w-0 flex-1 flex-col">
-          <span className="text-sm font-medium">{roleNames[role]}<span className="pointer-events-auto relative">
-            <HelpMark label={`Подробнее: ${roleNames[role]}`} open={helpRole === role} onToggle={() => setHelpRole(helpRole === role ? null : role)} /></span></span>
-          <span className="break-words text-xs text-muted-foreground">{selection}</span></span>
-        <Icon name="ChevronRight" className={cn('pointer-events-none size-4 shrink-0 text-muted-foreground', editRole === role && 'rotate-90')} />
+
+  const toggleStage = (stage: keyof typeof stagesOpen) => {
+    setStagesOpen(prev => ({ ...prev, [stage]: !prev[stage] }));
+  };
+
+  const modelRow = (role: ModelRole, customLabel?: string) => (
+    <StageModelRow
+      label={customLabel ?? roleNames[role]}
+      value={s[role]}
+      hint={roleHelp[role]}
+      showHints={showHints}
+      open={editRole === role}
+      disabled={frozen || saving}
+      environmentId={environmentId}
+      onToggle={() => setEditRole(prev => (prev === role ? null : role))}
+      onChange={next => {
+        setError('');
+        change(role, next);
+      }}
+    />
+  );
+
+  const stepperRow = (key: 'improveLimit' | 'verifyLimit' | 'reviewLimit', label: string) => (
+    <div className="flex min-h-11 min-w-0 items-center justify-between gap-3 py-2">
+      <span className="text-sm font-medium leading-snug">{label}</span>
+      <NumberStepper label={label} value={s[key]} onChange={v => change(key, v)} disabled={frozen || saving} />
+    </div>
+  );
+
+  const planModeLabel = s.planMode === 'fast' ? 'Lite' : s.planMode === 'ultra' ? 'Max' : 'Full';
+  const controlLabel = s.control === 'manual' ? 'По шагам' : 'Авто';
+  const gitModeInherited = !gitCustom;
+  const gitSummary = gitModeInherited
+    ? (s.git ? `Из проекта · ${s.baseBranch}` : 'Из проекта · выкл')
+    : (s.git ? `Свои · ${s.baseBranch}` : 'Свои · выкл');
+
+  const cycleFormContent = (
+    <form
+      aria-label="Цикл Handoff"
+      onSubmit={event => {
+        event.preventDefault();
+        if (dirtyKeys.length) void save(dirtyKeys);
+      }}
+      className="flex min-w-0 flex-col gap-3"
+    >
+      <div className="min-w-0 divide-y divide-border">
+        <div className="flex min-h-11 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2.5 first:pt-0">
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <RowHint hint="Lite — быстро, Full — с проверками, Max — глубоко" showHint={showHints}>
+              <span className="w-fit text-sm font-medium leading-snug">Уровень</span>
+            </RowHint>
+            {showHints && <span className="text-[11px] leading-snug text-primary/80">Lite — быстро, Full — с проверками, Max — глубоко</span>}
+          </span>
+          <SegmentedControl
+            compact
+            value={s.planMode}
+            options={[{ value: 'fast', label: 'Lite' }, { value: 'full', label: 'Full' }, { value: 'ultra', label: 'Max' }]}
+            onChange={v => change('planMode', v)}
+            ariaLabel="Уровень плана"
+            disabled={data.locked || saving}
+          />
+        </div>
+
+        <div className="flex min-h-11 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2.5">
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <RowHint hint="Авто — ведёт цикл сам, По шагам — ждёт подтверждения" showHint={showHints}>
+              <span className="w-fit text-sm font-medium leading-snug">Управление</span>
+            </RowHint>
+            {showHints && <span className="text-[11px] leading-snug text-primary/80">Авто — ведёт цикл сам, По шагам — ждёт подтверждения</span>}
+          </span>
+          <SegmentedControl
+            compact
+            value={s.control}
+            options={[{ value: 'automatic', label: 'Авто' }, { value: 'manual', label: 'По шагам' }]}
+            onChange={v => change('control', v)}
+            ariaLabel="Управление"
+            disabled={frozen || saving}
+          />
+        </div>
+
+        <DisclosureRow
+          title="Explore"
+          summary={s.explore ? (s.grilling ? 'Вкл · Прожарка' : 'Вкл') : 'Выкл'}
+          summaryAccent={s.explore}
+          hint="Изучает код и уточняет требования до плана"
+          showHint={showHints}
+          open={stagesOpen.explore}
+          onToggle={() => toggleStage('explore')}
+        >
+          <div className="flex min-w-0 flex-col divide-y divide-border">
+            <FlagToggleRow
+              id={formId + 'explore'}
+              label="Включить этап исследования"
+              checked={s.explore}
+              disabled={frozen || saving}
+              onChange={v => change('explore', v)}
+            />
+            {s.explore && (
+              <>
+                {modelRow('exploreModel', 'Модель исследования')}
+                <FlagToggleRow
+                  id={formId + 'grilling'}
+                  label="Прожарка требований (Grilling)"
+                  description="Исследователь задаёт уточняющие вопросы до составления плана"
+                  checked={s.grilling}
+                  disabled={frozen || saving}
+                  onChange={v => change('grilling', v)}
+                />
+              </>
+            )}
+          </div>
+        </DisclosureRow>
+
+        <DisclosureRow
+          title="Improve"
+          summary={s.improve ? (s.peer ? `Вкл · ${s.improveLimit} · +peer` : `Вкл · ${s.improveLimit}`) : 'Выкл'}
+          summaryAccent={s.improve}
+          hint="Ищет пробелы и усиливает план до реализации"
+          showHint={showHints}
+          open={stagesOpen.improve}
+          onToggle={() => toggleStage('improve')}
+        >
+          <div className="flex min-w-0 flex-col divide-y divide-border">
+            <FlagToggleRow
+              id={formId + 'improve'}
+              label="Включить Improve"
+              description="После планирования агент ищет пробелы и уточняет план"
+              checked={s.improve}
+              disabled={frozen || saving}
+              onChange={v => change('improve', v)}
+            />
+            {s.improve && (
+              <>
+                {modelRow('improveModel')}
+                {stepperRow('improveLimit', 'Круги Improve')}
+                <FlagToggleRow
+                  id={formId + 'peer'}
+                  label="Независимая проверка (+peer)"
+                  description="Отдельный рецензент оценивает предложения Improve"
+                  checked={s.peer}
+                  disabled={frozen || saving}
+                  onChange={v => change('peer', v)}
+                />
+                {s.peer && modelRow('peerModel')}
+              </>
+            )}
+          </div>
+        </DisclosureRow>
+
+        <DisclosureRow
+          title="Проверки"
+          summary={`${s.verifyLimit} / ${s.reviewLimit} · ${s.strict ? 'strict' : data.inheritedVerify}`}
+          hint="Круги Verify/Review и флаги строгости"
+          showHint={showHints}
+          open={stagesOpen.checks}
+          onToggle={() => toggleStage('checks')}
+        >
+          <div className="flex min-w-0 flex-col divide-y divide-border">
+            {stepperRow('verifyLimit', 'Круги Verify')}
+            {stepperRow('reviewLimit', 'Круги Review')}
+            <FlagToggleRow
+              id={formId + 'strict'}
+              label="Строгая верификация (--strict)"
+              description="Останавливает цикл при любом предупреждении и непроверенном шаге"
+              checked={s.strict}
+              disabled={frozen || saving}
+              onChange={v => change('strict', v)}
+            />
+            <FlagToggleRow
+              id={formId + 'check'}
+              label="Перепроверять замечания (+check)"
+              description="Дополнительный проход отсеивает ложные срабатывания после ревью"
+              checked={s.check}
+              disabled={frozen || saving}
+              onChange={v => change('check', v)}
+            />
+            {s.check && modelRow('checkModel')}
+            <FlagToggleRow
+              id={formId + 'coupling'}
+              label="Связи между модулями (+coupling)"
+              description="Ищет лишние зависимости и нарушения слоёв архитектуры"
+              checked={s.coupling}
+              disabled={frozen || saving}
+              onChange={v => change('coupling', v)}
+            />
+            <FlagToggleRow
+              id={formId + 'tests'}
+              label="Проверять качество тестов"
+              description="Отдельный рецензент оценивает пользу и полноту тестов"
+              checked={s.tests}
+              disabled={frozen || saving}
+              onChange={v => change('tests', v)}
+            />
+            {s.tests && modelRow('testsModel')}
+            <FlagToggleRow
+              id={formId + 'security'}
+              label="Проверять безопасность"
+              description="Аудитор проверяет изменения на риски безопасности"
+              checked={s.security}
+              disabled={frozen || saving}
+              onChange={v => change('security', v)}
+            />
+            {s.security && modelRow('securityModel')}
+            {!s.strict && (
+              <p className="m-0 py-2 text-xs text-muted-foreground">
+                Режим Verify наследуется из проекта · {data.inheritedVerify}
+              </p>
+            )}
+          </div>
+        </DisclosureRow>
+
+        <DisclosureRow
+          title="Git"
+          summary={gitSummary}
+          hint="Ветка и правила коммитов (по умолчанию из config.yaml)"
+          showHint={showHints}
+          open={stagesOpen.git}
+          onToggle={() => toggleStage('git')}
+        >
+          <div className="flex min-w-0 flex-col divide-y divide-border">
+            <div className="flex min-h-11 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2">
+              <span className="text-sm font-medium leading-snug">Параметры Git</span>
+              <SegmentedControl
+                compact
+                value={gitCustom ? 'custom' : 'project'}
+                options={[{ value: 'project', label: 'Из проекта' }, { value: 'custom', label: 'Свои' }]}
+                onChange={v => {
+                  if (v === 'custom') setGitCustom(true);
+                  else void switchGitToProject();
+                }}
+                ariaLabel="Источник настроек Git"
+                disabled={frozen || saving}
+              />
+            </div>
+            {gitModeInherited ? (
+              <p className="m-0 py-2 text-xs text-muted-foreground">
+                {inheritedGit.git
+                  ? `Базовая ветка ${inheritedGit.baseBranch} · ${inheritedGit.createPlanBranch ? 'отдельная ветка для плана' : 'текущая ветка'} · ${inheritedGit.skipPushPrompt ? 'без запроса push' : 'запрос push'} (из .ai-factory/config.yaml)`
+                  : 'Git отключён в .ai-factory/config.yaml'}
+              </p>
+            ) : (
+              <>
+                <FlagToggleRow
+                  id={formId + 'git'}
+                  label="Включить Git"
+                  description="Использовать Git для веток и сравнения изменений"
+                  checked={s.git}
+                  disabled={frozen || saving}
+                  onChange={v => change('git', v)}
+                />
+                {s.git && (
+                  <>
+                    <label className={handoffSettingRow}>
+                      <span>Базовая ветка</span>
+                      <Input
+                        className="h-8 w-32 max-w-full"
+                        required
+                        disabled={frozen || saving}
+                        value={s.baseBranch}
+                        onChange={e => change('baseBranch', e.target.value)}
+                      />
+                    </label>
+                    <FlagToggleRow
+                      id={formId + 'createPlanBranch'}
+                      label="Создавать ветку для плана"
+                      description="Создавать отдельную ветку при планировании"
+                      checked={s.createPlanBranch}
+                      disabled={frozen || saving}
+                      onChange={v => change('createPlanBranch', v)}
+                    />
+                    <label className={handoffSettingRow}>
+                      <span>Префикс ветки</span>
+                      <Input
+                        className="h-8 w-32 max-w-full"
+                        disabled={frozen || saving}
+                        value={s.branchPrefix}
+                        onChange={e => change('branchPrefix', e.target.value)}
+                      />
+                    </label>
+                    <FlagToggleRow
+                      id={formId + 'skipPushPrompt'}
+                      label="Пропускать предложение push после коммита"
+                      description="Не предлагать отправку локального коммита в удалённый репозиторий"
+                      checked={s.skipPushPrompt}
+                      disabled={frozen || saving}
+                      onChange={v => change('skipPushPrompt', v)}
+                    />
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        </DisclosureRow>
       </div>
-      {helpRole === role && <p className="m-0 py-1 text-xs text-muted-foreground">{roleHelp[role]}</p>}
-      {editRole === role && <ProviderModelPicker className="my-2 max-w-full" align="start" value={current ? { providerId: current.providerId, model: current.model, reasoningLevel: current.reasoningLevel as PickerValue['reasoningLevel'], ...(current.serviceTier ? { serviceTier: current.serviceTier } : {}) } : pickerSeed}
-        routing={environmentId ? { kind: 'environment', environmentId } : undefined} onChange={pick => {
-          setError(''); change(role, { providerId: pick.providerId, model: pick.model, reasoningLevel: pick.reasoningLevel ?? null, ...(pick.serviceTier ? { serviceTier: pick.serviceTier } : {}) });
-        }} />}
-    </div>;
-  }
-  function choices<T extends string | number>(label: string, value: T, options: readonly (readonly [T, string])[], select: (v: T) => void, disabled = false) {
-    return <div className={handoffSettingRow}>
-      <span>{label}</span>
-      <div role="group" aria-label={label} className="flex max-w-full flex-wrap gap-1">
-        {options.map(([v, name]) => <Button key={v} type="button" size="sm" variant={value === v ? 'secondary' : 'outline'}
-          disabled={disabled} aria-pressed={value === v} onClick={() => select(v)}>{name}</Button>)}
-      </div>
-    </div>;
-  }
-  function stage(title: string, fields: (keyof Settings)[], children: ReactNode) {
-    const keys = fields.filter(key => key in patch && JSON.stringify(patch[key]) !== JSON.stringify(data!.effective[key]));
-    return <Section label={title} title={title}>
-      <form aria-label={title} onSubmit={event => { event.preventDefault(); if (keys.length) void save(keys,title); }}>
-        <div className="min-w-0 divide-y divide-border">{children}</div>
-        {error && errorSection === title && <Callout role="alert" tone="error">{error}</Callout>}
-        {!!keys.length && <div className="mt-2 flex gap-2">
-          <Button size="sm" type="submit" disabled={saving || data!.locked}>Сохранить</Button>
-          <Button size="sm" type="button" variant="outline" disabled={saving} onClick={() => { clear(fields); setError(''); }}>Отменить</Button>
-        </div>}
-      </form>
-    </Section>;
-  }
-  return <div className="grid min-w-0 gap-4 text-sm">
-    {stage('Настройки Handoff', ['planMode', 'control'], <>{scopeRow}
-      {choices('Режим плана', s.planMode, [['fast','Fast'],['full','Full'],['ultra','Ultra']], v => change('planMode',v), data.locked || saving)}
-      <label className={handoffSettingRow}>Управление
-        <select className={handoffSelect} disabled={frozen || saving} value={s.control} onChange={e => change('control', e.target.value as Settings['control'])}>
-          <option value="automatic">Автоматическое</option><option value="manual">Ручное</option>
-        </select>
-      </label>
-    </>)}
-    <fieldset disabled={frozen || saving} className="m-0 grid min-w-0 gap-4 border-0 p-0">
-      {stage('Режим исследования', ['explore', 'exploreModel', 'grilling'], <ResearchControls value={s} environmentId={environmentId} change={fields => setPatch(current => ({...current,...fields}))} />)}
-      {stage('Исполнители Handoff', ['planner', 'coder', 'parallel'], <>{picker('planner')}{picker('coder')}
-        {choices('Параллельные кодеры', s.parallel, [[1,'Выкл'],[2,'2'],[3,'3'],[4,'4']], v => change('parallel',v))}
-      </>)}
-      {stage('Улучшение плана · Improve', ['improve', 'peer', 'improveModel', 'peerModel', 'improveLimit'], <>{toggle('improve','Включить Improve')}
-        {s.improve && <>{picker('improveModel')}{limit('improveLimit','Круги Improve')}{toggle('peer','Независимая проверка (+peer)')}
-          {s.peer && picker('peerModel')}</>}
-      </>)}
-      {stage('Верификация · Verify', ['verifier', 'verifyLimit', 'strict'], <>{picker('verifier')}{limit('verifyLimit','Круги Verify')}{toggle('strict', 'Строгая верификация (--strict)')}
-        {!s.strict && <p className="m-0 pt-2 text-xs text-muted-foreground">Режим Verify из проекта · {data.inheritedVerify}</p>}
-      </>)}
-      {stage('Ревью · Review', ['reviewer', 'reviewLimit', 'check', 'checkModel', 'coupling', 'tests', 'testsModel', 'security', 'securityModel'], <>{picker('reviewer')}{limit('reviewLimit','Круги Review')}{toggle('check','Всегда перепроверять замечания (+check)')}{s.check && picker('checkModel')}
-        {toggle('coupling','Проверять связи между модулями (+coupling)')}
-        {toggle('tests','Проверять качество тестов')}{s.tests && picker('testsModel')}
-        {toggle('security','Проверять безопасность')}{s.security && picker('securityModel')}
-      </>)}
-      {stage('Git', ['git', 'baseBranch', 'createPlanBranch', 'branchPrefix', 'skipPushPrompt'], <>{toggle('git','Включить Git')}
-        {s.git && <><label className={handoffSettingRow}>Базовая ветка <Input className="h-8 w-32 max-w-full" required value={s.baseBranch} onChange={e => change('baseBranch',e.target.value)} /></label>
-          {toggle('createPlanBranch','Создавать ветку для плана')}
-          <label className={handoffSettingRow}>Префикс ветки <Input className="h-8 w-32 max-w-full" value={s.branchPrefix} onChange={e => change('branchPrefix',e.target.value)} /></label>
-          {toggle('skipPushPrompt','Пропускать предложение push после коммита')}</>}
-      </>)}
-    </fieldset>
-    {data.issues.map(issue => <Callout role="status" key={issue}>{issue}</Callout>)}
-    {error && !errorSection && <Callout role="alert" tone="error">{error}</Callout>}
-  </div>;
+
+      {dirtyKeys.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" type="submit" disabled={saving || data.locked}>Сохранить</Button>
+          <Button
+            size="sm"
+            type="button"
+            variant="outline"
+            disabled={saving}
+            onClick={() => {
+              setPatch({});
+              setGitCustom(!gitInherited);
+              setError('');
+            }}
+          >
+            Отменить
+          </Button>
+        </div>
+      )}
+
+      {data.issues.map(issue => <Callout role="status" key={issue}>{issue}</Callout>)}
+      {error && <Callout role="alert" tone="error">{error}</Callout>}
+    </form>
+  );
+
+  return (
+    <Section label="Цикл Handoff" title="Цикл Handoff" aside={scopeSelect}>
+      {activeMode !== 'handoff' ? (
+        <DisclosureRow
+          title="Параметры цикла"
+          summary={`${planModeLabel} · ${controlLabel} · ${s.git ? s.baseBranch : 'без Git'}`}
+          hint="Настройки автоматического цикла Handoff"
+          showHint={showHints}
+          open={cycleExpanded}
+          onToggle={() => setCycleExpanded(v => !v)}
+        >
+          {cycleFormContent}
+        </DisclosureRow>
+      ) : cycleFormContent}
+    </Section>
+  );
 }
 const roleHelp: Record<ModelRole, string> = {
   planner: 'Составляет план по задаче и результатам исследования.', coder: 'Выполняет задачи из утверждённого плана.',
@@ -917,9 +1728,12 @@ function useDelegationView(threadId: string, notifyToast = false) {
   return { view, setView, error, setError, load: query.refetch, applied };
 }
 
-function DelegationSection({ threadId, environmentId, busy }: { threadId: string; environmentId: string | null; busy: boolean }) {
+function DelegationSection({ threadId, environmentId, busy, showPlanner = false, showHints = false }: {
+  threadId: string; environmentId: string | null; busy: boolean; showPlanner?: boolean; showHints?: boolean;
+}) {
   const rpc = useRpc<typeof rpcContract>();
   const { view, setView, error, setError, applied } = useDelegationView(threadId, true);
+  const [scoutsOpen, setScoutsOpen] = useState(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   if (!view) return <Section label="Исполнители" title="Исполнители">
@@ -941,19 +1755,30 @@ function DelegationSection({ threadId, environmentId, busy }: { threadId: string
       toast.success(action === 'from-project' ? 'Умолчания взяты из этого проекта' : action === 'apply' ? 'Умолчания применены к этому проекту' : 'Умолчания очищены');
     } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : String(e)); }
   };
+  const scoutBbCount = [view.research, view.research2, view.research3].filter(c => c.mode === 'bb').length;
+  const scoutSummary = scoutBbCount === 0
+    ? 'агент этого чата'
+    : scoutBbCount === 1
+      ? '1 модель'
+      : `${scoutBbCount} модели`;
   return <Section label="Исполнители" title="Исполнители">
     {applied && <Callout role="status">{applied}</Callout>}
     {view.foreign && <Callout>phases.implement в .ai-factory.json настроен на агента «{view.foreign}». Панель его не меняет.</Callout>}
     {view.error && <Callout tone="error">{view.error}</Callout>}
     <div className="flex min-w-0 flex-col divide-y divide-border">
-      <ModelChoice role="implement" saved={view.choice} providerName={providerName} environmentId={environmentId} busy={busy} locked={!!view.foreign} onSave={save('implement')} />
-      <ModelChoice role="research" saved={view.research} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} onSave={save('research')} />
-      <ModelChoice role="research2" saved={view.research2} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} onSave={save('research2')} />
-      <ModelChoice role="research3" saved={view.research3} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} onSave={save('research3')} />
-      <ModelChoice role="verify" saved={view.verify} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} onSave={save('verify')} />
-      <ModelChoice role="review" saved={view.review} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} onSave={save('review')} />
+      {showPlanner && <PlannerRow threadId={threadId} environmentId={environmentId} busy={busy} providerName={providerName} showHints={showHints} />}
+      <ModelChoice role="implement" saved={view.choice} providerName={providerName} environmentId={environmentId} busy={busy} locked={!!view.foreign} showHints={showHints} onSave={save('implement')} />
+      <DisclosureRow title="Разведчики" summary={scoutSummary} hint="Модели для веб- и код-разведки (/aif-plan, /aif-scout)" showHint={showHints} open={scoutsOpen} onToggle={() => setScoutsOpen(v => !v)}>
+        <div className="flex min-w-0 flex-col divide-y divide-border">
+          <ModelChoice role="research" saved={view.research} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} showHints={showHints} onSave={save('research')} />
+          <ModelChoice role="research2" saved={view.research2} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} showHints={showHints} onSave={save('research2')} />
+          <ModelChoice role="research3" saved={view.research3} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} showHints={showHints} onSave={save('research3')} />
+        </div>
+      </DisclosureRow>
+      <ModelChoice role="verify" saved={view.verify} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} showHints={showHints} onSave={save('verify')} />
+      <ModelChoice role="review" saved={view.review} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} showHints={showHints} onSave={save('review')} />
+      <DefaultsSection view={view} busy={busy} showHints={showHints} onChange={changeDefaults} />
     </div>
-    <DefaultsSection view={view} busy={busy} onChange={changeDefaults} />
     {error && <Callout tone="error" role="status">{error}</Callout>}
   </Section>;
 }
@@ -961,7 +1786,8 @@ function DelegationSection({ threadId, environmentId, busy }: { threadId: string
 type DefaultsAction = 'from-project' | 'apply' | 'clear';
 
 /** Plugin-wide default executor models for new AI Factory projects; the owner picks them from a real project's settings. */
-function DefaultsSection({ view, busy, onChange }: { view: DelegationView; busy: boolean; onChange: (action: DefaultsAction) => Promise<void> }) {
+function DefaultsSection({ view, busy, showHints = false, onChange }: { view: DelegationView; busy: boolean; showHints?: boolean; onChange: (action: DefaultsAction) => Promise<void> }) {
+  const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const providerName = (id: string | null) => view.providers.find(p => p.id === id)?.name ?? id;
   const label = (role: DelegationRole) => {
@@ -974,17 +1800,20 @@ function DefaultsSection({ view, busy, onChange }: { view: DelegationView; busy:
     setPending(true);
     try { await onChange(action); } finally { setPending(false); }
   }
-  return <Disclosure summary={<>Модели по умолчанию для новых проектов <span className="font-normal text-muted-foreground"> · {view.defaults ? 'заданы' : 'не заданы'}</span></>}>
-    <p className="m-0 text-xs text-muted-foreground">Применяются один раз в проекте с AI Factory, где у всех ролей «Этот агент». Дальше проект живёт своей настройкой.</p>
-    {view.defaults && <ul className="m-0 flex list-none flex-col gap-1 p-0 text-xs">
-      {(Object.keys(roleText) as DelegationRole[]).map(role => <li key={role}>{roleText[role].title} — {label(role)}</li>)}
-    </ul>}
-    <div className="flex flex-wrap gap-2">
-      <Button type="button" size="sm" variant="outline" disabled={pending || busy} onClick={() => void act('from-project')}>Взять из этого проекта</Button>
-      <Button type="button" size="sm" variant="outline" disabled={pending || busy || !view.defaults} onClick={() => void act('apply')}>Применить к этому проекту</Button>
-      <Button type="button" size="sm" variant="outline" disabled={pending || busy || !view.defaults} onClick={() => void act('clear')}>Очистить</Button>
+  return <DisclosureRow title="По умолчанию" summary={view.defaults ? 'Заданы' : 'Не заданы'} summaryAccent={!!view.defaults}
+    hint="Модели по умолчанию для новых проектов" showHint={showHints} open={open} onToggle={() => setOpen(v => !v)}>
+    <div className="flex flex-col gap-3">
+      <p className="m-0 text-xs text-muted-foreground">Применяются один раз в проекте с AI Factory, где у всех ролей «Этот агент». Дальше проект живёт своей настройкой.</p>
+      {view.defaults && <ul className="m-0 flex list-none flex-col gap-1 p-0 text-xs">
+        {(Object.keys(roleText) as DelegationRole[]).map(role => <li key={role}>{roleText[role].title} — {label(role)}</li>)}
+      </ul>}
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" size="sm" variant="outline" disabled={pending || busy} onClick={() => void act('from-project')}>Взять из этого проекта</Button>
+        <Button type="button" size="sm" variant="outline" disabled={pending || busy || !view.defaults} onClick={() => void act('apply')}>Применить к этому проекту</Button>
+        <Button type="button" size="sm" variant="outline" disabled={pending || busy || !view.defaults} onClick={() => void act('clear')}>Очистить</Button>
+      </div>
     </div>
-  </Disclosure>;
+  </DisclosureRow>;
 }
 
 function useChipScoringView(threadId: string) {
@@ -1001,9 +1830,30 @@ const CHIP_SCORING_HELP = 'Для расчёта процентов плагин
 const scoringField = 'h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring';
 
 /** Plugin-wide scoring configuration. Saved credentials are never returned to the tab. */
-function ChipScoringSection({ threadId }: { threadId: string }) {
+function ChipScoringRow({ threadId, showHints = false }: { threadId: string; showHints?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const scoring = useChipScoringView(threadId);
+  const summary = scoring.view ? (scoring.view.enabled ? 'Вкл' : 'Выкл') : (scoring.error ? 'Ошибка' : '…');
+  return (
+    <DisclosureRow
+      title="Оценка кнопок"
+      summary={summary}
+      summaryAccent={Boolean(scoring.view?.enabled)}
+      hint="Проценты вероятности на кнопках-подсказках"
+      showHint={showHints}
+      open={open}
+      onToggle={() => setOpen(v => !v)}
+    >
+      <div role="region" aria-label="Оценка кнопок">
+        <ChipScoringContent state={scoring} />
+      </div>
+    </DisclosureRow>
+  );
+}
+
+function ChipScoringContent({ state }: { state: ReturnType<typeof useChipScoringView> }) {
   const rpc = useRpc<typeof rpcContract>();
-  const { view, setView, error, setError } = useChipScoringView(threadId);
+  const { view, setView, error, setError } = state;
   const [help, setHelp] = useState(false);
   const [writing, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -1012,9 +1862,9 @@ function ChipScoringSection({ threadId }: { threadId: string }) {
   const [draft, setDraft] = useState<{ endpoint: string; model: string; key: string } | null>(null);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  if (!view) return <Section label="Оценка кнопок" title="Оценка кнопок">
-    {error ? <p className="m-0 text-xs text-muted-foreground">Настройка недоступна: {error}</p> : <div className="h-20 animate-pulse rounded-md bg-muted motion-reduce:animate-none" aria-hidden="true" />}
-  </Section>;
+  if (!view) return error
+    ? <p className="m-0 text-xs text-muted-foreground">Настройка недоступна: {error}</p>
+    : <div className="h-20 animate-pulse rounded-md bg-muted motion-reduce:animate-none" aria-hidden="true" />;
   const source = view.catalogAvailable ? view.source : 'manual';
   const lastRequestAt = view.lastRequestAt ?? (view.lastError ? null : view.lastScoredAt);
   const check = async () => {
@@ -1037,7 +1887,7 @@ function ChipScoringSection({ threadId }: { threadId: string }) {
   };
   const radioClass = (on: boolean) => cn('h-8 cursor-pointer rounded-md px-3 text-sm font-medium transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
     on ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground');
-  return <Section label="Оценка кнопок" title="Оценка кнопок">
+  return <>
     <div className="flex min-w-0 flex-col divide-y divide-border">
       <div className="flex min-h-11 flex-col justify-center gap-1 py-2.5 first:pt-0">
         <div className="flex items-center gap-2">
@@ -1121,31 +1971,36 @@ function ChipScoringSection({ threadId }: { threadId: string }) {
       </div>}
     </div>
     {error && <Callout tone="error" role="status">{error}</Callout>}
-  </Section>;
+  </>;
 }
 
-function WorkingSection({ threadId }: { threadId: string }) {
+function WorkingSection({ threadId, compactInline = false }: { threadId: string; compactInline?: boolean }) {
   const navigate = useBbNavigate();
   const { view } = useDelegationView(threadId);
   const surface = useSurface();
   if (!view || view.children.length === 0) return null;
   const providerName = (id: string | null) => view.providers.find(p => p.id === id)?.name ?? id;
-  return <Section label="В работе" title="В работе">
-    <ul className={cn('m-0 flex list-none flex-col divide-y divide-border p-0', surface === 'card' && 'rounded-md border border-border')}>{view.children.map(c => {
-      const st = childStatus[c.status] ?? { label: c.status, tone: 'idle' as const };
-      return <li key={c.id} className={cn('grid min-h-11 grid-cols-[8px_minmax(0,1fr)_auto] items-center gap-3 py-2', surface === 'card' && 'px-3')}>
-        <StatusDot tone={st.tone} />
-        <span className="min-w-0"><span className="block truncate">{c.title || 'Без названия'}</span>
-          <span className="block truncate text-xs text-muted-foreground" title="Модель, с которой BB запустил ход. Подмену провайдером BB видит только у Claude Code">
-            {[providerName(c.providerId), c.execution && [c.execution.model, c.execution.reasoning].filter(Boolean).join(' · '), st.label].filter(Boolean).join(' · ')}</span>
-          {c.worktree && <Badge variant="secondary" className="mt-0.5 w-fit px-1.5 py-0 text-[10px] font-normal">отдельная копия</Badge>}
-          {c.fallback && <span className="block text-xs text-amber-600 dark:text-amber-400">⚠ Подмена: {c.fallback.from} → {c.fallback.to} ({c.fallback.reason === 'refusal' ? 'отказ модели' : 'провайдер'})</span>}
-          {c.mismatch && <span className="block text-xs text-amber-600 dark:text-amber-400">⚠ {c.mismatch}</span>}</span>
-        <Button type="button" variant="ghost" size="sm" className="h-7 gap-1 px-2 text-xs" onClick={() => navigate.toThread(c.id, { split: true })}>
-          Открыть<Icon name="ExternalLink" className="size-3.5" /></Button>
-      </li>;
-    })}</ul>
-  </Section>;
+  const list = <ul className={cn('m-0 flex list-none flex-col divide-y divide-border p-0', !compactInline && surface === 'card' && 'rounded-md border border-border')}>{view.children.map(c => {
+    const st = childStatus[c.status] ?? { label: c.status, tone: 'idle' as const };
+    return <li key={c.id} className={cn('grid min-h-11 grid-cols-[8px_minmax(0,1fr)_auto] items-center gap-3 py-2', !compactInline && surface === 'card' && 'px-3')}>
+      <StatusDot tone={st.tone} />
+      <span className="min-w-0"><span className="block truncate">{c.title || 'Без названия'}</span>
+        <span className="block truncate text-xs text-muted-foreground" title="Модель, с которой BB запустил ход. Подмену провайдером BB видит только у Claude Code">
+          {[providerName(c.providerId), c.execution && [c.execution.model, c.execution.reasoning].filter(Boolean).join(' · '), st.label].filter(Boolean).join(' · ')}</span>
+        {c.worktree && <Badge variant="secondary" className="mt-0.5 w-fit px-1.5 py-0 text-[10px] font-normal">отдельная копия</Badge>}
+        {c.fallback && <span className="block text-xs text-amber-600 dark:text-amber-400">⚠ Подмена: {c.fallback.from} → {c.fallback.to} ({c.fallback.reason === 'refusal' ? 'отказ модели' : 'провайдер'})</span>}
+        {c.mismatch && <span className="block text-xs text-amber-600 dark:text-amber-400">⚠ {c.mismatch}</span>}</span>
+      <Button type="button" variant="ghost" size="sm" className="h-7 gap-1 px-2 text-xs" onClick={() => navigate.toThread(c.id, { split: true })}>
+        Открыть<Icon name="ExternalLink" className="size-3.5" /></Button>
+    </li>;
+  })}</ul>;
+  if (compactInline) {
+    return <section aria-label="В работе" className="border-t border-border px-3 py-2.5 @md/aif:px-3.5">
+      <h3 className="m-0 mb-1.5 text-xs font-medium text-muted-foreground">В работе</h3>
+      {list}
+    </section>;
+  }
+  return <Section label="В работе" title="В работе">{list}</Section>;
 }
 
 /** Quick toggle on Navigation for configured independent checker roles (/aif-verify, /aif-review); flips only the server flag without clearing the saved model. */
@@ -1195,21 +2050,31 @@ function CheckerToggleSection({ threadId }: { threadId: string }) {
 }
 
 /** Optional AI Factory commands that are not part of readiness: docs, roadmap, rules, build, docker, archive. */
-function ToolsSection({ actions, renderAction }: { actions: Action[]; renderAction: (action: Action) => ReactNode }) {
+function ToolsSection({ actions, renderAction, embedded = false }: { actions: Action[]; renderAction: (action: Action) => ReactNode; embedded?: boolean }) {
   const [help, setHelp] = useState<string | null>(null);
   if (!actions.length) return null;
-  return <Disclosure className="aif-tools" summary="Другие команды">
+  const body = <>
     <p className="m-0 text-xs text-muted-foreground">По необходимости, в любом порядке. Кнопка отправляет команду в этот чат.</p>
     <ul className="m-0 flex list-none flex-col gap-2 p-0">{actions.map(a => <li key={a.id} className="flex flex-col gap-1">
       <span className="flex items-center">{renderAction(a)}<HelpMark label={`Что делает «${a.label}»`} open={help === a.id} onToggle={() => setHelp(help === a.id ? null : a.id)} /></span>
       {help === a.id && <p className="m-0 rounded-md bg-muted px-3 py-2 text-xs">{toolHelp[a.id]}</p>}
     </li>)}</ul>
-  </Disclosure>;
+  </>;
+  if (embedded) {
+    return (
+      <div className="aif-tools flex flex-col gap-2">
+        <span className="text-xs font-medium text-muted-foreground">Другие команды</span>
+        {body}
+      </div>
+    );
+  }
+  return <Disclosure className="aif-tools" summary="Другие команды">{body}</Disclosure>;
 }
 
-function ReadinessSection({ snapshot, run, busy, sending, setReadinessSkip }: {
+function ReadinessSection({ snapshot, run, busy, sending, setReadinessSkip, embedded = false }: {
   snapshot: Snapshot; run: (action: Action) => void; busy: boolean; sending: boolean;
   setReadinessSkip: (stepId: SkippableStepId, skipped: boolean) => Promise<void>;
+  embedded?: boolean;
 }) {
   const [pendingSkip, setPendingSkip] = useState<string | null>(null);
   const [help, setHelp] = useState<string | null>(null);
@@ -1255,16 +2120,21 @@ function ReadinessSection({ snapshot, run, busy, sending, setReadinessSkip }: {
   }
   const numbered = steps.map((s, i) => ({ s, n: i + 1 }));
   const rows = (items: typeof numbered) => <ol className="m-0 flex list-none flex-col divide-y divide-border p-0">{items.map(({ s, n }) => stepRow(s, n, next?.id === s.id))}</ol>;
-  if (readinessComplete(steps)) return <div id="aif-readiness"><Disclosure summary="Проект готов к работе через AI Factory">{rows(numbered)}</Disclosure></div>;
+  if (readinessComplete(steps)) {
+    if (embedded) return <div role="region" aria-label="Подготовка проекта">{rows(numbered)}</div>;
+    return <div id="aif-readiness"><Disclosure summary="Проект готов к работе через AI Factory">{rows(numbered)}</Disclosure></div>;
+  }
   const core = readinessCoreComplete(steps);
   const finished = numbered.filter(({ s }) => s.state !== 'todo');
   const doneCount = finished.filter(({ s }) => s.state === 'done').length, skippedCount = finished.length - doneCount;
-  return <Section id="aif-readiness" label="Подготовка проекта" title="Подготовка проекта" highlight={!core}>
+  const content = <>
     <p className="m-0 text-xs text-muted-foreground">{core ? 'Основное готово. Остальные шаги — по желанию, их можно пропустить' : 'Первые три шага нужны, чтобы AI Factory заработал. Выполните их по порядку'}</p>
     {finished.length > 0 && <Disclosure className="aif-readiness-finished" summary={<span className="text-sm font-normal text-muted-foreground">
       Выполнено · {doneCount}{skippedCount ? ` · пропущено · ${skippedCount}` : ''}</span>}>{rows(finished)}</Disclosure>}
     {rows(numbered.filter(({ s }) => s.state === 'todo'))}
-  </Section>;
+  </>;
+  if (embedded) return <div role="region" aria-label="Подготовка проекта" className="flex flex-col gap-3">{content}</div>;
+  return <Section id="aif-readiness" label="Подготовка проекта" title="Подготовка проекта" highlight={!core}>{content}</Section>;
 }
 
 function Directive(props: PluginMessageDirectiveProps) {
@@ -1350,7 +2220,7 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
       const topId = scored ? items[0].id : null;
       return <><span className="aif-suggestions-label">{items.some(i => i.fromContext) ? 'Предложенные команды' : data.origin === 'plan' ? 'Следующий шаг по плану' : 'Из ответа агента'}</span><div className="aif-suggestion-list">{items.map(item => {
         const pct = typeof item.probability === 'number' ? chipPercent(item.probability) : null;
-        const text = item.label ?? item.command;
+        const text = item.label ?? compactSuggestionLabel(item.command);
         const label = `${pct ? `${pct} ` : ''}${text}`;
         // "Применить всё" answers the agent's own question: it may run while the thread waits for input, and the server sends it.
         const approval = item.kind === 'improve-approval';
@@ -1420,7 +2290,7 @@ function composerEnvHint(env: NonNullable<PluginComposerApi['selection']>['envir
 const aifModeInput = (threadId: string | null, projectId: string | null, hint: ScopeEnvHint = {}) =>
   threadId ? { threadId } : projectId ? { projectId, ...hint } : {};
 
-function WorkflowModeSection({ threadId }: { threadId: string }) {
+function WorkflowModeSection({ threadId, showHints = false }: { threadId: string; showHints?: boolean }) {
   const rpc = useRpc<typeof rpcContract>();
   const query = experimental_useRpcQuery({ contract: rpcContract, method: 'workflowMode', input: { threadId }, enabled: !!threadId });
   const [saving, setSaving] = useState(false);
@@ -1430,10 +2300,10 @@ function WorkflowModeSection({ threadId }: { threadId: string }) {
   const scopeTitle = data.scopeLevel === 'section'
     ? (data.scopeLabel ? `Раздел «${data.scopeLabel}»` : 'Текущий раздел')
     : (data.scopeLabel ? `Проект «${data.scopeLabel}»` : 'Текущий проект');
-  const modes: { id: WorkflowMode; label: string; hint: string }[] = [
-    { id: 'off', label: 'Выкл', hint: 'Обычный чат без автоматического выбора режима.' },
-    { id: 'aif', label: 'AI Factory', hint: 'Ручное ведение задач (/aif-plan → /aif-implement → /aif-verify) с настройками «Исполнителей».' },
-    { id: 'handoff', label: 'Handoff', hint: 'Новые треды автоматически стартуют в Handoff (Explore → Plan → Implement → Verify → Review).' },
+  const modes: { value: WorkflowMode; label: string; hint: string }[] = [
+    { value: 'off', label: 'Выкл', hint: 'обычный чат без автовыбора' },
+    { value: 'aif', label: 'AI Factory', hint: 'ручное ведение задач (/aif-plan → /aif-implement)' },
+    { value: 'handoff', label: 'Handoff', hint: 'новые треды стартуют в Handoff' },
   ];
   async function choose(mode: WorkflowMode | null) {
     if (saving) return;
@@ -1444,16 +2314,20 @@ function WorkflowModeSection({ threadId }: { threadId: string }) {
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setSaving(false); }
   }
-  const activeHint = modes.find(m => m.id === data.mode)?.hint ?? '';
-  return <Section label="Режим по умолчанию" title="Режим по умолчанию" aside={<Badge variant="outline">{scopeTitle}</Badge>}>
-    <div role="group" aria-label="Режим работы по умолчанию" className="flex flex-wrap gap-1.5">
-      {modes.map(item => <Button key={item.id} type="button" size="sm" variant={data.mode === item.id ? 'default' : 'outline'}
-        aria-pressed={data.mode === item.id} disabled={saving} onClick={() => void choose(item.id)}>{item.label}</Button>)}
-      {data.scopeLevel === 'section' && !data.inherited && <Button type="button" size="sm" variant="ghost" disabled={saving}
-        onClick={() => void choose(null)}>Как в проекте</Button>}
-    </div>
-    <p className="m-0 text-xs text-muted-foreground">{activeHint}</p>
-    {data.scopeLevel === 'section' && data.inherited && <p className="m-0 text-xs text-muted-foreground">Сейчас наследуется от проекта ({modes.find(m => m.id === data.projectMode)?.label ?? data.projectMode}).</p>}
+  const activeShortHint = modes.find(m => m.value === data.mode)?.hint ?? '';
+  const scopeLine = data.scopeLevel === 'section' && data.inherited
+    ? `${scopeTitle} · наследуется от проекта (${modes.find(m => m.value === data.projectMode)?.label ?? data.projectMode})`
+    : `${scopeTitle} · ${activeShortHint}`;
+  const resetAction = data.scopeLevel === 'section' && !data.inherited
+    ? <button type="button" disabled={saving} onClick={() => void choose(null)}
+        className="cursor-pointer text-xs font-medium text-primary hover:underline disabled:pointer-events-none disabled:opacity-50">Как в проекте</button>
+    : undefined;
+  return <Section label="Режим работы" title="Режим работы" aside={resetAction}>
+    <SegmentedControl value={data.mode}
+      options={[{ value: 'off', label: 'Выкл' }, { value: 'aif', label: 'AI Factory' }, { value: 'handoff', label: 'Handoff' }]}
+      onChange={m => void choose(m)} ariaLabel="Режим работы по умолчанию" disabled={saving} />
+    <p className="m-0 text-xs text-muted-foreground">{scopeLine}</p>
+    {showHints && <p className="m-0 text-[11px] leading-snug text-primary/80">Режим запоминается для проекта или раздела и подставляется в новые треды.</p>}
     {error && <Callout tone="error" role="alert">{error}</Callout>}
   </Section>;
 }

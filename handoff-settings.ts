@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { DelegationChoice, DelegationState } from './delegation.ts';
 
 export const roleNames = {
   exploreModel: 'Исследователь (Explore)', coder: 'Кодер', planner: 'Планировщик', improveModel: 'Улучшение плана', reviewer: 'Проверяющий (Review)',
@@ -34,6 +35,23 @@ export const settingsSchema = z.object({
   branchPrefix: z.string().max(200).refine(s => validBranch(s + 'plan'), 'Недопустимый префикс ветки.'),
   createPlanBranch: z.boolean(), skipPushPrompt: z.boolean(),
 }).strict();
+export const GIT_SETTING_KEYS = ['git', 'baseBranch', 'createPlanBranch', 'branchPrefix', 'skipPushPrompt'] as const;
+export const SHARED_DELEGATION_KEYS = ['coder', 'parallel', 'verifier', 'reviewer'] as const;
+export const projectGitSchema = settingsSchema.pick({
+  git: true,
+  baseBranch: true,
+  createPlanBranch: true,
+  branchPrefix: true,
+  skipPushPrompt: true,
+});
+export type ProjectGit = z.infer<typeof projectGitSchema>;
+export const DEFAULT_PROJECT_GIT: ProjectGit = {
+  git: true,
+  baseBranch: 'main',
+  createPlanBranch: false,
+  branchPrefix: 'feature/',
+  skipPushPrompt: false,
+};
 export const scopeSchema = z.enum(['global','project','task']);
 export const researchSchema = settingsSchema.pick({ explore: true, grilling: true, exploreModel: true });
 export type Research = z.infer<typeof researchSchema>;
@@ -41,6 +59,57 @@ export const profileSchema = settingsSchema.partial();
 export type Settings = z.infer<typeof settingsSchema>;
 export type Profile = z.infer<typeof profileSchema>;
 export type Scope = z.infer<typeof scopeSchema>;
+
+type BbDelegationChoice = Extract<DelegationChoice, { mode: 'bb' }>;
+
+function toRoleSelection(choice: BbDelegationChoice): z.infer<typeof selection> {
+  return {
+    providerId: choice.providerId,
+    model: choice.model,
+    reasoningLevel: choice.reasoning ?? null,
+    ...(choice.tier ? { serviceTier: choice.tier } : {}),
+  };
+}
+
+/** Maps project delegation settings (`choice`, `verify`, `review`) into a Handoff settings layer without overwriting roles left on `self`. */
+export function delegationToHandoffLayer(delegation: DelegationState | null | undefined): Profile {
+  if (!delegation) return {};
+  const profile: Profile = {};
+  if (delegation.choice.mode === 'bb') {
+    profile.coder = toRoleSelection(delegation.choice);
+    const p = delegation.choice.parallel;
+    profile.parallel = p === 2 || p === 3 || p === 4 ? p : 1;
+  }
+  if (delegation.verify.mode === 'bb') {
+    profile.verifier = toRoleSelection(delegation.verify);
+  }
+  if (delegation.review.mode === 'bb') {
+    profile.reviewer = toRoleSelection(delegation.review);
+  }
+  return profile;
+}
+
+/** Returns `true` when `overrides` defines none of the Git keys, so project Git defaults are inherited. */
+export function isGitInherited(overrides: Profile | null | undefined): boolean {
+  if (!overrides) return true;
+  return GIT_SETTING_KEYS.every(key => !Object.hasOwn(overrides, key) || overrides[key] === undefined);
+}
+
+/** Returns a shallow copy of `profile` with legacy Handoff overrides removed for the given shared delegation roles. */
+export function stripSharedRoleOverrides(profile: Profile, roles: readonly ('implement' | 'verify' | 'review')[]): Profile {
+  const copy: Profile = { ...profile };
+  for (const roleName of roles) {
+    if (roleName === 'implement') {
+      delete copy.coder;
+      delete copy.parallel;
+    } else if (roleName === 'verify') {
+      delete copy.verifier;
+    } else if (roleName === 'review') {
+      delete copy.reviewer;
+    }
+  }
+  return copy;
+}
 
 export function resolveSettings(seed: z.infer<typeof role>, ...layers: Profile[]): Settings {
   const roleDefaults = Object.fromEntries(modelRoles.map(key => [key, seed]));
@@ -66,5 +135,13 @@ export function checkCommands(s: Settings) {
     review: [`${skillPrefix(s.reviewer?.providerId)}aif-review`, ...(s.check ? ['+check'] : []), ...(s.coupling ? ['+coupling'] : [])].join(' ') };
 }
 
-export const settingsView = z.object({ effective: settingsSchema, overrides: profileSchema,
-  inheritedVerify: z.enum(['normal','strict','lenient']), issues: z.array(z.string()), locked: z.boolean(), started: z.boolean() });
+export const settingsView = z.object({
+  effective: settingsSchema,
+  overrides: profileSchema,
+  inheritedVerify: z.enum(['normal', 'strict', 'lenient']),
+  inheritedGit: projectGitSchema.default(DEFAULT_PROJECT_GIT),
+  gitInherited: z.boolean().default(true),
+  issues: z.array(z.string()),
+  locked: z.boolean(),
+  started: z.boolean(),
+});

@@ -8,7 +8,7 @@ import type { HandoffRun } from './model.ts';
 import { HandoffPlanning } from './handoff-planning.ts';
 import { HandoffInput } from './handoff-input.ts';
 import { setTimeout as wait } from 'node:timers/promises';
-import { researchSchema, type Research, profileSchema, resolveSettings, enabledRoles, roleNames, type Scope, type Profile, type Settings } from './handoff-settings.ts';
+import { researchSchema, type Research, profileSchema, resolveSettings, enabledRoles, roleNames, type Scope, type Profile, type Settings, DEFAULT_PROJECT_GIT, projectGitSchema, delegationToHandoffLayer, isGitInherited, stripSharedRoleOverrides } from './handoff-settings.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash, randomUUID } from 'node:crypto';
 import { HandoffRuntime } from './handoff-runtime.ts';
@@ -18,7 +18,7 @@ import { hostContract, hostSignals, rpcContract, type HandoffDraft, type ChipSco
 import { CHECKER_ROLES, DELEGATION_ROLES, checkerToggleSchema, delegationDefaultsSchema, modelSpec } from './delegation.ts';
 import { childModel, type ChildModel } from './child-model.ts';
 import type { CheckerRole, CheckerToggle, DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from './delegation.ts';
-import { PLUGIN_SKILLS, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, type CardRequest, type ChipScoringState, type Snapshot, type Phase, type Suggestions } from './model.ts';
+import { PLUGIN_SKILLS, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, delegationStateSchema, type CardRequest, type ChipScoringState, type Snapshot, type Phase, type Suggestions } from './model.ts';
 import { actionPrompt, workflowActions, commitNavigationDeferred } from './workflow.ts';
 import { applyRan, applySkipped, RUN_CONFIRMED_STEPS } from './readiness.ts';
 import { analyzeReply, contextCandidates, nextStepItems, withTopic, rulesSyncCommand } from './suggestions.ts';
@@ -847,6 +847,13 @@ export default async function plugin(bb: BbPluginApi) {
     return row ? profileSchema.parse(JSON.parse(row.value)) : {};
   }
 
+  function clearLegacyRoleOverrides(projectId: string, roles: readonly ('implement' | 'verify' | 'review')[]) {
+    const current = readProfile('project', projectId);
+    const cleaned = stripSharedRoleOverrides(current, roles);
+    if (Object.keys(cleaned).length === Object.keys(current).length) return;
+    db.prepare('UPDATE handoff_profiles SET value=? WHERE scope=? AND owner=?').run(JSON.stringify(cleaned), 'project', projectId);
+  }
+
   async function handoffSettings(threadId: string, scope: Scope, researchPatch?: Partial<Research>) {
     const { thread, environment } = await context(threadId);
     const catalogs = new Map<string, Awaited<ReturnType<typeof bb.sdk.providers.models>> | null>();
@@ -855,17 +862,32 @@ export default async function plugin(bb: BbPluginApi) {
       return catalogs.get(id)!;
     };
     const primaryProvider = thread.providerId || 'codex';
-    const [primaryCatalog, inheritedVerify] = await Promise.all([
+    const [primaryCatalog, inheritedVerify, rawGitConfig, rawDelegation] = await Promise.all([
       loadCatalog(primaryProvider),
       host.call('handoffConfig', { root: environment.path! }, { hostId: environment.hostId }),
+      host.call('handoffGitConfig', { root: environment.path! }, { hostId: environment.hostId }).catch(() => null),
+      scope === 'global'
+        ? Promise.resolve(null)
+        : host.call('delegation', { root: environment.path! }, { hostId: environment.hostId }).catch(() => null),
     ]);
+    const parsedGit = projectGitSchema.safeParse(rawGitConfig);
+    const inheritedGit = parsedGit.success ? parsedGit.data : DEFAULT_PROJECT_GIT;
+    const parsedDelegation = delegationStateSchema.safeParse(rawDelegation);
+    const delegation = parsedDelegation.success ? parsedDelegation.data : null;
     const seedProvider = primaryCatalog?.providers.find(p => p.id === primaryProvider && p.available)?.id
       ?? primaryCatalog?.providers.find(p => p.available)?.id
       ?? 'codex';
     const seedCatalog = seedProvider === primaryProvider && primaryCatalog?.models.length ? primaryCatalog : await loadCatalog(seedProvider);
     const owners = { global: '', project: thread.projectId, task: threadId };
-    const scopes: Scope[] = scope === 'global' ? ['global'] : scope === 'project' ? ['global','project'] : ['global','project','task'];
-    const layers = scopes.map(level => readProfile(level, owners[level]));
+    const overrides = readProfile(scope, owners[scope]);
+    const globalProfile = scope === 'global' ? overrides : readProfile('global', '');
+    const projectProfile = scope === 'project' ? overrides : scope === 'task' ? readProfile('project', thread.projectId) : null;
+    const layers: Profile[] = scope === 'global'
+      ? [globalProfile]
+      : scope === 'project'
+        ? [inheritedGit, globalProfile, delegationToHandoffLayer(delegation), projectProfile!]
+        : [inheritedGit, globalProfile, delegationToHandoffLayer(delegation), projectProfile!, overrides];
+    const gitInherited = isGitInherited(overrides);
     const latest = handoff.latest(threadId);
     const active = latest && !['done','verified','stopped'].includes(latest.phase) ? latest : null;
     const run = scope === 'task' ? active : null;
@@ -887,16 +909,16 @@ export default async function plugin(bb: BbPluginApi) {
         (!pick.reasoningLevel || model.supportedReasoningEfforts.some(r => r.reasoningEffort === pick.reasoningLevel));
       return available ? [] : [roleNames[role] + ' — выбранная модель или уровень рассуждения недоступны в этой среде.'];
     });
-    return { effective, offerResearch, overrides: layers.at(-1)!, inheritedVerify, issues, locked: !!run && run.phase !== 'grilling', started: !!run };
+    return { effective, offerResearch, overrides, inheritedVerify, inheritedGit, gitInherited, issues, locked: !!run && run.phase !== 'grilling', started: !!run };
   }
 
-  async function saveHandoffSettings(input: { threadId: string; scope: Scope; patch: Profile; inherit?: keyof Settings }) {
+  async function saveHandoffSettings(input: { threadId: string; scope: Scope; patch: Profile; inherit?: keyof Settings; inheritKeys?: (keyof Settings)[] }) {
     const { thread } = await context(input.threadId);
     const owner = input.scope === 'global' ? '' : input.scope === 'project' ? thread.projectId : thread.id;
     db.transaction(() => {
       const run = handoff.latest(thread.id);
       if (run && input.scope === 'task' && !['stopped','done','verified'].includes(run.phase)) {
-        if (run.phase !== 'grilling' || input.inherit || Object.keys(input.patch).length !== 1 || !input.patch.planMode)
+        if (run.phase !== 'grilling' || input.inherit || input.inheritKeys?.length || Object.keys(input.patch).length !== 1 || !input.patch.planMode)
           throw new Error('В текущем Run режим плана можно изменить только до планирования.');
         db.prepare("UPDATE handoff_settings SET value=json_set(value,'$.planMode',?) WHERE runId=?").run(input.patch.planMode, run.id);
         handoff.transition({ runId: run.id, phase: run.phase, revision: run.revision, eventId: randomUUID(), decision: 'plan_mode', basis: input.patch.planMode }, {});
@@ -904,6 +926,9 @@ export default async function plugin(bb: BbPluginApi) {
       }
       const updated = { ...readProfile(input.scope, owner), ...input.patch };
       if (input.inherit) delete updated[input.inherit];
+      if (input.inheritKeys?.length) {
+        for (const key of input.inheritKeys) delete updated[key];
+      }
       db.prepare('INSERT INTO handoff_profiles VALUES (?,?,?) ON CONFLICT(scope,owner) DO UPDATE SET value=excluded.value')
         .run(input.scope, owner, JSON.stringify(updated));
     }).immediate();
@@ -929,7 +954,7 @@ export default async function plugin(bb: BbPluginApi) {
       checkersEnabled };
   }
   async function setDelegation(threadId: string, choice: DelegationChoice, role: DelegationRole = 'implement') {
-    const { environment } = await context(threadId);
+    const { thread, environment } = await context(threadId);
     const state = await host.call('setDelegation', { root: environment.path!, choice, role }, { hostId: environment.hostId });
     if (choice.mode === 'bb' && (CHECKER_ROLES as readonly string[]).includes(role)) {
       const checkerRole = role as CheckerRole;
@@ -939,15 +964,18 @@ export default async function plugin(bb: BbPluginApi) {
         await bb.storage.kv.set(key, { ...current, [checkerRole]: true });
       });
     }
+    if (role === 'implement' || role === 'verify' || role === 'review') {
+      clearLegacyRoleOverrides(thread.projectId, [role]);
+    }
     await markApplied(environment);
     bb.log.info(`aif-chat: delegation saved threadId=${threadId} role=${role} mode=${choice.mode}`);
     if (state.removedLegacy) bb.log.info(`aif-chat: removed legacy runner root=${environment.path}`);
     cache.invalidate(key => !!watchers.get(key)?.has(threadId));
-    bb.rpc.experimental_invalidate([threadTag(threadId)]);
+    bb.rpc.experimental_invalidate(['handoff-settings', threadTag(threadId)]);
     return delegationView(threadId);
   }
   async function setDelegationDefaults(threadId: string, action: 'from-project' | 'apply' | 'clear') {
-    const { environment } = await context(threadId);
+    const { thread, environment } = await context(threadId);
     const root = environment.path!;
     const hostId = environment.hostId;
     if (action === 'clear') {
@@ -962,11 +990,12 @@ export default async function plugin(bb: BbPluginApi) {
       if (!parsed.success) throw new Error('Модели по умолчанию не заданы.');
       const state = await host.call('delegation', { root }, { hostId });
       await applyDefaults(root, hostId, parsed.data, state.foreign);
+      clearLegacyRoleOverrides(thread.projectId, ['implement', 'verify', 'review']);
     }
     if (action !== 'clear') await markApplied(environment);
     bb.log.info(`aif-chat: delegation defaults ${action} threadId=${threadId}`);
     cache.invalidate(key => !!watchers.get(key)?.has(threadId));
-    bb.rpc.experimental_invalidate([threadTag(threadId)]);
+    bb.rpc.experimental_invalidate(action === 'apply' ? ['handoff-settings', threadTag(threadId)] : [threadTag(threadId)]);
     return delegationView(threadId);
   }
   async function applyDefaults(root: string, hostId: string, defaults: DelegationDefaults, foreign: string | null): Promise<DelegationRole[]> {

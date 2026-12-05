@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
 import { snapshot } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
+import { rpcContract } from '../contract.ts';
 import type { PluginComposerApi } from '@get-bb/plugin-sdk/app';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
@@ -559,22 +560,116 @@ test('Settings tab shows WorkflowModeSection for the current section and lets th
         return current;
       },
       chipScoring: () => ({ connection: null, enabled: false, suggestFromContext: false, source: 'manual', catalogName: null, catalogAvailable: false, catalogNames: [], manualKeySet: false, lastError: null, lastScoredAt: null, lastRequestAt: null }),
-      handoffSettings: () => ({ effective: { control: 'manual', verify: 'normal', git: true, explore: false, grilling: false, exploreModel: null, planner: null, improve: null, coder: null, verifier: null, reviewer: null },
-        offerResearch: false, overrides: {}, inheritedVerify: 'normal', issues: [], locked: false, started: false }),
+      handoffSettings: () => ({
+        effective: {
+          planMode: 'full', control: 'manual', explore: false, grilling: false, exploreModel: null,
+          planner: null, improve: false, improveModel: null, improveLimit: 2, peer: false, peerModel: null,
+          coder: null, parallel: 1, verifier: null, reviewer: null, verifyLimit: 2, reviewLimit: 2,
+          strict: false, check: false, checkModel: null, coupling: false, tests: false, testsModel: null,
+          security: false, securityModel: null, git: true, baseBranch: 'main', branchPrefix: 'feature/',
+          createPlanBranch: false, skipPushPrompt: false,
+        },
+        offerResearch: false, overrides: {}, inheritedVerify: 'normal',
+        inheritedGit: { git: true, baseBranch: 'main', createPlanBranch: false, branchPrefix: 'feature/', skipPushPrompt: false },
+        gitInherited: true, issues: [], locked: false, started: false,
+      }),
     },
   });
   try {
     const settingsBtn = await slot.findByRole('tab', { name: 'Настройки' });
     fireEvent.click(settingsBtn);
-    await slot.findByText('Раздел «ett22.ru»');
-    const group = await slot.findByRole('group', { name: 'Режим работы по умолчанию' });
+    const modeSection = within(await slot.findByRole('region', { name: 'Режим работы' }));
+    await modeSection.findByText(/Раздел «ett22\.ru» · ручное ведение задач/);
+    const group = await modeSection.findByRole('group', { name: 'Режим работы по умолчанию' });
     const handoffBtn = within(group).getByRole('button', { name: 'Handoff' });
     fireEvent.click(handoffBtn);
     await waitFor(() => assert.deepEqual(calls, [{ threadId: 'thr_sec', mode: 'handoff' }]));
     await waitFor(() => assert.equal(handoffBtn.getAttribute('aria-pressed'), 'true'));
-    const resetBtn = within(group).getByRole('button', { name: 'Как в проекте' });
+    await modeSection.findByText(/Раздел «ett22\.ru» · новые треды стартуют в Handoff/);
+    const resetBtn = modeSection.getByRole('button', { name: 'Как в проекте' });
+    assert.equal(within(group).queryByRole('button', { name: 'Как в проекте' }), null);
     fireEvent.click(resetBtn);
     await waitFor(() => assert.deepEqual(calls.at(-1), { threadId: 'thr_sec', mode: null }));
-    await slot.findByText(/Сейчас наследуется от проекта/);
+    await modeSection.findByText(/Раздел «ett22\.ru» · наследуется от проекта \(Выкл\)/);
+  } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
+});
+
+test('Settings shows Планировщик and expanded Цикл Handoff when mode is handoff, and collapses both when mode is aif', async () => {
+  const s = snapshot(); s.actions = workflowActions(s);
+  const delegation = () => ({ choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' },
+    verify: { mode: 'self' }, review: { mode: 'self' }, checkersEnabled: { verify: true, review: true },
+    configured: true, foreign: null, error: null, providers: [{ id: 'codex', name: 'Codex' }], defaults: null, appliedDefaults: null, children: [] });
+  const handoffSettings = () => ({
+    effective: {
+      planMode: 'full', control: 'automatic', explore: false, grilling: false, exploreModel: null,
+      planner: { providerId: 'codex', model: 'gpt-6.2-sol', reasoningLevel: 'high' },
+      improve: false, improveModel: null, improveLimit: 2, peer: false, peerModel: null,
+      coder: null, parallel: 1, verifier: null, reviewer: null, verifyLimit: 2, reviewLimit: 2,
+      strict: false, check: false, checkModel: null, coupling: false, tests: false, testsModel: null,
+      security: false, securityModel: null, git: true, baseBranch: 'main', branchPrefix: 'feature/',
+      createPlanBranch: false, skipPushPrompt: false,
+    },
+    offerResearch: false, overrides: {}, inheritedVerify: 'normal',
+    inheritedGit: { git: true, baseBranch: 'main', createPlanBranch: false, branchPrefix: 'feature/', skipPushPrompt: false },
+    gitInherited: true, issues: [], locked: false, started: false,
+  });
+  let currentMode: 'handoff' | 'aif' = 'handoff';
+  const tab = app.tabs.find(t => t.id === 'workflow')!;
+  const slot = renderSlot(tab as any, { threadId: 'thr_modes', environment: { id: 'env_modes' } }, {
+    experimental_rpcContract: rpcContract,
+    rpc: {
+      status: () => s,
+      delegation,
+      handoffSettings,
+      workflowMode: () => ({
+        projectId: 'proj_test', mode: currentMode, scopeKey: 'project:proj_test',
+        scopeLevel: 'project', scopeLabel: 'demo', inherited: false, projectMode: currentMode,
+      }),
+      setWorkflowMode: (input: any) => {
+        currentMode = input.mode ?? 'off';
+        return {
+          projectId: 'proj_test', mode: currentMode, scopeKey: 'project:proj_test',
+          scopeLevel: 'project', scopeLabel: 'demo', inherited: false, projectMode: currentMode,
+        };
+      },
+      chipScoring: () => ({ connection: null, enabled: false, suggestFromContext: false, source: 'manual', catalogName: null, catalogAvailable: false, catalogNames: [], manualKeySet: false, lastError: null, lastScoredAt: null, lastRequestAt: null }),
+    },
+  });
+  try {
+    fireEvent.click(await slot.findByRole('tab', { name: /Настройки/ }));
+    const executors = within(await slot.findByRole('region', { name: 'Исполнители' }));
+    await executors.findByRole('button', { name: 'Изменить: Планировщик' });
+    const cycle = within(await slot.findByRole('region', { name: 'Цикл Handoff' }));
+    await cycle.findByRole('group', { name: 'Уровень плана' });
+    await cycle.findByRole('group', { name: 'Управление' });
+    assert.equal(cycle.queryByRole('button', { name: /Параметры цикла/ }), null);
   } finally { slot.lifecycle.unmount(); }
+  currentMode = 'aif';
+  const aifSlot = renderSlot(tab as any, { threadId: 'thr_modes_aif', environment: { id: 'env_modes_aif' } }, {
+    experimental_rpcContract: rpcContract,
+    rpc: {
+      status: () => s,
+      delegation,
+      handoffSettings,
+      workflowMode: () => ({
+        projectId: 'proj_test', mode: 'aif', scopeKey: 'project:proj_test',
+        scopeLevel: 'project', scopeLabel: 'demo', inherited: false, projectMode: 'aif',
+      }),
+      chipScoring: () => ({ connection: null, enabled: false, suggestFromContext: false, source: 'manual', catalogName: null, catalogAvailable: false, catalogNames: [], manualKeySet: false, lastError: null, lastScoredAt: null, lastRequestAt: null }),
+    },
+  });
+  try {
+    fireEvent.click(await aifSlot.findByRole('tab', { name: /Настройки/ }));
+    const executors = within(await aifSlot.findByRole('region', { name: 'Исполнители' }));
+    await executors.findByRole('button', { name: 'Изменить: Код' });
+    assert.equal(executors.queryByRole('button', { name: 'Изменить: Планировщик' }), null);
+    const cycle = within(await aifSlot.findByRole('region', { name: 'Цикл Handoff' }));
+    const collapseBtn = await cycle.findByRole('button', { name: /Параметры цикла/ });
+    assert.equal(collapseBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(cycle.queryByRole('group', { name: 'Уровень плана' }), null);
+
+    fireEvent.click(collapseBtn);
+    assert.equal(collapseBtn.getAttribute('aria-expanded'), 'true');
+    await cycle.findByRole('group', { name: 'Уровень плана' });
+  } finally { aifSlot.lifecycle.unmount(); window.sessionStorage.clear(); }
 });

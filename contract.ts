@@ -1,5 +1,5 @@
 import { documentSchema, planOptions, destinationSchema, manifestSchema, evidenceSchema } from './handoff-plan-model.ts';
-import { profileSchema, researchSchema, selection as roleSelection, scopeSchema, settingsSchema, settingsView } from './handoff-settings.ts';
+import { profileSchema, projectGitSchema, researchSchema, selection as roleSelection, scopeSchema, settingsSchema, settingsView } from './handoff-settings.ts';
 import type { defineRpcContract as DefineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { CHECKER_ROLES, checkerToggleSchema, delegationChoiceSchema, delegationDefaultsSchema, delegationRoleSchema, delegationStateSchema, systemOneConnectionSchema } from './model.ts';
@@ -71,6 +71,7 @@ export const hostContract = defineRpcContract({
   updatePlanBundle: { input: rootPlan.extend({ entry:z.string(), evidence:evidenceSchema, before:manifestSchema, after:z.array(documentSchema) }), output:manifestSchema },
   handoffEntryFacts: { input: z.object({ root: z.string().min(1), gitEnabled: z.boolean(), inspectExplore: z.boolean().optional() }), output: z.object({ explore: z.boolean().optional(), grilling: z.boolean(), branch: z.string().nullable() }) },
   handoffConfig: { input: z.object({ root: z.string().min(1) }), output: z.enum(['normal','strict','lenient']), experimental_retryable: true },
+  handoffGitConfig: { input: z.object({ root: z.string().min(1) }), output: projectGitSchema, experimental_retryable: true },
   handoffWorkspace: { input: z.object({ root: z.string().min(1), artifact: z.string().min(1) }).strict(),
     output: z.object({ checkout: z.string(), artifact: z.string(), exists: z.boolean() }), experimental_retryable: true },
   collect: { input: hostInputSchema, output: snapshotSchema, experimental_retryable: true },
@@ -126,7 +127,7 @@ export const rpcContract = defineRpcContract({
   stopHandoff: { input: suggestionRequestSchema.extend({ toAif: z.boolean() }), output: handoffModeView },
   handoffSettings: { input: suggestionRequestSchema.extend({ scope: scopeSchema }), output: settingsView,
     tags: input => ['handoff-settings', threadTag(input.threadId)] },
-  setHandoffSettings: { input: suggestionRequestSchema.extend({ scope: scopeSchema, patch: profileSchema, inherit: settingsSchema.keyof().optional() }), output: settingsView },
+  setHandoffSettings: { input: suggestionRequestSchema.extend({ scope: scopeSchema, patch: profileSchema, inherit: settingsSchema.keyof().optional(), inheritKeys: z.array(settingsSchema.keyof()).optional() }), output: settingsView },
   handoffAttempts: { input: suggestionRequestSchema, output: z.array(z.object({
     id: z.string(), role: z.string(), taskId: z.string().nullable(), round: z.number(), state: z.string(), reason: z.string().nullable(),
     threadId: z.string().nullable(), requestId: z.string().nullable(), turnId: z.string().nullable(), sessionId: z.string().nullable(),
