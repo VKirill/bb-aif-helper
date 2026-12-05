@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { captureCandidate,commitCandidate } from '../handoff-candidate.ts';
+import { applyPatch, captureCandidate, commitCandidate, preparePatch, type Proof } from '../handoff-candidate.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm,readFile } from 'node:fs/promises';
@@ -119,6 +119,54 @@ test('next parallel group uses the proven previous work while preserving HEAD an
   assert.deepEqual(git('diff','--name-only','HEAD^','HEAD').trim().split('\n'),['code.txt','new-file']);
   assert.equal(git('show','HEAD:owner-note'),'committed independently');
   assert.deepEqual(await commit(),result);
+});
+
+for (const parallel of [true, false]) test('replay edits to a file introduced by the owner in '+(parallel?'a worker copy':'the main checkout'), async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'handoff-owner-base-'));
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  const root = join(dir, 'project'), worker = join(dir, 'worker'), storage = join(dir, 'storage');
+  await mkdir(root);
+  const git = (...args:string[]) => execFileSync('git', ['-C',root,...args], {encoding:'utf8'}).trimEnd();
+  git('init','-qb','main');
+  git('config','user.name','Test');
+  git('config','user.email','t@localhost');
+  await writeFile(join(root,'first'), 'base\n');
+  git('add','first');
+  git('commit','-qm','base');
+  const scope = {root, runId:randomUUID()};
+  const snapshot = async () => (await captureCandidate({...scope,git:true,exclude:[]}, storage)).id;
+  const base = await snapshot();
+  await writeFile(join(root,'first'), 'task one\n');
+  const diff = (file:string) => execFileSync('git',['-C',root,'diff','--',file],{encoding:'utf8'});
+  const proof:Proof = [{diff:diff('first')}];
+  await writeFile(join(root,'notes'), 'owner text\n');
+  git('add','first','notes');
+  git('commit','-qm','owner checkpoint');
+  const owner = git('rev-parse','HEAD');
+  const start = await snapshot();
+  const checkpoint = async () => checkpointGroup({root,docs:[],branch:'main',accepted:{...scope,base,candidate:await snapshot(),proof}}, storage);
+  if (parallel) {
+    const {sha} = await checkpoint();
+    git('worktree','add','-q','--detach',worker,sha);
+    await writeFile(join(worker,'notes'),'task two\n');
+    const patch = await preparePatch({...scope,worker,sha,attempt:randomUUID(),exclude:[]}, storage);
+    await applyPatch({...scope,id:patch.id,recover:false},storage);
+    proof.push({transfer:patch.id});
+  } else {
+    await writeFile(join(root,'notes'),'task two\n');
+    proof.push({diff:diff('notes'),snapshot:start});
+  }
+  assert.equal(git('show',(await checkpoint()).sha+':notes'),'task two');
+  assert.equal(git('rev-parse','HEAD'),owner);
+  await writeFile(join(root,'notes'),'unconfirmed edit\n');
+  await assert.rejects(checkpoint, /неподтверждённые/);
+  const commit = async () => commitCandidate({...scope,branch:'main',base,candidate:await snapshot(),proof},storage);
+  await assert.rejects(commit,/не подтверждена/);
+  await writeFile(join(root,'notes'),'task two\n');
+  assert.equal((await commit()).status,'committed');
+  assert.equal(git('rev-parse','HEAD^'),owner);
+  assert.equal(git('diff','--name-only','HEAD^','HEAD'),'notes');
+  assert.equal(git('show','HEAD:notes'),'task two');
 });
 
 for (const refusal of ['environment error', 'BB preflight refusal', 'delayed attachment then BB preflight refusal'] as const) test(`partial spawn preserves active workers and cancels unstarted siblings after ${refusal}`,async t=>{

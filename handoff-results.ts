@@ -13,7 +13,7 @@ type Attempt={rowid:number;id:string;state:string;threadId:string;turnId:string;
 type Evidence={seq:number;command:string;cwd:string;exitCode:number;outputRef:string;report:{file:string;hash:string}|null};
 export type Rework={source:'verify'|'review'|'owner';candidate:string;reason:string;verify:number;review:number;taskIds?:number[]};
 type CoordinatorReceipt={result:string;candidate:string;planVersion:string;waived:boolean};
-type Receipt={patch?:string;applied?:boolean;checked?:Evidence[];writeIntent?:boolean;candidate?:string};
+type Receipt={startSnapshot?:string;patch?:string;applied?:boolean;checked?:Evidence[];writeIntent?:boolean;candidate?:string};
 export type ResultContext=GroupContext & {root:string;read():Promise<Manifest>;write(m:Manifest,docs:Manifest['documents']):Promise<Manifest>;
   capture(m:Manifest):Promise<string>; diff(base:string,candidate:string):Promise<{files:string[];deleted?:string[];diff:string}>;
   patch(worker:string,attempt:string,sha:string,m:Manifest):Promise<{id:string}>;
@@ -150,6 +150,7 @@ export class HandoffResults {
   }
   private async finish(run:HandoffRun,m:Manifest,t:Task,coder:Attempt,group:Group,c:ResultContext,attempts:Attempt[],rework?:Rework){
     const receipt=this.artifact<Receipt>(run,'task_result',coder.id)??{};
+    receipt.startSnapshot??=group.snapshot;
     const record=()=>this.put(run,'task_result',coder.id,receipt);
     const current=receipt.writeIntent?m:await c.read();
     if(current.version!==m.version)throw new Error('Сохранённый комплект плана изменён вне Run.');

@@ -15,7 +15,7 @@ type Entry={file:string;image:Image};
 type Staged={file:string;head:Image|null;index:Image|null;blob:string|null};
 type Snapshot={entries:Entry[];staged?:Staged[];head:string|null;index:string|null;excluded:string[]};
 export type SnapshotInput={root:string;runId:string;git:boolean;exclude:string[]};
-type Patch={hash:string;paths:{file:string;before:Image|null;after:Image|null}[]};
+type Patch={hash:string;ownerHead?:string;paths:{file:string;before:Image|null;after:Image|null}[]};
 async function git(root:string,args:string[],index?:string){
   return (await exec('git',['--no-optional-locks','--literal-pathspecs','-C',root,...args],{encoding:'buffer',timeout:120000,maxBuffer:64<<20,env:index?{...process.env,GIT_INDEX_FILE:index}:process.env})).stdout;
 }
@@ -197,7 +197,9 @@ export async function preparePatch(input:{root:string;worker:string;runId:string
       item.after={kind:mode==='120000'?'link':'file',mode:mode==='120000'?0o777:parseInt(mode,8)&0o777,hash:digest(bytes)};
     }
   } finally {await unlink(idx).catch(e=>{if(e.code!=='ENOENT')throw e;});}
-  const data=JSON.stringify({hash,paths}),id=digest(data);await persist(folder,'transfer-'+id,data);
+  // A worker checkpoint may be a detached child of the owner's branch.
+  const ownerHead=scalar(await git(top,['merge-base',input.sha,'HEAD']));
+  const data=JSON.stringify({hash,paths,ownerHead}),id=digest(data);await persist(folder,'transfer-'+id,data);
   return {id,files:names};
 }
 export async function applyPatch(input:{root:string;runId:string;id:string;recover:boolean},storage=storageRoot()){
@@ -217,51 +219,65 @@ export async function applyPatch(input:{root:string;runId:string;id:string;recov
   return {applied:true as const};
 }
 
+export type Proof = (({diff:string} | {transfer:string}) & {snapshot?:string})[];
+
 export async function proofTree({root,runId,base,proof}:{root:string;runId:string;base:string;proof:Proof},current:string,index:string,storage=storageRoot()) {
   const folder=await vault(root,runId,storage);
   const {head}=await object<Snapshot>(folder,'snapshot',base);
   if(!head)throw new Error('В исходном снимке выполнения отсутствует Git HEAD.');
   const top=scalar(await git(root,['rev-parse','--show-toplevel']));
   await git(top,['merge-base','--is-ancestor',head,current]);
-  // Replay the complete ledger from its original HEAD, even after an owner commit.
   await git(top,['read-tree',head],index);
-  const touched=await applyProof(top,folder,index,proof,current!==head);
-  if(current===head)return;
-  const other=(await git(top,['diff','--no-renames','--name-only','-z',head,current])).toString().split('\0').filter(file=>file && !touched.has(file));
-  if(other.length){
-    const list=index+'.paths';
-    await writeFile(list,other.join('\0')+'\0',{flag:'wx'});
-    try{await git(top,['restore','--staged','--source='+current,'--pathspec-from-file='+list,'--pathspec-file-nul'],index);}
-    finally{await unlink(list);}
-  }
-}
-
-export type Proof=({diff:string}|{transfer:string})[];
-async function applyProof(top:string,folder:string,idx:string,proof:Proof,trackPaths:boolean) {
+  let ownerHead=head;
   const touched=new Set<string>();
+  const changed=['--no-renames','--name-only','-z'];
+
+  // Bring committed owner changes into the replay before the worker that saw them.
+  // Keep the accepted overlay on paths where the ledger still differs from the owner.
+  async function advanceOwner(next:string) {
+    if(next===ownerHead)return;
+    await git(top,['merge-base','--is-ancestor',ownerHead,next]);
+    const changes=await git(top,['diff',...changed,ownerHead,next]);
+    const restore=changes.toString().split('\0').filter(file=>file && !touched.has(file));
+    if(restore.length){
+      const list=index+'.paths';
+      await writeFile(list,restore.join('\0')+'\0',{flag:'wx'});
+      try{await git(top,['restore','--staged','--source='+next,'--pathspec-from-file='+list,'--pathspec-file-nul'],index);}
+      finally{await unlink(list);}
+    }
+    const pending=new Set((await git(top,['diff','--cached',...changed,next],index)).toString().split('\0'));
+    for(const file of touched)if(!pending.has(file))touched.delete(file);
+    ownerHead=next;
+  }
+
   for(const source of proof){
-    let patch:string;
+    let patch:string, observedHead:string|undefined;
     if('transfer' in source){
       const transfer=await object<Patch>(folder,'transfer',source.transfer);
+      observedHead=transfer.ownerHead;
       patch=path.join(folder,'patch-'+transfer.hash);
       if(digest(await readFile(patch))!==transfer.hash)throw new Error('Патч исполнителя повреждён.');
     }else{
       const name='turn-diff-'+digest(source.diff);
       await persist(folder,name,source.diff);patch=path.join(folder,name);
     }
-    const previous=trackPaths?scalar(await git(top,['write-tree'],idx)):null;
-    try{await git(top,['apply','--cached',patch],idx);}
+    if(!observedHead && source.snapshot && source.snapshot!==base){
+      observedHead=(await object<Snapshot>(folder,'snapshot',source.snapshot)).head??undefined;
+    }
+    if(observedHead)await advanceOwner(observedHead);
+    const previous=ownerHead!==current?scalar(await git(top,['write-tree'],index)):null;
+    try{await git(top,['apply','--cached',patch],index);}
     catch{throw new Error('Не удалось подтвердить состав коммита по патчу кодера.');}
     if(previous){
-      const files=await git(top,['diff','--cached','--name-only','--no-renames','-z',previous],idx);
+      const files=await git(top,['diff','--cached',...changed,previous],index);
       for(const file of files.toString().split('\0'))if(file)touched.add(file);
     }
   }
-  return touched;
+  await advanceOwner(current);
 }
 
 // The persisted commit object identifies an acknowledged commit even if the host reply was lost.
-export async function commitCandidate(input:{root:string;runId:string;branch:string;base:string;candidate:string;proof:({diff:string}|{transfer:string})[]},storage=storageRoot()){
+export async function commitCandidate(input:{root:string;runId:string;branch:string;base:string;candidate:string;proof:Proof},storage=storageRoot()){
   const root=await realpath(input.root),folder=await vault(root,input.runId,storage);
   const base=await object<Snapshot>(folder,'snapshot',input.base);
   const end=await object<Snapshot>(folder,'snapshot',input.candidate);

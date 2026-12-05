@@ -261,10 +261,11 @@ test('commit proof keeps the interrupted main-checkout turn and excludes untrans
     db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,turnId,message)
       VALUES (?,?,'coder','1',1,?,'{}',?,'never',?,'turn','work')`).run(id,run.id,state,env,id);
   }
-  db.prepare("INSERT INTO handoff_versions VALUES (?,'task_result','retry','{}')").run(run.id);
+  db.prepare("UPDATE handoff_attempts SET candidate='previous' WHERE runId=?").run(run.id);
+  db.prepare("INSERT INTO handoff_versions VALUES (?,'task_result','retry',?)").run(run.id,JSON.stringify({startSnapshot:'group-start'}));
   h.harness.sdk.stub('threads.events.list',({threadId}:{threadId:string})=>[
     {type:'turn/diff/updated',scope:{kind:'turn',turnId:'turn'},seq:1,data:{diff:threadId+' diff'}},
     {type:'turn/diff/updated',scope:{kind:'turn',turnId:'other'},seq:2,data:{diff:'unrelated'}}
   ]);
-  assert.deepEqual(await ledger.commitProof(run,h.bb),[{diff:'first diff'},{diff:'retry diff'}]);
+  assert.deepEqual(await ledger.commitProof(run,h.bb),[{diff:'first diff',snapshot:'previous'},{diff:'retry diff',snapshot:'group-start'}]);
 });

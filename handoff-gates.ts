@@ -1,3 +1,4 @@
+import type { Proof } from './handoff-candidate.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -146,7 +147,7 @@ export class GateLedger {
       .get(run.id,run.candidate,run.planVersion,role,round) as GateAttempt|undefined;
   }
   async commitProof(run:HandoffRun,bb:BbPluginApi){
-    const rows=this.db.prepare(`SELECT a.threadId,a.turnId,v.value FROM handoff_attempts a
+    const rows=this.db.prepare(`SELECT a.threadId,a.turnId,a.candidate,v.value FROM handoff_attempts a
       LEFT JOIN handoff_versions v ON v.runId=a.runId AND v.kind='task_result' AND v.version=a.id
       WHERE a.runId=? AND a.role='coder' AND a.threadId IS NOT NULL AND a.turnId IS NOT NULL AND
         ((a.state='completed' AND v.value IS NOT NULL) OR
@@ -155,11 +156,13 @@ export class GateLedger {
              AND result.kind='task_result' AND result.version=retry.id
            WHERE retry.runId=a.runId AND retry.taskId=a.taskId AND retry.role='coder'
              AND retry.state='completed' AND retry.rowid>a.rowid)))
-      ORDER BY a.rowid`).all(run.id,run.environmentId) as {threadId:string;turnId:string;value:string|null}[];
-    const proof:({transfer:string}|{diff:string})[]=[];
+      ORDER BY a.rowid`).all(run.id,run.environmentId) as {threadId:string;turnId:string;candidate:string|null;value:string|null}[];
+    const proof:Proof=[];
     for(const row of rows){
       const receipt=row.value?JSON.parse(row.value):null;
-      if(receipt?.applied&&receipt.patch){proof.push({transfer:receipt.patch});continue;}
+      const snapshot=receipt?.startSnapshot??row.candidate;
+      const origin=snapshot?{snapshot}:{};
+      if(receipt?.applied&&receipt.patch){proof.push({...origin,transfer:receipt.patch});continue;}
       let cursor=0,diff='';
       for(;;){
         const events=await bb.sdk.threads.events.list({threadId:row.threadId,types:['turn/diff/updated'],order:'asc',afterSeq:String(cursor),limit:'100'});
@@ -167,7 +170,7 @@ export class GateLedger {
         if(events.length<100)break;
         const next=events.at(-1)!.seq;if(next<=cursor)throw new Error('Неполный журнал изменений кодера.');cursor=next;
       }
-      if(diff)proof.push({diff});
+      if(diff)proof.push({...origin,diff});
     }
     return proof;
   }

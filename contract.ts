@@ -35,16 +35,18 @@ export type ChipScoringInput = z.infer<typeof chipScoringInput>;
 const rootInput = z.object({ root: z.string().min(1).max(4096) }).strict();
 const rootPlan = z.object({ root: z.string().min(1), options: planOptions });
 const runFolder = z.object({root:z.string(),runId:z.string().uuid()});
+const proofSource=z.object({snapshot:z.string().optional()});
+const proofSchema=z.array(z.union([proofSource.extend({diff:z.string()}),proofSource.extend({transfer:z.string()})]));
 export const hostContract = defineRpcContract({
   reviewHelper:{input:z.object({root:z.string(),operation:z.enum(['prepare','finish']),payload:z.string()}),output:z.string()},
   saveTaskReport:{input:runFolder.extend({file:z.string()}),output:z.object({file:z.string(),hash:z.string()})},
-  commitCandidate:{input:runFolder.extend({base:z.string(),candidate:z.string(),branch:z.string().min(1),proof:z.array(z.union([z.object({diff:z.string()}),z.object({transfer:z.string()})]))}),output:z.object({status:z.enum(['committed','no_changes']),sha:z.string().nullable()})},
+  commitCandidate:{input:runFolder.extend({base:z.string(),candidate:z.string(),branch:z.string().min(1),proof:proofSchema}),output:z.object({status:z.enum(['committed','no_changes']),sha:z.string().nullable()})},
   releaseCandidateFiles:{input:runFolder,output:z.object({released:z.literal(true)})},
   captureCandidate:{input:runFolder.extend({git:z.boolean(),exclude:z.array(z.string())}),output:z.object({id:z.string(),head:z.string().nullable()})},
   candidateDiff:{input:runFolder.extend({base:z.string(),candidate:z.string()}),output:z.object({files:z.array(z.string()),deleted:z.array(z.string()),diff:z.string(),base:z.string(),candidate:z.string()})},
   preparePatch:{input:runFolder.extend({worker:z.string(),attempt:z.string(),sha:z.string(),exclude:z.array(z.string())}),output:z.object({id:z.string(),files:z.array(z.string())})},
   applyPatch:{input:runFolder.extend({id:z.string(),recover:z.boolean()}),output:z.object({applied:z.literal(true)})},
-  checkpointGroup: { input:z.object({root:z.string(),docs:z.array(documentSchema),branch:z.string().min(1),accepted:z.object({runId:z.string().uuid(),base:z.string(),candidate:z.string(),proof:z.array(z.union([z.object({diff:z.string()}),z.object({transfer:z.string()})]))}).optional()}),output:z.object({sha:z.string()}) },
+  checkpointGroup: { input:z.object({root:z.string(),docs:z.array(documentSchema),branch:z.string().min(1),accepted:z.object({runId:z.string().uuid(),base:z.string(),candidate:z.string(),proof:proofSchema}).optional()}),output:z.object({sha:z.string()}) },
   planDestination: { input: rootPlan, output: destinationSchema },
   preparePlanBranch: { input: rootPlan.extend({ destination: destinationSchema }), output: z.object({ ok: z.literal(true) }) },
   loadManifest: { input: rootPlan.extend({ entry: z.string(), evidence: evidenceSchema }), output: manifestSchema },
