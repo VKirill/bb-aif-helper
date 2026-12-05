@@ -18,7 +18,8 @@ const renderSlot: typeof baseRenderSlot = (registration, props, options) => base
 });
 const { experimental_makePanelController } = await import('@get-bb/plugin-sdk/testing');
 const { fireEvent, waitFor, act, within } = await import('@testing-library/react');
-const { createElement, useState } = await import('react');
+const { createElement, useLayoutEffect, useState } = await import('react');
+const { useComposer } = await import('@get-bb/plugin-sdk/app');
 const app = await loadPluginApp(() => import('../app.tsx'));
 const cardId = '11111111-1111-4111-8111-111111111111';
 const props = { attributes: { phase: 'plan', card: cardId }, source: `::aif-chat{phase="plan" card="${cardId}"}`, message: { id: 'msg_1', threadId: 'thr_test', turnId: 'turn_1', projectId: 'proj_test' }, openWorkspaceFile: null };
@@ -990,6 +991,36 @@ test('suggested command submits the composer draft once and a double click canno
     assert.equal((submit.experimental_data as any).source, 'aif-chat');
     assert.equal((submit.experimental_data as any).commandId, 'aif-roadmap');
     await waitFor(() => assert.equal(dismissals, 1));
+    assert.equal(slot.inspection.composer.text, '');
+  } finally { slot.lifecycle.unmount(); }
+});
+test('a fix suggestion submits after BB sees the inserted command in the initially empty composer', async () => {
+  const command = '$aif-fix Исправить ошибки наблюдателя';
+  let renderedText = '';
+  function ComposerWithSuggestion() {
+    const { text } = useComposer();
+    useLayoutEffect(() => { renderedText = text; }, [text]);
+    return createElement(banner.component, {});
+  }
+  const slot = renderSlot({ component: ComposerWithSuggestion }, {}, {
+    composer: {
+      scope: { kind: 'thread', threadId: 'thr_test' },
+      // BB's submit guard uses the view from the last render.
+      get submittingBlockedReason() { return renderedText ? null : 'Type a message first.'; },
+    },
+    rpc: {
+      suggestions: () => ({ ...suggestedData(), items: [{ id: 'aif-fix', command, available: true, reason: 'Исправить замечания' }] }),
+      runSuggestion: () => ({ sent: false, message: 'Команда подставлена в поле ввода.', command }),
+      dismissSuggestion: () => ({ dismissed: true }),
+    },
+  });
+  try {
+    assert.equal(slot.inspection.composer.text, '');
+    fireEvent.click(await slot.findByRole('button', { name: command }));
+    await waitFor(() => {
+      assert.equal(slot.queryByRole('alert')?.textContent, undefined);
+      assert.equal(slot.inspection.composer.submits.length, 1);
+    });
     assert.equal(slot.inspection.composer.text, '');
   } finally { slot.lifecycle.unmount(); }
 });

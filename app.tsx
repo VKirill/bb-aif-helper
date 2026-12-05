@@ -2,6 +2,7 @@ import { Input } from '@/components/ui/input';
 import { useIsCompactViewport } from '@/components/ui/hooks/use-compact-viewport';
 import { type Research, profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_useThreadContextKind, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft } from './contract.ts';
 import type { DelegationChoice, DelegationRole } from './delegation.ts';
@@ -1266,9 +1267,15 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
         const result = await rpc.call('runSuggestion', { ...input, fingerprint: data.fingerprint, requestId: crypto.randomUUID() });
         if (result.stale || !result.command) { if (mounted.current) setNotice(result.message); return; }
         const next = chipDraft(composer.draft, result.command, id);
-        composer.replace({ text: next.text, mentions: next.mentions });
-        if (next.submit) await composer.submit({ experimental_mode: 'queue-if-active', experimental_data: result.data ?? null });
-        else composer.focus();
+        const draft = { text: next.text, mentions: next.mentions };
+        if (next.submit) {
+          // BB's submit guard reads the rendered composer state as well as the current draft.
+          flushSync(() => composer.replace(draft));
+          await composer.submit({ experimental_mode: 'queue-if-active', experimental_data: result.data ?? null });
+        } else {
+          composer.replace(draft);
+          composer.focus();
+        }
         await rpc.call('dismissSuggestion', input);
         if (mounted.current && !next.submit) setNotice(result.message);
       }
