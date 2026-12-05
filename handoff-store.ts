@@ -5,7 +5,7 @@ import { handoffRunSchema, type HandoffRun } from './model.ts';
 
 type Database = ReturnType<BbPluginApi['storage']['database']>;
 type Phase = HandoffRun['phase'];
-export type Selection = { providerId: string; model: string; reasoningLevel: string | null };
+export type Selection = { providerId: string; model: string; reasoningLevel: string | null; serviceTier?: string | null };
 export type AttemptSpec = {
   role: 'coder' | 'planner' | 'grilling' | 'improve' | 'peer' | 'task_check' | 'formatter' | 'fast_fix' | 'verify' | 'review' | 'check' | 'tests' | 'security';
   resume?: 'resume_if_available' | 'never'; environmentId?: string; copy?: WorkerCopy;

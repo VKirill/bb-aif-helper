@@ -5,7 +5,7 @@ import plugin from '../server.ts';
 import { snapshot } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
 import { childModel } from '../child-model.ts';
-import { aifMentionItems } from '../aif-mode.ts';
+import { aifMentionItems, normalizeScopePath, resolveCanonicalScope, resolveEffectiveWorkflowMode } from '../aif-mode.ts';
 
 async function setup() {
   const value = snapshot(); value.actions = workflowActions(value);
@@ -169,4 +169,141 @@ test('aif-scout skill ties waiting to the launch method: wait-worker for BB thre
   assert.match(skill, /дочерний BB-тред жди через `bb plugin run aif-chat wait-worker --worker <id> --json`/);
   assert.match(skill, /нативного субагента жди механизмом провайдера/);
   assert.match(skill, /при последовательном выполнении сразу сохраняй результат ветви в `corpus\/<angle-id>\.md`/);
+});
+
+test('scope path normalization and canonical resolution separate sections from project roots', () => {
+  assert.equal(normalizeScopePath('/private/var/folders/demo/'), '/var/folders/demo');
+  assert.equal(normalizeScopePath('C:\\Work\\Clients\\ett22.ru\\'), 'c:/Work/Clients/ett22.ru');
+
+  const sources = [{ hostId: 'h1', path: '/workspace/clients' }];
+  const rootScope = resolveCanonicalScope({ projectId: 'proj_c', hostId: 'h1', path: '/workspace/clients/', projectName: 'Клиенты' }, sources);
+  assert.equal(rootScope.scopeLevel, 'project');
+  assert.equal(rootScope.scopeKey, 'project:proj_c');
+  assert.equal(rootScope.scopeLabel, 'Клиенты');
+
+  const secScope = resolveCanonicalScope({ projectId: 'proj_c', hostId: 'h1', path: '/workspace/clients/ett22.ru/' }, sources);
+  assert.equal(secScope.scopeLevel, 'section');
+  assert.equal(secScope.scopeKey, 'folder:proj_c:h1:/workspace/clients/ett22.ru');
+  assert.equal(secScope.scopeLabel, 'ett22.ru');
+
+  const personal = resolveCanonicalScope({ projectId: 'proj_personal', hostId: 'h1', path: '/tmp/scratch' }, []);
+  assert.equal(personal.scopeLevel, 'section');
+  assert.equal(personal.scopeKey, 'folder:proj_personal:h1:/tmp/scratch');
+
+  const store = new Map<string, 'off' | 'aif' | 'handoff'>([['project:proj_c', 'aif']]);
+  const inherited = resolveEffectiveWorkflowMode(secScope, k => store.get(k) ?? null, false);
+  assert.deepEqual(inherited, { mode: 'aif', matchedKey: 'project:proj_c', inherited: true, projectMode: 'aif' });
+  store.set(secScope.scopeKey, 'handoff');
+  const overridden = resolveEffectiveWorkflowMode(secScope, k => store.get(k) ?? null, false);
+  assert.deepEqual(overridden, { mode: 'handoff', matchedKey: secScope.scopeKey, inherited: false, projectMode: 'aif' });
+});
+
+test('workflowMode remembers per-section modes independently, resolves project-folders folderId, and falls back for worktrees', async () => {
+  const value = snapshot(); value.actions = workflowActions(value);
+  const envs: Record<string, any> = {
+    env_ett: { id: 'env_ett', projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/ett22.ru', status: 'ready', lifecycle: { phase: 'active' }, workspaceProvisionType: null },
+    env_aura: { id: 'env_aura', projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/aura-lab.ru', status: 'ready', lifecycle: { phase: 'active' }, workspaceProvisionType: null },
+    env_new: { id: 'env_new', projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/new-site.ru', status: 'ready', lifecycle: { phase: 'active' }, workspaceProvisionType: null },
+    env_wt: { id: 'env_wt', projectId: 'proj_clients', hostId: 'h1', path: '/tmp/bb-wt/branch-1', status: 'ready', lifecycle: { phase: 'active' }, workspaceProvisionType: 'managed-worktree' },
+  };
+  const threads: Record<string, any> = {
+    thr_ett: makeThreadResponse({ id: 'thr_ett', projectId: 'proj_clients', environmentId: 'env_ett', status: 'idle', runtime: { displayStatus: 'idle' } }),
+    thr_aura: makeThreadResponse({ id: 'thr_aura', projectId: 'proj_clients', environmentId: 'env_aura', status: 'idle', runtime: { displayStatus: 'idle' } }),
+    thr_new: makeThreadResponse({ id: 'thr_new', projectId: 'proj_clients', environmentId: 'env_new', status: 'idle', runtime: { displayStatus: 'idle' } }),
+    thr_wt: makeThreadResponse({ id: 'thr_wt', projectId: 'proj_clients', environmentId: 'env_wt', status: 'idle', runtime: { displayStatus: 'idle' } }),
+  };
+  const h = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
+    sdk: {
+      threads: { get: async ({ threadId }: { threadId: string }) => threads[threadId], events: { list: async () => [] }, output: async () => ({ output: null }), interactions: { list: async () => [] } },
+      environments: { get: async ({ environmentId }: { environmentId: string }) => envs[environmentId] },
+      projects: { get: async () => ({ id: 'proj_clients', kind: 'standard', name: 'Клиенты', gitRemoteUrl: null, createdAt: 1, updatedAt: 1,
+        sources: [{ id: 's1', projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients', type: 'local_path', isDefault: true, createdAt: 1, updatedAt: 1 }] }) },
+      plugins: { callRpc: async ({ pluginId, method }: any) => {
+        if (pluginId === 'project-folders' && method === 'list') {
+          return { folders: [{ id: 'fld_ett', projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/ett22.ru', name: 'ETT22' }] };
+        }
+        throw new Error('unexpected rpc');
+      } },
+    },
+    experimental_callHostRpc: async () => structuredClone(value),
+  });
+  await plugin(h.bb);
+  try {
+    const rpc = h.harness.behavior.callRpc.bind(h.harness.behavior);
+    const provider = h.harness.inspection.registrations.agentConfigurationProvider!;
+
+    // Set Handoff on ett22.ru and AI Factory on aura-lab.ru.
+    const ettMode = await rpc('setWorkflowMode', { threadId: 'thr_ett', mode: 'handoff' }) as any;
+    assert.equal(ettMode.mode, 'handoff');
+    assert.equal(ettMode.scopeLevel, 'section');
+    assert.equal(ettMode.scopeLabel, 'ett22.ru');
+    assert.equal(ettMode.inherited, false);
+
+    const auraMode = await rpc('setAifMode', { threadId: 'thr_aura', on: true }) as any;
+    assert.equal(auraMode.on, true);
+
+    // Sibling section new-site.ru stays off until project default changes.
+    assert.equal((await rpc('workflowMode', { threadId: 'thr_new' }) as any).mode, 'off');
+    assert.equal((await rpc('workflowMode', { threadId: 'thr_new' }) as any).inherited, true);
+
+    // Querying by project-folders folderId hits the exact same ett22.ru section record.
+    const byFolder = await rpc('workflowMode', { projectId: 'proj_clients', folderId: 'fld_ett' }) as any;
+    assert.equal(byFolder.mode, 'handoff');
+    assert.equal(byFolder.scopeKey, ettMode.scopeKey);
+    assert.equal(byFolder.scopeLabel, 'ETT22');
+
+    // bb.agents.configure injects AI Factory instructions ONLY for aura-lab.ru.
+    const cfg = (path: string, provision: 'managed-worktree' | null = null) => provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_clients' }, host: { id: 'h1' }, environment: { path, workspaceProvisionType: provision }, thread: { parentThreadId: null },
+    })).instructions ?? '';
+    assert.match(cfg('/workspace/clients/aura-lab.ru'), /## AI Factory mode/);
+    assert.doesNotMatch(cfg('/workspace/clients/ett22.ru'), /## AI Factory mode/);
+    assert.doesNotMatch(cfg('/workspace/clients/new-site.ru'), /## AI Factory mode/);
+
+    // Set project-level default to 'aif': new-site.ru and managed worktree inherit 'aif', ett22.ru keeps 'handoff'.
+    await rpc('setWorkflowMode', { projectId: 'proj_clients', mode: 'aif' });
+    assert.equal((await rpc('workflowMode', { threadId: 'thr_new' }) as any).mode, 'aif');
+    assert.equal((await rpc('workflowMode', { threadId: 'thr_wt' }) as any).mode, 'aif');
+    assert.equal((await rpc('workflowMode', { threadId: 'thr_wt' }) as any).scopeLevel, 'project');
+    assert.equal((await rpc('workflowMode', { threadId: 'thr_ett' }) as any).mode, 'handoff');
+    assert.match(cfg('/tmp/bb-wt/branch-1', 'managed-worktree'), /## AI Factory mode/);
+
+    // Reset ett22.ru back to project inheritance.
+    const reset = await rpc('setWorkflowMode', { threadId: 'thr_ett', mode: null }) as any;
+    assert.equal(reset.mode, 'aif');
+    assert.equal(reset.inherited, true);
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('enableHandoff remembers handoff for next sessions across reload and stopHandoff(false) clears it', async () => {
+  const planner = { providerId: 'codex', model: 'plan', reasoningLevel: 'high' };
+  const thread = makeThreadResponse({ id: 'thr_h', projectId: 'proj_h', environmentId: 'env_h', providerId: 'codex', status: 'idle', runtime: { displayStatus: 'idle' } });
+  let h = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
+    experimental_callHostRpc: async ({ method }) => method === 'handoffEntryFacts' ? { explore: true, grilling: true, branch: 'main' } : 'normal',
+  });
+  const stub = () => {
+    h.harness.sdk.stub('threads.get', () => thread);
+    h.harness.sdk.stub('threads.list', () => [thread]);
+    h.harness.sdk.stub('threads.interactions.list', () => []);
+    h.harness.sdk.stub('threads.defaultExecutionOptions', () => planner);
+    h.harness.sdk.stub('threads.events.list', () => []);
+    h.harness.sdk.stub('threads.stop', () => ({ ok: true }));
+    h.harness.sdk.stub('threads.update', () => thread);
+    h.harness.sdk.stub('environments.get', () => ({ id: 'env_h', projectId: 'proj_h', hostId: 'h1', path: '/workspace/proj', status: 'ready', lifecycle: { phase: 'active' } }));
+    h.harness.sdk.stub('projects.get', () => ({ id: 'proj_h', kind: 'standard', name: 'Proj H', gitRemoteUrl: null, createdAt: 1, updatedAt: 1,
+      sources: [{ id: 's1', projectId: 'proj_h', hostId: 'h1', path: '/workspace/proj', type: 'local_path', isDefault: true, createdAt: 1, updatedAt: 1 }] }));
+    h.harness.sdk.stub('providers.models', async () => ({ providers: [{ id: 'codex', available: true }], models: [{ model: 'plan', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] }));
+  };
+  stub(); await plugin(h.bb);
+  try {
+    await h.harness.behavior.callRpc('enableHandoff', { threadId: 'thr_h', previous: planner });
+    h = await h.harness.lifecycle.reload(plugin); stub();
+    const afterReload = await h.harness.behavior.callRpc('workflowMode', { projectId: 'proj_h' }) as any;
+    assert.equal(afterReload.mode, 'handoff');
+    await h.harness.behavior.callRpc('stopHandoff', { threadId: 'thr_h', toAif: false });
+    const afterStop = await h.harness.behavior.callRpc('workflowMode', { projectId: 'proj_h' }) as any;
+    assert.equal(afterStop.mode, 'off');
+  } finally { await h.harness.lifecycle.dispose(); }
 });

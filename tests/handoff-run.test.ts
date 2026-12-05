@@ -250,3 +250,37 @@ for (const refused of [true, false]) test(refused
   assert.equal(runtime.attempts(run.id)[0].state, refused ? 'cancelled' : 'uncertain');
   assert.equal(spawns, 1);
 });
+
+test('Handoff worker threads never recurse into spawn-checker or spawn-worker and watchdog flags stalled active workers', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb, 60_000);
+  const run = store.start(origin);
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run.id, effect.taskId);
+  const workerEffect = { ...effect, role: 'verify' as const, taskId: null, selection: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'high', serviceTier: 'fast' } };
+  store.transition({ runId: run.id, eventId: 'verify-start', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'verify' }, {}, workerEffect);
+  const attempt = runtime.attempts(run.id)[0];
+  const child = makeThreadResponse({ id: 'handoff-verify-child', providerId: 'claude-code', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'active', updatedAt: Date.now() - 120_000 });
+  const msg = (store.db.prepare('SELECT message FROM handoff_attempts WHERE id=?').get(attempt.id) as { message: string }).message;
+  h.harness.sdk.stub('threads.spawn', () => child);
+  h.harness.sdk.stub('threads.get', () => child);
+  h.harness.sdk.stub('environments.get', () => ({ id: origin.environmentId, hostId: origin.hostId, projectId: origin.projectId, path: '/proj', status: 'ready', lifecycle: { phase: 'active' } }));
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'req-1', input: [{ type: 'text', text: msg }], execution: { model: 'sonnet', reasoningLevel: 'high' } } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'turn-1' }, data: { clientRequestId: 'req-1', providerThreadId: 'sess-1' } },
+  ]);
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  await runtime.sweep(); // dispatch
+  await runtime.sweep(); // reconcile -> detects stall > 60s
+  assert.match(runtime.attempts(run.id)[0].reason ?? '', /не проявляет активности/);
+
+  const checker = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'handoff-verify-child', '--role', 'verify', '--brief', '/tmp/b.md', '--json']);
+  assert.equal(checker.exitCode, 0);
+  assert.equal(JSON.parse(checker.stdout!).delegated, false);
+
+  const worker = await h.harness.behavior.runCli(['spawn-worker', '--thread', 'handoff-verify-child', '--target', 'plan.md', '--task', '1', '--brief', '/tmp/b.md']);
+  assert.equal(worker.exitCode, 1);
+  assert.match(worker.stderr ?? '', /Handoff/);
+});

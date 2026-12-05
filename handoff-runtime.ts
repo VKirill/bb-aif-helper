@@ -54,7 +54,7 @@ function evidence(rows: Events, message: string) {
 
 export class HandoffRuntime {
   private running: Promise<void> | null = null;
-  constructor(private store: HandoffStore, private bb: BbPluginApi) {}
+  constructor(private store: HandoffStore, private bb: BbPluginApi, private stallTimeoutMs = 15 * 60_000) {}
   private get db() { return this.store.db; }
   private get threads() { return this.bb.sdk.threads; }
 
@@ -167,14 +167,15 @@ export class HandoffRuntime {
     if (this.db.prepare("SELECT 1 FROM handoff_attempts WHERE runId=? AND id<>? AND (state='uncertain' OR (state='sent' AND reason IS NOT NULL))").get(run.id, a.id)) return;
     const selection = JSON.parse(a.requested) as Selection;
     const target = await this.target(a, run);
-    if (!selection.model || selection.providerId !== 'codex' || (target && target.providerId !== selection.providerId)) {
-      throw new EvidenceError('Выбор модели Codex недоступен для этой попытки.');
+    if (!selection.model || !selection.providerId || (target && target.providerId !== selection.providerId)) {
+      throw new EvidenceError('Выбор модели недоступен для этой попытки.');
     }
     if (this.store.get(run.id).stopping) return;
     // Commit the uncertain boundary before crossing the process boundary, including the resume destination.
     if (!this.db.prepare("UPDATE handoff_attempts SET state='uncertain', threadId=?, reason=NULL WHERE id=? AND state='reserved' AND reason IS NOT ?")
       .run(target?.id ?? null, a.id, spawnRejected).changes) return;
-    const execution = { model: selection.model, reasoningLevel: selection.reasoningLevel ?? undefined };
+    const execution = { model: selection.model, reasoningLevel: selection.reasoningLevel ?? undefined,
+      ...(selection.serviceTier ? { serviceTier: selection.serviceTier } : {}) };
     this.bb.log.debug(`handoff dispatch attempt=${a.id} model=${selection.model}`);
     if (target) {
       await this.threads.send({ threadId: target.id, input: [{ type: 'text', text: a.message, mentions: [] }], mode: 'start', ...execution });
@@ -283,10 +284,13 @@ export class HandoffRuntime {
     const selected = JSON.parse(a.requested) as Selection;
     const mismatch = selected.providerId !== t.providerId || (trace.execution && (selected.model !== trace.execution.model ||
       (selected.reasoningLevel !== null && selected.reasoningLevel !== trace.execution.reasoning))) || (trace.fallback && trace.fallback.to !== selected.model);
+    const stalled = !trace.status && t.status === 'active' && typeof t.updatedAt === 'number' && t.updatedAt > 0
+      && this.stallTimeoutMs > 0 && Date.now() - t.updatedAt > this.stallTimeoutMs;
     const reason = mismatch ? 'Отправленный выбор модели или reasoning расходится со снимком роли.' :
       trace.status && trace.status !== 'completed' ? 'Попытка прервана. Требуется возобновление.' :
       trace.status === 'completed' && !trace.output ? 'Завершённый turn не содержит отчёта.' :
-      !trace.status && t.status === 'idle' && !owned.length ? 'BB ожидает. Завершение этой попытки не подтверждено.' : null;
+      !trace.status && t.status === 'idle' && !owned.length ? 'BB ожидает. Завершение этой попытки не подтверждено.' :
+      stalled ? `Исполнитель не проявляет активности дольше ${Math.round(this.stallTimeoutMs / 60_000)} мин. Остановите или перезапустите Run.` : null;
     this.db.prepare(`UPDATE handoff_attempts SET state='sent',threadId=?,environmentId=?,turnId=?,requestId=?,sessionId=?,effective=?,reportedModel=?,fallback=?,reason=? WHERE id=?`)
       .run(t.id,a.environmentId, trace.turnId, trace.requestId, trace.sessionId, trace.execution ? JSON.stringify({ ...trace.execution, providerId: t.providerId }) : null,
         trace.fallback?.to ?? null, trace.fallback ? JSON.stringify(trace.fallback) : null, reason, a.id);

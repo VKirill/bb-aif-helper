@@ -7,8 +7,8 @@ import { taskCheckCommands } from './handoff-plan.ts';
 import type { ResultContext,Rework } from './handoff-results.ts';
 import type { ReviewPacket,SavedReview } from './handoff-review.ts';
 import { filesOverlap } from './parallel-plan.ts';
-import { checkCommandsInMarkdown, checksByPhase, matchesCheckCommand, shellArg } from './handoff-commands.ts';
-import { checkCommands } from './handoff-settings.ts';
+import { checkCommandsInMarkdown, checksByPhase, matchesCheckCommand, sameWorkspaceDir, shellArg } from './handoff-commands.ts';
+import { checkCommands, HANDOFF_WORKER_GUARD, skillPrefix } from './handoff-settings.ts';
 import type { HandoffRun } from './model.ts';
 import type { AttemptSpec,HandoffStore } from './handoff-store.ts';
 
@@ -19,6 +19,10 @@ const criterion=z.object({id:z.string(),action:z.string().min(1),observation:z.s
 const evidence=z.object({candidate:z.string(),plan:z.string(),criteria:z.array(criterion)});
 function documentCommand(m:Manifest){
   return 'sha256sum -- '+m.documents.map(d=>shellArg(d.path)).join(' ');
+}
+function documentNodeCommand(m:Manifest){
+  const files=JSON.stringify(m.documents.map(d=>d.path));
+  return `node -e ${shellArg(`const fs=require('fs'),c=require('crypto');for(const p of ${files})console.log(c.createHash('sha256').update(fs.readFileSync(p)).digest('hex')+'  '+p)`)}`;
 }
 export function verifyCriteria(m:Manifest,brief:unknown){
   const checkout=checksByPhase(m.verification).verify;
@@ -74,11 +78,12 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'>,run:Han
   try{report=evidence.parse(reportBlock('handoff-verify',parsed.prose));}catch{return retry('Отсутствуют свидетельства Verify '+attempt.id);}
   if(report.plan!==m.version||report.candidate!==run.candidate)return retry('Verify проверял другую редакцию.');
   const checksum=documentCommand(m);
+  const nodeChecksum=documentNodeCommand(m);
   const latest=(command:string)=>facts.reduce<Fact|undefined>((last,fact)=>
     matchesCheckCommand(fact.command,command)&&(!last||fact.seq>last.seq)?fact:last,undefined);
-  const docs=latest(checksum);
+  const docs=[latest(checksum),latest(nodeChecksum)].filter((f):f is Fact=>!!f).sort((a,b)=>b.seq-a.seq)[0];
   if(!docs||docs.exit!==0||!m.documents.every(d=>docs.output.split(/\r?\n/).includes(hash(d.text)+'  '+d.path)))return retry('Нет подтверждения чтения всех документов Run.');
-  const commands=[...new Set(criteria.flatMap(c=>c.commands))].filter(command=>!matchesCheckCommand(command,checksum));
+  const commands=[...new Set(criteria.flatMap(c=>c.commands))].filter(command=>!matchesCheckCommand(command,checksum)&&!matchesCheckCommand(command,nodeChecksum));
   if(!commands.length)return retry('План не задаёт команд для независимой проверки обязательных критериев.');
   const recorded=new Map(commands.map(command=>[command,latest(command)]));
   const observed=criteria.map(c=>{
@@ -174,7 +179,8 @@ export class GateLedger {
       this.save(run,'execution','rework',rework);
       const history=this.db.prepare('SELECT id,role,round,threadId FROM handoff_attempts WHERE runId=?').all(run.id);
       this.move(run,'request_rework',reason,{phase:'implementing',taskId,reason:null,...(source==='owner'?{candidate:run.candidate,reviewRound:0,verifyRound:0}:{})},{role:'coder',taskId,round:run.revision,selection:coder,resume:source==='verify'?'resume_if_available':'never',
-        message:['Исправь только '+scope+' по правилам $aif-implement. Последнее поручение действует при закрытом checklist. Без FIX_PLAN, смены ветки, коммита, изменения плана или выдачи другим агентам.',
+        message:[`Исправь только ${scope} по правилам ${skillPrefix(c.settings.coder?.providerId)}aif-implement. Последнее поручение действует при закрытом checklist. Без FIX_PLAN, смены ветки, коммита, изменения плана или выдачи другим агентам.`,
+          HANDOFF_WORKER_GUARD,
           'Запрос: '+run.request,'Ссылки на вложения: '+JSON.stringify(run.contextRefs),'Бриф: '+JSON.stringify(c.brief),'План: '+m.entry+' '+run.acceptedVersion,
           ...tasks.map(task=>'Task '+task.id+': '+task.detail),'Кандидат: '+run.candidate,
           'Предыдущие попытки: '+JSON.stringify(history),'Замечания и наблюдаемое поведение:',reason,'Исправь и проверь. Перечисли исправленные и оставшиеся ID с причинами.'].join('\n')});
@@ -189,7 +195,7 @@ export async function gateFacts(bb:BbPluginApi,a:GateAttempt,root:string){
     for(const row of rows){
       if(row.type!=='item/completed'||row.scope.kind!=='turn'||row.scope.turnId!==a.turnId)continue;
       const i=row.data.item;
-      if(i.type==='commandExecution'&&i.cwd===root&&!i.approvalStatus&&typeof i.exitCode==='number'&&['completed','failed'].includes(i.status))
+      if(i.type==='commandExecution'&&sameWorkspaceDir(i.cwd,root)&&!i.approvalStatus&&typeof i.exitCode==='number'&&['completed','failed'].includes(i.status))
         facts.push({seq:row.seq,command:i.command,output:i.aggregatedOutput??'',exit:i.exitCode});
     }
     if(rows.length<100)return facts;
@@ -223,9 +229,10 @@ export class HandoffVerify extends GateLedger {
     const criteria=verifyCriteria(m,c.brief);
     if(!a||manual){
       if(!c.settings.verifier)throw new Error('Не выбрана модель Verify.');
-      const message=[checkCommands(c.settings).verify,'Независимо проверь сохранённый план до штатного выбора по ветке. Рабочая папка '+c.root,
+      const message=[checkCommands(c.settings).verify,HANDOFF_WORKER_GUARD,'Независимо проверь сохранённый план до штатного выбора по ветке. Рабочая папка '+c.root,
         'План '+m.entry+' · принят '+run.acceptedVersion+' · прогресс '+m.version,'Документы: '+m.documents.map(d=>d.path).join(', '),
         'В поле plan укажи версию комплекта документов с пометкой «прогресс». Прочитай документы и проверь SHA-256 каждого файла отдельным вызовом:',documentCommand(m),
+        'Если sha256sum недоступен (например, на Windows), выполни:',documentNodeCommand(m),
         'Ожидаемый вывод команды:',...m.documents.map(d=>hash(d.text)+'  '+d.path),
         'Кандидат '+run.candidate,'CHANGED_FILES='+JSON.stringify(delta.files),'Существующие пути для lint: '+JSON.stringify(delta.files.filter(f=>!delta.deleted?.includes(f))),
         ...(prior?[heading,JSON.stringify(prior),'Это факты предыдущего кандидата. Учитывай их при оценке оснований исправления. Текущий кандидат проверь заново.']:[]),

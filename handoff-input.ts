@@ -9,7 +9,7 @@ import type { HandoffRuntime } from './handoff-runtime.ts';
 import type { HandoffRun } from './model.ts';
 import { briefInstructions } from './handoff-planning.ts';
 import grillingText from './lib/grilling-text.json' with { type: 'json' };
-import type { Research, Settings } from './handoff-settings.ts';
+import { skillPrefix, type Research, type Settings } from './handoff-settings.ts';
 
 type View = z.infer<typeof handoffModeView>;
 type Mode = View & { since: number; readThrough?: number; projectId: string; environmentId: string; hostId: string; branch: string | null;
@@ -33,7 +33,8 @@ export class HandoffInput {
     const m = this.read(threadId);
     if (m && m.settings.explore !== false && (['arming','armed'].includes(m.mode) || (m.mode === 'active' && this.store.latest(threadId)?.phase === 'grilling'))) {
       const grill = m.settings.grilling !== false;
-      const command = grill ? '$aif-explore --grilling' : '$aif-explore';
+      const prefix = skillPrefix(m.planner?.providerId);
+      const command = grill ? `${prefix}aif-explore --grilling` : `${prefix}aif-explore`;
       const embedded = grill && m.nativeGrilling === false ? '\n\nПрименяй это дополнение перед базовыми инструкциями aif-explore:\n' + grillingText : '';
       return 'Вызови ' + command + ' ' + interviewInstructions + embedded;
     }
@@ -112,7 +113,8 @@ export class HandoffInput {
     if (patch && !ctx.research.offered) throw new Error('Исследование уже включено в меню Handoff.');
     const planner = ctx.settings.explore ? ctx.settings.exploreModel : ctx.settings.planner;
     if (!planner) throw new Error('Выберите модель в настройках Handoff.');
-    if (planner.model !== m.planner?.model || planner.reasoningLevel !== m.planner?.reasoningLevel)
+    const thread = await this.bb.sdk.threads.get({ threadId });
+    if (planner.providerId === thread.providerId && (planner.model !== m.planner?.model || planner.reasoningLevel !== m.planner?.reasoningLevel))
       await this.bb.sdk.threads.update({ threadId, model: planner.model, reasoningLevel: planner.reasoningLevel });
     this.db.transaction(() => {
       if (patch) {
@@ -129,17 +131,19 @@ export class HandoffInput {
   private async arm(threadId: string, mode: Mode) {
     const threads = this.bb.sdk.threads;
     const thread = await threads.get({ threadId });
-    if (thread.providerId !== 'codex' || thread.environmentId !== mode.environmentId) {
-      this.save(threadId, { ...mode, mode: 'off', reason: 'Для Handoff нужен тред Codex в выбранной среде.' });
+    if (thread.environmentId !== mode.environmentId) {
+      this.save(threadId, { ...mode, mode: 'off', reason: 'Для Handoff нужен тред в выбранной среде.' });
       return;
     }
     const saved = await threads.defaultExecutionOptions({ threadId });
-    const previous = mode.previous ?? (saved ? { providerId: 'codex', model: saved.model, reasoningLevel: saved.reasoningLevel } : null);
-    mode = { ...mode, mode: 'arming', previous, reason: 'Подготовка сессии Codex.' };
+    const previous = mode.previous ?? (saved ? { providerId: thread.providerId, model: saved.model, reasoningLevel: saved.reasoningLevel } : null);
+    mode = { ...mode, mode: 'arming', previous, reason: 'Подготовка сессии Handoff.' };
     this.save(threadId, mode);
     await threads.stop({ threadId });
     if (await this.busy(threadId)) { this.save(threadId, { ...mode, reason: 'Ожидается подтверждение освобождения сессии.' }); return; }
-    await threads.update({ threadId, model: mode.planner!.model, reasoningLevel: mode.planner!.reasoningLevel });
+    if (mode.planner && mode.planner.providerId === thread.providerId) {
+      await threads.update({ threadId, model: mode.planner.model, reasoningLevel: mode.planner.reasoningLevel });
+    }
     const last = await threads.events.list({ threadId, order: 'desc', limit: '1' });
     this.save(threadId, { ...mode, mode: 'armed', since: last[0]?.seq ?? 0, reason: null });
   }
@@ -174,7 +178,9 @@ export class HandoffInput {
       await this.runtime.sweep();
       if (!['stopped','done','verified'].includes(this.store.get(m.runId).phase)) return;
     }
-    await threads.update({ threadId, model: m.previous?.model ?? null, reasoningLevel: m.previous?.reasoningLevel ?? null });
+    if (!m.previous || m.previous.providerId === thread.providerId) {
+      await threads.update({ threadId, model: m.previous?.model ?? null, reasoningLevel: m.previous?.reasoningLevel ?? null });
+    }
     this.save(threadId, { ...m, mode: 'off', planner: null, reason: null, localAif: m.mode === 'stopping' ? m.toAif : null });
   }
 

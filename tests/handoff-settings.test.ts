@@ -116,3 +116,30 @@ test('workflow settings panel reloads a saved value and reveals nested role cont
     assert.ok(slot.getByText('Режим Verify из проекта · strict'));
   } finally { slot.lifecycle.unmount(); hook.deregister(); dom.window.close(); }
 });
+
+test('Handoff settings support mixed BB providers, service tiers and runtime-correct command prefixes', async t => {
+  const { checkCommands } = await import('../handoff-settings.ts');
+  const h = createFakePluginHost({ pluginId: 'aif-chat', agentSkillIds: ['aif-chat'], experimental_hostEntry: true,
+    experimental_callHostRpc: async () => 'normal' });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const catalogs: Record<string, any> = {
+    'claude-code': { providers: [{ id: 'claude-code', available: true }], models: [{ id: 'sonnet', model: 'sonnet', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] },
+    'acp-antigravity': { providers: [{ id: 'acp-antigravity', available: true }], models: [{ id: 'gemini-4', model: 'gemini-4', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] },
+    codex: { providers: [{ id: 'codex', available: true }], models: [{ id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] },
+  };
+  h.harness.sdk.stub('threads.get', () => makeThreadResponse({ id: 'owner', projectId: 'proj', environmentId: 'env', providerId: 'claude-code', status: 'idle' }));
+  h.harness.sdk.stub('environments.get', () => ({ id: 'env', hostId: 'host', projectId: 'proj', path: '/proj', status: 'ready', lifecycle: { phase: 'active' } }));
+  h.harness.sdk.stub('providers.models', async ({ providerId }: { providerId: string }) => catalogs[providerId]);
+  const saved = await h.harness.behavior.callRpc('setHandoffSettings', { threadId: 'owner', scope: 'project', patch: {
+    planner: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'high' },
+    coder: { providerId: 'acp-antigravity', model: 'gemini-4', reasoningLevel: 'high', serviceTier: 'fast' },
+    verifier: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'high' },
+    reviewer: { providerId: 'codex', model: 'gpt-5', reasoningLevel: 'high' },
+  } }) as any;
+  assert.deepEqual(saved.issues, []);
+  assert.equal(saved.effective.planner.providerId, 'claude-code');
+  assert.equal(saved.effective.coder.providerId, 'acp-antigravity');
+  assert.equal(saved.effective.coder.serviceTier, 'fast');
+  assert.deepEqual(checkCommands(saved.effective), { verify: '/aif-verify', review: '$aif-review' });
+});

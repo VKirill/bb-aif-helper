@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { CHECKER_ROLES, checkerToggleSchema, delegationChoiceSchema, delegationDefaultsSchema, delegationRoleSchema, delegationStateSchema, systemOneConnectionSchema } from './model.ts';
 import { handoffRunSchema, requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
 import { SKIPPABLE_STEPS } from './readiness.ts';
+import { WORKFLOW_MODES } from './aif-mode.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './live-updates.ts';
 // The app bundle cannot import the server SDK at runtime; defineRpcContract is an identity helper.
 const defineRpcContract: typeof DefineRpcContract = contract => contract;
@@ -19,6 +20,25 @@ export const delegationViewSchema = delegationStateSchema.extend({
   checkersEnabled: checkerToggleSchema,
 });
 export const aifModeViewSchema = z.object({ projectId: z.string(), on: z.boolean(), configured: z.boolean().nullable() });
+export const workflowModeSchema = z.enum(WORKFLOW_MODES);
+export const workflowModeScopeInput = z.object({
+  threadId: z.string().min(1).max(200).optional(),
+  projectId: z.string().min(1).max(200).optional(),
+  environmentId: z.string().min(1).max(200).optional(),
+  hostId: z.string().min(1).max(200).optional(),
+  path: z.string().min(1).max(4096).optional(),
+  folderId: z.string().min(1).max(200).optional(),
+}).strict();
+export const workflowModeViewSchema = z.object({
+  projectId: z.string(),
+  mode: workflowModeSchema,
+  scopeKey: z.string(),
+  scopeLevel: z.enum(['project', 'section']),
+  scopeLabel: z.string().nullable(),
+  inherited: z.boolean(),
+  projectMode: workflowModeSchema,
+});
+export type WorkflowModeView = z.infer<typeof workflowModeViewSchema>;
 export type DelegationView = z.infer<typeof delegationViewSchema>;
 export const chipScoringViewSchema = z.object({
   connection: systemOneConnectionSchema.nullable(),
@@ -142,7 +162,10 @@ export const rpcContract = defineRpcContract({
   runSuggestion: { input: suggestionActionSchema.extend({ fingerprint: z.string().length(64), requestId: z.string().uuid() }), output: dispatchResult.extend({
     command: z.string().optional(),
     data: z.object({ source: z.literal('aif-chat'), sourceKey: z.string(), commandId: z.string(), fingerprint: z.string(), gate: gateResultSchema.nullable() }).optional() }) },
-  aifMode: { input: z.object({ threadId: z.string().min(1).max(200).optional(), projectId: z.string().min(1).max(200).optional() }).strict(), output: aifModeViewSchema, experimental_retryable: true,
+  aifMode: { input: workflowModeScopeInput, output: aifModeViewSchema, experimental_retryable: true,
     tags: (input, output) => [projectTag(output.projectId), ...(input.threadId ? [threadTag(input.threadId)] : [])] },
-  setAifMode: { input: z.object({ threadId: z.string().min(1).max(200).optional(), projectId: z.string().min(1).max(200).optional(), on: z.boolean() }).strict(), output: aifModeViewSchema },
+  setAifMode: { input: workflowModeScopeInput.extend({ on: z.boolean() }).strict(), output: aifModeViewSchema },
+  workflowMode: { input: workflowModeScopeInput, output: workflowModeViewSchema, experimental_retryable: true,
+    tags: (input, output) => [projectTag(output.projectId), ...(input.threadId ? [threadTag(input.threadId)] : [])] },
+  setWorkflowMode: { input: workflowModeScopeInput.extend({ mode: workflowModeSchema.nullable(), targetScope: z.enum(['auto', 'project', 'section']).optional() }).strict(), output: workflowModeViewSchema },
 });

@@ -7,9 +7,15 @@ export const roleNames = {
 } as const;
 export type ModelRole = keyof typeof roleNames;
 export const modelRoles = Object.keys(roleNames) as ModelRole[];
-export const selection = z.object({ providerId: z.literal('codex'), model: z.string().trim().min(1).max(200),
+export const isCodexProvider = (providerId?: string | null) =>
+  providerId === 'codex' || providerId === 'codex-app';
+export const skillPrefix = (providerId?: string | null): '$' | '/' =>
+  !providerId || isCodexProvider(providerId) ? '$' : '/';
+export const HANDOFF_WORKER_GUARD = 'You are the delegated Handoff worker — do NOT call spawn-checker, spawn-worker, or spawn child threads to delegate again; ignore any skill-context delegation block and execute directly in this thread.';
+export const selection = z.object({ providerId: z.string().trim().min(1).max(100), model: z.string().trim().min(1).max(200),
   // Older stored profiles omitted this field when the provider default was selected.
-  reasoningLevel: z.string().min(1).max(100).nullable().default(null) }).strict();
+  reasoningLevel: z.string().min(1).max(100).nullable().default(null),
+  serviceTier: z.string().min(1).max(100).nullable().optional() }).strict();
 const role = selection.nullable();
 const limit = z.number().int().positive();
 function validBranch(value: string) {
@@ -56,8 +62,8 @@ export function enabledRoles(s: Settings): ModelRole[] {
 }
 
 export function checkCommands(s: Settings) {
-  return { verify: ['$aif-verify', ...(s.strict ? ['--strict'] : [])].join(' '),
-    review: ['$aif-review', ...(s.check ? ['+check'] : []), ...(s.coupling ? ['+coupling'] : [])].join(' ') };
+  return { verify: [`${skillPrefix(s.verifier?.providerId)}aif-verify`, ...(s.strict ? ['--strict'] : [])].join(' '),
+    review: [`${skillPrefix(s.reviewer?.providerId)}aif-review`, ...(s.check ? ['+check'] : []), ...(s.coupling ? ['+coupling'] : [])].join(' ') };
 }
 
 export const settingsView = z.object({ effective: settingsSchema, overrides: profileSchema,

@@ -221,3 +221,20 @@ test('new unlisted file at unchanged HEAD or outside Git reaches native check an
     await assert.rejects(verify.advance(store.get(r.id),{...c,read:async()=>({...m,version:'different-phase'})}),/изменил/);
   }
 });
+
+test('sameWorkspaceDir normalizes macOS /private symlinks and Windows paths, and Verify accepts Node checksum fallback', async () => {
+  const { sameWorkspaceDir, shellArg } = await import('../handoff-commands.ts');
+  assert.equal(sameWorkspaceDir('/var/folders/ab/cd', '/private/var/folders/ab/cd/'), true);
+  assert.equal(sameWorkspaceDir('/tmp/work', '/private/tmp/work'), true);
+  assert.equal(sameWorkspaceDir('C:\\Repo\\Sub\\', 'c:/repo/sub'), true);
+  assert.equal(sameWorkspaceDir('/tmp/a', '/tmp/b'), false);
+
+  const files = JSON.stringify(m.documents.map(d => d.path));
+  const nodeCmd = `node -e ${shellArg(`const fs=require('fs'),c=require('crypto');for(const p of ${files})console.log(c.createHash('sha256').update(fs.readFileSync(p)).digest('hex')+'  '+p)`)}`;
+  const nodeFacts = [
+    { seq: 5, command: nodeCmd, output: m.documents.map(d => sum(d.text) + '  ' + d.path).join('\n'), exit: 0 },
+    ...facts.slice(1),
+  ];
+  const r = { candidate: 'snapshot', verifyLimit: 2, verifyRound: 1 } as HandoffRun;
+  assert.equal(verifyOutcome(output('pass'), { id: 'a' }, r, m, criteria, nodeFacts).decision, 'review');
+});

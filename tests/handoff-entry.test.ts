@@ -29,6 +29,18 @@ test('direct planning ignores Explore files; research uses the Codex installatio
   await assert.rejects(handoffEntryFacts({root,gitEnabled:false}),/1 MiB/);
 });
 
+test('handoffEntryFacts discovers Claude-only AI Factory installations without requiring Codex', async t => {
+  const {mkdtemp,mkdir,writeFile,rm} = await import('node:fs/promises');
+  const {tmpdir} = await import('node:os');
+  const {join} = await import('node:path');
+  const root = await mkdtemp(join(tmpdir(),'handoff-claude-entry-'));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  await writeFile(join(root,'.ai-factory.json'),JSON.stringify({agents:[{id:'claude',skillsDir:'.claude/skills'}]}));
+  await mkdir(join(root,'.claude/skills/aif-explore'),{recursive:true});
+  await writeFile(join(root,'.claude/skills/aif-explore/SKILL.md'),'# Explore\n<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->');
+  assert.deepEqual(await handoffEntryFacts({root,gitEnabled:false}),{explore:true,grilling:true,branch:null});
+});
+
 for (const nativeGrilling of [true,false]) test(`one accepted Enter and interview continuation after reload, native Grilling=${nativeGrilling}`, async t => {
   const parent = 'thr_entry', neighbor = 'thr_neighbor';
   let live = createFakePluginHost({ pluginId: 'aif-chat', experimental_hostEntry: true, agentSkillIds: [...PLUGIN_SKILLS],

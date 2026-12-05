@@ -6,7 +6,7 @@ import { GateLedger,attributeRework,gateFacts,type GateAttempt,type ManualRework
 import type { HandoffStore } from './handoff-store.ts';
 import { checksByPhase,matchesCheckCommand } from './handoff-commands.ts';
 import { reportBlock } from './handoff-plan-model.ts';
-import { checkCommands } from './handoff-settings.ts';
+import { checkCommands, HANDOFF_WORKER_GUARD, skillPrefix } from './handoff-settings.ts';
 import type { ResultContext } from './handoff-results.ts';
 import type { HandoffRun,GateResult } from './model.ts';
 
@@ -142,8 +142,8 @@ export class HandoffReview extends GateLedger{
         if(!selection)throw new Error('Не выбрана модель '+role+'.');
         const instructions={review:checkCommands(c.settings).review+' в режиме подготовки черновика. Передай черновик координатору до prepare/dispatch/finish; все дополнительные роли координирует Handoff. Обоснуй связь каждого изменения с Task.',
           tests:'Проверь качество тестов. Укажи защищаемое поведение, реальные ошибки, прежнее покрытие, ослабленные assertions, лишние mock и пробелы. Сопоставь результаты существующей проверки до и после изменения по материалам.',
-          security:'Выполни статический защитный обзор $aif-security-checklist по текущему коду и diff. '+(c.settings.git?'Используй доступные свидетельства проекта.':'Git выключен. Пропусти scripts/audit.sh и все команды Git; проверка отслеживания .env неприменима. Проверь остальные применимые критерии по снимку.')};
-        const message=[instructions[role],'Работай только на чтение. Не запускай дочерние роли.',
+          security:`Выполни статический защитный обзор ${skillPrefix(selection.providerId)}aif-security-checklist по текущему коду и diff. `+(c.settings.git?'Используй доступные свидетельства проекта.':'Git выключен. Пропусти scripts/audit.sh и все команды Git; проверка отслеживания .env неприменима. Проверь остальные применимые критерии по снимку.')};
+        const message=[instructions[role],HANDOFF_WORKER_GUARD,'Работай только на чтение. Не запускай дочерние роли.',
           'Запрос: '+run.request,'Ссылки на контекст: '+JSON.stringify(run.contextRefs),'Бриф: '+JSON.stringify(c.brief),'План: '+m.entry+' · версия комплекта документов '+m.version,
           'SHA-256 отдельных файлов плана: '+JSON.stringify(m.documents.map(d=>({file:d.path,sha256:createHash('sha256').update(d.text).digest('hex')}))),
           'Задачи: '+JSON.stringify(m.tasks),'Критерии: '+m.verification,'Авторские отчёты: '+JSON.stringify(reports),

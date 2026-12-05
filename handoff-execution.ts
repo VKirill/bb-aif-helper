@@ -1,6 +1,6 @@
 import type { Manifest } from './handoff-plan-model.ts';
 import { groupPlanTasks } from './parallel-plan.ts';
-import type { Settings } from './handoff-settings.ts';
+import { HANDOFF_WORKER_GUARD, skillPrefix, type Settings } from './handoff-settings.ts';
 import type { HandoffStore, AttemptSpec } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
 
@@ -21,7 +21,8 @@ export function nextGroup(m:Manifest, settings:Settings, sequential:boolean, wai
 export function coderEffect(run:HandoffRun,m:Manifest,t:Task,c:GroupContext,group:Group):AttemptSpec {
   if(!c.settings.coder)throw new Error('Выберите модель кодера.');
   const copy=group.ids.length>1 ? {basePath:group.root,ref:group.sha!,name:'handoff-'+run.id+'-'+run.revision+'-'+t.id}:undefined;
-  const message=['Выполни только назначенную Task '+t.id+' по правилам $aif-implement. Не запускай другие задачи, треды, commit/push или смену ветки. Координатор сам ведёт checklist. Материалы плана доступны только для чтения.',
+  const message=[`Выполни только назначенную Task ${t.id} по правилам ${skillPrefix(c.settings.coder.providerId)}aif-implement. Не запускай другие задачи, треды, commit/push или смену ветки. Координатор сам ведёт checklist. Материалы плана доступны только для чтения.`,
+    HANDOFF_WORKER_GUARD,
     'Run '+run.id+'. Исходная задача: '+run.request,'Сводка и ограничения: '+JSON.stringify(c.brief),'План: '+m.entry+' · версия комплекта документов '+m.version,
     'Источник задачи: '+t.source,'Задание: '+t.detail,'База: '+(group.sha??run.base??'снимок рабочей папки'),
     copy?'Работай в текущей рабочей копии BB '+copy.name+'.':'Рабочая папка: '+(c.root??'текущая среда BB'),

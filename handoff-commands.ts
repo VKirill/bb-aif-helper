@@ -200,3 +200,17 @@ export function matchesCheckCommand(actual: string, expected: string) {
   return actual === expected || ['/bin/bash -lc ', '/bin/sh -c '].some(prefix =>
     actual === prefix + shellArg(expected) || actual === prefix + doubleQuoted);
 }
+
+/** Compare workspace paths across macOS /private symlinks, trailing slashes and Windows separators/casing. */
+export function sameWorkspaceDir(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  const norm = (value: string) => {
+    let p = value.replaceAll('\\', '/').replace(/\/+$/, '');
+    if (p.startsWith('/private/var/')) p = p.slice('/private'.length);
+    else if (p.startsWith('/private/tmp/')) p = p.slice('/private'.length);
+    else if (p === '/private/tmp') p = '/tmp';
+    else if (p === '/private/var') p = '/var';
+    return /^[A-Za-z]:/.test(p) ? p.toLowerCase() : p;
+  };
+  return norm(a) === norm(b);
+}

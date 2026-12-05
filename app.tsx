@@ -3,7 +3,7 @@ import { useIsCompactViewport } from '@/components/ui/hooks/use-compact-viewport
 import { type Research, profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { definePluginApp, useRpc, experimental_useRpcQuery, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
-import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft } from './contract.ts';
+import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
 import { CHECKER_ROLES, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
 import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessHelp, type SkippableStepId } from './readiness.ts';
 import { parseReplyGate } from './gate.ts';
@@ -11,7 +11,7 @@ import { checkHelp, rowActions, supplementaryChecks, toolHelp } from './check-ac
 import { updateInVersionDetails, VERSION_TTL } from './versions.ts';
 import { contextSetupInDetails } from './workflow.ts';
 import { chipDraft, isCommandDraft } from './suggestions.ts';
-import { AIF_MENTION } from './aif-mode.ts';
+import { AIF_MENTION, type WorkflowMode } from './aif-mode.ts';
 import { isBasicPlanPath, usesBasicWorkflow, isCompletedPlan } from './basic-workflow.ts';
 import { mountPlanPresentation } from './plan-presentation.ts';
 import { sessionBriefBlocked } from './session-brief.ts';
@@ -557,6 +557,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
           openReport={openFile ? path => { if (!openFile(path)) setError('???????? ????? ?????????? ? ???? ???????????.'); } : undefined} />}
 
       {delegation && view === 'settings' && <>
+        <WorkflowModeSection threadId={threadId} />
         {snapshot.readiness.length > 0 && <ReadinessSection snapshot={snapshot} run={run} busy={busy} sending={sending} setReadinessSkip={setReadinessSkip} />}
         {snapshot.configured && <DelegationSection threadId={threadId} environmentId={environmentId} busy={busy} />}
         {snapshot.configured && <HandoffSettings threadId={threadId} environmentId={environmentId} />}
@@ -738,10 +739,9 @@ function ResearchControls({value, environmentId, thread = false, change}: {
     </label>
     {value.explore && <>
       <div className={handoffSettingRow}><span>Модель исследования</span>
-        <ProviderModelPicker className="max-w-full" align="start" value={current ? {...current,reasoningLevel:current.reasoningLevel as PickerValue['reasoningLevel']} : pickerSeed}
+        <ProviderModelPicker className="max-w-full" align="start" value={current ? { providerId: current.providerId, model: current.model, reasoningLevel: current.reasoningLevel as PickerValue['reasoningLevel'], ...(current.serviceTier ? { serviceTier: current.serviceTier } : {}) } : pickerSeed}
           routing={environmentId ? {kind:'environment',environmentId} : undefined} onChange={pick => {
-            if (pick.providerId !== 'codex') { setError('Для Handoff доступен Codex по подписке.'); return; }
-            setError(''); change({exploreModel:{providerId:'codex',model:pick.model,reasoningLevel:pick.reasoningLevel ?? null}});
+            setError(''); change({exploreModel:{providerId:pick.providerId,model:pick.model,reasoningLevel:pick.reasoningLevel ?? null,...(pick.serviceTier?{serviceTier:pick.serviceTier}:{})}});
           }} />
       </div>
       {error && <span role="alert">{error}</span>}
@@ -811,7 +811,7 @@ function HandoffSettingsForm({ threadId, environmentId, scope, setScope }: {
   function picker(role: ModelRole) {
     const current = s[role];
     const levels: Record<string, string> = { low: 'низкий', medium: 'средний', high: 'высокий', xhigh: 'очень высокий' };
-    const selection = current ? ['Codex', current.model, current.reasoningLevel && (levels[current.reasoningLevel] ?? current.reasoningLevel)].filter(Boolean).join(' · ') : 'Выбрать модель';
+    const selection = current ? [current.providerId === 'codex' ? 'Codex' : current.providerId, current.model, current.reasoningLevel && (levels[current.reasoningLevel] ?? current.reasoningLevel), current.serviceTier && current.serviceTier !== 'default' ? current.serviceTier : null].filter(Boolean).join(' · ') : 'Выбрать модель';
     return <div key={role} className="min-w-0 py-1">
       <div className="relative flex min-h-11 min-w-0 items-center gap-2">
         <button type="button" className="absolute inset-0 rounded-md focus-visible:ring-1 focus-visible:ring-ring"
@@ -823,10 +823,9 @@ function HandoffSettingsForm({ threadId, environmentId, scope, setScope }: {
         <Icon name="ChevronRight" className={cn('pointer-events-none size-4 shrink-0 text-muted-foreground', editRole === role && 'rotate-90')} />
       </div>
       {helpRole === role && <p className="m-0 py-1 text-xs text-muted-foreground">{roleHelp[role]}</p>}
-      {editRole === role && <ProviderModelPicker className="my-2 max-w-full" align="start" value={current ? { ...current, reasoningLevel: current.reasoningLevel as PickerValue['reasoningLevel'] } : pickerSeed}
+      {editRole === role && <ProviderModelPicker className="my-2 max-w-full" align="start" value={current ? { providerId: current.providerId, model: current.model, reasoningLevel: current.reasoningLevel as PickerValue['reasoningLevel'], ...(current.serviceTier ? { serviceTier: current.serviceTier } : {}) } : pickerSeed}
         routing={environmentId ? { kind: 'environment', environmentId } : undefined} onChange={pick => {
-          if (pick.providerId !== 'codex') { setError('Для Handoff доступен Codex по подписке.'); return; }
-          setError(''); change(role, { providerId: 'codex', model: pick.model, reasoningLevel: pick.reasoningLevel ?? null });
+          setError(''); change(role, { providerId: pick.providerId, model: pick.model, reasoningLevel: pick.reasoningLevel ?? null, ...(pick.serviceTier ? { serviceTier: pick.serviceTier } : {}) });
         }} />}
     </div>;
   }
@@ -1399,7 +1398,65 @@ function researchStage(research?: Pick<Research, 'explore' | 'grilling'>) {
   return research?.explore ? (research.grilling ? 'Explore + Grilling' : 'Explore') : 'Планирование';
 }
 
-const aifModeInput = (threadId: string | null, projectId: string | null) => threadId ? { threadId } : projectId ? { projectId } : {};
+type ScopeEnvHint = { environmentId?: string; hostId?: string; path?: string; folderId?: string };
+
+function composerEnvHint(env: NonNullable<PluginComposerApi['selection']>['environment'] | undefined): ScopeEnvHint {
+  if (!env) return {};
+  if (env.type === 'reuse') return { environmentId: env.environmentId };
+  if (env.type === 'host') {
+    const path = env.workspace.type === 'unmanaged' && env.workspace.path ? env.workspace.path : undefined;
+    return { ...(env.hostId ? { hostId: env.hostId } : {}), ...(path ? { path } : {}) };
+  }
+  if (env.type === 'provider') {
+    const hostId = env.machine?.type === 'existing' ? env.machine.hostId : undefined;
+    const inputs = env.inputs && typeof env.inputs === 'object' && !Array.isArray(env.inputs) ? env.inputs as Record<string, unknown> : null;
+    const path = env.environmentProviderId === 'project-checkout' && typeof inputs?.path === 'string' && inputs.path ? inputs.path : undefined;
+    const folderId = env.environmentProviderId === 'section' && typeof inputs?.folderId === 'string' && inputs.folderId ? inputs.folderId : undefined;
+    return { ...(hostId ? { hostId } : {}), ...(path ? { path } : {}), ...(folderId ? { folderId } : {}) };
+  }
+  return {};
+}
+
+const aifModeInput = (threadId: string | null, projectId: string | null, hint: ScopeEnvHint = {}) =>
+  threadId ? { threadId } : projectId ? { projectId, ...hint } : {};
+
+function WorkflowModeSection({ threadId }: { threadId: string }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const query = experimental_useRpcQuery({ contract: rpcContract, method: 'workflowMode', input: { threadId }, enabled: !!threadId });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const data = query.data;
+  if (!data) return null;
+  const scopeTitle = data.scopeLevel === 'section'
+    ? (data.scopeLabel ? `Раздел «${data.scopeLabel}»` : 'Текущий раздел')
+    : (data.scopeLabel ? `Проект «${data.scopeLabel}»` : 'Текущий проект');
+  const modes: { id: WorkflowMode; label: string; hint: string }[] = [
+    { id: 'off', label: 'Выкл', hint: 'Обычный чат без автоматического выбора режима.' },
+    { id: 'aif', label: 'AI Factory', hint: 'Ручное ведение задач (/aif-plan → /aif-implement → /aif-verify) с настройками «Исполнителей».' },
+    { id: 'handoff', label: 'Handoff', hint: 'Новые треды автоматически стартуют в Handoff (Explore → Plan → Implement → Verify → Review).' },
+  ];
+  async function choose(mode: WorkflowMode | null) {
+    if (saving) return;
+    setSaving(true); setError('');
+    try {
+      await rpc.call('setWorkflowMode', { threadId, mode });
+      await query.refetch();
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setSaving(false); }
+  }
+  const activeHint = modes.find(m => m.id === data.mode)?.hint ?? '';
+  return <Section label="Режим по умолчанию" title="Режим по умолчанию" aside={<Badge variant="outline">{scopeTitle}</Badge>}>
+    <div role="group" aria-label="Режим работы по умолчанию" className="flex flex-wrap gap-1.5">
+      {modes.map(item => <Button key={item.id} type="button" size="sm" variant={data.mode === item.id ? 'default' : 'outline'}
+        aria-pressed={data.mode === item.id} disabled={saving} onClick={() => void choose(item.id)}>{item.label}</Button>)}
+      {data.scopeLevel === 'section' && !data.inherited && <Button type="button" size="sm" variant="ghost" disabled={saving}
+        onClick={() => void choose(null)}>Как в проекте</Button>}
+    </div>
+    <p className="m-0 text-xs text-muted-foreground">{activeHint}</p>
+    {data.scopeLevel === 'section' && data.inherited && <p className="m-0 text-xs text-muted-foreground">Сейчас наследуется от проекта ({modes.find(m => m.id === data.projectMode)?.label ?? data.projectMode}).</p>}
+    {error && <Callout tone="error" role="alert">{error}</Callout>}
+  </Section>;
+}
 
 /** Composer action: toggles the project-wide AI Factory mode; opens the tab when the project has no AI Factory. */
 function FactoryIcon({ className = 'size-4' }: { className?: string }) {
@@ -1414,7 +1471,7 @@ function newHandoffId(composer: PluginComposerApi) {
 }
 
 // The banner and toolbar are separate slots of the same draft.
-const newHandoffChanges = new Map<string,{operation?: string; draft?: HandoffDraft; selection?: Promise<void>; wake?: () => void}>();
+const newHandoffChanges = new Map<string,{operation?: string; draft?: HandoffDraft; selection?: Promise<void>; wake?: () => void; autoScope?: string; autoArmedScope?: string}>();
 function useNewHandoff(composer: PluginComposerApi) {
   const rpc = useRpc<typeof rpcContract>();
   const projectId = composer.scope.kind === 'new-thread' ? composer.scope.projectId : null;
@@ -1480,30 +1537,39 @@ function useNewHandoff(composer: PluginComposerApi) {
       composer.insert({provider:'handoff',id:operation,label:'Подготовка Handoff'},{at:'end'});
       if (!on) {
         if (!id) return false;
-        const saved = draft ?? await rpc.call('handoffDraft',{projectId,id});
+        const saved = draft ?? (cached?.id === id ? cached : null) ?? await rpc.call('handoffDraft',{projectId:cached?.projectId ?? projectId,id});
         if (!await isCurrent()) return false;
         if (!saved) throw new Error('Не удалось загрузить исходный выбор модели Handoff.');
-        if (saved.previous && composer.selection?.providerId === 'codex') {
-          const actual = await applySelection({model:saved.previous.model,
-            reasoningLevel:saved.previous.reasoningLevel as PickerValue['reasoningLevel'] ?? undefined});
+        if (saved.previous && composer.selection) {
+          const actual = await applySelection({
+            ...(saved.previous.providerId !== composer.selection.providerId ? { providerId: saved.previous.providerId } : {}),
+            model:saved.previous.model,
+            reasoningLevel:saved.previous.reasoningLevel as PickerValue['reasoningLevel'] ?? undefined,
+            ...(saved.previous.serviceTier ? { serviceTier: saved.previous.serviceTier } : {}),
+          });
           if (!await isCurrent()) return false;
           if (actual?.model !== saved.previous.model || (saved.previous.reasoningLevel && actual.reasoningLevel !== saved.previous.reasoningLevel))
             throw new Error('Не удалось восстановить исходный выбор модели Handoff.');
         }
         removeModePills(composer,isHandoffPill);
         if (toAif) composer.insert({provider:'handoff',id:'factory/'+id,label:'AI Factory'},{at:'end'});
-        newHandoffChanges.delete(composer.key);
+        delete changes.draft;
         return true;
       }
       const selected = composer.selection;
-      if (selected?.providerId !== 'codex') throw new Error('Для Handoff выберите Codex.');
-      const previous = draft?.previous ?? (selected.model ? {providerId:'codex' as const,model:selected.model,reasoningLevel:selected.reasoningLevel ?? null} : null);
-      const env = selected.environment;
+      if (!selected?.providerId) throw new Error('Выберите провайдера и модель для Handoff.');
+      const previous = draft?.previous ?? (selected.model ? {providerId:selected.providerId,model:selected.model,reasoningLevel:selected.reasoningLevel ?? null,...(selected.serviceTier?{serviceTier:selected.serviceTier}:{})} : null);
+      const envHint = composerEnvHint(selected.environment);
       const next = await rpc.call('prepareHandoffDraft',{projectId,previous,
-        ...(env?.type === 'reuse' ? {environmentId:env.environmentId} : env?.type === 'host' && env.hostId ? {hostId:env.hostId} : {}),
+        ...(envHint.environmentId ? {environmentId:envHint.environmentId} : envHint.hostId ? {hostId:envHint.hostId} : {}),
         ...(research ? {research:{...draft?.research,...research}} : {})});
       if (!await isCurrent()) return false;
-      const actual = await applySelection({model:next.selected.model,reasoningLevel:next.selected.reasoningLevel as PickerValue['reasoningLevel'] ?? undefined});
+      const actual = await applySelection({
+        ...(next.selected.providerId !== selected.providerId ? { providerId: next.selected.providerId } : {}),
+        model:next.selected.model,
+        reasoningLevel:next.selected.reasoningLevel as PickerValue['reasoningLevel'] ?? undefined,
+        ...(next.selected.serviceTier ? { serviceTier: next.selected.serviceTier } : {}),
+      });
       if (!await isCurrent()) return false;
       if (actual?.model !== next.selected.model || (next.selected.reasoningLevel && actual.reasoningLevel !== next.selected.reasoningLevel))
         throw new Error('Не удалось применить модель Handoff в выбранном проекте.');
@@ -1673,7 +1739,11 @@ function AifModeAction() {
   const panel = experimental_useAppPanel();
   const threadId = composer.scope.kind === 'thread' ? composer.scope.threadId : null;
   const projectId = composer.scope.kind === 'new-thread' ? composer.scope.projectId : null;
-  const query = experimental_useRpcQuery({ contract: rpcContract, method: 'aifMode', input: aifModeInput(threadId, projectId), enabled: !!threadId || !!projectId });
+  const envHint = projectId ? composerEnvHint(composer.selection?.environment) : {};
+  const modeInput = aifModeInput(threadId, projectId, envHint);
+  const query = experimental_useRpcQuery({ contract: rpcContract, method: 'aifMode', input: modeInput, enabled: !!threadId || !!projectId });
+  const workflowQuery = experimental_useRpcQuery({ contract: rpcContract, method: 'workflowMode', input: modeInput, enabled: !!threadId || !!projectId });
+  const workflowView: WorkflowModeView | null = threadId || projectId ? workflowQuery.data ?? null : null;
   const [written, setView] = useState<{ on: boolean; configured: boolean | null; projectId: string } | null>(null);
   const [pending, setPending] = useState(false);
   const [actionError, setError] = useState('');
@@ -1689,6 +1759,42 @@ function AifModeAction() {
   const [confirm, setConfirm] = useState(false);
   const applied = useRef('');
   const selectionRequest = useRef(0);
+  const hasProvider = !!composer.selection?.providerId;
+  useEffect(() => {
+    if (!projectId || threadId || !workflowView || workflowQuery.isFetching || workflowView.projectId !== projectId) return;
+    if (composer.isSubmitting || fresh.busy) return;
+    const key = composer.key;
+    const changes = newHandoffChanges.get(key) ?? {};
+    if (changes.autoScope === workflowView.scopeKey) return;
+    if (workflowView.mode === 'handoff') {
+      if (!hasProvider || localFactory) return;
+      changes.autoScope = workflowView.scopeKey;
+      newHandoffChanges.set(key, changes);
+      if (fresh.on && fresh.draft?.projectId === projectId) return;
+      changes.autoArmedScope = workflowView.scopeKey;
+      void fresh.change(true).then(ok => {
+        if (!ok) {
+          const cur = newHandoffChanges.get(key);
+          if (cur?.autoArmedScope === workflowView.scopeKey) delete cur.autoArmedScope;
+        }
+      });
+      return;
+    }
+    const hadAuto = !!changes.autoArmedScope && changes.autoArmedScope !== workflowView.scopeKey;
+    changes.autoScope = workflowView.scopeKey;
+    delete changes.autoArmedScope;
+    newHandoffChanges.set(key, changes);
+    if (hadAuto && fresh.on) void fresh.change(false);
+  }, [composer.isSubmitting, composer.key, fresh, hasProvider, localFactory, projectId, threadId, workflowQuery.isFetching, workflowView]);
+  const rememberMode = (nextMode: WorkflowMode) =>
+    rpc.call('setWorkflowMode', { ...modeInput, mode: nextMode }).catch(() => {});
+  const markManualDraftScope = () => {
+    if (!projectId) return;
+    const changes = newHandoffChanges.get(composer.key) ?? {};
+    if (workflowView?.scopeKey) changes.autoScope = workflowView.scopeKey;
+    delete changes.autoArmedScope;
+    newHandoffChanges.set(composer.key, changes);
+  };
   useEffect(() => {
     if (!threadId || !mode?.activation) return;
     if (!['armed','active','off'].includes(mode.mode)) return;
@@ -1702,10 +1808,12 @@ function AifModeAction() {
     if (!restore) removeModePills(composer);
     void (async () => {
       try {
-        if (composer.selection?.providerId !== 'codex') throw new Error('В текущем треде выберите Codex.');
-        const actual = await composer.setSelection({ model: selected.model, ...(selected.reasoningLevel ? { reasoningLevel: selected.reasoningLevel } : {}) });
-        if (actual.model !== selected.model || (selected.reasoningLevel && actual.reasoningLevel !== selected.reasoningLevel))
-          throw new Error('Композер не применил выбранную модель или уровень рассуждения.');
+        if (!composer.selection?.providerId) throw new Error('В текущем треде не выбран провайдер.');
+        if (composer.selection.providerId === selected.providerId) {
+          const actual = await composer.setSelection({ model: selected.model, ...(selected.reasoningLevel ? { reasoningLevel: selected.reasoningLevel } : {}), ...(selected.serviceTier ? { serviceTier: selected.serviceTier } : {}) });
+          if (actual.model !== selected.model || (selected.reasoningLevel && actual.reasoningLevel !== selected.reasoningLevel))
+            throw new Error('Композер не применил выбранную модель или уровень рассуждения.');
+        }
       } catch (e) {
         if (!mounted.current || generation !== selectionRequest.current) return;
         setError(e instanceof Error ? e.message : String(e));
@@ -1715,24 +1823,42 @@ function AifModeAction() {
   }, [composer, mode, rpc, threadId]);
   async function toggleHandoff() {
     if (pending) return;
-    if (!threadId) { await fresh.change(!fresh.on); return; }
+    if (!threadId) {
+      const targetOn = !fresh.on;
+      markManualDraftScope();
+      const ok = await fresh.change(targetOn);
+      if (ok) void rememberMode(targetOn ? 'handoff' : 'off');
+      return;
+    }
     if (mode && mode.mode !== 'off') { await stopHandoff(false); return; }
     const selected = composer.selection;
-    if (selected?.providerId !== 'codex') { setError('Для Handoff нужен открытый тред Codex.'); return; }
+    if (!selected?.providerId) { setError('Для Handoff нужен открытый тред с выбранным провайдером.'); return; }
     setPending(true); setError('');
     try {
-      await rpc.call('enableHandoff', { threadId, previous: selected.model ? { providerId: 'codex', model: selected.model, reasoningLevel: selected.reasoningLevel ?? null } : null });
+      await rpc.call('enableHandoff', { threadId, previous: selected.model ? { providerId: selected.providerId, model: selected.model, reasoningLevel: selected.reasoningLevel ?? null, ...(selected.serviceTier ? { serviceTier: selected.serviceTier } : {}) } : null });
       await handoff.refetch();
+      await workflowQuery.refetch();
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setPending(false); }
   }
   async function stopHandoff(toAif: boolean) {
     if (!threadId) {
-      if (fresh.on && await fresh.change(false,undefined,toAif)) setConfirm(false);
+      markManualDraftScope();
+      if (fresh.on && await fresh.change(false,undefined,toAif)) {
+        setConfirm(false);
+        void rememberMode(toAif ? 'aif' : 'off');
+      }
       return;
     }
     setPending(true); setError('');
-    try { await rpc.call('stopHandoff', { threadId, toAif }); setConfirm(false); await handoff.refetch(); await query.refetch(); }
+    try {
+      await rpc.call('stopHandoff', { threadId, toAif });
+      if (toAif) await rememberMode('aif');
+      setConfirm(false);
+      await handoff.refetch();
+      await query.refetch();
+      await workflowQuery.refetch();
+    }
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setPending(false); }
   }
@@ -1744,8 +1870,9 @@ function AifModeAction() {
       panel.openTab({ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } });
       return;
     }
-    const input = threadId ? { threadId, on: !view.on } : projectId ? { projectId, on: !view.on } : null;
+    const input = threadId ? { threadId, on: !view.on } : projectId ? { projectId, ...envHint, on: !view.on } : null;
     if (!input) return;
+    markManualDraftScope();
     setPending(true); setError('');
     try {
       const next = await rpc.call('setAifMode', input);
@@ -1766,18 +1893,25 @@ function AifModeAction() {
   };
   const modeClass = (on: boolean) => cn('aif-mode-button grid size-7 cursor-pointer place-items-center rounded-md outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
       on ? 'hover:brightness-110' : 'text-muted-foreground hover:bg-state-hover hover:text-foreground');
+  const scopeNoun = workflowView?.scopeLevel === 'section' ? 'этого раздела' : 'проекта';
   const title = error
     || (!threadId && !projectId ? 'Сначала выберите проект' : '')
     || (threadId && view?.configured === false ? 'В проекте нет AI Factory — откройте вкладку, чтобы установить' : '')
     || (localFactory ? 'AI Factory включён для нового треда' : '')
-    || (view?.on ? 'AI Factory включён для проекта: агент ведёт работу через /aif-plan → /aif-implement' : 'Включить режим AI Factory для проекта');
+    || (view?.on ? `AI Factory включён для ${scopeNoun}: агент ведёт работу через /aif-plan → /aif-implement` : `Включить режим AI Factory для ${scopeNoun}`);
+  const handoffTitle = actionError || mode?.reason
+    || (handoffOn
+      ? `Выключить Handoff (запомнен для ${scopeNoun})`
+      : workflowView?.mode === 'handoff'
+        ? `Включить Handoff (выбран по умолчанию для ${scopeNoun})`
+        : `Включить Handoff для ${scopeNoun}`);
   return <><button type="button" aria-label="Режим AI Factory" aria-pressed={factoryOn} title={title}
     disabled={pending || fresh.busy || !view || (!threadId && !projectId)} onPointerDown={keepComposerFocus} onClick={() => void toggle()}
     className={modeClass(factoryOn)} style={factoryOn ? activeStyle : undefined}>
     <FactoryIcon />
   </button>
     {<button type="button" className={modeClass(handoffOn)} style={handoffOn ? activeStyle : undefined} aria-label="Режим Handoff"
-      title={actionError || mode?.reason || (handoffOn ? 'Выключить Handoff' : 'Включить Handoff')} aria-pressed={handoffOn} disabled={pending || fresh.busy || (threadId ? !mode || mode.mode === 'stopping' : !projectId)}
+      title={handoffTitle} aria-pressed={handoffOn} disabled={pending || fresh.busy || (threadId ? !mode || mode.mode === 'stopping' : !projectId)}
       onPointerDown={keepComposerFocus} onClick={() => void toggleHandoff()}>
       <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" aria-hidden="true">
         <path d="M5 20.8v-2.5c-1.3-1.6-2-3.1-2-5.3V7.5a1 1 0 0 1 2 0V5a1 1 0 0 1 2 0v.8a1 1 0 0 1 2 0v7.4l.7-1.7c.5-1.3 2.1-.7 1.8.6l-1 4.3c-.2 1-.7 1.9-1.4 2.6v1.8Z" />

@@ -1,7 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { briefSchema, reportBlock, type Brief, type Destination, type PlanOptions, type Manifest } from './handoff-plan-model.ts';
-import { settingsSchema, type Settings } from './handoff-settings.ts';
+import { HANDOFF_WORKER_GUARD, skillPrefix, settingsSchema, type Settings } from './handoff-settings.ts';
 import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
 import { threadTag } from './live-updates.ts';
@@ -142,7 +142,8 @@ export class HandoffPlanning {
     } else await this.ops.prepare(run,p.options,p.destination);
     const d = p.destination;
     const prompt = [
-      '$aif-plan ' + s.planMode, 'HANDOFF_MODE=1', 'HANDOFF_TASK_ID=' + run.id,
+      `${skillPrefix(s.planner?.providerId)}aif-plan ${s.planMode}`, 'HANDOFF_MODE=1', 'HANDOFF_TASK_ID=' + run.id,
+      HANDOFF_WORKER_GUARD,
       ...(s.git ? ['HANDOFF_BRANCH_PREPARED=' + Number(d.prepared), ...(d.prepared ? ['HANDOFF_BRANCH_NAME=' + d.branch] : [])] : []),
       'Эффективная конфигурация только этого вызова: ' + JSON.stringify({ git:{ enabled:s.git,create_branches:false },paths:{ plan:d.plan,plans:d.plans } }),
       'Рабочая папка ' + d.checkout + '. Выбранное имя темы ' + p.options.slug + '. Сохрани результат в ' + d.entry + '.',

@@ -225,19 +225,31 @@ async function upstream(repo: string, ref: string, signal?: AbortSignal): Promis
   return result;
 }
 
+export async function findSkillInstall(read: Reader, meta: Record<string, any> | null, skillName: string, preferredIds: readonly string[] = ['codex', 'codex-app', 'universal']) {
+  const installs = Array.isArray(meta?.agents) ? meta.agents : meta ? [meta] : [];
+  const ordered = [
+    ...preferredIds.map(id => installs.find((item: any) => (item?.id ?? item?.agent) === id)).filter(Boolean),
+    ...installs.filter((item: any) => !preferredIds.includes(item?.id ?? item?.agent)),
+  ];
+  const seen = new Set<string>();
+  for (const install of ordered) {
+    if (!install?.skillsDir || typeof install.skillsDir !== 'string') continue;
+    const dir = safeRelative(`${install.skillsDir}/${skillName}`);
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    const skill = await read.skill(`${dir}/SKILL.md`, meta ?? {});
+    if (skill) return { install, dir, skill };
+  }
+  return null;
+}
+
 export async function handoffEntryFacts({ root, gitEnabled, inspectExplore = true }: { root: string; gitEnabled: boolean; inspectExplore?: boolean }) {
   const branch = gitEnabled ? (await git(root, ['branch','--show-current'])) || null : null;
   let skill: string | null = null;
   if (inspectExplore) {
     const read = new Reader(await fs.realpath(root));
     const meta = await read.json('.ai-factory.json') ?? {};
-    const installs = Array.isArray(meta.agents) ? meta.agents : [meta];
-    for (const id of ['codex','codex-app','universal']) {
-      const install = installs.find((item: any) => (item?.id ?? item?.agent) === id);
-      if (!install?.skillsDir) continue;
-      skill = await read.skill(install.skillsDir + '/aif-explore/SKILL.md',meta);
-      if (skill) break;
-    }
+    skill = (await findSkillInstall(read, meta, 'aif-explore'))?.skill ?? null;
   }
   return { explore: !!skill, grilling: !!skill?.includes('<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->'), branch };
 }

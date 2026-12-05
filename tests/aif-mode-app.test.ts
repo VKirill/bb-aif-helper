@@ -493,3 +493,88 @@ test('a restored draft drops an abandoned Handoff preparation marker', async () 
     assert.equal(slot.inspection.composer.selection?.model,'old');
   } finally { slot.lifecycle.unmount(); }
 });
+
+test('new-thread composer auto-arms Handoff from remembered section mode and does not re-arm after manual off', async () => {
+  const env = { type: 'provider' as const, environmentProviderId: 'project-checkout', machine: { type: 'existing' as const, hostId: 'h1' }, inputs: { path: '/workspace/clients/ett22.ru' } };
+  const sectionSelection = { ...priorHandoffSelection, environment: env };
+  const sectionDraft = { ...initialHandoffDraft, projectId: 'proj_clients' };
+  const savedModes: unknown[] = [];
+  const workflowInputs: unknown[] = [];
+  const slot = renderSlot(modeAction, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'new-thread', projectId: 'proj_clients' }, selection: sectionSelection },
+    rpc: {
+      aifMode: () => ({ projectId: 'proj_clients', on: false, configured: null }),
+      workflowMode: (input: any) => {
+        workflowInputs.push(input);
+        return { projectId: 'proj_clients', mode: 'handoff', scopeKey: 'folder:proj_clients:h1:/workspace/clients/ett22.ru',
+          scopeLevel: 'section', scopeLabel: 'ett22.ru', inherited: false, projectMode: 'off' };
+      },
+      setWorkflowMode: (input: any) => {
+        savedModes.push(input);
+        return { projectId: 'proj_clients', mode: input.mode ?? 'off', scopeKey: 'folder:proj_clients:h1:/workspace/clients/ett22.ru',
+          scopeLevel: 'section', scopeLabel: 'ett22.ru', inherited: false, projectMode: 'off' };
+      },
+      prepareHandoffDraft: () => sectionDraft,
+      handoffDraft: () => sectionDraft,
+    },
+  });
+  try {
+    const hands = await slot.findByRole('button', { name: 'Режим Handoff' });
+    await waitFor(() => assert.equal(hands.getAttribute('aria-pressed'), 'true'));
+    assert.deepEqual(workflowInputs[0], { projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/ett22.ru' });
+    assert.equal(slot.inspection.composer.selection?.model, 'plan');
+    assert.equal(savedModes.length, 0, 'auto-arming must not rewrite remembered mode');
+
+    // Manual click turns Handoff off, saves 'off', restores prior model, and never re-arms in a loop.
+    fireEvent.click(hands);
+    await waitFor(() => assert.equal(hands.getAttribute('aria-pressed'), 'false'));
+    await waitFor(() => assert.deepEqual(savedModes, [{ projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/ett22.ru', mode: 'off' }]));
+    assert.equal(slot.inspection.composer.selection?.model, 'old');
+    await act(async () => {});
+    assert.equal(hands.getAttribute('aria-pressed'), 'false');
+    assert.equal(slot.inspection.rpcCalls.filter(c => c.method === 'prepareHandoffDraft').length, 1);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('Settings tab shows WorkflowModeSection for the current section and lets the user switch or reset to project', async () => {
+  const s = snapshot(); s.actions = workflowActions(s);
+  const delegation = () => ({ choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' },
+    verify: { mode: 'self' }, review: { mode: 'self' }, checkersEnabled: { verify: true, review: true },
+    configured: true, foreign: null, error: null, providers: [{ id: 'codex', name: 'Codex' }], defaults: null, appliedDefaults: null, children: [] });
+  let current = { projectId: 'proj_clients', mode: 'aif', scopeKey: 'folder:proj_clients:h1:/workspace/clients/ett22.ru',
+    scopeLevel: 'section', scopeLabel: 'ett22.ru', inherited: false, projectMode: 'off' };
+  const calls: unknown[] = [];
+  const tab = app.tabs.find(t => t.id === 'workflow')!;
+  const slot = renderSlot(tab as any, { threadId: 'thr_sec', environment: { id: 'env_sec' } }, {
+    rpc: {
+      status: () => s,
+      delegation,
+      workflowMode: () => current,
+      setWorkflowMode: (input: any) => {
+        calls.push(input);
+        current = input.mode === null
+          ? { ...current, mode: 'off', inherited: true }
+          : { ...current, mode: input.mode, inherited: false };
+        return current;
+      },
+      chipScoring: () => ({ connection: null, enabled: false, suggestFromContext: false, source: 'manual', catalogName: null, catalogAvailable: false, catalogNames: [], manualKeySet: false, lastError: null, lastScoredAt: null, lastRequestAt: null }),
+      handoffSettings: () => ({ effective: { control: 'manual', verify: 'normal', git: true, explore: false, grilling: false, exploreModel: null, planner: null, improve: null, coder: null, verifier: null, reviewer: null },
+        offerResearch: false, overrides: {}, inheritedVerify: 'normal', issues: [], locked: false, started: false }),
+    },
+  });
+  try {
+    const settingsBtn = await slot.findByRole('tab', { name: 'Настройки' });
+    fireEvent.click(settingsBtn);
+    await slot.findByText('Раздел «ett22.ru»');
+    const group = await slot.findByRole('group', { name: 'Режим работы по умолчанию' });
+    const handoffBtn = within(group).getByRole('button', { name: 'Handoff' });
+    fireEvent.click(handoffBtn);
+    await waitFor(() => assert.deepEqual(calls, [{ threadId: 'thr_sec', mode: 'handoff' }]));
+    await waitFor(() => assert.equal(handoffBtn.getAttribute('aria-pressed'), 'true'));
+    const resetBtn = within(group).getByRole('button', { name: 'Как в проекте' });
+    fireEvent.click(resetBtn);
+    await waitFor(() => assert.deepEqual(calls.at(-1), { threadId: 'thr_sec', mode: null }));
+    await slot.findByText(/Сейчас наследуется от проекта/);
+  } finally { slot.lifecycle.unmount(); }
+});

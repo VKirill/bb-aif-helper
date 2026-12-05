@@ -75,6 +75,10 @@ for (const mode of ['fast','full','ultra'] as const) test(mode + ' preserves a p
   await write(root,old.entry,doc.replace('implementation-first','tdd'));
   await assert.rejects(read,/granularity/);
   await write(root,old.entry,doc);
+  const originalTaskFormat = await readFile(join(root,'.codex/skills/aif-plan/references/TASK-FORMAT.md'),'utf8');
+  await write(root,'.codex/skills/aif-plan/references/TASK-FORMAT.md',originalTaskFormat + '\n<!-- ai-factory 2.24 note -->\n');
+  assert.notEqual((await read()).format, a.format);
+  await write(root,'.codex/skills/aif-plan/references/TASK-FORMAT.md',originalTaskFormat);
   if (mode === 'ultra') {
     const file = join(dirname(old.entry),phaseName);
     await write(root,file,phase + '\nChanged last phase.');

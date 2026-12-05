@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { reportBlock, type Manifest } from './handoff-plan-model.ts';
 import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
-import type { Settings } from './handoff-settings.ts';
+import { HANDOFF_WORKER_GUARD, skillPrefix, type Settings } from './handoff-settings.ts';
 
 const nonempty = z.string().trim().min(1);
 const patch = z.object({ path: nonempty, before: z.string().min(1), after: z.string() });
@@ -77,11 +77,11 @@ export class HandoffImprove {
       .map(v => ({round:v.round,selected:v.selected,opinions:v.opinions.map(i => ({id:i.id,verdict:i.verdict,reason:i.reason}))}));
     r.status = peer ? 'peer' : 'improve';
     const command = peer ? 'Независимая проверка плана, только чтение.' :
-      '$aif-improve ' + improveArguments('@' + m.entry + (s.peer ? ' +peer' : '')).args;
+      `${skillPrefix(model.providerId)}aif-improve ` + improveArguments('@' + m.entry + (s.peer ? ' +peer' : '')).args;
     const spec = 'Поправка = {id,requirement,place,consequence,inScope,needs:[id],edits:[{path,before,after}]}. before — уникальная точная исходная строка или фрагмент.';
     const task = peer ? 'Сначала независимо сверь весь план с требованиями, затем оцени каждую поправку. Свои новые находки помести в additions. Для каждой поправки, включая свои, дай мнение. Уточнение требует revised с тем же ID. Верни итоговый блок handoff-peer с JSON {version,opinions:[{id,verdict:"approve"|"reject"|"refine",reason,revised?}],additions:[поправка]}.' :
       'Перечитай комплект с диска. Предложи отдельные поправки, сохрани файлы плана в исходном виде. В конце верни блок handoff-improve с JSON {version,proposals:[поправка]}.';
-    const message = [command,'Run '+run.id+' · '+s.control+' · круг '+r.round+'. Только анализ, запись выполняет координатор.',
+    const message = [command, HANDOFF_WORKER_GUARD, 'Run '+run.id+' · '+s.control+' · круг '+r.round+'. Только анализ, запись выполняет координатор.',
       'Исходный запрос: '+run.request,'Сводка и ограничения: '+JSON.stringify(c.brief),'Версия: '+m.version,
       JSON.stringify(m.documents),spec,task,JSON.stringify({proposals:r.proposals,previousOpinions:r.opinions,selected:r.selected,history}),
       ...(r.subsetChecked ? ['Проверь совместимость выбранного подмножества. Сохрани доводы по отклонённым поправкам.'] : []),
