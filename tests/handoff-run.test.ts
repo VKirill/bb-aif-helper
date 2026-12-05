@@ -16,23 +16,29 @@ function setup(dataDir?: string) {
   return createFakePluginHost({ pluginId: 'aif-chat', dataDir, agentSkillIds: ['aif-chat'], experimental_hostEntry: true });
 }
 
-test('migration opens populated strict and Helper storage without importing strict Runs', async t => {
-  const h = setup();
-  t.after(() => h.harness.lifecycle.dispose());
-  const db = h.bb.storage.database();
-  assert.equal(legacyMigrations.length, 14);
-  h.bb.storage.migrate(db, legacyMigrations);
-  // Existing forks already created the legacy table; new Helper installations never need it.
-  assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name='strict_runs'").get(), undefined);
-  db.exec('CREATE TABLE strict_runs(id TEXT, project_id TEXT, base_root TEXT, base_sha TEXT)');
-  db.prepare("INSERT INTO strict_runs(id,project_id,base_root,base_sha) VALUES ('old','project','/old','sha')").run();
-  db.prepare("INSERT INTO project_modes VALUES ('project',1,1)").run();
-  await plugin(h.bb);
-  assert.deepEqual(db.prepare('SELECT base_root FROM strict_runs').get(), { base_root: '/old' });
-  assert.deepEqual(db.prepare('SELECT enabled FROM project_modes').get(), { enabled: 1 });
-  assert.deepEqual(db.prepare('SELECT * FROM handoff_runs').all(), []);
-  assert.equal(await h.harness.behavior.callRpc('handoffStatus', { threadId: 'owner' }), null);
-});
+for (const withHashes of [true, false]) {
+  test(`migration opens populated strict and Helper storage without importing strict Runs (hashes=${withHashes})`, async t => {
+    let h = setup();
+    t.after(() => h.harness.lifecycle.dispose());
+    const db = h.bb.storage.database();
+    assert.equal(legacyMigrations.length, 14);
+    h.bb.storage.migrate(db, legacyMigrations);
+    if (!withHashes) db.exec('ALTER TABLE _bb_migrations DROP COLUMN statement_hash');
+    // Existing forks already created the legacy table; new Helper installations never need it.
+    assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name='strict_runs'").get(), undefined);
+    db.exec('CREATE TABLE strict_runs(id TEXT, project_id TEXT, base_root TEXT, base_sha TEXT)');
+    db.prepare("INSERT INTO strict_runs(id,project_id,base_root,base_sha) VALUES ('old','project','/old','sha')").run();
+    db.prepare("INSERT INTO project_modes VALUES ('project',1,1)").run();
+    await plugin(h.bb);
+    assert.deepEqual(db.prepare('SELECT base_root FROM strict_runs').get(), { base_root: '/old' });
+    assert.deepEqual(db.prepare('SELECT enabled FROM project_modes').get(), { enabled: 1 });
+    assert.deepEqual(db.prepare('SELECT * FROM handoff_runs').all(), []);
+    assert.equal(await h.harness.behavior.callRpc('handoffStatus', { threadId: 'owner' }), null);
+    // The SDK must still accept the original migration prefix, even after adopting hashes.
+    h.bb.storage.migrate(db, legacyMigrations);
+    h = await h.harness.lifecycle.reload(plugin);
+  });
+}
 
 test('research upgrade preserves existing projects and resumes legacy snapshots on the next reload', async t => {
   let h = setup();

@@ -1646,9 +1646,10 @@ test('a watch loss long after a successful retry gets its own retry', async (t) 
   } finally { await h.harness.lifecycle.dispose(); }
 });
 
-test('plugin startup migrates cleanly on databases created by the PR #5 strict_runs migration sequence', async () => {
-  const h = createFakePluginHost({ pluginId: 'aif-chat', agentSkillIds: ['aif-chat'], experimental_hostEntry: true });
-  try {
+for (const withHashes of [true, false]) {
+  test(`plugin startup migrates cleanly on databases created by the PR #5 strict_runs migration sequence (hashes=${withHashes})`, async t => {
+    let h = createFakePluginHost({ pluginId: 'aif-chat', agentSkillIds: ['aif-chat'], experimental_hostEntry: true });
+    t.after(() => h.harness.lifecycle.dispose());
     const db = h.bb.storage.database();
     h.bb.storage.migrate(db, [
       'CREATE TABLE IF NOT EXISTS status_cache (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value TEXT NOT NULL)',
@@ -1666,7 +1667,13 @@ test('plugin startup migrates cleanly on databases created by the PR #5 strict_r
       'CREATE TABLE strict_run_leases (key TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES strict_runs(id), attempt INTEGER NOT NULL, value TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT, reason TEXT, UNIQUE(run_id, attempt))',
       "CREATE UNIQUE INDEX strict_run_active_lease ON strict_run_leases (run_id) WHERE state <> 'revoked'",
     ]);
+    if (!withHashes) db.exec('ALTER TABLE _bb_migrations DROP COLUMN statement_hash');
+    db.prepare("INSERT INTO strict_runs(id,project_id,base_root,base_sha) VALUES ('old','project','/old','sha')").run();
     await plugin(h.bb);
-    assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_modes'").get());
-  } finally { await h.harness.lifecycle.dispose(); }
-});
+    h = await h.harness.lifecycle.reload(plugin);
+    const saved = h.bb.storage.database();
+    assert.ok(saved.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_modes'").get());
+    assert.deepEqual(saved.prepare('SELECT base_root FROM strict_runs').get(), { base_root: '/old' });
+    assert.deepEqual(saved.prepare('SELECT * FROM handoff_runs').all(), []);
+  });
+}

@@ -70,6 +70,7 @@ const projectFoldersListSchema = z.looseObject({
     name: z.string().optional(),
   })).default([]),
 });
+const strictMigrationStart = 3;
 const pr5StrictMigrations = [
   'CREATE TABLE strict_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, base_root TEXT NOT NULL, base_sha TEXT NOT NULL, current_package TEXT)',
   'CREATE TABLE strict_run_plan_packages (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES strict_runs(id), value TEXT NOT NULL)',
@@ -119,13 +120,24 @@ export default async function plugin(bb: BbPluginApi) {
   let disposed = false;
   const db = bb.storage.database();
   const tableExists = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+  function usesPr5StrictMigrations() {
+    if (!tableExists('_bb_migrations')) return false;
+    const hasHashes = db.prepare("SELECT 1 FROM pragma_table_info('_bb_migrations') WHERE name='statement_hash'").get();
+    const recorded = db.prepare(`SELECT ${hasHashes ? 'statement_hash' : 'NULL'} AS hash FROM _bb_migrations WHERE id=?`)
+      .get(strictMigrationStart) as { hash: string | null } | undefined;
+    if (!recorded) return false;
+    // A surviving strict_runs table does not mean BB recorded the PR #5 SQL.
+    if (recorded.hash !== null) return recorded.hash === createHash('sha256').update(pr5StrictMigrations[0]).digest('hex');
+    // Pre-hash ledgers need the PR #5 schema marker from its first strict migration.
+    return !!db.prepare("SELECT 1 FROM pragma_table_info('strict_runs') WHERE name='current_package'").get();
+  }
   const upgrading = tableExists('handoff_profiles') && !tableExists('handoff_thread_research');
   const existingProjects = upgrading ? await bb.sdk.projects.list({ includePersonal: true }) : [];
   db.transaction(() => {
     // Migration 17 is already shipped. Preserve explicit nulls across its JSON Merge Patch.
     const originalProfiles = upgrading ? db.prepare("SELECT owner,value FROM handoff_profiles WHERE scope='project'").all() as {owner:string;value:string}[] : [];
-    const baseMigrations = tableExists('strict_runs')
-      ? [...legacyMigrations.slice(0, 3), ...pr5StrictMigrations]
+    const baseMigrations = usesPr5StrictMigrations()
+      ? [...legacyMigrations.slice(0, strictMigrationStart), ...pr5StrictMigrations]
       : legacyMigrations;
     bb.storage.migrate(db, [...baseMigrations, handoffMigration,
     'CREATE TABLE handoff_profiles (scope TEXT NOT NULL, owner TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,owner))',
