@@ -100,17 +100,17 @@ for (const nativeGrilling of [true,false]) test(`one accepted Enter and intervie
   pending = false;
   await tick();
   assert.equal((await rpc('handoffMode')).mode,'armed');
-  assert.deepEqual(updates,[{ threadId: parent, ...planner }]);
+  assert.deepEqual(updates,[],'arming Handoff must preserve the user thread model');
   assert.doesNotMatch(await instructions(neighbor) ?? '', /--grilling/);
-  // A resumed Codex session can keep its original developer instructions.
   const activation = (await rpc('handoffMode')).activation;
   const itemId = parent + '/' + activation;
   const mention = live.harness.inspection.registrations.mentionProviders.find(p => p.id === 'handoff')!;
   assert.ok(mention);
   const context = (await mention.resolve(itemId)).context;
   function checkSources(configuration: string, markedInput: string) {
-    assert.match(configuration, /@Handoff/);
-    assert.ok(!configuration.includes(grillingText),'agent configuration must not repeat the embedded skill');
+    assert.match(configuration, /\$aif-explore --grilling/);
+    assert.match(configuration, /handoff-brief/);
+    assert.equal(configuration.split(grillingText).length - 1,nativeGrilling ? 0 : 1);
     assert.match(markedInput, /\$aif-explore --grilling/);
     assert.match(markedInput, /handoff-brief/);
     assert.equal(markedInput.split(grillingText).length - 1,nativeGrilling ? 0 : 1);
@@ -118,7 +118,7 @@ for (const nativeGrilling of [true,false]) test(`one accepted Enter and intervie
   checkSources(await instructions(parent) ?? '',context);
   const hook = live.harness.inspection.registrations.hooks['message.dispatch']!;
   const dispatch = makeMessageDispatchHookContext({thread:{id:parent},requestedExecution:planner,initiator:'user',senderThreadId:null});
-  assert.equal((await hook(dispatch)).action,'reject');
+  assert.equal((await hook(dispatch)).action,'proceed');
   assert.equal((await hook({...dispatch,originPluginId:'provider-codex'})).action,'proceed');
   const resource = {kind:'plugin' as const,pluginId:'aif-chat',itemId:'handoff:'+itemId,label:'Handoff'};
   assert.equal((await hook({...dispatch,input:{text:'@Handoffзадача',blocks:[{type:'text',text:'@Handoffзадача',mentions:[{start:0,end:8,resource}]}]}})).action,'proceed');
@@ -172,9 +172,9 @@ for (const nativeGrilling of [true,false]) test(`one accepted Enter and intervie
   }
   stopped.length = 0;
   assert.equal((await rpc('stopHandoff',{ toAif:true })).mode,'off');
-  assert.deepEqual(stopped.sort(),[...children,parent].sort());
+  assert.deepEqual(stopped.sort(),[...children].sort());
   assert.equal(store.get(run.id).phase,'stopped');
-  assert.deepEqual(updates.at(-1),{ threadId: parent, model:'old', reasoningLevel:'low' });
+  assert.deepEqual(updates,[],'stopping Handoff must preserve the user thread model');
   assert.match(await instructions(parent) ?? '', /AI Factory mode/);
   assert.doesNotMatch(await instructions(neighbor) ?? '', /AI Factory mode/);
   assert.equal((await rpc('enableHandoff',{ previous })).mode,'armed');
@@ -495,4 +495,70 @@ test('tagless new-thread Handoff binds via system draft without any @Handoff men
   assert.deepEqual(offCfg.tools, []);
   assert.deepEqual(offCfg.skills, []);
   assert.equal(offCfg.instructions ?? '', '');
+});
+
+test('stopping Handoff on a thread in error status completes immediately without deadlocking and arming never overwrites thread model', async t => {
+  const planner = { providerId: 'acp-antigravity', model: 'claude-opus-5.5', reasoningLevel: 'medium' };
+  let threadStatus: 'idle' | 'error' = 'idle';
+  const updateCalls: unknown[] = [];
+  const makeErrThread = () => makeThreadResponse({
+    id: 'thr-err', projectId: 'project', environmentId: 'env', providerId: 'acp-antigravity',
+    status: threadStatus, runtime: { displayStatus: threadStatus },
+  });
+  const live = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
+    experimental_callHostRpc: async ({ method }) => {
+      if (method === 'handoffConfig') return 'normal';
+      if (method === 'handoffEntryFacts') return { explore: true, grilling: true, branch: 'main' };
+      throw new Error(method);
+    },
+  });
+  t.after(() => live.harness.lifecycle.dispose());
+  live.harness.sdk.stub('threads.get', () => makeErrThread());
+  live.harness.sdk.stub('threads.list', () => [makeErrThread()]);
+  live.harness.sdk.stub('threads.interactions.list', () => []);
+  live.harness.sdk.stub('threads.defaultExecutionOptions', () => ({ model: 'gemini-4-neon', reasoningLevel: 'high' }));
+  live.harness.sdk.stub('threads.update', (arg: unknown) => { updateCalls.push(arg); return makeErrThread(); });
+  live.harness.sdk.stub('threads.stop', () => ({ ok: true }));
+  live.harness.sdk.stub('threads.events.list', () => []);
+  live.harness.sdk.stub('environments.get', () => ({ id: 'env', projectId: 'project', hostId: 'host', path: '/project', status: 'ready', lifecycle: { phase: 'active' } }));
+  live.harness.sdk.stub('providers.models', async () => ({
+    providers: [{ id: 'acp-antigravity', available: true }],
+    models: [{ model: 'claude-opus-5.5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+  }));
+  await plugin(live.bb);
+
+  // 1. Arming Handoff on an open acp-antigravity thread must NOT overwrite the user's thread model.
+  const armed = await live.harness.behavior.callRpc('enableHandoff', { threadId: 'thr-err', previous: { providerId: 'acp-antigravity', model: 'gemini-4-neon', reasoningLevel: 'high' } }) as any;
+  assert.equal(armed.mode, 'armed');
+  assert.equal(updateCalls.length, 0, 'arming Handoff must never overwrite the open thread model');
+
+  // 2. Open-thread Handoff injects instructions via bb.agents.configure and allows plain messages without @Handoff pill.
+  const cfg = await live.harness.behavior.resolveAgentConfiguration(
+    makePluginAgentConfigurationContext({ thread: { id: 'thr-err' }, project: { id: 'project' } }),
+  );
+  assert.match(cfg.instructions ?? '', /Координатор ведёт Run/);
+  const hook = live.harness.inspection.registrations.hooks['message.dispatch']!;
+  assert.equal((await hook(makeMessageDispatchHookContext({
+    thread: { id: 'thr-err', status: 'idle' }, project: { id: 'project' }, initiator: 'user',
+    input: { text: 'пиши план', blocks: [{ type: 'text', text: 'пиши план', mentions: [] }] },
+  }))).action, 'proceed');
+
+  // 3. Simulate turn failure putting the thread into status='error', then stop Handoff — must NOT deadlock in 'stopping'.
+  threadStatus = 'error';
+  const stopped = await live.harness.behavior.callRpc('stopHandoff', { threadId: 'thr-err', toAif: false }) as any;
+  assert.equal(stopped.mode, 'off');
+  assert.equal(stopped.reason, null);
+  assert.equal(updateCalls.length, 0, 'stopping Handoff must never overwrite the thread model');
+  assert.equal((await hook(makeMessageDispatchHookContext({
+    thread: { id: 'thr-err', status: 'error' }, project: { id: 'project' }, initiator: 'user',
+    input: { text: 'продолжаем', blocks: [{ type: 'text', text: 'продолжаем', mentions: [] }] },
+  }))).action, 'proceed');
+
+  // 4. Even if a thread was already stuck in mode='stopping' on status='error' (e.g. before upgrade), refresh() clears it immediately.
+  live.bb.storage.database().prepare("UPDATE handoff_modes SET mode=json_set(mode,'$.mode','stopping','$.reason','Ожидается остановка исполнителей.') WHERE threadId=?").run('thr-err');
+  await live.harness.behavior.emitThreadEvent('experimental_thread.events', { thread: makeErrThread(), sequence: 0 });
+  const recovered = await live.harness.behavior.callRpc('handoffMode', { threadId: 'thr-err' }) as any;
+  assert.equal(recovered.mode, 'off');
+  assert.equal(recovered.reason, null);
 });

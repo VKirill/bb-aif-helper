@@ -13,9 +13,10 @@ import { skillPrefix, type Research, type Settings } from './handoff-settings.ts
 
 type View = z.infer<typeof handoffModeView>;
 type Mode = View & { since: number; readThrough?: number; projectId: string; environmentId: string; hostId: string; branch: string | null;
-  nativeGrilling?: boolean; fromDraft?: boolean; systemDraft?: boolean; settings: Settings; runId: string | null; toAif: boolean };
+  threadProviderId?: string | null; nativeGrilling?: boolean; fromDraft?: boolean; systemDraft?: boolean; settings: Settings; runId: string | null; toAif: boolean };
 type Rows = Awaited<ReturnType<BbPluginApi['sdk']['threads']['events']['list']>>;
-type Context = { projectId: string; environmentId: string; hostId: string; branch: string | null; settings: Settings; nativeGrilling: boolean; research: NonNullable<View['research']> };
+type Context = { projectId: string; environmentId: string; hostId: string; branch: string | null; threadProviderId?: string | null; settings: Settings; nativeGrilling: boolean; research: NonNullable<View['research']> };
+const settledStatus = (status?: string | null) => status === 'idle' || status === 'error';
 const off: View = { mode: 'off', previous: null, planner: null, activation: null, reason: null, localAif: null };
 const interviewInstructions = 'с дословным сообщением владельца как темой. Перед текстом темы поставь слово «Тема:», чтобы первые слова запроса всегда оставались частью темы. Веди интервью в этом треде. Ответы продолжают начатое интервью. Когда решений для плана достаточно, верни итоговую сводку. Для seq используй события client/turn/requested в bb thread log --self --json. ' + briefInstructions;
 
@@ -34,7 +35,7 @@ export class HandoffInput {
     const m = this.read(threadId);
     if (m && m.settings.explore !== false && (['arming','armed'].includes(m.mode) || (m.mode === 'active' && this.store.latest(threadId)?.phase === 'grilling'))) {
       const grill = m.settings.grilling !== false;
-      const prefix = skillPrefix(m.planner?.providerId);
+      const prefix = skillPrefix(m.threadProviderId ?? m.planner?.providerId);
       const command = grill ? `${prefix}aif-explore --grilling` : `${prefix}aif-explore`;
       const embedded = grill && m.nativeGrilling === false ? '\n\nПрименяй это дополнение перед базовыми инструкциями aif-explore:\n' + grillingText : '';
       return 'Вызови ' + command + ' ' + interviewInstructions + embedded;
@@ -57,7 +58,7 @@ export class HandoffInput {
     const [thread, list, pending] = await Promise.all([this.bb.sdk.threads.get({ threadId }),
       this.bb.sdk.threads.list({ threadIds: [threadId], includeHidden: true }), this.bb.sdk.threads.interactions.list({ threadId })]);
     const activity = list.find(t => t.id === threadId)?.activity;
-    if (thread.status !== 'idle' || thread.runtime.displayStatus !== 'idle' || thread.queuedMessageCount > 0 ||
+    if (!settledStatus(thread.status) || !settledStatus(thread.runtime.displayStatus) || thread.queuedMessageCount > 0 ||
       thread.activeBackgroundAgentCount > 0 || !!activity?.activeWorkflowCount || !!activity?.activePlanModeCount ||
       !!activity?.activeBackgroundCommandCount || pending.length > 0) return true;
     const history = await this.bb.sdk.threads.events.list({ threadId, limit: '100', order: 'desc', types: ['client/turn/requested','item/completed'] });
@@ -104,7 +105,7 @@ export class HandoffInput {
       : context.research;
     if (draft.offered && context.research.offered)
       this.db.prepare('INSERT OR REPLACE INTO handoff_thread_research VALUES (?,?)').run(threadId,JSON.stringify({ ...draft.research, ...(systemDraft && context.settings.explore ? { exploreModel: selected } : {}) }));
-    this.save(threadId,{...off,...context,settings,research,fromDraft:true,systemDraft,mode:'armed',since:0,activation:draft.id,localAif:false,planner:selected,
+    this.save(threadId,{...off,...context,threadProviderId:selected.providerId ?? context.threadProviderId ?? null,settings,research,fromDraft:true,systemDraft,mode:'armed',since:0,activation:draft.id,localAif:false,planner:selected,
       previous:draft.previous,runId:null,toAif:false});
   }
   async updateResearch(threadId: string, activation: string, patch?: Partial<Research>) {
@@ -130,9 +131,6 @@ export class HandoffInput {
     if (patch && !ctx.research.offered) throw new Error('Исследование уже включено в меню Handoff.');
     const planner = ctx.settings.explore ? ctx.settings.exploreModel : ctx.settings.planner;
     if (!planner) throw new Error('Выберите модель в настройках Handoff.');
-    const thread = await this.bb.sdk.threads.get({ threadId });
-    if (planner.providerId === thread.providerId && (planner.model !== m.planner?.model || planner.reasoningLevel !== m.planner?.reasoningLevel))
-      await this.bb.sdk.threads.update({ threadId, model: planner.model, reasoningLevel: planner.reasoningLevel });
     this.db.transaction(() => {
       if (patch) {
         const row = this.db.prepare('SELECT value FROM handoff_thread_research WHERE threadId=?').get(threadId) as {value:string} | undefined;
@@ -154,13 +152,10 @@ export class HandoffInput {
     }
     const saved = await threads.defaultExecutionOptions({ threadId });
     const previous = mode.previous ?? (saved ? { providerId: thread.providerId, model: saved.model, reasoningLevel: saved.reasoningLevel } : null);
-    mode = { ...mode, mode: 'arming', previous, reason: 'Подготовка сессии Handoff.' };
+    mode = { ...mode, threadProviderId: thread.providerId ?? mode.threadProviderId ?? null, mode: 'arming', previous, reason: 'Подготовка сессии Handoff.' };
     this.save(threadId, mode);
-    await threads.stop({ threadId });
+    try { await threads.stop({ threadId }); } catch {}
     if (await this.busy(threadId)) { this.save(threadId, { ...mode, reason: 'Ожидается подтверждение освобождения сессии.' }); return; }
-    if (mode.planner && mode.planner.providerId === thread.providerId) {
-      await threads.update({ threadId, model: mode.planner.model, reasoningLevel: mode.planner.reasoningLevel });
-    }
     const last = await threads.events.list({ threadId, order: 'desc', limit: '1' });
     this.save(threadId, { ...mode, mode: 'armed', since: last[0]?.seq ?? 0, reason: null });
   }
@@ -168,8 +163,8 @@ export class HandoffInput {
   async stop(threadId: string, toAif: boolean) {
     const m = this.read(threadId);
     if (!m || m.mode === 'off') return this.view(threadId);
-    if (m.mode === 'pending_if_busy') {
-      this.save(threadId, { ...m, mode: 'off', localAif: toAif, reason: null });
+    if (m.mode === 'pending_if_busy' || ((m.mode === 'armed' || m.mode === 'arming') && !m.runId)) {
+      this.save(threadId, { ...m, mode: 'off', planner: null, localAif: toAif, reason: null });
     } else {
       this.save(threadId, { ...m, mode: 'stopping', toAif, reason: 'Ожидается остановка исполнителей.' });
       await this.refresh(threadId);
@@ -186,17 +181,17 @@ export class HandoffInput {
           decision: 'stop', basis: 'Команда владельца.' }, { stopping: true, reason: 'Ожидается остановка исполнителей.' });
       }
     }
-    const terminal=m.runId && ['done','verified'].includes(this.store.get(m.runId).phase);
-    if(!terminal)await threads.stop({ threadId });
-    const thread = await threads.get({ threadId });
-    if (thread.status !== 'idle' || thread.runtime.displayStatus !== 'idle') return;
+    const terminal = m.runId && ['done','verified'].includes(this.store.get(m.runId).phase);
+    let thread = await threads.get({ threadId });
+    if (!terminal && !settledStatus(thread.status)) {
+      try { await threads.stop({ threadId }); } catch {}
+      thread = await threads.get({ threadId });
+    }
+    if (!settledStatus(thread.status) || !settledStatus(thread.runtime.displayStatus)) return;
     if (m.runId) {
       this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE runId=? AND role='grilling' AND state='sent'").run(m.runId);
       await this.runtime.sweep();
       if (!['stopped','done','verified'].includes(this.store.get(m.runId).phase)) return;
-    }
-    if (!m.previous || m.previous.providerId === thread.providerId) {
-      await threads.update({ threadId, model: m.previous?.model ?? null, reasoningLevel: m.previous?.reasoningLevel ?? null });
     }
     this.save(threadId, { ...m, mode: 'off', planner: null, reason: null, localAif: m.mode === 'stopping' ? m.toAif : null });
   }
@@ -287,9 +282,6 @@ export class HandoffInput {
           VALUES (?,?,'grilling',1,'sent',?,'resume_if_available',?,?,?,?,?,?,?)`).run(attemptId,m.runId,m.environmentId,threadId,row.scope.turnId,
           request.data.requestId,row.data.providerThreadId,JSON.stringify(m.planner),JSON.stringify(request.data.execution),text);
         this.record(m.runId, threadId, request.seq, 'owner', text, null);
-        const ex = request.data.execution;
-        if (ex.model !== m.planner?.model || (m.planner.reasoningLevel && ex.reasoningLevel !== m.planner.reasoningLevel))
-          this.record(m.runId, threadId, row.seq, 'selection_mismatch', 'Отправленный выбор не совпал с выбором планировщика.', null);
       } else if (m.runId && row.scope.kind === 'turn' && turns.has(row.scope.turnId)) {
         if (row.type === 'item/completed' && row.data.item.type === 'agentMessage' && !row.data.item.parentToolCallId) {
           const text = row.data.item.text;

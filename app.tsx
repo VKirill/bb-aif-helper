@@ -2728,32 +2728,13 @@ function useNewHandoff(composer: PluginComposerApi) {
       const currentId = currentCached?.projectId === projectId ? currentCached.id : newHandoffId(composer);
       return isOwner() && currentId === prevDraftId;
     }
-    function applySelection(selection: NonNullable<PluginComposerApi['selection']>) {
-      const applied = (changes.selection ?? Promise.resolve()).then(async () => await isCurrent() ? composer.setSelection(selection) : null);
-      changes.selection = applied.then(() => {}, () => {});
-      return applied;
-    }
     setBusy(true); setError('');
     composer.setInputLock?.(true);
     try {
       removeModePills(composer,isPreparingHandoff);
       if (!on) {
         if (!prevDraftId) return false;
-        const saved = draft ?? (cached?.id === prevDraftId ? cached : null) ?? await rpc.call('handoffDraft',{projectId:cached?.projectId ?? projectId,id:prevDraftId});
-        if (!await isCurrent()) return false;
-        if (!saved) throw new Error('Не удалось загрузить исходный выбор модели Handoff.');
-        if (saved.previous && composer.selection) {
-          const actual = await applySelection({
-            ...(saved.previous.providerId !== composer.selection.providerId ? { providerId: saved.previous.providerId } : {}),
-            model:saved.previous.model,
-            reasoningLevel:saved.previous.reasoningLevel as PickerValue['reasoningLevel'] ?? undefined,
-            ...(saved.previous.serviceTier ? { serviceTier: saved.previous.serviceTier } : {}),
-          });
-          if (!await isCurrent()) return false;
-          if (actual?.model !== saved.previous.model || (saved.previous.reasoningLevel && actual.reasoningLevel !== saved.previous.reasoningLevel))
-            throw new Error('Не удалось восстановить исходный выбор модели Handoff.');
-        }
-        await rpc.call('cancelHandoffDraft',{projectId,id:saved.id}).catch(() => {});
+        await rpc.call('cancelHandoffDraft',{projectId,id:prevDraftId}).catch(() => {});
         if (!await isCurrent()) return false;
         removeModePills(composer,isHandoffPill);
         if (toAif) removeModePills(composer,isAifPill);
@@ -2769,15 +2750,6 @@ function useNewHandoff(composer: PluginComposerApi) {
         ...(envHint.environmentId ? {environmentId:envHint.environmentId} : envHint.hostId ? {hostId:envHint.hostId} : {}),
         ...(research ? {research:{...draft?.research,...research}} : {})});
       if (!await isCurrent()) return false;
-      const actual = await applySelection({
-        ...(next.selected.providerId !== selected.providerId ? { providerId: next.selected.providerId } : {}),
-        model:next.selected.model,
-        reasoningLevel:next.selected.reasoningLevel as PickerValue['reasoningLevel'] ?? undefined,
-        ...(next.selected.serviceTier ? { serviceTier: next.selected.serviceTier } : {}),
-      });
-      if (!await isCurrent()) return false;
-      if (actual?.model !== next.selected.model || (next.selected.reasoningLevel && actual.reasoningLevel !== next.selected.reasoningLevel))
-        throw new Error('Не удалось применить модель Handoff в выбранном проекте.');
       changes.draft = next;
       removeModePills(composer,isAifPill);
       removeModePills(composer,isHandoffPill);
@@ -2950,22 +2922,8 @@ function HandoffRunCard() {
   const run = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffStatus', input, enabled: !!threadId }).data;
   const draft = composer.draft;
   useEffect(() => {
-    if (!mode) return;
-    const id = threadId + '/' + mode.activation;
-    const marker = draft.mentions.find(isHandoffPill);
-    const content = marker ? draft.text.slice(0,marker.from) + draft.text.slice(marker.to) : draft.text;
-    const needed = ['armed','active'].includes(mode.mode) && (!!content.trim() || !!draft.attachments.length);
-    if (marker && (!needed || marker.kind !== 'plugin' || marker.id !== id)) {
-      removeModePills(composer, isHandoffPill);
-    } else if (needed && !marker) {
-      // BB resolves this mention into agent-only input on the owner's existing turn.
-      composer.replace(current => ({
-        text: '@Handoff' + current.text,
-        mentions: [{kind:'plugin',pluginId:'aif-chat',provider:'handoff',id,label:'Handoff',from:0,to:8},
-          ...current.mentions.map(m => ({...m,from:m.from+8,to:m.to+8}))],
-      }));
-    }
-  }, [composer, draft, mode, threadId]);
+    if (draft.mentions.some(isHandoffPill)) removeModePills(composer, isHandoffPill);
+  }, [composer, draft]);
   // A finished run still needs its owner's decision until the result is approved.
   const current = mode?.mode === 'active' || mode?.mode === 'stopping' || (mode?.mode === 'off' && run?.phase === 'done') ? run : null;
   const outcome = experimental_useRpcQuery({contract:rpcContract,method:'handoffOutcome',input,enabled:!!current}).data;
@@ -3143,8 +3101,6 @@ function AifModeAction() {
   const localFactory = !!projectId && composer.draft.mentions.some(isLocalFactoryPill);
   const mode = handoff.data;
   const [confirm, setConfirm] = useState(false);
-  const applied = useRef('');
-  const selectionRequest = useRef(0);
   const hasProvider = !!composer.selection?.providerId;
   useEffect(() => {
     if (!projectId || threadId || !workflowView || workflowQuery.isFetching || workflowView.projectId !== projectId) return;
@@ -3182,33 +3138,8 @@ function AifModeAction() {
     newHandoffChanges.set(composer.key, changes);
   };
   useEffect(() => {
-    if (!threadId || !mode?.activation) return;
-    if (mode.mode !== 'armed' && mode.mode !== 'off' && !(mode.mode === 'active' && mode.interview)) return;
-    if (!composer.selection) return;
-    const restore = mode.mode === 'off';
-    const key = mode.activation + (restore ? '-restore' : JSON.stringify(mode.planner));
-    if (applied.current === key || (restore && !applied.current)) return;
-    const selected = restore ? mode.previous : mode.planner;
-    if (!selected) return;
-    applied.current = key;
-    const generation = ++selectionRequest.current;
-    if (!restore) removeModePills(composer);
-    void (async () => {
-      try {
-        if (!composer.selection?.providerId) throw new Error('В текущем треде не выбран провайдер.');
-        if (composer.selection.providerId === selected.providerId) {
-          const actual = await composer.setSelection({ model: selected.model, ...(selected.reasoningLevel ? { reasoningLevel: selected.reasoningLevel } : {}), ...(selected.serviceTier ? { serviceTier: selected.serviceTier } : {}) });
-          if (actual.model !== selected.model || (selected.reasoningLevel && actual.reasoningLevel !== selected.reasoningLevel))
-            throw new Error('Композер не применил выбранную модель или уровень рассуждения.');
-        }
-      } catch (e) {
-        if (!mounted.current || generation !== selectionRequest.current) return;
-        setError(e instanceof Error ? e.message : String(e));
-        if (mode.mode === 'armed' && mode.activation)
-          await rpc.call('stopHandoff', { threadId, toAif: false, armedActivation: mode.activation }).catch(() => {});
-      }
-    })();
-  }, [composer, mode, rpc, threadId]);
+    if (threadId && mode && mode.mode !== 'off') removeModePills(composer);
+  }, [composer, mode, threadId]);
   async function enableHandoffNow() {
     if (pending) return;
     if (!threadId) {

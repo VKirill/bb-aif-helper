@@ -332,17 +332,17 @@ test('mid-thread AI Factory activation card submits plan with @AI Factory or att
     assert.equal(pillMentions(slot2.inspection.composer.draft).length, 1);
   } finally { slot2.lifecycle.unmount(); }
 });
-test('a restored Handoff banner attaches interview context to the draft with its other mentions and attachments',async()=>{
+test('a restored Handoff banner preserves other mentions and attachments without inserting a @Handoff pill',async()=>{
   const banner=app.composerCustomizations.find(c=>c.id==='aif-mode')!.banners![0];
   const attachment={type:'localFile' as const,path:'diagram.png',name:'diagram.png'};
   const other={kind:'thread' as const,threadId:'earlier',label:'earlier',from:0,to:8};
   const slot=renderSlot(banner,{}, {composer:{scope:{kind:'thread',threadId:'owner'},text:'@earlier вариант',mentions:[other],attachments:[attachment]},
     rpc:{handoffMode:()=>({mode:'active',activation:'saved'}),handoffStatus:()=>({phase:'grilling'}),handoffAttempts:()=>[],handoffOutcome:()=>null}});
   try{
-    await waitFor(()=>assert.equal(slot.inspection.composer.draft.text,'@Handoff@earlier вариант'));
+    await slot.findByRole('region', { name: 'Run Handoff' });
     const snapshot=slot.inspection.composer.draft;
-    assert.deepEqual(snapshot.mentions.map(m=>[m.from,m.to]),[[0,8],[8,16]]);
-    assert.ok(snapshot.mentions.some(m=>m.kind==='plugin' && m.provider==='handoff' && m.id==='owner/saved'));
+    assert.equal(snapshot.text,'@earlier вариант');
+    assert.deepEqual(snapshot.mentions,[other]);
     assert.deepEqual(snapshot.attachments,[attachment]);
   }finally{slot.lifecycle.unmount();}
 });
@@ -476,7 +476,7 @@ test('cancelled Handoff ignores a late research update from the other composer s
   } finally { slot.lifecycle.unmount(); }
 });
 
-test('quick Handoff cancellation restores the prior model before draft RPC resolves', async () => {
+test('quick Handoff cancellation turns off immediately and preserves the user composer model', async () => {
   let release!: () => void;
   const delayed = new Promise<void>(resolve=>{release = resolve;});
   const draftForQuick = { ...initialHandoffDraft, projectId: 'proj-quick' };
@@ -489,7 +489,7 @@ test('quick Handoff cancellation restores the prior model before draft RPC resol
   try {
     const trigger = await slot.findByRole('button', { name: 'Режим работы AI Factory' });
     await waitFor(()=>assert.equal(trigger.getAttribute('data-mode'),'handoff'));
-    assert.equal(slot.inspection.composer.selection?.model,'plan');
+    assert.equal(slot.inspection.composer.selection?.model,'old');
     fireEvent.click(trigger);
     await waitFor(()=>assert.equal(trigger.getAttribute('data-mode'),'off'));
     assert.equal(slot.inspection.composer.selection?.model,'old');
@@ -535,10 +535,10 @@ test('new Handoff protects its pending route and applies it after BB restores a 
     const original = slot.inspection.composer.draft;
     await act(async()=>{submitting = true; composer.replace({text:'',mentions:[]});});
     await act(async()=>finishResearch());
-    assert.equal(slot.inspection.composer.selection?.model,'plan');
+    assert.equal(slot.queryByText('Handoff · Explore'),null);
     await act(async()=>{submitting = false; composer.replace(original);});
-    await waitFor(()=>assert.equal(slot.inspection.composer.selection?.model,'explore'));
     await slot.findByText('Handoff · Explore');
+    assert.equal(slot.inspection.composer.selection?.model,'old');
     assert.deepEqual(markerIds(),[]);
     assert.match(slot.inspection.composer.draft.text,/^task/);
   } finally { slot.lifecycle.unmount(); }
@@ -586,7 +586,7 @@ test('new-thread composer auto-arms Handoff from remembered section mode and doe
     const trigger = await slot.findByRole('button', { name: 'Режим работы AI Factory' });
     await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'handoff'));
     assert.deepEqual(workflowInputs[0], { projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/ett22.ru' });
-    assert.equal(slot.inspection.composer.selection?.model, 'plan');
+    assert.equal(slot.inspection.composer.selection?.model, 'old', 'Handoff must keep the user bottom composer model intact');
     assert.equal(savedModes.length, 0, 'auto-arming must not rewrite remembered mode');
 
     // Manual click turns Handoff off on this draft without wiping Settings Handoff preference, restores prior model, and never re-arms in a loop.

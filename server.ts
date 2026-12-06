@@ -174,7 +174,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (plannerIssue) throw new Error(plannerIssue);
     const facts = await host.call('handoffEntryFacts', { root: environment.path!, gitEnabled: effective.git, inspectExplore: effective.explore }, { hostId: environment.hostId });
     if (effective.explore && facts.explore === false) throw new Error('Для исследования установите базовый навык aif-explore в проекте.');
-    return { projectId: thread.projectId, environmentId: environment.id, hostId: environment.hostId, branch: facts.branch, settings: effective, nativeGrilling: facts.grilling,
+    return { projectId: thread.projectId, environmentId: environment.id, hostId: environment.hostId, branch: facts.branch, threadProviderId: thread.providerId ?? null, settings: effective, nativeGrilling: facts.grilling,
       research: { explore: effective.explore, grilling: effective.grilling, exploreModel: effective.exploreModel, offered: offerResearch, environmentId: environment.id } };
   }, (run,text,seq) => planning.ownerAnswer(run,text,seq));
   const improve = new HandoffImprove(handoff);
@@ -322,7 +322,6 @@ export default async function plugin(bb: BbPluginApi) {
   const suppressedHandoffProjects = new Set<string>();
   const AIF_SYSTEM_INSTRUCTIONS = 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.\n\n' + aifModeInstructions() + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.';
   const HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS = 'В этом треде активен режим Handoff. На первом сообщении один раз вызови инструмент handoff_start и следуй полученным инструкциям текущего этапа Handoff. При ошибке сообщи её владельцу и остановись. Ответ владельца на открытый вопрос продолжает текущий этап.';
-  const HANDOFF_ACTIVE_SYSTEM_INSTRUCTIONS = 'Для сообщения с меткой @Handoff следуй инструкциям текущего этапа из контекста этой метки. Если владелец отвечает на открытый вопрос без метки, продолжай тот же этап по инструкциям последней метки @Handoff в этом треде.';
   bb.experimental_hooks.on('message.dispatch', async ctx => {
     const markers = ctx.input.blocks.flatMap(p => p.type === 'text' ? p.mentions.map(m => m.resource) : [])
       .filter(r => r.kind === 'plugin' && r.pluginId === 'aif-chat');
@@ -388,12 +387,6 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const m = entry.view(ctx.thread.id);
     if (m.mode === 'arming' || m.mode === 'stopping') return { action: 'reject', message: m.reason ?? 'Дождитесь переключения режима.' };
-    if (['armed','active'].includes(m.mode) && ctx.initiator === 'user' && !ctx.senderThreadId && !ctx.originPluginId && !ctx.queuedMessages.length) {
-      const itemId = 'handoff:' + ctx.thread.id + '/' + m.activation;
-      if (!ctx.input.blocks.some(p => p.type === 'text' && p.mentions.some(({resource}) =>
-        resource.kind === 'plugin' && resource.pluginId === 'aif-chat' && resource.itemId === itemId)))
-        return { action: 'reject', message: 'Дождитесь метки Handoff в поле ввода этого чата и отправьте сообщение ещё раз.' };
-    }
     return { action: 'proceed' };
   });
   const versionScopes = new Map<string, string>();
@@ -1985,7 +1978,7 @@ export default async function plugin(bb: BbPluginApi) {
       (active.activation === binding.id && entry.suppressesAif(ctx.thread.id))))
       return {tools:['handoff_start'],skills:[],instructions:HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS};
     if (entry.suppressesAif(ctx.thread.id)) {
-      return { tools: [], skills: [], instructions: HANDOFF_ACTIVE_SYSTEM_INSTRUCTIONS };
+      return { tools: [], skills: [], instructions: entry.instructions(ctx.thread.id) };
     }
     let modeOn = false;
     try {
