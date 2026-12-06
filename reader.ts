@@ -254,12 +254,14 @@ export async function handoffEntryFacts({ root, gitEnabled, baseBranch, inspectE
   const branch = gitEnabled ? (await git(root, ['branch','--show-current'])) || null : null;
   let gitError: string | null = null;
   if (gitEnabled) {
-    const ref = baseBranch || 'HEAD';
-    const commit = await git(root, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]);
-    if (!commit) {
-      gitError = baseBranch
-        ? `Базовая ветка Git «${baseBranch}» не найдена или повреждена в этом репозитории. Почините Git, укажите другую базовую ветку или отключите Git в настройках «Цикл Handoff».`
-        : 'Текущий коммит Git (HEAD) отсутствует или повреждён в этом репозитории. Почините Git или отключите Git в настройках «Цикл Handoff».';
+    const headCommit = await git(root, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}']);
+    if (!headCommit) {
+      gitError = 'Текущий коммит Git (HEAD) отсутствует или повреждён в этом репозитории. Почините Git или отключите Git в настройках «Цикл Handoff».';
+    } else if (baseBranch) {
+      const baseCommit = await git(root, ['rev-parse', '--verify', '--end-of-options', `${baseBranch}^{commit}`]);
+      if (!baseCommit) {
+        gitError = `Базовая ветка Git «${baseBranch}» не найдена или повреждена в этом репозитории. Почините Git, укажите другую базовую ветку или отключите Git в настройках «Цикл Handoff».`;
+      }
     }
   }
   let skill: string | null = null;

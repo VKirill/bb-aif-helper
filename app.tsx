@@ -2977,7 +2977,12 @@ function HandoffRunCard() {
     {mode.mode === 'armed' && <span className="text-xs text-muted-foreground">{mode.research?.explore === false ? 'Отправьте задачу для планирования.' : 'Отправьте задачу для исследования.'}</span>}
     {current && <>
       {current.taskId && <small className="text-xs font-medium text-muted-foreground">Задача {current.taskId}</small>}
-      {current.reason && <span className="text-xs text-muted-foreground">{current.reason}</span>}{current.question && <p className="m-0 text-xs text-foreground">{current.question}</p>}
+      {current.reason && <span className="text-xs text-muted-foreground">{current.reason}</span>}
+      {current.question && (
+        current.phase === 'grilling'
+          ? <span className="text-xs text-muted-foreground">Ответьте на вопросы исследования выше, чтобы перейти к планированию.</span>
+          : <p className="m-0 text-xs text-foreground">{current.question}</p>
+      )}
       {['done','verified'].includes(current.phase) && outcome?.summary && <p className="m-0 text-xs text-muted-foreground">{outcome.summary}</p>}
       {outcome && (current.phase==='done'||outcome.manual) && <div className="flex flex-col gap-2">
         <Input aria-label="Описание исправления" placeholder="Task N и описание исправления" value={comment} onChange={event=>setComment(event.target.value)} />
@@ -3122,23 +3127,24 @@ function AifModeAction() {
     if (composer.isSubmitting || fresh.busy) return;
     const key = composer.key;
     const changes = newHandoffChanges.get(key) ?? {};
-    if (changes.autoScope === workflowView.scopeKey) return;
+    const autoKey = `${workflowView.scopeKey}:${workflowView.mode}`;
+    if (changes.autoScope === autoKey) return;
     if (workflowView.mode === 'handoff') {
       if (!hasProvider || localFactory) return;
-      changes.autoScope = workflowView.scopeKey;
+      changes.autoScope = autoKey;
       newHandoffChanges.set(key, changes);
       if (fresh.on && fresh.draft?.projectId === projectId) return;
-      changes.autoArmedScope = workflowView.scopeKey;
+      changes.autoArmedScope = autoKey;
       void fresh.change(true).then(ok => {
         if (!ok) {
           const cur = newHandoffChanges.get(key);
-          if (cur?.autoArmedScope === workflowView.scopeKey) delete cur.autoArmedScope;
+          if (cur?.autoArmedScope === autoKey) delete cur.autoArmedScope;
         }
       });
       return;
     }
-    const hadAuto = !!changes.autoArmedScope && changes.autoArmedScope !== workflowView.scopeKey;
-    changes.autoScope = workflowView.scopeKey;
+    const hadAuto = !!changes.autoArmedScope && changes.autoArmedScope !== autoKey;
+    changes.autoScope = autoKey;
     delete changes.autoArmedScope;
     newHandoffChanges.set(key, changes);
     if (hadAuto && fresh.on) void fresh.change(false);
@@ -3148,7 +3154,7 @@ function AifModeAction() {
   const markManualDraftScope = () => {
     if (!projectId) return;
     const changes = newHandoffChanges.get(composer.key) ?? {};
-    if (workflowView?.scopeKey) changes.autoScope = workflowView.scopeKey;
+    if (workflowView?.scopeKey) changes.autoScope = `${workflowView.scopeKey}:${workflowView.mode}`;
     delete changes.autoArmedScope;
     newHandoffChanges.set(composer.key, changes);
   };

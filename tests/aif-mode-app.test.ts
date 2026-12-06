@@ -910,3 +910,64 @@ test('newThreadPanelAction exposes AI Factory and Handoff settings before starti
     assert.ok(calls.some(c => c.method === 'handoffSettings' && c.input.projectId === 'proj_pre' && !c.input.threadId));
   } finally { slot.lifecycle.unmount(); }
 });
+
+test('HandoffRunCard shows compact grilling hint instead of raw multi-line interview prose', async () => {
+  const banner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
+  const rawProse = '## Вопросы исследования\n1. Какие функции нужны?\n2. Нужна ли история вычислений?';
+  const grillingSlot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_grill_card' } },
+    rpc: {
+      aifMode: () => modeView(false),
+      handoffMode: () => ({
+        mode: 'active', activation: 'act_1', reason: null, planner: null, previous: null, localAif: null,
+        research: { explore: true, grilling: true, exploreModel: null, offered: true, environmentId: 'env_1' },
+      }),
+      handoffStatus: () => ({
+        id: 'run_1', threadId: 'thr_grill_card', projectId: 'proj_test', environmentId: 'env_1', hostId: 'h1',
+        phase: 'grilling', revision: 2, active: true, stopping: false, request: 'сделай калькулятор',
+        question: rawProse, reason: null, taskId: null, planVersion: null, candidate: null,
+        verifyRound: 0, verifyLimit: 2, reviewRound: 0, reviewLimit: 2,
+      }),
+      handoffOutcome: () => null,
+      handoffAttempts: () => [],
+    },
+  });
+  try {
+    await grillingSlot.findByText('Ответьте на вопросы исследования выше, чтобы перейти к планированию.');
+    assert.equal(grillingSlot.queryByText(/Какие функции нужны/), null);
+  } finally { grillingSlot.lifecycle.unmount(); }
+});
+
+test('new-thread composer syncs Handoff auto-arming when workflowMode changes for the same scope', async () => {
+  let mode: 'off' | 'handoff' = 'off';
+  const draftSync = { ...initialHandoffDraft, projectId: 'proj_sync' };
+  const slot = renderSlot(modeAction, {}, {
+    pluginId: 'aif-chat',
+    experimental_rpcContract: rpcContract,
+    composer: { scope: { kind: 'new-thread', projectId: 'proj_sync' }, selection: priorHandoffSelection },
+    rpc: {
+      aifMode: () => ({ projectId: 'proj_sync', on: false, configured: true }),
+      workflowMode: () => ({
+        projectId: 'proj_sync', mode, scopeKey: 'project:proj_sync',
+        scopeLevel: 'project', scopeLabel: 'Sync', inherited: false, projectMode: mode,
+      }),
+      prepareHandoffDraft: () => draftSync,
+      handoffDraft: () => draftSync,
+      cancelHandoffDraft: () => ({ ok: true }),
+    },
+  });
+  try {
+    const trigger = await slot.findByRole('button', { name: 'Режим работы AI Factory' });
+    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'off'));
+    mode = 'handoff';
+    await slot.behavior.experimental_invalidateRpc(['project:proj_sync']);
+    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'handoff'));
+    assert.equal(slot.inspection.rpcCalls.filter(c => c.method === 'prepareHandoffDraft').length, 1);
+
+    mode = 'off';
+    await slot.behavior.experimental_invalidateRpc(['project:proj_sync']);
+    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'off'));
+    assert.equal(slot.inspection.rpcCalls.filter(c => c.method === 'cancelHandoffDraft').length, 1);
+  } finally { slot.lifecycle.unmount(); }
+});

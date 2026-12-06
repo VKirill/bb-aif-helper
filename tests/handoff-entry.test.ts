@@ -600,3 +600,36 @@ test('enableHandoff fails pre-flight with a clear Russian message when Git HEAD/
   );
   assert.equal((await live.harness.behavior.callRpc('handoffMode', { threadId: 'thr-bad-git' }) as any).mode, 'off');
 });
+
+test('handoffEntryFacts checks both HEAD and baseBranch commits so unborn HEAD never slips past pre-flight', async t => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const exec = promisify(execFile);
+  const root = await mkdtemp(join(tmpdir(), 'handoff-git-preflight-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const runGit = (...args: string[]) => exec('git', ['-C', root, ...args]);
+
+  await runGit('init', '-b', 'main');
+  await runGit('config', 'user.email', 'test@example.com');
+  await runGit('config', 'user.name', 'Test User');
+  await writeFile(join(root, 'README.md'), '# test\n');
+  await runGit('add', 'README.md');
+  await runGit('commit', '-m', 'init');
+
+  const ok = await handoffEntryFacts({ root, gitEnabled: true, baseBranch: 'main', inspectExplore: false });
+  assert.equal(ok.gitError, undefined);
+  assert.equal(ok.branch, 'main');
+
+  // Unborn HEAD even though baseBranch "main" exists must be caught pre-flight.
+  await runGit('symbolic-ref', 'HEAD', 'refs/heads/unborn-branch');
+  const unborn = await handoffEntryFacts({ root, gitEnabled: true, baseBranch: 'main', inspectExplore: false });
+  assert.match(unborn.gitError ?? '', /Текущий коммит Git \(HEAD\) отсутствует или повреждён/);
+
+  // Valid HEAD with missing baseBranch must report the missing baseBranch.
+  await runGit('symbolic-ref', 'HEAD', 'refs/heads/main');
+  const missingBase = await handoffEntryFacts({ root, gitEnabled: true, baseBranch: 'release/missing', inspectExplore: false });
+  assert.match(missingBase.gitError ?? '', /Базовая ветка Git «release\/missing» не найдена или повреждена/);
+});
