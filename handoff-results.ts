@@ -58,7 +58,7 @@ export class HandoffResults {
       const last=rows.at(-1)!.seq;if(last<=cursor)throw new Error('Некорректная страница команд BB.');cursor=last;
     }
     return commands.flatMap(command=>{
-      const hit=matchCommandEvidence(recorded,command);
+      const hit=matchCommandEvidence(recorded,command,root);
       return hit?[{seq:hit.seq,command,cwd:root,exitCode:hit.exit,outputRef:a.threadId+'#msg='+hit.seq,report:null}]:[];
     });
   }

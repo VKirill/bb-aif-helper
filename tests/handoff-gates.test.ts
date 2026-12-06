@@ -323,4 +323,15 @@ test('matchCommandEvidence confirms safe top-level && chains run as separate com
     { seq: 18, command: 'swift test --filter CalcEngineTests.CalcEngineTests', exit: 1 },
   ];
   assert.deepEqual(matchCommandEvidence(failSecond, expected), failSecond[1]);
+
+  // Leading `cd <same-root> &&` (bare, quoted, or inside zsh -lc) matches, while another dir or extra command is rejected.
+  const root = '/Users/vechkasov/workspace/lab/mac-eng-calc-e2e';
+  const expectedSingle = 'swift test --filter CalcEngineTests.FormatterTests';
+  assert.ok(matchesCheckCommand(`cd ${root} && ${expectedSingle}`, expectedSingle, root));
+  assert.ok(matchesCheckCommand(`cd "${root}" && ${expectedSingle}`, expectedSingle, root));
+  assert.ok(matchesCheckCommand(`zsh -lc 'cd ${root} && ${expectedSingle}'`, expectedSingle, root));
+  assert.equal(matchesCheckCommand(`cd /tmp/other && ${expectedSingle}`, expectedSingle, root), false);
+  assert.equal(matchesCheckCommand(`cd ${root} && ${expectedSingle} && echo extra`, expectedSingle, root), false);
+  const cdFact = [{ seq: 16, command: `cd ${root} && ${expectedSingle}`, exit: 0, cwd: root }];
+  assert.deepEqual(matchCommandEvidence(cdFact, expectedSingle), cdFact[0]);
 });

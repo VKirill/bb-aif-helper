@@ -195,11 +195,50 @@ export function checksByPhase(markdown: string) {
 
 export const shellArg = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
-export function matchesCheckCommand(actual: string, expected: string) {
+function unwrapCdToRoot(command: string, root: string): string | null {
+  const match = /^cd[ \t]+(?:--[ \t]+)?(?:'([^']+)'|"([^"\\$`]+)"|([^ \t;&|"'`]+))[ \t]*&&[ \t]*(.+)$/s.exec(command.trim());
+  if (!match) return null;
+  const dir = match[1] ?? match[2] ?? match[3];
+  return dir && sameWorkspaceDir(dir, root) ? match[4].trim() : null;
+}
+
+function unwrapShellPayload(actual: string): string | null {
+  const posix = /^(?:(?:\/bin\/|\/usr\/bin\/)?(?:ba|z)?sh) -(?:lc|c) (.+)$/s.exec(actual);
+  if (posix) {
+    const raw = posix[1];
+    if (raw.startsWith("'") && raw.endsWith("'")) return raw.slice(1, -1).replaceAll("'\\''", "'");
+    if (raw.startsWith('"') && raw.endsWith('"')) return raw.slice(1, -1).replace(/\\(["\\$`])/g, '$1');
+    return null;
+  }
+  const windows = /^(?:"(?:[A-Z]:\\[^"]*\\)?(powershell|pwsh|cmd)\.exe"|(?:[A-Z]:\\[^\s"]*\\)?(powershell|pwsh|cmd)(?:\.exe)?) (.*)$/is.exec(actual);
+  if (!windows) return null;
+  const cmd = (windows[1] ?? windows[2]).toLowerCase() === 'cmd';
+  const suffix = (cmd ? /^(?:\/d )?(?:\/s )?\/c (.+)$/is
+    : /^(?:(?:-NoProfile|-NoLogo|-NonInteractive|-ExecutionPolicy (?:AllSigned|Bypass|Default|RemoteSigned|Restricted|Undefined|Unrestricted)) )*-Command (.+)$/is).exec(windows[3]);
+  if (!suffix) return null;
+  const payload = suffix[1];
+  if (payload.startsWith('"') && payload.endsWith('"')) return payload.slice(1, -1);
+  if (!cmd && payload.startsWith("'") && payload.endsWith("'")) return payload.slice(1, -1).replaceAll("''", "'");
+  return payload;
+}
+
+export function matchesCheckCommand(actual: string, expected: string, root?: string) {
   const doubleQuoted = '"' + expected.replace(/["\\$`]/g, '\\$&') + '"';
   if (actual === expected) return true;
+  if (root) {
+    const stripped = unwrapCdToRoot(actual, root);
+    if (stripped !== null && stripped === expected) return true;
+  }
   const posix = /^(?:(?:\/bin\/|\/usr\/bin\/)?(?:ba|z)?sh) -(?:lc|c) (.+)$/s.exec(actual);
-  if (posix) return posix[1] === shellArg(expected) || posix[1] === doubleQuoted;
+  if (posix) {
+    if (posix[1] === shellArg(expected) || posix[1] === doubleQuoted) return true;
+    if (root) {
+      const inner = unwrapShellPayload(actual);
+      const stripped = inner ? unwrapCdToRoot(inner, root) : null;
+      if (stripped !== null && stripped === expected) return true;
+    }
+    return false;
+  }
   const windows = /^(?:"(?:[A-Z]:\\[^"]*\\)?(powershell|pwsh|cmd)\.exe"|(?:[A-Z]:\\[^\s"]*\\)?(powershell|pwsh|cmd)(?:\.exe)?) (.*)$/is.exec(actual);
   if (!windows) return false;
   const cmd = (windows[1] ?? windows[2]).toLowerCase() === 'cmd';
@@ -210,8 +249,14 @@ export function matchesCheckCommand(actual: string, expected: string) {
   if(payload===expected || payload==='"'+expected+'"')return true;
   if(cmd)return false;
   const quotedArg='"'+expected.replace(/(\\*)"/g,'$1$1\\"').replace(/\\+$/,'$&$&')+'"';
-  return payload===quotedArg || payload==="'"+expected.replaceAll("'","''")+"'"
-    || payload==='"'+expected.replace(/[`"$]/g,'`$&')+'"';
+  if (payload===quotedArg || payload==="'"+expected.replaceAll("'","''")+"'"
+    || payload==='"'+expected.replace(/[`"$]/g,'`$&')+'"') return true;
+  if (root) {
+    const inner = unwrapShellPayload(actual);
+    const stripped = inner ? unwrapCdToRoot(inner, root) : null;
+    if (stripped !== null && stripped === expected) return true;
+  }
+  return false;
 }
 
 const statefulSegment = /^(?:(?:cd|pushd|popd|export|unset|set|shopt|umask|source|\.|eval|alias|unalias|ulimit)(?=[ \t]|$)|[a-zA-Z_]\w*=(?:"[^"]*"|'[^']*'|[^ \t"']*)[ \t]*$)/;
@@ -254,13 +299,14 @@ export function splitChainedCheckCommands(command: string): string[] | null {
   return parts;
 }
 
-/** Match an expected plan check command against recorded BB command executions, accepting safe top-level `&&` chains executed as separate commands. */
-export function matchCommandEvidence<T extends { seq: number; command: string; exit: number }>(
+/** Match an expected plan check command against recorded BB command executions, accepting safe top-level `&&` chains executed as separate commands and optional `cd <root> &&` prefixes. */
+export function matchCommandEvidence<T extends { seq: number; command: string; exit: number; cwd?: string }>(
   facts: readonly T[],
   expected: string,
+  root?: string,
 ): T | undefined {
   const latestOf = (target: string) => facts.reduce<T | undefined>(
-    (last, fact) => matchesCheckCommand(fact.command, target) && (!last || fact.seq > last.seq) ? fact : last,
+    (last, fact) => matchesCheckCommand(fact.command, target, root ?? fact.cwd) && (!last || fact.seq > last.seq) ? fact : last,
     undefined,
   );
   const direct = latestOf(expected);
