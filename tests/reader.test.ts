@@ -515,3 +515,28 @@ test('inheritedGitConfig reads project git settings and falls back safely on mis
     await f.cleanup();
   }
 });
+
+test('collect maps BB claude-code provider to the claude AI Factory installation in multi-agent repos', async () => {
+  const f = await fixture();
+  try {
+    await f.write('.ai-factory.json', JSON.stringify({
+      version: '2.23.0',
+      agents: [
+        { id: 'claude', skillsDir: '.claude/skills', installedSkills: ['aif-plan', 'aif-explore'] },
+        { id: 'codex', skillsDir: '.agents/skills', installedSkills: ['aif-plan', 'aif-explore'] },
+      ],
+    }));
+    await f.write('.claude/skills/aif-plan/SKILL.md', '# Plan\n');
+    await f.write('.claude/skills/aif-explore/SKILL.md', '# Explore\n');
+    const s = await collectSnapshot({
+      root: f.root, target: '', phase: 'unknown', runtime: 'claude-code',
+      sourceRepo: '', checkUpdates: false, upstreamRepo: '', upstreamRef: 'main',
+    });
+    assert.equal(s.runtime, 'claude');
+    assert.ok(s.skills.includes('aif-plan'));
+    assert.ok(s.skills.includes('aif-explore'));
+    assert.ok(!s.diagnostics.some(d => d.includes('установка не найдена')));
+  } finally {
+    await f.cleanup();
+  }
+});

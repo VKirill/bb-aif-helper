@@ -350,7 +350,9 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     if ('fix_mode' in workflow && mode !== workflow.fix_mode) s.diagnostics.push('workflow.fix_mode некорректен; AI Factory использует ask.');
     if ('fix_patch' in workflow && typeof workflow.fix_patch !== 'boolean') s.diagnostics.push('workflow.fix_patch должен быть boolean; AI Factory использует true.');
   }
-  let agent = installs.find((v: any) => v.id === input.runtime);
+  const normalizedRuntime = input.runtime === 'claude-code' ? 'claude' : input.runtime;
+  let agent = installs.find((v: any) => v.id === normalizedRuntime);
+  if (agent && input.runtime !== normalizedRuntime) s.runtime = normalizedRuntime;
   // AI Factory can register the shared .agents/skills target as codex or universal,
   // while BB exposes the same Codex installation as codex-app. Prefer exact IDs;
   // never borrow another runtime's private skill directory.

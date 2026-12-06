@@ -681,7 +681,11 @@ export default async function plugin(bb: BbPluginApi) {
     const newTask = !input.target && (input.newTask ?? selection?.newTask ?? false);
     const target = newTask ? '' : input.target || selection?.target || '';
     const phase = input.phase === 'unknown' ? selection?.phase ?? input.phase : input.phase;
-    const runtime = config.runtime === 'auto' ? thread.providerId === 'codex' ? 'codex-app' : thread.providerId : config.runtime;
+    const runtime = config.runtime === 'auto'
+      ? thread.providerId === 'codex' ? 'codex-app'
+      : thread.providerId === 'claude-code' ? 'claude'
+      : thread.providerId
+      : config.runtime;
     const key = JSON.stringify(['status/v1', environment.id, environment.path, environment.hostId, target, runtime, config.sourceRepo, config.upstreamRepo, config.upstreamRef, newTask]);
     const versionKey = JSON.stringify([environment.id, environment.path, environment.hostId, runtime, config.sourceRepo]);
     const remoteKey = `upstream:${environment.hostId}:${config.upstreamRepo}:${config.upstreamRef}`;
