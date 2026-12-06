@@ -98,7 +98,7 @@ export const gateResultSchema = z.object({
   blockers: z.array(z.object({ id: z.string().min(1).max(200), severity: z.enum(['error', 'warning']),
     file: z.string().max(1000).nullable().optional(), summary: z.string().min(1).max(2000) })).max(100),
   affected_files: z.array(z.string().max(1000)).max(200),
-  suggested_next: z.object({ command: z.string().max(150).nullable(), reason: z.string().max(2000).nullable() }).nullable().default(null),
+  suggested_next: z.object({ command: z.string().max(150).nullable(), reason: z.string().max(2000).nullable().default(null) }).nullable().default(null),
 });
 export type GateResult = z.infer<typeof gateResultSchema>;
 export const suggestionsSchema = z.object({

@@ -128,4 +128,8 @@ test('PASS or FAIL with no next command still produces gate information, not inv
   assert.equal(pass.error, null); assert.equal(pass.gate?.status, 'pass'); assert.deepEqual(pass.ids, []);
   const fail = analyzeReply(gateBlock({ ...warnGate, status: 'fail', blocking: true, blockers: [{ id: '1', severity: 'warning', summary: 'Policy escalates this finding.' }], suggested_next: null }));
   assert.equal(fail.error, null); assert.equal(fail.gate?.blockers.length, 1); assert.deepEqual(fail.ids, []);
+  const passOmittedReason = analyzeReply(gateBlock({ ...warnGate, gate: 'review', status: 'pass', suggested_next: { command: null } }));
+  assert.equal(passOmittedReason.error, null);
+  assert.equal(passOmittedReason.gate?.status, 'pass');
+  assert.equal(passOmittedReason.gate?.suggested_next?.reason, null);
 });
