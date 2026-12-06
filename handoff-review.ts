@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { parseReplyGate } from './gate.ts';
-import { GateLedger,attributeRework,gateFacts,taskIdNum,type GateAttempt,type ManualRework } from './handoff-gates.ts';
+import { GateLedger,attributeRework,gateFacts,normalizeSha,taskIdNum,type GateAttempt,type ManualRework } from './handoff-gates.ts';
 import type { HandoffStore } from './handoff-store.ts';
 import { checksByPhase,matchCommandEvidence } from './handoff-commands.ts';
 import { reportBlock } from './handoff-plan-model.ts';
@@ -28,7 +28,7 @@ export function reviewSource(role:Role,a:GateAttempt,run:HandoffRun,files:string
   if(role!=='tests' && (parsed.error||parsed.warning||parsed.gate?.gate!==role))throw new Error('Нет действительного '+role+' gate: '+(parsed.error??parsed.warning??a.id));
   if(parsed.gate?.blockers.some(b=>b.id==='review-validation-failed'))throw new Error('Review ожидает технического результата валидации.');
   const result=draft.parse(reportBlock('handoff-review',role==='tests'?a.value??'':parsed.prose));
-  if(result.candidate!==run.candidate||result.round!==run.reviewRound)throw new Error('Ответ относится к другой версии Review.');
+  if(normalizeSha(result.candidate)!==run.candidate||result.round!==run.reviewRound)throw new Error('Ответ относится к другой версии Review.');
   if(new Set(result.items.map(f=>f.id)).size!==result.items.length)throw new Error('Повторяющийся ID замечания.');
   if(parsed.gate?.blockers.some(b=>!result.items.some(f=>f.id===b.id))){
     throw new Error('Не хватает материалов по блокеру '+role+'.');

@@ -16,6 +16,10 @@ import type { AttemptSpec,HandoffStore } from './handoff-store.ts';
 export type GateAttempt = {id:string;state:string;threadId:string;turnId:string;value:string|null;requested:string;reportedModel:string|null;role:string;message:string};
 type Fact={seq:number;command:string;output:string;exit:number;cwd?:string};
 const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
+export const normalizeSha=(value:string)=>{
+  const matches=value.trim().match(/\b[a-f0-9]{64}\b/gi);
+  return matches?.length===1?matches[0].toLowerCase():value.trim();
+};
 export const taskIdNum=z.preprocess(v=>typeof v==='string'&&/^T?\d+$/i.test(v.trim())?Number(v.trim().replace(/^T/i,'')):v,z.number().int().positive());
 const criterion=z.object({id:z.string(),action:z.string().min(1),observation:z.string().trim().min(1),outcome:z.enum(['pass','defect','missing']),taskIds:z.array(taskIdNum).optional()});
 const evidence=z.object({candidate:z.string(),plan:z.string(),criteria:z.array(criterion)});
@@ -84,7 +88,7 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {mess
   if(parsed.error||parsed.warning||parsed.gate?.gate!=='verify')return retry(parsed.error??parsed.warning??'Нет итогового Verify gate.');
   let report:z.infer<typeof evidence>;
   try{report=evidence.parse(reportBlock('handoff-verify',parsed.prose));}catch{return retry('Отсутствуют свидетельства Verify '+attempt.id);}
-  if(report.plan!==m.version||report.candidate!==run.candidate)return retry('Verify проверял другую редакцию.');
+  if(normalizeSha(report.plan)!==m.version||normalizeSha(report.candidate)!==run.candidate)return retry('Verify проверял другую редакцию.');
   const checksum=documentCommand(m);
   const nodeChecksum=documentNodeCommand(m);
   const latest=(command:string)=>matchCommandEvidence(facts,command);

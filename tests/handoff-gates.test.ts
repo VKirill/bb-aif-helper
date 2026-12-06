@@ -415,8 +415,12 @@ test('gateFacts accepts empty cwd from claude-code while rejecting foreign non-e
   const observed = await gateFacts(h.bb, { id: 'a1', state: 'completed', threadId: 'thr', turnId: 't1', value: null, requested: '{}', reportedModel: null, role: 'verify', message: '' }, '/repo');
   assert.deepEqual(observed.map(f => f.command), ['swift build']);
 
-  // String taskIds like "T1" or "1" coerce to positive integers cleanly.
+  // String taskIds like "T1" or "1" coerce to positive integers cleanly, and labelled SHA strings like "прогресс <sha>" normalize.
   const r = { candidate: 'snapshot', verifyLimit: 2, verifyRound: 1 } as HandoffRun;
   const body = output('pass').replace('"outcome":"pass"', '"outcome":"pass","taskIds":["T1"]');
   assert.equal(verifyOutcome(body, { id: 'a' }, r, m, criteria, facts).decision, 'review');
+  const labelledSha = 'a'.repeat(64);
+  const labelledM = { ...m, version: labelledSha };
+  const labelledBody = output('pass').replace(m.version, `прогресс ${labelledSha}`);
+  assert.equal(verifyOutcome(labelledBody, { id: 'a' }, r, labelledM, criteria, facts).decision, 'review');
 });
