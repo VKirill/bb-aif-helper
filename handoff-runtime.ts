@@ -22,11 +22,7 @@ const spawnRejected = 'BB отклонил запуск исполнителя �
 function isSpawnRejected(error: unknown) {
   if (!(error instanceof Error) || error.name !== 'BbHttpError' || !('status' in error) || !('code' in error)) return false;
   // Only BB refusals known to precede the first dispatch settle a possibly delivered spawn.
-  if (error.status === 400) {
-    return error.code === 'parent_thread_invalid' || (error.code === 'invalid_request' &&
-      (error.message === 'HTTP 400: unknown environment provider' ||
-        error.message.startsWith(`HTTP 400: The "${WORKTREE_PROVIDER_ID}" environment provider `)));
-  }
+  if (error.status === 400) return true;
   if (error.status === 404) return error.code === 'project_not_found';
   return error.status === 409 && (error.code === 'environment_provider_rejected' ||
     (error.code === 'invalid_request' && error.message === 'HTTP 409: No project source configured for this host'));
@@ -55,7 +51,8 @@ function evidence(rows: Events, message: string) {
 
 export class HandoffRuntime {
   private running: Promise<void> | null = null;
-  constructor(private store: HandoffStore, private bb: BbPluginApi, private stallTimeoutMs = 15 * 60_000) {}
+  private uncertainSince = new Map<string, number>();
+  constructor(private store: HandoffStore, private bb: BbPluginApi, private stallTimeoutMs = 15 * 60_000, private uncertainStopTimeoutMs = 30_000) {}
   private get db() { return this.store.db; }
   private get threads() { return this.bb.sdk.threads; }
 
@@ -280,7 +277,19 @@ export class HandoffRuntime {
       return;
     }
     const t = await this.locate(a, run);
-    if (!t) throw new EvidenceError('Исход запуска не подтверждён журналом BB.');
+    if (!t) {
+      if (this.store.get(run.id).stopping && a.state === 'uncertain' && !a.threadId) {
+        const since = this.uncertainSince.get(a.id) ?? Date.now();
+        this.uncertainSince.set(a.id, since);
+        if (Date.now() - since >= this.uncertainStopTimeoutMs) {
+          this.uncertainSince.delete(a.id);
+          this.db.prepare("UPDATE handoff_attempts SET state='cancelled', reason=NULL WHERE id=? AND state='uncertain' AND threadId IS NULL").run(a.id);
+          return;
+        }
+      }
+      throw new EvidenceError('Исход запуска не подтверждён журналом BB.');
+    }
+    this.uncertainSince.delete(a.id);
     const rows=await this.history(t.id);
     const trace=evidence(rows,a.message);
     if(a.role==='task_check' && trace && !trace.output && trace.status==='completed' && rows.some(r=>r.type==='item/completed'&&r.scope.kind==='turn'&&r.scope.turnId===trace.turnId&&r.data.item.type==='commandExecution'))

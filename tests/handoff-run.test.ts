@@ -319,3 +319,25 @@ test('read-only Handoff roles omit /plan mention on providers without builtin pl
   await runtime.sweep();
   assert.equal(runtime.attempts(run.id)[0].state, 'completed');
 });
+
+test('Stop cancels an uncreated uncertain attempt after the grace timeout instead of deadlocking forever', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb, 15 * 60_000, 1);
+  const run = store.start(origin);
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run.id, effect.taskId);
+  store.transition({ runId: run.id, eventId: 'ambig', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'brief' }, {}, effect);
+  h.harness.sdk.stub('threads.spawn', () => {
+    throw Object.assign(new Error('HTTP 500: transient'), { name: 'BbHttpError', status: 500, code: 'internal' });
+  });
+  h.harness.sdk.stub('threads.childSummary', () => ({ nonDeletedChildCount: 0 }));
+  await runtime.sweep(); // transitions to uncertain
+  assert.equal(runtime.attempts(run.id)[0].state, 'uncertain');
+  await runtime.stop(run.id); // first check starts grace timer
+  await new Promise(r => setTimeout(r, 15));
+  await runtime.sweep(); // grace elapsed with 0 created child threads -> cancels cleanly
+  assert.equal(store.get(run.id).phase, 'stopped');
+  assert.equal(runtime.attempts(run.id)[0].state, 'cancelled');
+});
