@@ -402,3 +402,21 @@ test('commitProof and proofTree support verified snapshot-pair proofs for provid
   assert.match(committed.sha ?? '', /^[a-f0-9]{40}$/);
   assert.equal((await runGit('status', '--short')).stdout.trim(), '');
 });
+
+test('gateFacts accepts empty cwd from claude-code while rejecting foreign non-empty cwd, and verifyOutcome coerces string taskIds like T1', async t => {
+  const { gateFacts } = await import('../handoff-gates.ts');
+  const h = createFakePluginHost({ pluginId: 'aif-chat', agentSkillIds: ['aif-chat'], experimental_hostEntry: true });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  h.harness.sdk.stub('threads.events.list', () => [
+    { type: 'item/completed', scope: { kind: 'turn', turnId: 't1' }, seq: 1, data: { item: { type: 'commandExecution', command: 'swift build', cwd: '', status: 'completed', exitCode: 0, aggregatedOutput: 'ok' } } },
+    { type: 'item/completed', scope: { kind: 'turn', turnId: 't1' }, seq: 2, data: { item: { type: 'commandExecution', command: 'swift test', cwd: '/tmp/other', status: 'completed', exitCode: 0, aggregatedOutput: 'wrong dir' } } },
+  ]);
+  const observed = await gateFacts(h.bb, { id: 'a1', state: 'completed', threadId: 'thr', turnId: 't1', value: null, requested: '{}', reportedModel: null, role: 'verify', message: '' }, '/repo');
+  assert.deepEqual(observed.map(f => f.command), ['swift build']);
+
+  // String taskIds like "T1" or "1" coerce to positive integers cleanly.
+  const r = { candidate: 'snapshot', verifyLimit: 2, verifyRound: 1 } as HandoffRun;
+  const body = output('pass').replace('"outcome":"pass"', '"outcome":"pass","taskIds":["T1"]');
+  assert.equal(verifyOutcome(body, { id: 'a' }, r, m, criteria, facts).decision, 'review');
+});

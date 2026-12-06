@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { parseReplyGate } from './gate.ts';
-import { GateLedger,attributeRework,gateFacts,type GateAttempt,type ManualRework } from './handoff-gates.ts';
+import { GateLedger,attributeRework,gateFacts,taskIdNum,type GateAttempt,type ManualRework } from './handoff-gates.ts';
 import type { HandoffStore } from './handoff-store.ts';
 import { checksByPhase,matchCommandEvidence } from './handoff-commands.ts';
 import { reportBlock } from './handoff-plan-model.ts';
@@ -13,7 +13,7 @@ import type { HandoffRun,GateResult } from './model.ts';
 
 const finding=z.object({id:z.string().regex(/^[\w.-]{1,100}$/),section:z.enum(['critical','suggestion']),text:z.string().trim().min(1),
   files:z.array(z.string()),input:z.string(),expected:z.string(),actual:z.string(),impact:z.string(),evidence:z.string(),
-  mandatory:z.boolean(),basisFiles:z.array(z.string()),taskIds:z.array(z.number().int().positive()).optional()});
+  mandatory:z.boolean(),basisFiles:z.array(z.string()),taskIds:z.array(taskIdNum).optional()});
 const observation=z.string().trim().min(1);
 const draft=z.object({candidate:z.string(),round:z.number(),items:z.array(finding),
   observations:z.union([observation,z.array(observation).min(1).transform(lines=>lines.join('\n'))]),

@@ -51,7 +51,7 @@ export class HandoffResults {
       for(const row of rows){
         if(row.type!=='item/completed'||row.scope.kind!=='turn'||row.scope.turnId!==a.turnId)continue;
         const item=row.data.item;
-        if(item.type!=='commandExecution'||!sameWorkspaceDir(item.cwd,root)||typeof item.exitCode!=='number'||item.approvalStatus||!['completed','failed'].includes(item.status))continue;
+        if(item.type!=='commandExecution'||(item.cwd&&!sameWorkspaceDir(item.cwd,root))||typeof item.exitCode!=='number'||item.approvalStatus||!['completed','failed'].includes(item.status))continue;
         recorded.push({seq:row.seq,command:item.command,exit:item.exitCode});
       }
       if(rows.length<100)break;

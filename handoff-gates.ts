@@ -16,7 +16,8 @@ import type { AttemptSpec,HandoffStore } from './handoff-store.ts';
 export type GateAttempt = {id:string;state:string;threadId:string;turnId:string;value:string|null;requested:string;reportedModel:string|null;role:string;message:string};
 type Fact={seq:number;command:string;output:string;exit:number;cwd?:string};
 const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
-const criterion=z.object({id:z.string(),action:z.string().min(1),observation:z.string().trim().min(1),outcome:z.enum(['pass','defect','missing']),taskIds:z.array(z.number().int().positive()).optional()});
+export const taskIdNum=z.preprocess(v=>typeof v==='string'&&/^T?\d+$/i.test(v.trim())?Number(v.trim().replace(/^T/i,'')):v,z.number().int().positive());
+const criterion=z.object({id:z.string(),action:z.string().min(1),observation:z.string().trim().min(1),outcome:z.enum(['pass','defect','missing']),taskIds:z.array(taskIdNum).optional()});
 const evidence=z.object({candidate:z.string(),plan:z.string(),criteria:z.array(criterion)});
 export function documentChecksum(paths: string[]) {
   // Paths travel as data so the same command works in sh, cmd and PowerShell.
@@ -221,7 +222,7 @@ export async function gateFacts(bb:BbPluginApi,a:GateAttempt,root:string){
     for(const row of rows){
       if(row.type!=='item/completed'||row.scope.kind!=='turn'||row.scope.turnId!==a.turnId)continue;
       const i=row.data.item;
-      if(i.type==='commandExecution'&&sameWorkspaceDir(i.cwd,root)&&!i.approvalStatus&&typeof i.exitCode==='number'&&['completed','failed'].includes(i.status))
+      if(i.type==='commandExecution'&&(!i.cwd||sameWorkspaceDir(i.cwd,root))&&!i.approvalStatus&&typeof i.exitCode==='number'&&['completed','failed'].includes(i.status))
         facts.push({seq:row.seq,command:i.command,output:i.aggregatedOutput??'',exit:i.exitCode,cwd:root});
     }
     if(rows.length<100)return facts;
