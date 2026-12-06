@@ -291,3 +291,36 @@ test('sameWorkspaceDir normalizes macOS /private symlinks and Windows paths, and
   ];
   assert.equal(verifyOutcome(output('pass'), { id: 'a' }, r, m, criteria, winStarFacts).decision, 'review');
 });
+
+test('matchCommandEvidence confirms safe top-level && chains run as separate commands without bypassing failures or stateful prefixes', async () => {
+  const { splitChainedCheckCommands, matchCommandEvidence } = await import('../handoff-commands.ts');
+  const expected = 'swift test --filter CalcEngineTests.TokenizerTests && swift test --filter CalcEngineTests.CalcEngineTests && ! grep -rnE "^import (SwiftUI|AppKit|os|Cocoa)" Sources/CalcEngine';
+  assert.deepEqual(splitChainedCheckCommands(expected), [
+    'swift test --filter CalcEngineTests.TokenizerTests',
+    'swift test --filter CalcEngineTests.CalcEngineTests',
+    '! grep -rnE "^import (SwiftUI|AppKit|os|Cocoa)" Sources/CalcEngine',
+  ]);
+  // Quoted && stays intact inside its segment.
+  assert.deepEqual(splitChainedCheckCommands('grep "a && b" file.ts && npm test'), ['grep "a && b" file.ts', 'npm test']);
+  // State-changing prefixes, ||, ;, and newlines are never split.
+  assert.equal(splitChainedCheckCommands('cd sub && npm test'), null);
+  assert.equal(splitChainedCheckCommands('export NODE_ENV=test && npm test'), null);
+  assert.equal(splitChainedCheckCommands('FOO=1 && npm test'), null);
+  assert.equal(splitChainedCheckCommands('npm test || true'), null);
+  assert.equal(splitChainedCheckCommands('npm test; npm run lint'), null);
+
+  const allPass = [
+    { seq: 16, command: 'swift test --filter CalcEngineTests.TokenizerTests', exit: 0 },
+    { seq: 18, command: 'swift test --filter CalcEngineTests.CalcEngineTests', exit: 0 },
+    { seq: 20, command: '! grep -rnE "^import (SwiftUI|AppKit|os|Cocoa)" Sources/CalcEngine', exit: 0 },
+  ];
+  assert.deepEqual(matchCommandEvidence(allPass, expected), allPass[2]);
+  // Missing one segment stays unconfirmed.
+  assert.equal(matchCommandEvidence(allPass.slice(0, 2), expected), undefined);
+  // Failing earlier segment returns that exact failure (short-circuit semantics).
+  const failSecond = [
+    { seq: 16, command: 'swift test --filter CalcEngineTests.TokenizerTests', exit: 0 },
+    { seq: 18, command: 'swift test --filter CalcEngineTests.CalcEngineTests', exit: 1 },
+  ];
+  assert.deepEqual(matchCommandEvidence(failSecond, expected), failSecond[1]);
+});

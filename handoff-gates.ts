@@ -8,7 +8,7 @@ import { taskCheckCommands } from './handoff-plan.ts';
 import type { ResultContext,Rework } from './handoff-results.ts';
 import type { ReviewPacket,SavedReview } from './handoff-review.ts';
 import { filesOverlap } from './parallel-plan.ts';
-import { checkCommandsInMarkdown, checksByPhase, matchesCheckCommand, sameWorkspaceDir, shellArg } from './handoff-commands.ts';
+import { checkCommandsInMarkdown, checksByPhase, matchCommandEvidence, matchesCheckCommand, sameWorkspaceDir, shellArg } from './handoff-commands.ts';
 import { checkCommands, HANDOFF_WORKER_GUARD, skillPrefix } from './handoff-settings.ts';
 import type { HandoffRun } from './model.ts';
 import type { AttemptSpec,HandoffStore } from './handoff-store.ts';
@@ -86,8 +86,7 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {mess
   if(report.plan!==m.version||report.candidate!==run.candidate)return retry('Verify проверял другую редакцию.');
   const checksum=documentCommand(m);
   const nodeChecksum=documentNodeCommand(m);
-  const latest=(command:string)=>facts.reduce<Fact|undefined>((last,fact)=>
-    matchesCheckCommand(fact.command,command)&&(!last||fact.seq>last.seq)?fact:last,undefined);
+  const latest=(command:string)=>matchCommandEvidence(facts,command);
   const legacy='sha256sum -- '+m.documents.map(d=>shellArg(d.path)).join(' ');
   const docs=[latest(checksum),latest(nodeChecksum),attempt.message?.split('\n').includes(legacy)?latest(legacy):undefined]
     .filter((f):f is Fact=>!!f).sort((a,b)=>b.seq-a.seq)[0];

@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { parseReplyGate } from './gate.ts';
 import { GateLedger,attributeRework,gateFacts,type GateAttempt,type ManualRework } from './handoff-gates.ts';
 import type { HandoffStore } from './handoff-store.ts';
-import { checksByPhase,matchesCheckCommand } from './handoff-commands.ts';
+import { checksByPhase,matchCommandEvidence } from './handoff-commands.ts';
 import { reportBlock } from './handoff-plan-model.ts';
 import { checkCommands, HANDOFF_WORKER_GUARD, skillPrefix } from './handoff-settings.ts';
 import type { ResultContext } from './handoff-results.ts';
@@ -162,9 +162,9 @@ export class HandoffReview extends GateLedger{
       try {
         const source=reviewSource(role,attempt,run,delta.files,taskIds);
         if(role==='review'&&reviewChecks.length){
-          const facts=(await gateFacts(this.bb,attempt,c.root)).reverse();
+          const facts=await gateFacts(this.bb,attempt,c.root);
           source.checks=reviewChecks.map(command=>{
-            const fact=facts.find(row=>matchesCheckCommand(row.command,command));
+            const fact=matchCommandEvidence(facts,command);
             if(!fact)throw new Error('В журнале Review отсутствует команда: '+command);
             const output=fact.output.length<=8000?fact.output:fact.output.slice(0,4000)+'\n…\n'+fact.output.slice(-4000);
             return {command,seq:fact.seq,exit:fact.exit,output};

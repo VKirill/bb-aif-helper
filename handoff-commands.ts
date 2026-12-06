@@ -214,6 +214,69 @@ export function matchesCheckCommand(actual: string, expected: string) {
     || payload==='"'+expected.replace(/[`"$]/g,'`$&')+'"';
 }
 
+const statefulSegment = /^(?:(?:cd|pushd|popd|export|unset|set|shopt|umask|source|\.|eval|alias|unalias|ulimit)(?=[ \t]|$)|[a-zA-Z_]\w*=(?:"[^"]*"|'[^']*'|[^ \t"']*)[ \t]*$)/;
+
+/** Split a pure top-level `&&` chain into independent check segments when safe (no state-changing builtins, `||`, `;`, or newlines). */
+export function splitChainedCheckCommands(command: string): string[] | null {
+  const parts: string[] = [];
+  let start = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let escaped = false;
+  let paren = 0;
+  let brace = 0;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (escaped) { escaped = false; continue; }
+    if (ch === '\\' && !inSingle) { escaped = true; continue; }
+    if (ch === "'" && !inDouble && !inBacktick) { inSingle = !inSingle; continue; }
+    if (ch === '"' && !inSingle && !inBacktick) { inDouble = !inDouble; continue; }
+    if (ch === '`' && !inSingle) { inBacktick = !inBacktick; continue; }
+    if (inSingle || inDouble || inBacktick) continue;
+    if (ch === '(') { paren++; continue; }
+    if (ch === ')') { if (paren > 0) paren--; continue; }
+    if (ch === '{') { brace++; continue; }
+    if (ch === '}') { if (brace > 0) brace--; continue; }
+    if (paren > 0 || brace > 0) continue;
+    if (ch === ';' || ch === '\n' || ch === '\r') return null;
+    if (ch === '|' && command[i + 1] === '|') return null;
+    if (ch === '&' && command[i + 1] === '&') {
+      parts.push(command.slice(start, i).trim());
+      i++;
+      start = i + 1;
+    }
+  }
+  if (inSingle || inDouble || inBacktick || paren > 0 || brace > 0) return null;
+  if (!parts.length) return null;
+  parts.push(command.slice(start).trim());
+  if (parts.some(p => !p || statefulSegment.test(p))) return null;
+  return parts;
+}
+
+/** Match an expected plan check command against recorded BB command executions, accepting safe top-level `&&` chains executed as separate commands. */
+export function matchCommandEvidence<T extends { seq: number; command: string; exit: number }>(
+  facts: readonly T[],
+  expected: string,
+): T | undefined {
+  const latestOf = (target: string) => facts.reduce<T | undefined>(
+    (last, fact) => matchesCheckCommand(fact.command, target) && (!last || fact.seq > last.seq) ? fact : last,
+    undefined,
+  );
+  const direct = latestOf(expected);
+  if (direct) return direct;
+  const parts = splitChainedCheckCommands(expected);
+  if (!parts) return undefined;
+  let lastPass: T | undefined;
+  for (const part of parts) {
+    const matched = latestOf(part);
+    if (!matched) return undefined;
+    if (matched.exit !== 0) return matched;
+    if (!lastPass || matched.seq > lastPass.seq) lastPass = matched;
+  }
+  return lastPass;
+}
+
 /** Compare workspace paths across macOS /private symlinks, trailing slashes and Windows separators/casing. */
 export function sameWorkspaceDir(a: string | null | undefined, b: string | null | undefined): boolean {
   if (!a || !b) return false;
