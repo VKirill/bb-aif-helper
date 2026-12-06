@@ -476,6 +476,15 @@ test('matchCommandEvidence compares direct vs split seq freshness, enforces asce
   assert.equal(staleFirst?.exit, 1);
   assert.equal(staleFirst?.seq, 2);
 
+  // (f2) Earlier pass of first segment must not bridge across a failing direct combined run
+  const bridgedAcrossDirectFail = matchCommandEvidence([
+    { seq: 1, command: 'npm run build', exit: 0 },
+    { seq: 2, command: 'npm run build && npm test', exit: 1 },
+    { seq: 3, command: 'npm test', exit: 0 },
+  ], expected);
+  assert.equal(bridgedAcrossDirectFail?.exit, 1);
+  assert.equal(bridgedAcrossDirectFail?.seq, 2);
+
   // (g) verifyOutcome passes root so `cd <root> && <cmd>` in r.action matches criterion command
   const r = { candidate: 'snapshot', verifyLimit: 2, verifyRound: 1 } as HandoffRun;
   const cdFacts = facts.map(f => ({ ...f, cwd: '/workspace/app' }));

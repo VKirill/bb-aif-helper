@@ -311,9 +311,13 @@ export function matchCommandEvidence<T extends { seq: number; command: string; e
   const parts = splitChainedCheckCommands(expected);
   if (!parts) return direct;
 
+  const lastDirectFailSeq = ordered.reduce<number>(
+    (max, fact) => fact.exit !== 0 && matches(fact, expected) ? Math.max(max, fact.seq) : max,
+    -Infinity,
+  );
   const lastPartFailSeq = parts.map(part => ordered.reduce<number>(
     (max, fact) => fact.exit !== 0 && matches(fact, part) ? Math.max(max, fact.seq) : max,
-    -Infinity,
+    lastDirectFailSeq,
   ));
   let chainedPass: T | undefined;
   for (let end = ordered.length - 1; end >= 0; end--) {
