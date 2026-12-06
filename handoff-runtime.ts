@@ -32,7 +32,7 @@ function isSpawnRejected(error: unknown) {
     (error.code === 'invalid_request' && error.message === 'HTTP 409: No project source configured for this host'));
 }
 const textMatches = (parts: readonly { type: string; text?: string }[], message: string) =>
-  parts.some(part => part.type === 'text' && part.text === message);
+  parts.some(part => part.type === 'text' && (part.text === message || (message.startsWith('/plan ') && part.text === message.slice(6))));
 
 function evidence(rows: Events, message: string) {
   const requests = rows.filter(row => row.type === 'client/turn/requested' && textMatches(row.data.input, message));
@@ -85,6 +85,7 @@ export class HandoffRuntime {
       const before = this.attemptState(attempt.id);
       try { await this.reconcile(attempt); }
       catch (error) {
+        if (!(error instanceof EvidenceError)) this.bb.log.warn(`handoff attempt=${attempt.id} error=${error instanceof Error ? error.message : String(error)}`);
         this.note(attempt, error instanceof EvidenceError ? error.message : 'Не удалось сверить исполнителя с BB.');
       }
       if (before !== this.attemptState(attempt.id)) changed.add(this.store.get(attempt.runId).threadId);
@@ -164,6 +165,18 @@ export class HandoffRuntime {
     return t;
   }
 
+  private async supportsPlanMode(environmentId: string, providerId: string): Promise<boolean> {
+    try {
+      const providers = await this.bb.sdk.providers.list({ environmentId });
+      const provider = providers.find(p => p.id === providerId);
+      if (!provider) return ['codex', 'claude-code'].includes(providerId);
+      const plan = provider.composerActions.find(action => action.kind === 'plan');
+      return plan?.kind === 'plan' && plan.command.trigger === '/' && plan.command.name === 'plan';
+    } catch {
+      return ['codex', 'claude-code'].includes(providerId);
+    }
+  }
+
   private async dispatch(a: Attempt, run: HandoffRun) {
     if (this.db.prepare("SELECT 1 FROM handoff_attempts WHERE runId=? AND id<>? AND (state='uncertain' OR (state='sent' AND reason IS NOT NULL))").get(run.id, a.id)) return;
     const selection = JSON.parse(a.requested) as Selection;
@@ -182,8 +195,11 @@ export class HandoffRuntime {
       await this.threads.send({ threadId: target.id, input: [{ type: 'text', text: a.message, mentions: [] }], mode: 'start', ...execution });
     } else {
       const readOnly = ['peer','review','tests','security','check'].includes(a.role);
-      const submission = readOnly ? { input: [{ type:'text' as const, text:a.message, mentions:[{ start:0,end:5,
-        resource:{ kind:'command' as const, trigger:'/' as const, name:'plan',source:'command' as const, origin:'builtin' as const,label:'plan',argumentHint:null } }] }] } : { prompt:a.message };
+      const usePlanCommand = readOnly && a.message.startsWith('/plan ') && await this.supportsPlanMode(a.environmentId, selection.providerId);
+      const submission = usePlanCommand
+        ? { input: [{ type:'text' as const, text:a.message, mentions:[{ start:0,end:5,
+            resource:{ kind:'command' as const, trigger:'/' as const, name:'plan',source:'command' as const, origin:'builtin' as const,label:'plan',argumentHint:null } }] }] }
+        : { prompt: readOnly && a.message.startsWith('/plan ') ? a.message.slice(6) : a.message };
       const copy=this.workerCopy(a);
       let thread:Thread;
       try {

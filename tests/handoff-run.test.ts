@@ -287,3 +287,35 @@ test('Handoff worker threads never recurse into spawn-checker or spawn-worker an
   assert.equal(worker.exitCode, 1);
   assert.match(worker.stderr ?? '', /Handoff/);
 });
+
+test('read-only Handoff roles omit /plan mention on providers without builtin plan mode (e.g. pi) and still reconcile', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb);
+  const run = store.start(origin);
+  store.transition({ runId: run.id, eventId: 'review-pi', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'review' }, { phase: 'review' }, {
+    role: 'review', taskId: null, round: 1,
+    selection: { providerId: 'pi', model: 'openai-codex/gpt-6.2-astra', reasoningLevel: 'high' },
+    message: '/aif-review check changes',
+  });
+  const spawned: any[] = [];
+  const child = makeThreadResponse({ id: 'review-pi-child', providerId: 'pi', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'idle' });
+  h.harness.sdk.stub('providers.list', () => [{ id: 'pi', available: true, composerActions: [{ kind: 'skills', trigger: '/' }] }]);
+  h.harness.sdk.stub('threads.spawn', (input: any) => { spawned.push(input); return child; });
+  h.harness.sdk.stub('threads.get', () => child);
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'req-pi', input: [{ type: 'text', text: spawned[0].prompt }], execution: { model: 'openai-codex/gpt-6.2-astra', reasoningLevel: 'high' } } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'turn-pi' }, data: { clientRequestId: 'req-pi', providerThreadId: 'sess-pi' } },
+    { seq: 3, type: 'item/completed', scope: { kind: 'turn', turnId: 'turn-pi' }, data: { item: { type: 'agentMessage', text: 'review ok' } } },
+    { seq: 4, type: 'turn/completed', scope: { kind: 'turn', turnId: 'turn-pi' }, data: { status: 'completed' } },
+  ]);
+  await runtime.sweep();
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].input, undefined, 'must not pass /plan mention when provider lacks plan action');
+  assert.match(spawned[0].prompt, /^\/aif-review check changes/);
+  await runtime.sweep();
+  assert.equal(runtime.attempts(run.id)[0].state, 'completed');
+});
