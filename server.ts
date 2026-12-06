@@ -40,9 +40,9 @@ import { registerWorktreeProvider, WORKTREE_PROVIDER_ID } from './worktree-provi
 import { requiredPreparationComplete } from './project-preparation.ts';
 import { waitWorker } from './worker-wait.ts';
 export { rpcContract } from './contract.ts';
-type DraftRoute = 'draft' | 'factory';
+type DraftRoute = 'draft' | 'factory' | 'system';
 const handoffPreparing = 'Дождитесь подготовки Handoff и отправьте задачу ещё раз.';
-type DraftBinding = { id: string; value: string; threadId: string | null; route: DraftRoute; admitted: number; error: string | null };
+type DraftBinding = { id: string; value: string; createdAt: number; threadId: string | null; route: DraftRoute; admitted: number; error: string | null };
 type Selection = { environmentId: string; target: string; phase: Phase; newTask?: boolean };
 type Delivery = { requestId: string; fingerprint: string; actionId: string; state: 'attempting' | 'sent' | 'uncertain'; at: number };
 type DismissedSuggestions = { sourceKey: string; ids: string[] };
@@ -113,7 +113,7 @@ export default async function plugin(bb: BbPluginApi) {
     enabled = next.enabled;
     const ids = new Set<string>();
     for (const listeners of watchers.values()) for (const id of listeners) ids.add(id);
-    if (ids.size) bb.rpc.experimental_invalidate([...ids].map(threadTag));
+    bb.rpc.experimental_invalidate(['system-instructions', ...[...ids].map(threadTag)]);
   });
   const queues = new Map<string, Promise<unknown>>();
   let disposed = false;
@@ -268,6 +268,7 @@ export default async function plugin(bb: BbPluginApi) {
   }});
   const draftByThread = db.prepare('SELECT * FROM handoff_drafts WHERE threadId=?');
   const draftById = db.prepare('SELECT * FROM handoff_drafts WHERE id=? AND projectId=?');
+  const pendingSystemDraftByProject = db.prepare("SELECT * FROM handoff_drafts WHERE projectId=? AND route='system' AND threadId IS NULL AND admitted=0 ORDER BY createdAt DESC LIMIT 1");
   const admitDraft = db.prepare('UPDATE handoff_drafts SET admitted=1 WHERE id=? AND threadId=?');
   const bindDraft = db.prepare(`UPDATE handoff_drafts SET threadId=?,route=? WHERE id=? AND admitted=0
     AND (threadId IS NULL OR threadId=?) AND NOT EXISTS (SELECT 1 FROM handoff_drafts WHERE threadId=?)`);
@@ -275,12 +276,13 @@ export default async function plugin(bb: BbPluginApi) {
     const row = draftByThread.get(threadId) as DraftBinding | undefined;
     if (!row || row.error || entry.view(threadId).activation || handoff.latest(threadId)) return;
     const draft = JSON.parse(row.value) as HandoffDraft;
-    if (row.admitted && !ready && row.route === 'draft') return;
+    if (row.admitted && !ready && (row.route === 'draft' || row.route === 'system')) return;
     // BB records the first request after every dispatch hook has allowed it.
     const [request] = await bb.sdk.threads.events.list({ threadId, types:['client/turn/requested'], order:'asc', limit:'1' });
-    if (request?.type !== 'client/turn/requested' || request.data.target?.kind !== 'thread-start' || request.data.initiator !== 'user' ||
-      !request.data.input.some(p=>p.type === 'text' && p.mentions?.some(({resource})=>resource.kind === 'plugin' &&
-        resource.pluginId === 'aif-chat' && resource.itemId === `handoff:${row.route}/${draft.id}`))) return;
+    if (request?.type !== 'client/turn/requested' || request.data.target?.kind !== 'thread-start' || request.data.initiator !== 'user') return;
+    const hasExpectedMention = row.route === 'system' || request.data.input.some(p=>p.type === 'text' && p.mentions?.some(({resource})=>resource.kind === 'plugin' &&
+      resource.pluginId === 'aif-chat' && resource.itemId === `handoff:${row.route}/${draft.id}`));
+    if (!hasExpectedMention) return;
     if (!admitDraft.run(draft.id,threadId).changes) return;
     if (row.route === 'factory') {
       entry.setLocalAif(threadId,true,draft.id);
@@ -288,7 +290,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (!ready) return;
     try {
-      await entry.startDraft(threadId,draft);
+      await entry.startDraft(threadId,draft,row.route === 'system');
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
       db.prepare('UPDATE handoff_drafts SET error=? WHERE id=?').run(reason,draft.id);
@@ -317,6 +319,10 @@ export default async function plugin(bb: BbPluginApi) {
   const threadHasAifContext = new Set<string>();
   const threadNeedsActivation = new Set<string>();
   const threadPanelSkills = new Set<string>();
+  const suppressedHandoffProjects = new Set<string>();
+  const AIF_SYSTEM_INSTRUCTIONS = 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.\n\n' + aifModeInstructions() + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.';
+  const HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS = 'В этом треде активен режим Handoff. На первом сообщении один раз вызови инструмент handoff_start и следуй полученным инструкциям текущего этапа Handoff. При ошибке сообщи её владельцу и остановись. Ответ владельца на открытый вопрос продолжает текущий этап.';
+  const HANDOFF_ACTIVE_SYSTEM_INSTRUCTIONS = 'Для сообщения с меткой @Handoff следуй инструкциям текущего этапа из контекста этой метки. Если владелец отвечает на открытый вопрос без метки, продолжай тот же этап по инструкциям последней метки @Handoff в этом треде.';
   bb.experimental_hooks.on('message.dispatch', async ctx => {
     const markers = ctx.input.blocks.flatMap(p => p.type === 'text' ? p.mentions.map(m => m.resource) : [])
       .filter(r => r.kind === 'plugin' && r.pluginId === 'aif-chat');
@@ -354,6 +360,22 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (!bindDraft.run(ctx.thread.id,route,id,row.threadId,ctx.thread.id).changes) return stale;
       return {action:'proceed'};
+    }
+    if (enabled && !ctx.parentThreadId && !ctx.senderThreadId && ctx.initiator === 'user' && ctx.thread.status === 'pending' && !suppressedHandoffProjects.has(ctx.project.id)) {
+      const existingBinding = draftByThread.get(ctx.thread.id) as DraftBinding | undefined;
+      if (existingBinding?.route === 'system') return { action: 'proceed' };
+      const sysRow = pendingSystemDraftByProject.get(ctx.project.id) as DraftBinding | undefined;
+      if (sysRow && Date.now() - sysRow.createdAt < 30 * 86400000) {
+        const draft = JSON.parse(sysRow.value) as HandoffDraft;
+        if (ctx.requestedExecution.providerId !== draft.selected.providerId || ctx.requestedExecution.model !== draft.selected.model ||
+          (draft.selected.reasoningLevel && ctx.requestedExecution.reasoningLevel !== draft.selected.reasoningLevel))
+          return { action: 'reject', message: 'Выберите модель и уровень планировщика в композере.' };
+        if (!ctx.input.blocks.some(p => p.type !== 'text' || (p.visibility !== 'agent-only' && p.text.trim())))
+          return { action: 'reject', message: 'Введите задачу.' };
+        if (bindDraft.run(ctx.thread.id, 'system', sysRow.id, null, ctx.thread.id).changes) {
+          return { action: 'proceed' };
+        }
+      }
     }
     const m = entry.view(ctx.thread.id);
     if (m.mode === 'arming' || m.mode === 'stopping') return { action: 'reject', message: m.reason ?? 'Дождитесь переключения режима.' };
@@ -1352,7 +1374,8 @@ export default async function plugin(bb: BbPluginApi) {
       improve.choose(run,input.ids,improveContext(run)); bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
       return handoff.get(run.id);
     }),
-    prepareHandoffDraft: async ({ projectId, hostId, environmentId, previous, research }) => {
+    prepareHandoffDraft: async ({ projectId, hostId, environmentId, previous, research, system }) => {
+      suppressedHandoffProjects.delete(projectId);
       const routing = environmentId ? {environmentId} : hostId ? {projectId,hostId} : {projectId};
       const defaultProvider = previous?.providerId || 'codex';
       const catalog = await bb.sdk.providers.models({...routing,providerId:defaultProvider}).catch(() => null)
@@ -1367,13 +1390,50 @@ export default async function plugin(bb: BbPluginApi) {
       if (!selected) throw new Error('Выберите модель для Handoff.');
       const draft = {id:randomUUID(),projectId,research:choice,offered:!base.explore,previous,selected};
       db.prepare('DELETE FROM handoff_drafts WHERE threadId IS NULL AND createdAt < ?').run(Date.now()-30*86400000);
-      db.prepare('INSERT INTO handoff_drafts(id,projectId,value,createdAt) VALUES (?,?,?,?)').run(draft.id,projectId,JSON.stringify(draft),Date.now());
+      if (system) {
+        db.prepare("DELETE FROM handoff_drafts WHERE projectId=? AND route='system' AND threadId IS NULL AND admitted=0").run(projectId);
+        db.prepare("INSERT INTO handoff_drafts(id,projectId,value,createdAt,route) VALUES (?,?,?,?,'system')").run(draft.id,projectId,JSON.stringify(draft),Date.now());
+      } else {
+        db.prepare('INSERT INTO handoff_drafts(id,projectId,value,createdAt) VALUES (?,?,?,?)').run(draft.id,projectId,JSON.stringify(draft),Date.now());
+      }
       return draft;
+    },
+    cancelHandoffDraft: async ({ projectId, id }) => {
+      addBounded(suppressedHandoffProjects, projectId);
+      if (id) {
+        db.prepare("DELETE FROM handoff_drafts WHERE id=? AND projectId=? AND threadId IS NULL AND admitted=0").run(id, projectId);
+      } else {
+        db.prepare("DELETE FROM handoff_drafts WHERE projectId=? AND route='system' AND threadId IS NULL AND admitted=0").run(projectId);
+      }
+      return { ok: true as const };
     },
     handoffDraft: async ({id,projectId}) => {
       const row = draftById.get(id,projectId) as DraftBinding | undefined;
       return row ? JSON.parse(row.value) as HandoffDraft : null;
     },
+    systemInstructionsPreview: async () => ({
+      enabled,
+      modes: {
+        off: {
+          tools: [],
+          skills: [],
+          instructions: '',
+          stageNote: 'В режиме «Выкл» плагин передаёт 0 токенов системных инструкций, инструментов и навыков.',
+        },
+        aif: {
+          tools: ['aif_chat_status'],
+          skills: [...PLUGIN_SKILLS],
+          instructions: AIF_SYSTEM_INSTRUCTIONS,
+          stageNote: 'Встраивается в первое системное сообщение новых верхнеуровневых тредов (дочерние воркеры и разведчики её не получают).',
+        },
+        handoff: {
+          tools: ['handoff_start'],
+          skills: [],
+          instructions: HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS,
+          stageNote: 'На первом сообщении инструмент handoff_start возвращает инструкции текущего этапа: при Explore/Grilling — запуск /aif-explore [--grilling] с интервью и сводкой handoff-brief; без Explore — передачу задачи планировщику и координатору Run.',
+        },
+      },
+    }),
     handoffMode: async ({ threadId }) => {
       const mode = entry.view(threadId);
       const failure = (mode.mode === 'off' && !mode.activation ? db.prepare('SELECT error FROM handoff_drafts WHERE threadId=?').get(threadId) : undefined) as {error:string}|undefined;
@@ -1687,6 +1747,7 @@ export default async function plugin(bb: BbPluginApi) {
           }
         }
         saveWorkflowModeRecord(scope.scopeKey, scope.projectId, input.on ? 'aif' : 'off', scope.scopeLevel === 'project');
+        db.prepare("DELETE FROM handoff_drafts WHERE projectId=? AND route='system' AND threadId IS NULL AND admitted=0").run(scope.projectId);
         bb.log.info(`aif-chat: aif-mode set scope=${scope.scopeKey} on=${input.on}`);
         bb.rpc.experimental_invalidate([projectTag(scope.projectId), ...(threadId ? [threadTag(threadId)] : [])]);
       };
@@ -1704,6 +1765,8 @@ export default async function plugin(bb: BbPluginApi) {
         threadAifOverrides.delete(threadId);
         if (input.mode === 'off') threadNeedsActivation.delete(threadId);
       }
+      if (input.mode === 'handoff') suppressedHandoffProjects.delete(scope.projectId);
+      else db.prepare("DELETE FROM handoff_drafts WHERE projectId=? AND route='system' AND threadId IS NULL AND admitted=0").run(scope.projectId);
       const useProject = input.targetScope === 'project' || scope.scopeLevel === 'project';
       const targetKey = useProject ? projectScopeKey(scope.projectId) : scope.scopeKey;
       if (input.mode === null) {
@@ -1825,7 +1888,7 @@ export default async function plugin(bb: BbPluginApi) {
       // the actual checkout and its installed Explore instructions are available.
       return serial('handoff:'+ctx.threadId,async()=>{
         const row = draftByThread.get(ctx.threadId) as DraftBinding | undefined;
-        if (!row || row.route !== 'draft') throw new Error('В этом треде нет запроса Handoff.');
+        if (!row || (row.route !== 'draft' && row.route !== 'system')) throw new Error('В этом треде нет запроса Handoff.');
         if (row.error) throw new Error(row.error);
         await activateDraft(ctx.threadId,true);
         const mode = entry.view(ctx.threadId);
@@ -1842,11 +1905,11 @@ export default async function plugin(bb: BbPluginApi) {
     // BB builds agent configuration after admitting the dispatch and before
     // invoking the provider. Keep that evidence even if it deletes the journal.
     if (binding && !binding.admitted) admitDraft.run(binding.id,ctx.thread.id);
-    if (binding?.route === 'draft' && ((!active.activation && !handoff.latest(ctx.thread.id)) ||
+    if ((binding?.route === 'draft' || binding?.route === 'system') && ((!active.activation && !handoff.latest(ctx.thread.id)) ||
       (active.activation === binding.id && entry.suppressesAif(ctx.thread.id))))
-      return {tools:['handoff_start'],skills:[],instructions:'Для метки @Handoff следуй инструкциям этой метки. Ответ владельца на открытый вопрос продолжает текущий этап.'};
+      return {tools:['handoff_start'],skills:[],instructions:HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS};
     if (entry.suppressesAif(ctx.thread.id)) {
-      return { tools: [], skills: [], instructions: 'Для сообщения с меткой @Handoff следуй инструкциям текущего этапа из контекста этой метки. Если владелец отвечает на открытый вопрос без метки, продолжай тот же этап по инструкциям последней метки @Handoff в этом треде.' };
+      return { tools: [], skills: [], instructions: HANDOFF_ACTIVE_SYSTEM_INSTRUCTIONS };
     }
     let modeOn = false;
     try {
@@ -1874,7 +1937,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     addBounded(threadHasAifContext, ctx.thread.id);
     threadNeedsActivation.delete(ctx.thread.id);
-    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.\n\n' + aifModeInstructions() + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.' };
+    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: AIF_SYSTEM_INSTRUCTIONS };
   });
   bb.ui.registerMentionProvider({
     id: 'handoff', label: 'Handoff', search: () => [],
@@ -2167,5 +2230,5 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.delete(`suggestions-dismissed:${thread.id}`);
     await bb.storage.kv.delete(`updating-versions:${thread.id}`); versionScopes.delete(thread.id);
   });
-  bb.onDispose(() => { disposed = true; liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); });
+  bb.onDispose(() => { disposed = true; liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); suppressedHandoffProjects.clear(); });
 }

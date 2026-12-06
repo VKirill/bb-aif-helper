@@ -408,20 +408,27 @@ test('armed Handoff offers Explore for this thread only when menu research is of
   } finally { slot.lifecycle.unmount(); }
 });
 
-test('new-thread hands arm from remembered Handoff mode and cancel cleanly while keeping draft text', async () => {
+test('new-thread hands arm from remembered Handoff mode without composer pill and cancel cleanly while keeping draft text', async () => {
   const previous = {providerId:'codex',model:'old',reasoningLevel:'low'} as const;
   const draft = {id:'12345678-0000-4000-8000-000000000001',projectId:'proj',selected:previous,previous,
     offered:false,research:{explore:true,grilling:true,exploreModel:previous}};
+  const prepareCalls: unknown[] = [];
+  const cancelCalls: unknown[] = [];
   const slot = renderSlot(modeAction,{}, {pluginId:'aif-chat',composer:{scope:{kind:'new-thread',projectId:'proj'},text:'Моя задача',selection:previous},
-    rpc:{aifMode:()=>modeView(false),workflowMode:()=>workflowView('handoff','proj'),prepareHandoffDraft:()=>draft,handoffDraft:()=>draft}});
+    rpc:{aifMode:()=>modeView(false),workflowMode:()=>workflowView('handoff','proj'),
+      prepareHandoffDraft:(input:any)=>{prepareCalls.push(input); return draft;},
+      cancelHandoffDraft:(input:any)=>{cancelCalls.push(input); return {ok:true};},
+      handoffDraft:()=>draft}});
   try {
     const trigger = await slot.findByRole('button', { name: 'Режим работы AI Factory' });
     await waitFor(()=>assert.equal(trigger.getAttribute('data-mode'),'handoff',slot.container.textContent+' '+JSON.stringify(slot.inspection.composer.draft)));
-    assert.equal((slot.inspection.composer.draft.mentions[0] as {id:string}).id,'draft/'+draft.id);
+    assert.equal(slot.inspection.composer.draft.mentions.length,0,'new-thread Handoff must not insert a visible @Handoff pill');
+    assert.equal((prepareCalls[0] as {system?:boolean}).system,true);
     fireEvent.click(trigger);
     await waitFor(()=>assert.equal(trigger.getAttribute('data-mode'),'off'));
     assert.equal(slot.inspection.composer.draft.text.trim(),'Моя задача');
     assert.equal(slot.inspection.composer.draft.mentions.length,0);
+    assert.deepEqual(cancelCalls,[{projectId:'proj',id:draft.id}]);
   } finally { slot.lifecycle.unmount(); }
 });
 
@@ -519,18 +526,20 @@ test('new Handoff protects its pending route and applies it after BB restores a 
   }});
   const markerIds = () => slot.inspection.composer.draft.mentions.map(m=>m.kind==='plugin' ? m.id : '');
   try {
-    await waitFor(()=>assert.match(markerIds().join(' '),/^preparing\//));
+    await waitFor(()=>assert.equal(slot.inspection.rpcCalls.filter(c=>c.method==='prepareHandoffDraft').length,1));
+    assert.deepEqual(markerIds(),[]);
     await act(async()=>finishInitial());
     fireEvent.click(await slot.findByLabelText('Исследование для этого треда'));
-    assert.equal(markerIds()[0],'draft/'+initialHandoffDraft.id);
-    assert.match(markerIds()[1],/^preparing\//);
+    await waitFor(()=>assert.equal(slot.inspection.rpcCalls.filter(c=>c.method==='prepareHandoffDraft').length,2));
+    assert.deepEqual(markerIds(),[]);
     const original = slot.inspection.composer.draft;
     await act(async()=>{submitting = true; composer.replace({text:'',mentions:[]});});
     await act(async()=>finishResearch());
     assert.equal(slot.inspection.composer.selection?.model,'plan');
     await act(async()=>{submitting = false; composer.replace(original);});
-    await waitFor(()=>assert.deepEqual(markerIds(),['draft/'+next.id]));
-    assert.equal(slot.inspection.composer.selection?.model,'explore');
+    await waitFor(()=>assert.equal(slot.inspection.composer.selection?.model,'explore'));
+    await slot.findByText('Handoff · Explore');
+    assert.deepEqual(markerIds(),[]);
     assert.match(slot.inspection.composer.draft.text,/^task/);
   } finally { slot.lifecycle.unmount(); }
 });
@@ -806,4 +815,42 @@ test('AifActivationCard preserves existing draft text when starting plan and sho
     await errSlot.findByRole('alert');
     assert.match(errSlot.getByRole('alert').textContent!, /Отправка временно заблокирована/);
   } finally { errSlot.lifecycle.unmount(); }
+});
+
+test('plugin settingsSection previews exact system instructions, tools and skills for AI Factory, Handoff and Off modes', async () => {
+  const section = app.settingsSections.find(s => s.id === 'system-instructions');
+  assert.ok(section, 'expected system-instructions settingsSection registration');
+  const preview = (enabled: boolean) => ({
+    enabled,
+    modes: {
+      off: { tools: [], skills: [], instructions: '', stageNote: '0 токенов при выключенном режиме.' },
+      aif: { tools: ['aif_chat_status'], skills: ['aif-chat', 'aif-scout'], instructions: '## AI Factory mode\nUse aif_chat_status.', stageNote: 'Инструкция для AI Factory.' },
+      handoff: { tools: ['handoff_start'], skills: [], instructions: 'Вызови handoff_start на первом сообщении.', stageNote: 'Инструкция для Handoff.' },
+    },
+  });
+  const slot = renderSlot(section, {}, {
+    pluginId: 'aif-chat',
+    rpc: { systemInstructionsPreview: () => preview(true) },
+  });
+  try {
+    await slot.findByText(/Use aif_chat_status/);
+    assert.ok(slot.getByText('Инструменты: aif_chat_status'));
+    assert.ok(slot.getByText('Навыки: aif-chat, aif-scout'));
+    const group = slot.getByRole('group', { name: 'Режим системной инструкции' });
+    fireEvent.click(within(group).getByRole('button', { name: 'Handoff' }));
+    await slot.findByText(/Вызови handoff_start на первом сообщении/);
+    assert.ok(slot.getByText('Инструменты: handoff_start'));
+    assert.ok(slot.getByText('Навыки: нет'));
+    fireEvent.click(within(group).getByRole('button', { name: 'Выкл' }));
+    await slot.findByText(/Пусто — ничего не добавляется в системное сообщение/);
+    assert.ok(slot.getByText('0 токенов'));
+  } finally { slot.lifecycle.unmount(); }
+
+  const disabledSlot = renderSlot(section, {}, {
+    pluginId: 'aif-chat',
+    rpc: { systemInstructionsPreview: () => preview(false) },
+  });
+  try {
+    await disabledSlot.findByText(/Переключатель «Карточки AI Factory в чате» выключен/);
+  } finally { disabledSlot.lifecycle.unmount(); }
 });

@@ -345,3 +345,27 @@ test('zero-token OFF mode grants aif_chat_status and plugin skills after an expl
     assert.deepEqual(provider(ctxFor('thr_other_off')), { tools: [], skills: [], instructions: '' });
   } finally { await h.harness.lifecycle.dispose(); }
 });
+
+test('systemInstructionsPreview returns exact tools, skills and instructions matching bb.agents.configure and reflects enabled setting', async () => {
+  const h = await setup();
+  try {
+    const provider = h.harness.inspection.registrations.agentConfigurationProvider!;
+    await h.harness.behavior.callRpc('setAifMode', { projectId: 'proj_test', on: true });
+    const liveAif = provider(makePluginAgentConfigurationContext({ project: { id: 'proj_test' }, thread: { id: 'thr_preview', parentThreadId: null } }));
+    const preview = await h.harness.behavior.callRpc('systemInstructionsPreview', {}) as any;
+    assert.equal(preview.enabled, true);
+    assert.deepEqual(preview.modes.off.tools, []);
+    assert.deepEqual(preview.modes.off.skills, []);
+    assert.equal(preview.modes.off.instructions, '');
+    assert.deepEqual(preview.modes.aif.tools, liveAif.tools);
+    assert.deepEqual(preview.modes.aif.skills, liveAif.skills);
+    assert.equal(preview.modes.aif.instructions, liveAif.instructions);
+    assert.deepEqual(preview.modes.handoff.tools, ['handoff_start']);
+    assert.deepEqual(preview.modes.handoff.skills, []);
+    assert.match(preview.modes.handoff.instructions, /handoff_start/);
+
+    await h.harness.behavior.setSettings({ enabled: false });
+    const disabledPreview = await h.harness.behavior.callRpc('systemInstructionsPreview', {}) as any;
+    assert.equal(disabledPreview.enabled, false);
+  } finally { await h.harness.lifecycle.dispose(); }
+});

@@ -387,3 +387,86 @@ test('research choices survive reload only in their thread; direct Enter reserve
   assert.equal(m.planner.model,'planner');
   assert.doesNotMatch(await prompt('research',m.activation),/--grilling/);
 });
+
+test('tagless new-thread Handoff binds via system draft without any @Handoff mention and cancelHandoffDraft suppresses it', async t => {
+  const planner = { providerId: 'codex', model: 'planner', reasoningLevel: 'high' };
+  const thread = (id: string) => makeThreadResponse({ id, projectId: 'project', environmentId: 'env', providerId: 'codex', status: 'idle', runtime: { displayStatus: 'idle' } });
+  const draftRows = new Map<string, any[]>();
+  const live = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
+    experimental_callHostRpc: async ({ method }) => {
+      if (method === 'handoffConfig') return 'normal';
+      if (method === 'handoffEntryFacts') return { explore: true, grilling: true, branch: 'main' };
+      if (method === 'planDestination') return { checkout: '/project', artifact: '/project/PLAN.md', entry: 'PLAN.md', exists: false, layout: 'classic', base: null, branch: null, prepared: false, plan: 'PLAN.md', plans: 'plans' };
+      if (method === 'preparePlanBranch') return { ok: true };
+      throw new Error(method);
+    },
+  });
+  t.after(() => live.harness.lifecycle.dispose());
+  live.harness.sdk.stub('threads.get', ({ threadId }: { threadId: string }) => thread(threadId));
+  live.harness.sdk.stub('threads.list', () => []);
+  live.harness.sdk.stub('threads.interactions.list', () => []);
+  live.harness.sdk.stub('threads.defaultExecutionOptions', () => planner);
+  live.harness.sdk.stub('threads.update', ({ threadId }: { threadId: string }) => thread(threadId));
+  live.harness.sdk.stub('threads.stop', () => ({ ok: true }));
+  live.harness.sdk.stub('threads.events.list', (q: { threadId: string; afterSeq?: string; order: string; limit: string; types?: string[] }) => {
+    const events = (draftRows.get(q.threadId) ?? [])
+      .filter(e => e.seq > Number(q.afterSeq ?? 0) && (!q.types || q.types.includes(e.type)));
+    return (q.order === 'desc' ? events.reverse() : events).slice(0, Number(q.limit));
+  });
+  live.harness.sdk.stub('environments.get', () => ({ id: 'env', projectId: 'project', hostId: 'host', path: '/project', status: 'ready', lifecycle: { phase: 'active' } }));
+  live.harness.sdk.stub('providers.models', async () => ({
+    providers: [{ id: 'codex', available: true }],
+    models: [{ model: planner.model, isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+  }));
+  await plugin(live.bb);
+
+  const hook = live.harness.inspection.registrations.hooks['message.dispatch']!;
+  const configure = (id: string) => live.harness.behavior.resolveAgentConfiguration(
+    makePluginAgentConfigurationContext({ thread: { id }, project: { id: 'project' } }),
+  );
+  const plainDispatch = (id: string, text: string) => makeMessageDispatchHookContext({
+    thread: { id, status: 'pending' }, project: { id: 'project' }, initiator: 'user',
+    senderThreadId: null, parentThreadId: null, requestedExecution: planner,
+    input: { text, blocks: [{ type: 'text', text, mentions: [] }] },
+  });
+
+  // 1. Arm a tagless system draft for a new thread.
+  const draft = await live.harness.behavior.callRpc('prepareHandoffDraft', {
+    projectId: 'project', previous: planner, research: { explore: true, grilling: true }, system: true,
+  }) as { id: string };
+  const dispatch = plainDispatch('sys-new-1', 'Сделай фичу без тега');
+  assert.equal((await hook(dispatch)).action, 'proceed');
+
+  // 2. First turn receives handoff_start + Handoff system instructions with zero mentions.
+  const cfg = await configure('sys-new-1');
+  assert.deepEqual(cfg.tools.map((tool: any) => tool.name), ['handoff_start']);
+  assert.deepEqual(cfg.skills, []);
+  assert.match(cfg.instructions ?? '', /handoff_start/);
+
+  // 3. Journaled plain user message (zero mentions) activates Handoff and starts the Run cleanly.
+  draftRows.set('sys-new-1', [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'r1', target: { kind: 'thread-start' }, initiator: 'user', input: dispatch.input.blocks, execution: planner } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'r1' }, data: { clientRequestId: 'r1', providerThreadId: 's1' } },
+  ]);
+  const instructions = await live.harness.behavior.callAgentTool('handoff_start', {}, { threadId: 'sys-new-1', projectId: 'project' });
+  assert.match(String(instructions), /\$aif-explore/);
+  assert.match(String(instructions), /--grilling/);
+  await live.harness.behavior.emitThreadEvent('experimental_thread.events', {
+    thread: makeThreadResponse({ ...thread('sys-new-1'), status: 'idle' }), sequence: 2,
+  });
+  const started = await live.harness.behavior.callRpc('handoffStatus', { threadId: 'sys-new-1' }) as { request: string; phase: string };
+  assert.equal(started.request, 'Сделай фичу без тега');
+  assert.equal(started.phase, 'grilling');
+
+  // 4. Cancelling a system draft suppresses binding on the next new thread (0 tokens).
+  const draft2 = await live.harness.behavior.callRpc('prepareHandoffDraft', {
+    projectId: 'project', previous: planner, research: { explore: false }, system: true,
+  }) as { id: string };
+  assert.deepEqual(await live.harness.behavior.callRpc('cancelHandoffDraft', { projectId: 'project', id: draft2.id }), { ok: true });
+  assert.equal((await hook(plainDispatch('sys-new-2', 'Обычный вопрос'))).action, 'proceed');
+  const offCfg = await configure('sys-new-2');
+  assert.deepEqual(offCfg.tools, []);
+  assert.deepEqual(offCfg.skills, []);
+  assert.equal(offCfg.instructions ?? '', '');
+});

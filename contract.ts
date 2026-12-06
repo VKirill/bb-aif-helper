@@ -119,6 +119,21 @@ const draftView = z.object({
   previous: roleSelection.nullable(), selected: roleSelection,
 });
 export type HandoffDraft = z.infer<typeof draftView>;
+export const systemInstructionModePreviewSchema = z.object({
+  tools: z.array(z.string()),
+  skills: z.array(z.string()),
+  instructions: z.string(),
+  stageNote: z.string().optional(),
+});
+export const systemInstructionsPreviewSchema = z.object({
+  enabled: z.boolean(),
+  modes: z.object({
+    off: systemInstructionModePreviewSchema,
+    aif: systemInstructionModePreviewSchema,
+    handoff: systemInstructionModePreviewSchema,
+  }),
+});
+export type SystemInstructionsPreview = z.infer<typeof systemInstructionsPreviewSchema>;
 
 export const rpcContract = defineRpcContract({
   handoffOutcome:{input:suggestionRequestSchema,output:z.object({manual:z.boolean(),summary:z.string().nullable(),coordinatorTask:z.object({id:z.number().int().positive(),title:z.string(),canWaive:z.boolean()}).optional(),sources:z.array(z.object({role:z.string(),threadId:z.string()}))}),tags:input=>[threadTag(input.threadId)]},
@@ -128,8 +143,11 @@ export const rpcContract = defineRpcContract({
   readyAction: { input:z.object({ threadId:z.string(),runId:z.string(),revision:z.number().int(),action:z.enum(['start_implementation','request_replanning','fast_fix']),comment:z.string() }),output:handoffRunSchema },
   chooseImprovements: { input:z.object({ threadId:z.string(),runId:z.string(),revision:z.number().int(),ids:z.union([z.literal('all'),z.array(z.string())]) }),output:handoffRunSchema },
   prepareHandoffDraft: {input:z.object({projectId:z.string().min(1),hostId:z.string().optional(),environmentId:z.string().optional(),
-    previous:roleSelection.nullable(),research:researchSchema.partial().optional()}),output:draftView},
+    previous:roleSelection.nullable(),research:researchSchema.partial().optional(),system:z.boolean().optional()}),output:draftView},
+  cancelHandoffDraft: {input:z.object({projectId:z.string().min(1),id:z.string().optional()}),output:z.object({ok:z.literal(true)})},
   handoffDraft: {input:z.object({projectId:z.string(),id:z.string()}),output:draftView.nullable()},
+  systemInstructionsPreview: { input: z.object({}).strict(), output: systemInstructionsPreviewSchema, experimental_retryable: true,
+    tags: () => ['system-instructions'] },
   handoffMode: { input: suggestionRequestSchema, output: handoffModeView, tags: input => [threadTag(input.threadId)] },
   setThreadResearch: { input: suggestionRequestSchema.extend({ activation: z.string(), patch: researchSchema.partial() }), output: handoffModeView },
   enableHandoff: { input: suggestionRequestSchema.extend({ previous: roleSelection.nullable(), remember: z.boolean().optional() }), output: handoffModeView },

@@ -13,7 +13,7 @@ import { skillPrefix, type Research, type Settings } from './handoff-settings.ts
 
 type View = z.infer<typeof handoffModeView>;
 type Mode = View & { since: number; readThrough?: number; projectId: string; environmentId: string; hostId: string; branch: string | null;
-  nativeGrilling?: boolean; fromDraft?: boolean; settings: Settings; runId: string | null; toAif: boolean };
+  nativeGrilling?: boolean; fromDraft?: boolean; systemDraft?: boolean; settings: Settings; runId: string | null; toAif: boolean };
 type Rows = Awaited<ReturnType<BbPluginApi['sdk']['threads']['events']['list']>>;
 type Context = { projectId: string; environmentId: string; hostId: string; branch: string | null; settings: Settings; nativeGrilling: boolean; research: NonNullable<View['research']> };
 const off: View = { mode: 'off', previous: null, planner: null, activation: null, reason: null, localAif: null };
@@ -86,7 +86,7 @@ export class HandoffInput {
   }
   // The host provisions a new thread after dispatch. Its first user turn must be
   // consumed from the start of its journal, without stopping the session being opened.
-  async startDraft(threadId: string, draft: HandoffDraft) {
+  async startDraft(threadId: string, draft: HandoffDraft, systemDraft = false) {
     if (this.read(threadId)) return;
     const context = await this.prepare(threadId, draft.offered ? draft.research : undefined);
     const selected = context.settings.explore ? context.settings.exploreModel : context.settings.planner;
@@ -96,7 +96,7 @@ export class HandoffInput {
       throw new Error('Настройки Handoff изменились. Включите Handoff заново в этом треде.');
     if (draft.offered && context.research.offered)
       this.db.prepare('INSERT OR REPLACE INTO handoff_thread_research VALUES (?,?)').run(threadId,JSON.stringify(draft.research));
-    this.save(threadId,{...off,...context,fromDraft:true,mode:'armed',since:0,activation:draft.id,localAif:false,planner:selected,
+    this.save(threadId,{...off,...context,fromDraft:true,systemDraft,mode:'armed',since:0,activation:draft.id,localAif:false,planner:selected,
       previous:draft.previous,runId:null,toAif:false});
   }
   async updateResearch(threadId: string, activation: string, patch?: Partial<Research>) {
@@ -247,7 +247,7 @@ export class HandoffInput {
         const request = requests.get(row.data.clientRequestId);
         if (!request || request.data.initiator !== 'user' || request.data.retryOfRequestId || request.data.senderThreadId ||
           (request.data.systemMessageKind && request.data.systemMessageKind !== 'unlabeled')) continue;
-        if (m.fromDraft && !m.runId && !request.data.input.some(p=>p.type === 'text' && p.mentions?.some(({resource})=>
+        if (m.fromDraft && !m.systemDraft && !m.runId && !request.data.input.some(p=>p.type === 'text' && p.mentions?.some(({resource})=>
           resource.kind === 'plugin' && resource.pluginId === 'aif-chat' && resource.itemId === 'handoff:draft/' + m.activation))) continue;
         const text = request.data.input.flatMap(p => {
           if (p.type !== 'text' || p.visibility === 'agent-only') return [];

@@ -2623,18 +2623,29 @@ function newHandoffId(composer: PluginComposerApi) {
 
 // The banner and toolbar are separate slots of the same draft.
 const newHandoffChanges = new Map<string,{operation?: string; draft?: HandoffDraft; selection?: Promise<void>; wake?: () => void; autoScope?: string; autoArmedScope?: string}>();
+const newHandoffListeners = new Set<() => void>();
+function emitNewHandoff() {
+  for (const listener of newHandoffListeners) listener();
+}
 function useNewHandoff(composer: PluginComposerApi) {
   const rpc = useRpc<typeof rpcContract>();
   const projectId = composer.scope.kind === 'new-thread' ? composer.scope.projectId : null;
-  const id = newHandoffId(composer);
+  const mentionId = newHandoffId(composer);
   const key = composer.key;
   const snapshot = composer.draft;
   const submitting = composer.isSubmitting;
   const ownOperation = useRef<string | undefined>(undefined);
-  const query = experimental_useRpcQuery({contract:rpcContract,method:'handoffDraft',input:{projectId:projectId ?? '',id},enabled:!!projectId && !!id});
+  const [, setVersion] = useState(0);
+  useEffect(() => {
+    const onChange = () => setVersion(v => v + 1);
+    newHandoffListeners.add(onChange);
+    return () => { newHandoffListeners.delete(onChange); };
+  }, []);
   const cached = newHandoffChanges.get(key)?.draft;
-  const draft = cached?.projectId === projectId && cached.id === id ? cached
-    : query.data?.projectId === projectId && query.data?.id === id ? query.data : null;
+  const id = cached?.projectId === projectId ? cached.id : mentionId;
+  const query = experimental_useRpcQuery({contract:rpcContract,method:'handoffDraft',input:{projectId:projectId ?? '',id:mentionId},enabled:!!projectId && !!mentionId && cached?.id !== mentionId});
+  const draft = cached?.projectId === projectId ? cached
+    : query.data?.projectId === projectId && query.data?.id === mentionId ? query.data : null;
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState('');
   useEffect(() => {
@@ -2643,6 +2654,8 @@ function useNewHandoff(composer: PluginComposerApi) {
       const changes = newHandoffChanges.get(key);
       newHandoffChanges.delete(key);
       changes?.wake?.();
+      composer.setInputLock?.(false);
+      emitNewHandoff();
     });
     return () => {
       unsubscribe();
@@ -2651,6 +2664,7 @@ function useNewHandoff(composer: PluginComposerApi) {
       const operation = changes.operation;
       delete changes.operation;
       changes.wake?.();
+      composer.setInputLock?.(false);
       removeModePills(composer,m=>isPreparingHandoff(m) && m.kind === 'plugin' && m.id === operation);
     };
   }, [composer,key,projectId]);
@@ -2664,6 +2678,7 @@ function useNewHandoff(composer: PluginComposerApi) {
   async function change(on: boolean, research?: Partial<Research>, toAif = false) {
     if (!projectId || busy || composer.isSubmitting) return false;
     const changes = newHandoffChanges.get(key) ?? {};
+    const prevDraftId = id;
     const operation = 'preparing/'+crypto.randomUUID();
     changes.wake?.();
     changes.operation = operation;
@@ -2674,8 +2689,9 @@ function useNewHandoff(composer: PluginComposerApi) {
     async function isCurrent() {
       // A refused native submit may temporarily clear and then restore the draft.
       while (isOwner() && composer.isSubmitting) await new Promise<void>(resolve=>{changes.wake = resolve;});
-      return isOwner() && newHandoffId(composer) === id &&
-        composer.draft.mentions.some(m=>m.kind === 'plugin' && m.id === operation && isPreparingHandoff(m));
+      const currentCached = newHandoffChanges.get(key)?.draft;
+      const currentId = currentCached?.projectId === projectId ? currentCached.id : newHandoffId(composer);
+      return isOwner() && currentId === prevDraftId;
     }
     function applySelection(selection: NonNullable<PluginComposerApi['selection']>) {
       const applied = (changes.selection ?? Promise.resolve()).then(async () => await isCurrent() ? composer.setSelection(selection) : null);
@@ -2683,12 +2699,12 @@ function useNewHandoff(composer: PluginComposerApi) {
       return applied;
     }
     setBusy(true); setError('');
+    composer.setInputLock?.(true);
     try {
       removeModePills(composer,isPreparingHandoff);
-      composer.insert({provider:'handoff',id:operation,label:'Подготовка Handoff'},{at:'end'});
       if (!on) {
-        if (!id) return false;
-        const saved = draft ?? (cached?.id === id ? cached : null) ?? await rpc.call('handoffDraft',{projectId:cached?.projectId ?? projectId,id});
+        if (!prevDraftId) return false;
+        const saved = draft ?? (cached?.id === prevDraftId ? cached : null) ?? await rpc.call('handoffDraft',{projectId:cached?.projectId ?? projectId,id:prevDraftId});
         if (!await isCurrent()) return false;
         if (!saved) throw new Error('Не удалось загрузить исходный выбор модели Handoff.');
         if (saved.previous && composer.selection) {
@@ -2702,16 +2718,19 @@ function useNewHandoff(composer: PluginComposerApi) {
           if (actual?.model !== saved.previous.model || (saved.previous.reasoningLevel && actual.reasoningLevel !== saved.previous.reasoningLevel))
             throw new Error('Не удалось восстановить исходный выбор модели Handoff.');
         }
+        await rpc.call('cancelHandoffDraft',{projectId,id:saved.id}).catch(() => {});
+        if (!await isCurrent()) return false;
         removeModePills(composer,isHandoffPill);
-        if (toAif) composer.insert({provider:'handoff',id:'factory/'+id,label:'AI Factory'},{at:'end'});
+        if (toAif) removeModePills(composer,isAifPill);
         delete changes.draft;
+        emitNewHandoff();
         return true;
       }
       const selected = composer.selection;
       if (!selected?.providerId) throw new Error('Выберите провайдера и модель для Handoff.');
       const previous = draft?.previous ?? (selected.model ? {providerId:selected.providerId,model:selected.model,reasoningLevel:selected.reasoningLevel ?? null,...(selected.serviceTier?{serviceTier:selected.serviceTier}:{})} : null);
       const envHint = composerEnvHint(selected.environment);
-      const next = await rpc.call('prepareHandoffDraft',{projectId,previous,
+      const next = await rpc.call('prepareHandoffDraft',{projectId,previous,system:true,
         ...(envHint.environmentId ? {environmentId:envHint.environmentId} : envHint.hostId ? {hostId:envHint.hostId} : {}),
         ...(research ? {research:{...draft?.research,...research}} : {})});
       if (!await isCurrent()) return false;
@@ -2727,7 +2746,7 @@ function useNewHandoff(composer: PluginComposerApi) {
       changes.draft = next;
       removeModePills(composer,isAifPill);
       removeModePills(composer,isHandoffPill);
-      composer.insert({provider:'handoff',id:'draft/'+next.id,label:'Handoff'},{at:'end'});
+      emitNewHandoff();
       return true;
     } catch (e) {
       if (isOwner()) setError(e instanceof Error ? e.message : String(e));
@@ -2736,6 +2755,7 @@ function useNewHandoff(composer: PluginComposerApi) {
       if (changes.operation === operation) {
         delete changes.operation;
         delete changes.wake;
+        composer.setInputLock?.(false);
       }
       if (ownOperation.current === operation) ownOperation.current = undefined;
       removeModePills(composer,m=>isPreparingHandoff(m) && m.kind === 'plugin' && m.id === operation);
@@ -3305,6 +3325,62 @@ function AifPillStripper() {
   return null;
 }
 
+/** Plugin settings page section: previews exact tools, skills and system instructions injected per mode. */
+function SystemInstructionsSection() {
+  const query = experimental_useRpcQuery({ contract: rpcContract, method: 'systemInstructionsPreview', input: {} });
+  const [mode, setMode] = useState<WorkflowMode>('aif');
+  const data = query.data;
+  if (query.error) {
+    return <Callout tone="error" role="alert">{query.error.message}</Callout>;
+  }
+  if (!data) {
+    return <p className="m-0 text-xs text-muted-foreground">Загружаю системные инструкции…</p>;
+  }
+  const selected = data.modes[mode];
+  const hasInstructions = selected.instructions.trim().length > 0;
+  return <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+    {!data.enabled && (
+      <Callout tone="info">
+        Переключатель «Карточки AI Factory в чате» выключен — плагин сейчас передаёт 0 токенов системных инструкций, инструментов и навыков во всех режимах.
+      </Callout>
+    )}
+    <SegmentedControl
+      value={mode}
+      translate="no"
+      options={[
+        { value: 'aif', label: 'AI Factory' },
+        { value: 'handoff', label: 'Handoff' },
+        { value: 'off', label: 'Выкл' },
+      ]}
+      onChange={setMode}
+      ariaLabel="Режим системной инструкции"
+    />
+    <div className="flex flex-wrap items-center gap-2 text-xs">
+      <Badge variant="outline" className="font-normal">
+        Инструменты: {selected.tools.length ? selected.tools.join(', ') : 'нет'}
+      </Badge>
+      <Badge variant="outline" className="font-normal">
+        Навыки: {selected.skills.length ? selected.skills.join(', ') : 'нет'}
+      </Badge>
+      <Badge variant={hasInstructions ? 'secondary' : 'outline'} className="font-normal">
+        {hasInstructions ? `${selected.instructions.length} симв.` : '0 токенов'}
+      </Badge>
+    </div>
+    {selected.stageNote && (
+      <p className="m-0 text-xs leading-relaxed text-muted-foreground">{selected.stageNote}</p>
+    )}
+    {hasInstructions ? (
+      <pre className="m-0 max-h-80 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/40 p-3 font-mono text-xs leading-relaxed text-foreground">
+        {selected.instructions}
+      </pre>
+    ) : (
+      <p className="m-0 rounded-lg border border-dashed border-border bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+        Пусто — ничего не добавляется в системное сообщение (0 токенов).
+      </p>
+    )}
+  </div>;
+}
+
 export default definePluginApp(app => {
   app.slots.experimental_codeFenceRenderer({ id: 'gate-data', languages: ['aif-gate-result'], component: GateData });
   app.slots.experimental_codeFenceRenderer({ id: 'plan-document', languages: ['aif-plan'], component: PlanDocument });
@@ -3313,6 +3389,12 @@ export default definePluginApp(app => {
   app.composer.customize({ id: 'aif-mode', scopes: ['new-thread', 'thread'], actions: [{ id: 'aif-mode', component: InlineModeButtons }], banners: [{ id: 'handoff-run', chrome: 'bare', component: ComposerRunCard }, { id: 'mobile-modes', chrome: 'bare', component: MobileModeButtons }] });
   app.composer.customize({ id: 'aif-mode-pill', scopes: ['new-thread', 'thread'], banners: [{ id: 'aif-pill', chrome: 'bare', component: AifPillStripper }] });
   app.slots.messageDirective({ id: 'aif-chat', component: Directive });
+  app.slots.settingsSection({
+    id: 'system-instructions',
+    title: 'Системные инструкции при старте сессии',
+    description: 'Что плагин встраивает в первое системное сообщение агента в зависимости от выбранного режима.',
+    component: SystemInstructionsSection,
+  });
   app.slots.experimental_threadContextCardSection({ id: 'workflow', title: 'AI Factory', group: '9_aif', order: 10, component: ContextCard });
   app.experimental_icons.register({ name: 'aif-factory', component: FactoryIcon });
   app.slots.experimental_tab({ id: 'workflow', context: { kind: 'thread' }, availability: 'fixed', title: 'AI Factory', icon: 'aif-factory', layout: 'flush', component: WorkflowPanel });
