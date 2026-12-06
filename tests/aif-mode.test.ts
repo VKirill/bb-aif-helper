@@ -406,3 +406,46 @@ test('handoffSettings and delegation work with projectId scope before any thread
     assert.equal(saved.effective.explore, true);
   } finally { await h.harness.lifecycle.dispose(); }
 });
+
+test('section-level AI Factory mode applies on the very first turn via message.dispatch sectionId, and manual @AI Factory grants aif_chat_status in Off mode', async () => {
+  const { makeMessageDispatchHookContext } = await import('@get-bb/plugin-sdk/testing');
+  const h = await setup();
+  try {
+    const provider = h.harness.inspection.registrations.agentConfigurationProvider!;
+    const hook = h.harness.inspection.registrations.hooks['message.dispatch']!;
+    // Project is OFF, but section sec_aif has workflow mode 'aif'.
+    h.bb.storage.database().prepare('INSERT OR REPLACE INTO workflow_modes(scope_key,project_id,mode,updated_at) VALUES (?,?,?,?)')
+      .run('section:proj_test:sec_aif', 'proj_test', 'aif', Date.now());
+
+    // First turn arrives via message.dispatch BEFORE any aifMode/workflowMode UI RPC for this thread.
+    assert.equal((await hook(makeMessageDispatchHookContext({
+      thread: { id: 'thr_sec_first', sectionId: 'sec_aif', status: 'pending' },
+      project: { id: 'proj_test' },
+      initiator: 'user',
+      input: { text: 'начни работу', blocks: [{ type: 'text', text: 'начни работу', mentions: [] }] },
+    }))).action, 'proceed');
+    const secCfg = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_test' },
+      thread: { id: 'thr_sec_first', parentThreadId: null },
+      environment: { path: '/workspace/proj', workspaceProvisionType: 'managed-worktree' },
+    }));
+    assert.deepEqual(secCfg.tools, ['aif_chat_status']);
+    assert.deepEqual(secCfg.skills, ['aif-chat', 'aif-scout']);
+    assert.match(secCfg.instructions ?? '', /AI Factory mode/);
+
+    // Manual @AI Factory mention in an Off thread grants aif_chat_status + plugin skills.
+    const aifResource = { kind: 'plugin' as const, pluginId: 'aif-chat', itemId: 'aif-mode:aif-mode', label: 'AI Factory' };
+    assert.equal((await hook(makeMessageDispatchHookContext({
+      thread: { id: 'thr_manual_off', sectionId: null, status: 'pending' },
+      project: { id: 'proj_test' },
+      initiator: 'user',
+      input: { text: '@AI Factory проверь план', blocks: [{ type: 'text', text: '@AI Factory проверь план', mentions: [{ start: 0, end: 11, resource: aifResource }] }] },
+    }))).action, 'proceed');
+    const manualCfg = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_test' },
+      thread: { id: 'thr_manual_off', parentThreadId: null },
+    }));
+    assert.deepEqual(manualCfg.tools, ['aif_chat_status']);
+    assert.deepEqual(manualCfg.skills, ['aif-chat', 'aif-scout']);
+  } finally { await h.harness.lifecycle.dispose(); }
+});

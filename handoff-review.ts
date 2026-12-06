@@ -15,10 +15,14 @@ const finding=z.object({id:z.string().regex(/^[\w.-]{1,100}$/),section:z.enum(['
   files:z.array(z.string()),input:z.string(),expected:z.string(),actual:z.string(),impact:z.string(),evidence:z.string(),
   mandatory:z.boolean(),basisFiles:z.array(z.string()),taskIds:z.array(taskIdNum).optional()});
 const observation=z.string().trim().min(1);
+const changeTaskId = z.union([
+  z.number().int().positive().transform(String),
+  z.string().trim().min(1).transform(v => /^T\d+$/i.test(v) ? v.slice(1) : v),
+]);
 const draft=z.object({candidate:z.string(),round:z.number(),items:z.array(finding),
   observations:z.union([observation,z.array(observation).min(1).transform(lines=>lines.join('\n'))]),
   resolved:z.array(z.object({id:z.string(),evidence:z.string().trim().min(1),basisFiles:z.array(z.string()).min(1)})).default([]),
-  changes:z.array(z.object({file:z.string(),taskId:z.string(),reason:z.string().trim().min(1),behavior:z.boolean()})).default([])});
+  changes:z.array(z.object({file:z.string(),taskId:changeTaskId,reason:z.string().trim().min(1),behavior:z.boolean()})).default([])});
 export type Finding=z.infer<typeof finding>;
 type Role='review'|'tests'|'security';
 export type Source={role:Role;attempt:string;thread:string;draft:z.infer<typeof draft>;gate:GateResult|null;checks?:{command:string;seq:number;exit:number;output?:string}[]};

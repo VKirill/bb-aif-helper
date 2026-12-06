@@ -388,7 +388,7 @@ test('research choices survive reload only in their thread; direct Enter reserve
   assert.doesNotMatch(await prompt('research',m.activation),/--grilling/);
 });
 
-test('tagless new-thread Handoff binds via system draft without any @Handoff mention and cancelHandoffDraft suppresses it', async t => {
+test('per-composer Handoff drafts isolate sibling composers (B→A order), accept bottom-picker execution, keep sibling drafts independent on cancel, and never hijack manual @AI Factory', async t => {
   const planner = { providerId: 'codex', model: 'planner', reasoningLevel: 'high' };
   const thread = (id: string) => makeThreadResponse({ id, projectId: 'project', environmentId: 'env', providerId: 'codex', status: 'idle', runtime: { displayStatus: 'idle' } });
   const draftRows = new Map<string, any[]>();
@@ -432,69 +432,65 @@ test('tagless new-thread Handoff binds via system draft without any @Handoff men
     senderThreadId: null, parentThreadId: null, requestedExecution: planner,
     input: { text, blocks: [{ type: 'text', text, mentions: [] }] },
   });
+  const draftDispatch = (id: string, draftId: string, body: string, execution = planner) => {
+    const text = '@Handoff' + body;
+    const resource = { kind: 'plugin' as const, pluginId: 'aif-chat', itemId: 'handoff:draft/' + draftId, label: 'Handoff' };
+    return makeMessageDispatchHookContext({
+      thread: { id, status: 'pending' }, project: { id: 'project' }, initiator: 'user',
+      senderThreadId: null, parentThreadId: null, requestedExecution: execution,
+      input: { text, blocks: [{ type: 'text', text, mentions: [{ start: 0, end: 8, resource }] }] },
+    });
+  };
 
-  // 1. Arm a tagless system draft for a new thread.
-  const draft = await live.harness.behavior.callRpc('prepareHandoffDraft', {
-    projectId: 'project', previous: planner, research: { explore: true, grilling: true }, system: true,
+  // 1. Arm draft A in composer A, then send an ordinary message from sibling composer B FIRST (B→A order).
+  const draftA = await live.harness.behavior.callRpc('prepareHandoffDraft', {
+    projectId: 'project', previous: planner, research: { explore: true, grilling: true },
   }) as { id: string };
-  const dispatch = plainDispatch('sys-new-1', 'Сделай фичу без тега');
-  assert.equal((await hook(dispatch)).action, 'proceed');
+  assert.equal((await hook(plainDispatch('composer-b', 'Обычный вопрос в Б'))).action, 'proceed');
+  const cfgB = await configure('composer-b');
+  assert.deepEqual(cfgB.tools, [], 'ordinary composer B must NOT be hijacked by armed composer A');
+  assert.deepEqual(cfgB.skills, []);
+  assert.equal(cfgB.instructions ?? '', '');
 
-  // 2. First turn receives handoff_start + Handoff system instructions with zero mentions.
-  const cfg = await configure('sys-new-1');
-  assert.deepEqual(cfg.tools.map((tool: any) => tool.name), ['handoff_start']);
-  assert.deepEqual(cfg.skills, []);
-  assert.match(cfg.instructions ?? '', /handoff_start/);
+  // 2. Manual @AI Factory in composer C while draft A is armed must NOT be hijacked by draft A.
+  const aifResource = { kind: 'plugin' as const, pluginId: 'aif-chat', itemId: 'aif-mode:aif-mode', label: 'AI Factory' };
+  const aifText = '@AI Factory проверь статус';
+  assert.equal((await hook(makeMessageDispatchHookContext({
+    thread: { id: 'composer-c', status: 'pending' }, project: { id: 'project' }, initiator: 'user',
+    senderThreadId: null, parentThreadId: null, requestedExecution: planner,
+    input: { text: aifText, blocks: [{ type: 'text', text: aifText, mentions: [{ start: 0, end: 11, resource: aifResource }] }] },
+  }))).action, 'proceed');
+  const cfgC = await configure('composer-c');
+  assert.deepEqual(cfgC.tools.map((tool: any) => tool.name), ['aif_chat_status']);
+  assert.deepEqual(cfgC.skills, [...PLUGIN_SKILLS]);
 
-  // 3. Journaled plain user message (zero mentions) activates Handoff and starts the Run cleanly.
-  draftRows.set('sys-new-1', [
-    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'r1', target: { kind: 'thread-start' }, initiator: 'user', input: dispatch.input.blocks, execution: planner } },
-    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'r1' }, data: { clientRequestId: 'r1', providerThreadId: 's1' } },
-  ]);
-  const instructions = await live.harness.behavior.callAgentTool('handoff_start', {}, { threadId: 'sys-new-1', projectId: 'project' });
-  assert.match(String(instructions), /\$aif-explore/);
-  assert.match(String(instructions), /--grilling/);
-  await live.harness.behavior.emitThreadEvent('experimental_thread.events', {
-    thread: makeThreadResponse({ ...thread('sys-new-1'), status: 'idle' }), sequence: 2,
-  });
-  const started = await live.harness.behavior.callRpc('handoffStatus', { threadId: 'sys-new-1' }) as { request: string; phase: string };
-  assert.equal(started.request, 'Сделай фичу без тега');
-  assert.equal(started.phase, 'grilling');
+  // 3. Preparing and cancelling a sibling draft A2 must NOT cancel or suppress draft A.
+  const draftA2 = await live.harness.behavior.callRpc('prepareHandoffDraft', {
+    projectId: 'project', previous: planner, research: { explore: false },
+  }) as { id: string };
+  assert.deepEqual(await live.harness.behavior.callRpc('cancelHandoffDraft', { projectId: 'project', id: draftA2.id }), { ok: true });
+  assert.equal((await hook(draftDispatch('composer-a2-after-cancel', draftA2.id, 'отменённый черновик'))).action, 'reject');
 
-  // 4. Switching provider/model in the bottom composer picker is accepted without HTTP 409 and uses its skill prefix.
-  await live.harness.behavior.callRpc('prepareHandoffDraft', {
-    projectId: 'project', previous: planner, research: { explore: true, grilling: true }, system: true,
-  });
+  // 4. Now composer A submits with draftA.id AND an alternate bottom-picker provider/model — accepted cleanly without HTTP 409.
   const altExec = { providerId: 'antigravity', model: 'gemini-4-neon', reasoningLevel: 'high' };
-  const altDispatch = makeMessageDispatchHookContext({
-    thread: { id: 'sys-new-alt', status: 'pending' }, project: { id: 'project' }, initiator: 'user',
-    senderThreadId: null, parentThreadId: null, requestedExecution: altExec,
-    input: { text: 'Ускорить кластеризацию', blocks: [{ type: 'text', text: 'Ускорить кластеризацию', mentions: [] }] },
-  });
-  assert.equal((await hook(altDispatch)).action, 'proceed');
-  draftRows.set('sys-new-alt', [
-    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'r-alt', target: { kind: 'thread-start' }, initiator: 'user', input: altDispatch.input.blocks, execution: altExec } },
-    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'r-alt' }, data: { clientRequestId: 'r-alt', providerThreadId: 's-alt' } },
+  const dispatchA = draftDispatch('composer-a', draftA.id, 'Ускорить кластеризацию', altExec);
+  assert.equal((await hook(dispatchA)).action, 'proceed');
+  const cfgA = await configure('composer-a');
+  assert.deepEqual(cfgA.tools.map((tool: any) => tool.name), ['handoff_start']);
+  assert.match(cfgA.instructions ?? '', /handoff_start/);
+
+  draftRows.set('composer-a', [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'r-a', target: { kind: 'thread-start' }, initiator: 'user', input: dispatchA.input.blocks, execution: altExec } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'r-a' }, data: { clientRequestId: 'r-a', providerThreadId: 's-a' } },
   ]);
-  const altInstructions = await live.harness.behavior.callAgentTool('handoff_start', {}, { threadId: 'sys-new-alt', projectId: 'project' });
+  const altInstructions = await live.harness.behavior.callAgentTool('handoff_start', {}, { threadId: 'composer-a', projectId: 'project' });
   assert.match(String(altInstructions), /\/aif-explore --grilling/);
   await live.harness.behavior.emitThreadEvent('experimental_thread.events', {
-    thread: makeThreadResponse({ ...thread('sys-new-alt'), status: 'idle' }), sequence: 2,
+    thread: makeThreadResponse({ ...thread('composer-a'), status: 'idle' }), sequence: 2,
   });
-  const altRun = await live.harness.behavior.callRpc('handoffStatus', { threadId: 'sys-new-alt' }) as { request: string; phase: string };
+  const altRun = await live.harness.behavior.callRpc('handoffStatus', { threadId: 'composer-a' }) as { request: string; phase: string };
   assert.equal(altRun.request, 'Ускорить кластеризацию');
   assert.equal(altRun.phase, 'grilling');
-
-  // 5. Cancelling a system draft suppresses binding on the next new thread (0 tokens).
-  const draft2 = await live.harness.behavior.callRpc('prepareHandoffDraft', {
-    projectId: 'project', previous: planner, research: { explore: false }, system: true,
-  }) as { id: string };
-  assert.deepEqual(await live.harness.behavior.callRpc('cancelHandoffDraft', { projectId: 'project', id: draft2.id }), { ok: true });
-  assert.equal((await hook(plainDispatch('sys-new-2', 'Обычный вопрос'))).action, 'proceed');
-  const offCfg = await configure('sys-new-2');
-  assert.deepEqual(offCfg.tools, []);
-  assert.deepEqual(offCfg.skills, []);
-  assert.equal(offCfg.instructions ?? '', '');
 });
 
 test('stopping Handoff on a thread in error status completes immediately without deadlocking and arming never overwrites thread model', async t => {

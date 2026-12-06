@@ -341,3 +341,57 @@ test('Stop cancels an uncreated uncertain attempt after the grace timeout instea
   assert.equal(store.get(run.id).phase, 'stopped');
   assert.equal(runtime.attempts(run.id)[0].state, 'cancelled');
 });
+
+test('HTTP 400 non-worktree spawn refusal pauses the Run for owner recovery and Resume retries dispatch cleanly', async t => {
+  for (const withCopy of [false, true]) {
+    const h = setup();
+    t.after(() => h.harness.lifecycle.dispose());
+    await plugin(h.bb);
+    const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+    const runtime = new HandoffRuntime(store, h.bb);
+    const run = store.start(origin);
+    store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run.id, effect.taskId);
+    const spec = withCopy
+      ? { ...effect, copy: { basePath: '/proj', name: 'copy-1', ref: 'deadbeef' } }
+      : effect;
+    store.transition({ runId: run.id, eventId: 'refuse-pause', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'brief' }, {}, spec);
+    let spawns = 0;
+    let shouldFail = true;
+    const child = makeThreadResponse({ id: 'retry-child', providerId: 'codex', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'idle' });
+    h.harness.sdk.stub('threads.spawn', () => {
+      spawns++;
+      if (shouldFail) {
+        throw Object.assign(new Error('HTTP 400: Invalid model requested'), { name: 'BbHttpError', status: 400, code: 'invalid_request' });
+      }
+      return child;
+    });
+    h.harness.sdk.stub('environments.get', () => ({
+      id: origin.environmentId, hostId: origin.hostId, projectId: origin.projectId, path: '/proj', status: 'ready',
+      environmentProviderId: 'aif-chat-worktree',
+      environmentProviderSelection: { inputs: { basePath: '/proj', name: 'copy-1', ref: 'deadbeef' } },
+      lifecycle: { phase: 'active' },
+    }));
+    await runtime.sweep();
+    const paused = store.get(run.id);
+    const recovery = store.recovery(paused);
+    assert.ok(recovery, `non-worktree HTTP 400 (withCopy=${withCopy}) must pause Run with recovery`);
+    assert.match(recovery.reason, /Invalid model requested/);
+    assert.equal(runtime.attempts(run.id)[0].state, 'reserved');
+    assert.equal(
+      store.db.prepare("SELECT 1 FROM handoff_versions WHERE runId=? AND kind='execution' AND version='sequential'").get(run.id),
+      undefined,
+      'non-worktree HTTP 400 must not downgrade to sequential',
+    );
+    // Repeated sweep while paused does not re-dispatch.
+    await runtime.sweep();
+    assert.equal(spawns, 1);
+
+    // Owner resolves the issue and clicks Resume -> reserved attempt reason clears and next sweep dispatches cleanly.
+    shouldFail = false;
+    store.resume(paused, 'Исправил модель');
+    assert.equal(store.recovery(store.get(run.id)), null);
+    await runtime.sweep();
+    assert.equal(spawns, 2);
+    assert.equal(runtime.attempts(run.id)[0].state, 'sent');
+  }
+});

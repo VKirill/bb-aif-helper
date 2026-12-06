@@ -89,22 +89,22 @@ export class HandoffInput {
   // consumed from the start of its journal, without stopping the session being opened.
   async startDraft(threadId: string, draft: HandoffDraft, systemDraft = false) {
     if (this.read(threadId)) return;
-    const context = await this.prepare(threadId, draft.offered ? draft.research : undefined, systemDraft);
+    // A new-thread composer always carries the owner's actual model/provider selection on draft.selected.
+    const context = await this.prepare(threadId, draft.offered ? draft.research : undefined, true);
     const defaultSelected = context.settings.explore ? context.settings.exploreModel : context.settings.planner;
-    const selected = systemDraft ? draft.selected : defaultSelected;
+    const selected = draft.selected ?? defaultSelected;
     if (context.projectId !== draft.projectId || !selected ||
-      (!systemDraft && (selected.model !== draft.selected.model || selected.reasoningLevel !== draft.selected.reasoningLevel)) ||
       context.settings.explore !== draft.research.explore ||
       (context.settings.explore && context.settings.grilling !== draft.research.grilling))
       throw new Error('Настройки Handoff изменились. Включите Handoff заново в этом треде.');
-    const settings = systemDraft && context.settings.explore
+    const settings = context.settings.explore
       ? { ...context.settings, exploreModel: selected }
       : context.settings;
-    const research = systemDraft && context.settings.explore
+    const research = context.settings.explore
       ? { ...context.research, exploreModel: selected }
       : context.research;
     if (draft.offered && context.research.offered)
-      this.db.prepare('INSERT OR REPLACE INTO handoff_thread_research VALUES (?,?)').run(threadId,JSON.stringify({ ...draft.research, ...(systemDraft && context.settings.explore ? { exploreModel: selected } : {}) }));
+      this.db.prepare('INSERT OR REPLACE INTO handoff_thread_research VALUES (?,?)').run(threadId,JSON.stringify({ ...draft.research, ...(context.settings.explore ? { exploreModel: selected } : {}) }));
     this.save(threadId,{...off,...context,threadProviderId:selected.providerId ?? context.threadProviderId ?? null,settings,research,fromDraft:true,systemDraft,mode:'armed',since:0,activation:draft.id,localAif:false,planner:selected,
       previous:draft.previous,runId:null,toAif:false});
   }

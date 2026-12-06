@@ -19,13 +19,21 @@ type Attempt = {
 const active = "state IN ('reserved','sent','uncertain')";
 const spawnRejected = 'BB отклонил запуск исполнителя до выдачи задания.';
 
+function isWorktreeSpawnRejected(error: unknown) {
+  if (!(error instanceof Error) || error.name !== 'BbHttpError' || !('status' in error) || !('code' in error)) return false;
+  if (error.status === 400) {
+    return error.code === 'environment_provider_rejected' || /environment provider|worktree/i.test(error.message);
+  }
+  return error.status === 409 && (error.code === 'environment_provider_rejected' ||
+    (error.code === 'invalid_request' && error.message === 'HTTP 409: No project source configured for this host'));
+}
+
 function isSpawnRejected(error: unknown) {
   if (!(error instanceof Error) || error.name !== 'BbHttpError' || !('status' in error) || !('code' in error)) return false;
   // Only BB refusals known to precede the first dispatch settle a possibly delivered spawn.
   if (error.status === 400) return true;
   if (error.status === 404) return error.code === 'project_not_found';
-  return error.status === 409 && (error.code === 'environment_provider_rejected' ||
-    (error.code === 'invalid_request' && error.message === 'HTTP 409: No project source configured for this host'));
+  return isWorktreeSpawnRejected(error);
 }
 const textMatches = (parts: readonly { type: string; text?: string }[], message: string) =>
   parts.some(part => part.type === 'text' && (part.text === message || (message.startsWith('/plan ') && part.text === message.slice(6))));
@@ -205,12 +213,20 @@ export class HandoffRuntime {
           {type:'reuse',environmentId:a.environmentId},
         providerId: selection.providerId, title: 'Handoff · ' + a.role, ...submission, parentNotifications: 'off', ...execution });
       } catch(error) {
+        const worktreeRejected = !!copy && isWorktreeSpawnRejected(error);
         const rejected = isSpawnRejected(error);
-        if (copy) this.sequential(a, rejected ? spawnRejected : undefined);
+        if (copy && (worktreeRejected || !rejected)) this.sequential(a, worktreeRejected ? spawnRejected : undefined);
         if (!rejected) throw error;
-        // A refusal outside parallel dispatch pauses this attempt and leaves Stop able to cancel it.
-        if (!copy) this.db.prepare("UPDATE handoff_attempts SET state='reserved',reason=? WHERE id=? AND state='uncertain'")
-          .run(spawnRejected,a.id);
+        if (worktreeRejected) {
+          this.bb.log.warn(`handoff worktree spawn rejected attempt=${a.id}`);
+          return;
+        }
+        // A non-worktree refusal (e.g. invalid provider/model/parent thread) pauses the run for owner recovery
+        // while keeping the attempt reserved so Stop can cancel it immediately and Resume can retry it.
+        const detail = error instanceof Error && error.message ? `${spawnRejected} ${error.message}` : spawnRejected;
+        this.db.prepare("UPDATE handoff_attempts SET state='reserved',reason=? WHERE id=? AND state='uncertain'")
+          .run(spawnRejected, a.id);
+        this.store.pause(this.store.get(run.id), new Error(detail));
         this.bb.log.warn(`handoff spawn rejected attempt=${a.id}`);
         return;
       }

@@ -104,11 +104,12 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {mess
   const commands=[...new Set(criteria.flatMap(c=>c.commands))].filter(command=>!matchesCheckCommand(command,checksum)&&!matchesCheckCommand(command,nodeChecksum));
   if(!commands.length)return retry('План не задаёт команд для независимой проверки обязательных критериев.');
   const recorded=new Map(commands.map(command=>[command,latest(command)]));
+  const root = facts.find(f => f.cwd)?.cwd;
   const observed=criteria.map(c=>{
     const found=report.criteria.filter(r=>r.id===c.id);
     if(found.length!==1)return null;
     const r=found[0];
-    const action=c.commands.find(command=>matchesCheckCommand(r.action,command));
+    const action=c.commands.find(command=>matchesCheckCommand(r.action,command,root));
     const fact=action===undefined?undefined:recorded.get(action);
     const taskIds=c.id.startsWith('T')?[Number(c.id.slice(1))]:r.taskIds;
     const checks=c.required.map(command=>({command,fact:recorded.get(command)}));

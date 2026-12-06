@@ -424,3 +424,74 @@ test('gateFacts accepts empty cwd from claude-code while rejecting foreign non-e
   const labelledBody = output('pass').replace(m.version, `прогресс ${labelledSha}`);
   assert.equal(verifyOutcome(labelledBody, { id: 'a' }, r, labelledM, criteria, facts).decision, 'review');
 });
+
+test('matchCommandEvidence compares direct vs split seq freshness, enforces ascending distinct events, and normalizes T-prefixed changes[].taskId + cd root in Verify', async () => {
+  const { matchCommandEvidence } = await import('../handoff-commands.ts');
+  const { reviewSource } = await import('../handoff-review.ts');
+  const expected = 'npm run build && npm test';
+
+  // (a) Old combined PASS superseded by newer split FAIL -> FAIL
+  assert.equal(matchCommandEvidence([
+    { seq: 1, command: 'npm run build && npm test', exit: 0 },
+    { seq: 2, command: 'npm run build', exit: 0 },
+    { seq: 3, command: 'npm test', exit: 1 },
+  ], expected)?.exit, 1);
+
+  // (b) Old combined PASS superseded by newer standalone segment FAIL -> FAIL
+  assert.equal(matchCommandEvidence([
+    { seq: 1, command: 'npm run build && npm test', exit: 0 },
+    { seq: 2, command: 'npm test', exit: 1 },
+  ], expected)?.seq, 2);
+
+  // (c) Old combined FAIL superseded by newer split PASS -> PASS
+  const recovered = matchCommandEvidence([
+    { seq: 1, command: 'npm run build && npm test', exit: 1 },
+    { seq: 2, command: 'npm run build', exit: 0 },
+    { seq: 3, command: 'npm test', exit: 0 },
+  ], expected);
+  assert.equal(recovered?.exit, 0);
+  assert.equal(recovered?.seq, 3);
+
+  // (d) Reverse order (test before build) is rejected
+  assert.equal(matchCommandEvidence([
+    { seq: 1, command: 'npm test', exit: 0 },
+    { seq: 2, command: 'npm run build', exit: 0 },
+  ], expected), undefined);
+
+  // (e) Duplicate segments require distinct events
+  assert.equal(matchCommandEvidence([
+    { seq: 1, command: 'node migrate.js', exit: 0 },
+  ], 'node migrate.js && node migrate.js'), undefined);
+  assert.equal(matchCommandEvidence([
+    { seq: 1, command: 'node migrate.js', exit: 0 },
+    { seq: 2, command: 'node migrate.js', exit: 0 },
+  ], 'node migrate.js && node migrate.js')?.seq, 2);
+
+  // (f) Earlier pass of first segment invalidated by later failure of same segment
+  const staleFirst = matchCommandEvidence([
+    { seq: 1, command: 'npm run build', exit: 0 },
+    { seq: 2, command: 'npm run build', exit: 1 },
+    { seq: 3, command: 'npm test', exit: 0 },
+  ], expected);
+  assert.equal(staleFirst?.exit, 1);
+  assert.equal(staleFirst?.seq, 2);
+
+  // (g) verifyOutcome passes root so `cd <root> && <cmd>` in r.action matches criterion command
+  const r = { candidate: 'snapshot', verifyLimit: 2, verifyRound: 1 } as HandoffRun;
+  const cdFacts = facts.map(f => ({ ...f, cwd: '/workspace/app' }));
+  const cdBody = output('pass').replaceAll('"action":"node --check extra.js"', '"action":"cd /workspace/app && node --check extra.js"');
+  assert.equal(verifyOutcome(cdBody, { id: 'a' }, r, m, criteria, cdFacts).decision, 'review');
+
+  // (h) reviewSource normalizes T-prefixed and numeric changes[].taskId
+  const revRun = { candidate: 'snap-1', reviewRound: 1 } as HandoffRun;
+  const revText = fence('handoff-review', {
+    candidate: 'snap-1', round: 1, observations: 'checked', items: [],
+    changes: [{ file: 'src/a.ts', taskId: 'T1', reason: 'added feature', behavior: true }],
+  }) + '\n' + fence('aif-gate-result', {
+    ...gate('pass', 'review'),
+    affected_files: ['src/a.ts'],
+    suggested_next: { command: null, reason: null },
+  });
+  const parsed = reviewSource('review', { id: 'rev-1', state: 'completed', threadId: 't-rev', turnId: 'u-1', value: revText, requested: '{}', reportedModel: null, role: 'review', message: '' }, revRun, ['src/a.ts'], ['1']);
+  assert.equal(parsed.draft.changes[0]?.taskId, '1');
+});

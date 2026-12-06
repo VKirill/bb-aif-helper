@@ -274,10 +274,25 @@ export default async function plugin(bb: BbPluginApi) {
   }});
   const draftByThread = db.prepare('SELECT * FROM handoff_drafts WHERE threadId=?');
   const draftById = db.prepare('SELECT * FROM handoff_drafts WHERE id=? AND projectId=?');
-  const pendingSystemDraftByProject = db.prepare("SELECT * FROM handoff_drafts WHERE projectId=? AND route='system' AND threadId IS NULL AND admitted=0 ORDER BY createdAt DESC LIMIT 1");
   const admitDraft = db.prepare('UPDATE handoff_drafts SET admitted=1 WHERE id=? AND threadId=?');
   const bindDraft = db.prepare(`UPDATE handoff_drafts SET threadId=?,route=? WHERE id=? AND admitted=0
     AND (threadId IS NULL OR threadId=?) AND NOT EXISTS (SELECT 1 FROM handoff_drafts WHERE threadId=?)`);
+  const THREAD_TRACKER_LIMIT = 500;
+  const setBounded = <V,>(map: Map<string, V>, key: string, value: V) => {
+    if (map.has(key)) map.delete(key);
+    else if (map.size >= THREAD_TRACKER_LIMIT) map.delete(map.keys().next().value!);
+    map.set(key, value);
+  };
+  const addBounded = (set: Set<string>, key: string) => {
+    if (set.has(key)) set.delete(key);
+    else if (set.size >= THREAD_TRACKER_LIMIT) set.delete(set.keys().next().value!);
+    set.add(key);
+  };
+  const threadSectionIds = new Map<string, string | null>();
+  const threadAifOverrides = new Map<string, boolean>();
+  const threadHasAifContext = new Set<string>();
+  const threadNeedsActivation = new Set<string>();
+  const threadPanelSkills = new Set<string>();
   async function activateDraft(threadId: string, ready: boolean) {
     const row = draftByThread.get(threadId) as DraftBinding | undefined;
     if (!row || row.error || entry.view(threadId).activation || handoff.latest(threadId)) return;
@@ -305,34 +320,20 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
   bb.events.on('experimental_thread.events', async ({ thread }) => {
+    setBounded(threadSectionIds, thread.id, thread.sectionId ?? null);
     if (thread.status !== 'pending' && thread.deletedAt === null && draftByThread.get(thread.id))
       await serial('handoff:'+thread.id,()=>activateDraft(thread.id,!!thread.environmentId && ['active','idle'].includes(thread.status))).catch(()=>{});
     if (entry.view(thread.id).mode !== 'off') await refreshEntry(thread.id);
   });
-  const THREAD_TRACKER_LIMIT = 500;
-  const setBounded = <V,>(map: Map<string, V>, key: string, value: V) => {
-    if (map.has(key)) map.delete(key);
-    else if (map.size >= THREAD_TRACKER_LIMIT) map.delete(map.keys().next().value!);
-    map.set(key, value);
-  };
-  const addBounded = (set: Set<string>, key: string) => {
-    if (set.has(key)) set.delete(key);
-    else if (set.size >= THREAD_TRACKER_LIMIT) set.delete(set.keys().next().value!);
-    set.add(key);
-  };
-  const threadSectionIds = new Map<string, string | null>();
-  const threadAifOverrides = new Map<string, boolean>();
-  const threadHasAifContext = new Set<string>();
-  const threadNeedsActivation = new Set<string>();
-  const threadPanelSkills = new Set<string>();
-  const suppressedHandoffProjects = new Set<string>();
   const AIF_SYSTEM_INSTRUCTIONS = 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.\n\n' + aifModeInstructions() + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.';
   const HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS = 'В этом треде активен режим Handoff. На первом сообщении один раз вызови инструмент handoff_start и следуй полученным инструкциям текущего этапа Handoff. При ошибке сообщи её владельцу и остановись. Ответ владельца на открытый вопрос продолжает текущий этап.';
   bb.experimental_hooks.on('message.dispatch', async ctx => {
+    setBounded(threadSectionIds, ctx.thread.id, ctx.thread.sectionId ?? null);
     const markers = ctx.input.blocks.flatMap(p => p.type === 'text' ? p.mentions.map(m => m.resource) : [])
       .filter(r => r.kind === 'plugin' && r.pluginId === 'aif-chat');
     if (markers.some(r => r.kind === 'plugin' && r.itemId === `${AIF_MENTION.provider}:${AIF_MENTION.id}`)) {
       addBounded(threadHasAifContext, ctx.thread.id);
+      addBounded(threadPanelSkills, ctx.thread.id);
       if (threadNeedsActivation.delete(ctx.thread.id)) {
         bb.rpc.experimental_invalidate([threadTag(ctx.thread.id)]);
       }
@@ -346,12 +347,23 @@ export default async function plugin(bb: BbPluginApi) {
       const stale = {action:'reject' as const,message:'Выбор режима устарел. Включите режим заново для этой задачи.'};
       if (!enabled || !row || row.admitted || marker.itemId !== `handoff:${route}/${id}` ||
         ctx.parentThreadId || ctx.senderThreadId || ctx.initiator !== 'user' || ctx.thread.status !== 'pending') return stale;
-      const draft = JSON.parse(row.value) as HandoffDraft;
-      if (route === 'draft' && (ctx.requestedExecution.providerId !== draft.selected.providerId || ctx.requestedExecution.model !== draft.selected.model ||
-        (draft.selected.reasoningLevel && ctx.requestedExecution.reasoningLevel !== draft.selected.reasoningLevel)))
-        return {action:'reject',message:'Выберите модель и уровень планировщика в композере.'};
       if (!ctx.input.blocks.some(p => p.type !== 'text' || (p.visibility !== 'agent-only' && p.text.replace(route === 'draft' ? '@Handoff' : '@AI Factory','').trim())))
         return {action:'reject',message:'Введите задачу.'};
+      if (route === 'draft') {
+        const draft = JSON.parse(row.value) as HandoffDraft;
+        const exec = ctx.requestedExecution;
+        if (exec?.providerId && exec.model) {
+          const actualSelected = {
+            providerId: exec.providerId,
+            model: exec.model,
+            reasoningLevel: exec.reasoningLevel ?? null,
+            ...(exec.serviceTier ? { serviceTier: exec.serviceTier } : {}),
+          };
+          draft.selected = actualSelected;
+          if (draft.research.explore) draft.research = { ...draft.research, exploreModel: actualSelected };
+          db.prepare('UPDATE handoff_drafts SET value=? WHERE id=? AND admitted=0').run(JSON.stringify(draft), row.id);
+        }
+      }
       if (row.threadId === ctx.thread.id) return row.route === route ? {action:'proceed'} : stale;
       if (row.threadId) {
         // Unlike threads.get, this includes soft-deleted threads. Recover a
@@ -365,31 +377,6 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (!bindDraft.run(ctx.thread.id,route,id,row.threadId,ctx.thread.id).changes) return stale;
       return {action:'proceed'};
-    }
-    if (enabled && !ctx.parentThreadId && !ctx.senderThreadId && ctx.initiator === 'user' && ctx.thread.status === 'pending' && !suppressedHandoffProjects.has(ctx.project.id)) {
-      const existingBinding = draftByThread.get(ctx.thread.id) as DraftBinding | undefined;
-      if (existingBinding?.route === 'system') return { action: 'proceed' };
-      const sysRow = pendingSystemDraftByProject.get(ctx.project.id) as DraftBinding | undefined;
-      if (sysRow && Date.now() - sysRow.createdAt < 30 * 86400000) {
-        if (!ctx.input.blocks.some(p => p.type !== 'text' || (p.visibility !== 'agent-only' && p.text.trim())))
-          return { action: 'reject', message: 'Введите задачу.' };
-        const draft = JSON.parse(sysRow.value) as HandoffDraft;
-        const exec = ctx.requestedExecution;
-        if (exec?.providerId && exec.model) {
-          const actualSelected = {
-            providerId: exec.providerId,
-            model: exec.model,
-            reasoningLevel: exec.reasoningLevel ?? null,
-            ...(exec.serviceTier ? { serviceTier: exec.serviceTier } : {}),
-          };
-          draft.selected = actualSelected;
-          if (draft.research.explore) draft.research = { ...draft.research, exploreModel: actualSelected };
-          db.prepare('UPDATE handoff_drafts SET value=? WHERE id=? AND admitted=0').run(JSON.stringify(draft), sysRow.id);
-        }
-        if (bindDraft.run(ctx.thread.id, 'system', sysRow.id, null, ctx.thread.id).changes) {
-          return { action: 'proceed' };
-        }
-      }
     }
     const m = entry.view(ctx.thread.id);
     if (m.mode === 'arming' || m.mode === 'stopping') return { action: 'reject', message: m.reason ?? 'Дождитесь переключения режима.' };
@@ -1457,8 +1444,7 @@ export default async function plugin(bb: BbPluginApi) {
       improve.choose(run,input.ids,improveContext(run)); bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
       return handoff.get(run.id);
     }),
-    prepareHandoffDraft: async ({ projectId, hostId, environmentId, previous, research, system }) => {
-      suppressedHandoffProjects.delete(projectId);
+    prepareHandoffDraft: async ({ projectId, hostId, environmentId, previous, research }) => {
       const routing = environmentId ? {environmentId} : hostId ? {projectId,hostId} : {projectId};
       const defaultProvider = previous?.providerId || 'codex';
       const catalog = await bb.sdk.providers.models({...routing,providerId:defaultProvider}).catch(() => null)
@@ -1473,20 +1459,12 @@ export default async function plugin(bb: BbPluginApi) {
       if (!selected) throw new Error('Выберите модель для Handoff.');
       const draft = {id:randomUUID(),projectId,research:choice,offered:!base.explore,previous,selected};
       db.prepare('DELETE FROM handoff_drafts WHERE threadId IS NULL AND createdAt < ?').run(Date.now()-30*86400000);
-      if (system) {
-        db.prepare("DELETE FROM handoff_drafts WHERE projectId=? AND route='system' AND threadId IS NULL AND admitted=0").run(projectId);
-        db.prepare("INSERT INTO handoff_drafts(id,projectId,value,createdAt,route) VALUES (?,?,?,?,'system')").run(draft.id,projectId,JSON.stringify(draft),Date.now());
-      } else {
-        db.prepare('INSERT INTO handoff_drafts(id,projectId,value,createdAt) VALUES (?,?,?,?)').run(draft.id,projectId,JSON.stringify(draft),Date.now());
-      }
+      db.prepare('INSERT INTO handoff_drafts(id,projectId,value,createdAt) VALUES (?,?,?,?)').run(draft.id,projectId,JSON.stringify(draft),Date.now());
       return draft;
     },
     cancelHandoffDraft: async ({ projectId, id }) => {
-      addBounded(suppressedHandoffProjects, projectId);
       if (id) {
-        db.prepare("DELETE FROM handoff_drafts WHERE id=? AND projectId=? AND threadId IS NULL AND admitted=0").run(id, projectId);
-      } else {
-        db.prepare("DELETE FROM handoff_drafts WHERE projectId=? AND route='system' AND threadId IS NULL AND admitted=0").run(projectId);
+        db.prepare('DELETE FROM handoff_drafts WHERE id=? AND projectId=? AND threadId IS NULL AND admitted=0').run(id, projectId);
       }
       return { ok: true as const };
     },
@@ -1832,7 +1810,6 @@ export default async function plugin(bb: BbPluginApi) {
           }
         }
         saveWorkflowModeRecord(scope.scopeKey, scope.projectId, input.on ? 'aif' : 'off', scope.scopeLevel === 'project');
-        db.prepare("DELETE FROM handoff_drafts WHERE projectId=? AND route='system' AND threadId IS NULL AND admitted=0").run(scope.projectId);
         bb.log.info(`aif-chat: aif-mode set scope=${scope.scopeKey} on=${input.on}`);
         bb.rpc.experimental_invalidate([projectTag(scope.projectId), ...(threadId ? [threadTag(threadId)] : [])]);
       };
@@ -1850,8 +1827,6 @@ export default async function plugin(bb: BbPluginApi) {
         threadAifOverrides.delete(threadId);
         if (input.mode === 'off') threadNeedsActivation.delete(threadId);
       }
-      if (input.mode === 'handoff') suppressedHandoffProjects.delete(scope.projectId);
-      else db.prepare("DELETE FROM handoff_drafts WHERE projectId=? AND route='system' AND threadId IS NULL AND admitted=0").run(scope.projectId);
       const useProject = input.targetScope === 'project' || scope.scopeLevel === 'project';
       const targetKey = useProject ? projectScopeKey(scope.projectId) : scope.scopeKey;
       if (input.mode === null) {
@@ -2315,5 +2290,5 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.delete(`suggestions-dismissed:${thread.id}`);
     await bb.storage.kv.delete(`updating-versions:${thread.id}`); versionScopes.delete(thread.id);
   });
-  bb.onDispose(() => { disposed = true; liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); suppressedHandoffProjects.clear(); });
+  bb.onDispose(() => { disposed = true; liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); });
 }

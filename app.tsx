@@ -2552,17 +2552,27 @@ const isPreparingHandoff = (m: DraftMention) =>
 const isHandoffPill = (m: DraftMention) =>
   m.kind === 'plugin' && m.pluginId === 'aif-chat' && m.provider === 'handoff' && !isLocalFactoryPill(m) && !isPreparingHandoff(m);
 
+/** Return a copy of a composer draft with matching pills removed and later mention spans shifted left. */
+function stripDraftPills(current: Pick<PluginComposerApi['draft'], 'text' | 'mentions'>, matches = isAifPill) {
+  const pills = current.mentions.filter(matches).sort((a, b) => a.from - b.from);
+  if (!pills.length) return { text: current.text, mentions: current.mentions, changed: false };
+  let text = '';
+  let pos = 0;
+  for (const m of pills) { text += current.text.slice(pos, m.from); pos = Math.max(pos, m.to); }
+  text += current.text.slice(pos);
+  const shift = (at: number) => pills.reduce((n, m) => n + (m.to <= at ? m.to - m.from : m.from < at ? at - m.from : 0), 0);
+  return {
+    text,
+    mentions: current.mentions.filter(m => !matches(m)).map(m => ({ ...m, from: m.from - shift(m.from), to: m.to - shift(m.to) })),
+    changed: true,
+  };
+}
+
 /** Drop our mode pill(s) from the draft, shifting later mentions left. */
 function removeModePills(composer: PluginComposerApi, matches = isAifPill) {
   composer.replace(current => {
-    const pills = current.mentions.filter(matches).sort((a, b) => a.from - b.from);
-    if (!pills.length) return current;
-    let text = '';
-    let pos = 0;
-    for (const m of pills) { text += current.text.slice(pos, m.from); pos = Math.max(pos, m.to); }
-    text += current.text.slice(pos);
-    const shift = (at: number) => pills.reduce((n, m) => n + (m.to <= at ? m.to - m.from : m.from < at ? at - m.from : 0), 0);
-    return { text, mentions: current.mentions.filter(m => !matches(m)).map(m => ({ ...m, from: m.from - shift(m.from), to: m.to - shift(m.to) })) };
+    const stripped = stripDraftPills(current, matches);
+    return stripped.changed ? { text: stripped.text, mentions: stripped.mentions } : current;
   });
 }
 
@@ -2677,6 +2687,7 @@ function useNewHandoff(composer: PluginComposerApi) {
     return () => { newHandoffListeners.delete(onChange); };
   }, []);
   const cached = newHandoffChanges.get(key)?.draft;
+  const activeOp = newHandoffChanges.get(key)?.operation;
   const id = cached?.projectId === projectId ? cached.id : mentionId;
   const query = experimental_useRpcQuery({contract:rpcContract,method:'handoffDraft',input:{projectId:projectId ?? '',id:mentionId},enabled:!!projectId && !!mentionId && cached?.id !== mentionId});
   const draft = cached?.projectId === projectId ? cached
@@ -2707,18 +2718,79 @@ function useNewHandoff(composer: PluginComposerApi) {
     if (!projectId || submitting) return;
     const changes = newHandoffChanges.get(key);
     changes?.wake?.();
-    if (snapshot.mentions.some(m=>isPreparingHandoff(m) && m.kind === 'plugin' && m.id !== changes?.operation))
-      removeModePills(composer,m=>isPreparingHandoff(m) && m.kind === 'plugin' && m.id !== changes?.operation);
-  }, [composer,key,projectId,snapshot,submitting]);
+    if (snapshot.mentions.some(m => isPreparingHandoff(m) && m.kind === 'plugin' && m.id !== activeOp)) {
+      removeModePills(composer, m => isPreparingHandoff(m) && m.kind === 'plugin' && m.id !== activeOp);
+    }
+    const stripped = stripDraftPills(snapshot, m => isHandoffPill(m) || isPreparingHandoff(m));
+    const hasContent = !!stripped.text.trim() || !!snapshot.attachments.length;
+    if (activeOp) {
+      const prepMarker = snapshot.mentions.find(isPreparingHandoff);
+      if (hasContent && (!prepMarker || prepMarker.kind !== 'plugin' || prepMarker.id !== activeOp)) {
+        const label = 'Подготовка Handoff';
+        const head = '@' + label;
+        composer.replace(current => {
+          if (current.mentions.some(m => isPreparingHandoff(m) && m.kind === 'plugin' && m.id === activeOp)
+            && !current.mentions.some(isHandoffPill)) return current;
+          const clean = stripDraftPills(current, m => isHandoffPill(m) || isPreparingHandoff(m));
+          return {
+            text: head + clean.text,
+            mentions: [
+              { kind: 'plugin', pluginId: 'aif-chat', provider: 'handoff', id: activeOp, label, from: 0, to: head.length },
+              ...clean.mentions.map(m => ({ ...m, from: m.from + head.length, to: m.to + head.length })),
+            ],
+          };
+        });
+      } else if (!hasContent && (prepMarker || snapshot.mentions.some(isHandoffPill))) {
+        removeModePills(composer, m => isHandoffPill(m) || isPreparingHandoff(m));
+      }
+      return;
+    }
+    const expectedId = draft ? 'draft/' + draft.id : '';
+    const needed = !!expectedId && hasContent;
+    const marker = snapshot.mentions.find(isHandoffPill);
+    if (marker && (!needed || marker.kind !== 'plugin' || marker.id !== expectedId)) {
+      // Keep a restored mention while its draft query is still loading.
+      if (!mentionId || cached?.projectId === projectId || !query.isLoading) {
+        if (needed) {
+          composer.replace(current => {
+            if (current.mentions.some(m => isHandoffPill(m) && m.kind === 'plugin' && m.id === expectedId)) return current;
+            const clean = stripDraftPills(current, isHandoffPill);
+            return {
+              text: '@Handoff' + clean.text,
+              mentions: [
+                { kind: 'plugin', pluginId: 'aif-chat', provider: 'handoff', id: expectedId, label: 'Handoff', from: 0, to: 8 },
+                ...clean.mentions.map(m => ({ ...m, from: m.from + 8, to: m.to + 8 })),
+              ],
+            };
+          });
+        } else {
+          removeModePills(composer, isHandoffPill);
+        }
+      }
+    } else if (needed && !marker) {
+      composer.replace(current => {
+        if (current.mentions.some(m => isHandoffPill(m) && m.kind === 'plugin' && m.id === expectedId)) return current;
+        return {
+          text: '@Handoff' + current.text,
+          mentions: [
+            { kind: 'plugin', pluginId: 'aif-chat', provider: 'handoff', id: expectedId, label: 'Handoff', from: 0, to: 8 },
+            ...current.mentions.map(m => ({ ...m, from: m.from + 8, to: m.to + 8 })),
+          ],
+        };
+      });
+    }
+  }, [activeOp, cached?.projectId, composer, draft, key, mentionId, projectId, query.isLoading, snapshot, submitting]);
   async function change(on: boolean, research?: Partial<Research>, toAif = false) {
     if (!projectId || busy || composer.isSubmitting) return false;
     const changes = newHandoffChanges.get(key) ?? {};
+    if (draft && !changes.draft) changes.draft = draft;
     const prevDraftId = id;
     const operation = 'preparing/'+crypto.randomUUID();
     changes.wake?.();
     changes.operation = operation;
     ownOperation.current = operation;
     newHandoffChanges.set(key,changes);
+    emitNewHandoff();
     const isOwner = () => newHandoffChanges.get(key)?.operation === operation &&
       composer.scope.kind === 'new-thread' && composer.scope.projectId === projectId;
     async function isCurrent() {
@@ -2731,29 +2803,25 @@ function useNewHandoff(composer: PluginComposerApi) {
     setBusy(true); setError('');
     composer.setInputLock?.(true);
     try {
-      removeModePills(composer,isPreparingHandoff);
       if (!on) {
         if (!prevDraftId) return false;
         await rpc.call('cancelHandoffDraft',{projectId,id:prevDraftId}).catch(() => {});
         if (!await isCurrent()) return false;
-        removeModePills(composer,isHandoffPill);
+        removeModePills(composer, m => isHandoffPill(m) || isPreparingHandoff(m));
         if (toAif) removeModePills(composer,isAifPill);
         delete changes.draft;
-        emitNewHandoff();
         return true;
       }
       const selected = composer.selection;
       if (!selected?.providerId) throw new Error('Выберите провайдера и модель для Handoff.');
       const previous = draft?.previous ?? (selected.model ? {providerId:selected.providerId,model:selected.model,reasoningLevel:selected.reasoningLevel ?? null,...(selected.serviceTier?{serviceTier:selected.serviceTier}:{})} : null);
       const envHint = composerEnvHint(selected.environment);
-      const next = await rpc.call('prepareHandoffDraft',{projectId,previous,system:true,
+      const next = await rpc.call('prepareHandoffDraft',{projectId,previous,
         ...(envHint.environmentId ? {environmentId:envHint.environmentId} : envHint.hostId ? {hostId:envHint.hostId} : {}),
         ...(research ? {research:{...draft?.research,...research}} : {})});
       if (!await isCurrent()) return false;
       changes.draft = next;
       removeModePills(composer,isAifPill);
-      removeModePills(composer,isHandoffPill);
-      emitNewHandoff();
       return true;
     } catch (e) {
       if (isOwner()) setError(e instanceof Error ? e.message : String(e));
@@ -2766,6 +2834,7 @@ function useNewHandoff(composer: PluginComposerApi) {
       }
       if (ownOperation.current === operation) ownOperation.current = undefined;
       removeModePills(composer,m=>isPreparingHandoff(m) && m.kind === 'plugin' && m.id === operation);
+      emitNewHandoff();
       setBusy(false);
     }
   }
@@ -2774,10 +2843,11 @@ function useNewHandoff(composer: PluginComposerApi) {
 
 function NewHandoffCard() {
   const composer = useComposer();
+  const compact = useIsCompactViewport();
   const {on,draft,busy,error,change} = useNewHandoff(composer);
   if (!on) return null;
   const environment = composer.selection?.environment;
-  return <section aria-label="Run Handoff" className="flex min-w-0 flex-col gap-1 rounded-xl border border-primary/25 bg-card px-3 py-2.5 text-sm shadow-xs" aria-live="polite">
+  return <section aria-label="Run Handoff" className={cn('flex min-w-0 flex-col gap-1 rounded-xl border border-primary/25 bg-card text-sm shadow-xs', compact ? 'px-2.5 py-1.5' : 'px-3 py-2.5')} aria-live="polite">
     <div className="flex min-w-0 items-center gap-2">
       <span className="grid size-5 shrink-0 place-items-center rounded-md text-white" style={{ background: '#8B2D8B' }}>
         <HandoffIcon className="size-3" />
@@ -2822,12 +2892,21 @@ function AifActivationCard() {
     setBusy(true);
     setError('');
     try {
-      const existing = composer.draft.text.trim();
+      const raw = composer.draft.text;
+      const leadTrim = raw.length - raw.trimStart().length;
+      const existing = raw.trim();
       const base = `${prefix} Подгрузи контекст проекта (DESCRIPTION.md, ARCHITECTURE.md) и составь план (/aif-plan) по текущему разговору.`;
-      const prompt = existing ? `${base}\n\n${existing}` : base;
+      const head = existing ? `${base}\n\n` : base;
+      const prompt = existing ? `${head}${existing}` : base;
+      const rebased = existing
+        ? composer.draft.mentions
+            .filter(m => !isAifPill(m))
+            .map(m => ({ ...m, from: m.from - leadTrim + head.length, to: m.to - leadTrim + head.length }))
+            .filter(m => m.from >= head.length && m.to <= prompt.length && m.from < m.to)
+        : [];
       flushSync(() => composer.replace({
         text: prompt,
-        mentions: [{ ...mentionPill, from: 0, to: prefix.length }],
+        mentions: [{ ...mentionPill, from: 0, to: prefix.length }, ...rebased],
       }));
       await composer.submit({ experimental_mode: 'queue-if-active' });
       setDismissed(true);
@@ -2909,6 +2988,8 @@ function ComposerRunCard() {
 function HandoffRunCard() {
   const navigate=useBbNavigate();
   const rpc = useRpc<typeof rpcContract>();
+  const compact = useIsCompactViewport();
+  const [mobileExpanded, setMobileExpanded] = useState(false);
   const [savingResearch,setSavingResearch] = useState(false);
   const [repeating,setRepeating] = useState(false);
   const [ids,setIds] = useState('');
@@ -2916,6 +2997,7 @@ function HandoffRunCard() {
   const [error,setError] = useState('');
   const composer = useComposer();
   const threadId = composer.scope.kind === 'thread' ? composer.scope.threadId : '';
+  useEffect(() => { setMobileExpanded(false); }, [threadId]);
   const input = { threadId };
   const modeQuery = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input, enabled: !!threadId });
   const mode = modeQuery.data;
@@ -2948,7 +3030,22 @@ function HandoffRunCard() {
   if (!mode || (mode.mode === 'off' && !current)) return null;
   const stage = current?.phase === 'planning' ? phaseNames.plan
     : mode.research && (current?.phase === 'grilling' || mode.mode === 'armed') ? researchStage(mode.research) : current?.phase;
-  return <section aria-label="Run Handoff" className="flex min-w-0 flex-col gap-1.5 rounded-xl border border-primary/25 bg-card px-3 py-2.5 text-sm shadow-xs" aria-live="polite">
+  const expanded = !compact || mobileExpanded;
+  const needsDecision = !!(current && (
+    current.phase === 'done'
+    || outcome?.manual
+    || (current.phase === 'implementing' && outcome?.coordinatorTask)
+    || (current.phase === 'plan_ready' && settings?.effective.control === 'manual')
+    || (current.phase === 'improving' && current.question)
+  ));
+  const compactBadge = needsDecision
+    ? (current?.phase === 'done' ? 'Готово' : 'Нужно решение')
+    : current && ['verify', 'review'].includes(current.phase)
+      ? `V${current.verifyRound}/${current.verifyLimit} · R${current.reviewRound}/${current.reviewLimit}`
+      : current?.taskId
+        ? `Задача ${current.taskId}`
+        : null;
+  return <section aria-label="Run Handoff" className={cn('flex min-w-0 flex-col rounded-xl border border-primary/25 bg-card text-sm shadow-xs', compact ? 'gap-1.5 px-2.5 py-1.5' : 'gap-1.5 px-3 py-2.5')} aria-live="polite">
     <div className="flex min-w-0 items-center justify-between gap-2">
       <div className="flex min-w-0 items-center gap-2">
         <span className="grid size-5 shrink-0 place-items-center rounded-md text-white" style={{ background: '#8B2D8B' }}>
@@ -2958,13 +3055,35 @@ function HandoffRunCard() {
           {stage ? 'Handoff · ' + stage : 'Handoff'}
         </strong>
       </div>
-      {current && ['verify', 'review'].includes(current.phase) && (
-        <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
-          Verify {current.verifyRound}/{current.verifyLimit} · Review {current.reviewRound}/{current.reviewLimit}
-        </span>
-      )}
+      <div className="flex shrink-0 items-center gap-1.5">
+        {!compact && current && ['verify', 'review'].includes(current.phase) && (
+          <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
+            Verify {current.verifyRound}/{current.verifyLimit} · Review {current.reviewRound}/{current.reviewLimit}
+          </span>
+        )}
+        {compact && compactBadge && (
+          <span className={cn(
+            'shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums',
+            needsDecision ? 'bg-primary/15 text-primary' : 'bg-muted text-muted-foreground',
+          )}>
+            {compactBadge}
+          </span>
+        )}
+        {compact && (
+          <button
+            type="button"
+            aria-expanded={mobileExpanded}
+            aria-label={mobileExpanded ? 'Свернуть панель Handoff' : 'Развернуть панель Handoff'}
+            onClick={() => setMobileExpanded(v => !v)}
+            className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <Icon name={mobileExpanded ? 'ChevronUp' : 'ChevronDown'} className="size-3.5" aria-hidden="true" />
+          </button>
+        )}
+      </div>
     </div>
-    {mode.reason && <span className="text-xs text-muted-foreground">{mode.reason}</span>}
+    {expanded && <div className={cn('flex min-w-0 flex-col gap-1.5', compact && 'max-h-[38dvh] overflow-y-auto overscroll-contain pt-0.5')}>
+    {mode.reason && <span className="break-words text-xs text-muted-foreground">{mode.reason}</span>}
     {mode.mode === 'armed' && mode.research?.offered && <fieldset className="m-0 grid min-w-0 border-0 p-0" disabled={savingResearch}>
       <ResearchControls thread value={mode.research} environmentId={mode.research.environmentId} change={async patch => {
         if (savingResearch || !mode.activation) return;
@@ -2977,13 +3096,13 @@ function HandoffRunCard() {
     {mode.mode === 'armed' && <span className="text-xs text-muted-foreground">{mode.research?.explore === false ? 'Отправьте задачу для планирования.' : 'Отправьте задачу для исследования.'}</span>}
     {current && <>
       {current.taskId && <small className="text-xs font-medium text-muted-foreground">Задача {current.taskId}</small>}
-      {current.reason && <span className="text-xs text-muted-foreground">{current.reason}</span>}
+      {current.reason && <span className="break-words text-xs text-muted-foreground">{current.reason}</span>}
       {current.question && (
         current.phase === 'grilling'
           ? <span className="text-xs text-muted-foreground">Ответьте на вопросы исследования выше, чтобы перейти к планированию.</span>
-          : <p className="m-0 text-xs text-foreground">{current.question}</p>
+          : <p className="m-0 break-words text-xs text-foreground">{current.question}</p>
       )}
-      {['done','verified'].includes(current.phase) && outcome?.summary && <p className="m-0 text-xs text-muted-foreground">{outcome.summary}</p>}
+      {['done','verified'].includes(current.phase) && outcome?.summary && <p className="m-0 break-words text-xs text-muted-foreground">{outcome.summary}</p>}
       {outcome && (current.phase==='done'||outcome.manual) && <div className="flex flex-col gap-2">
         <Input aria-label="Описание исправления" placeholder="Task N и описание исправления" value={comment} onChange={event=>setComment(event.target.value)} />
         <div className="flex flex-wrap items-center gap-1.5">
@@ -3038,35 +3157,41 @@ function HandoffRunCard() {
         </div>
         {error && <span role="alert">{error}</span>}
       </div>}
-      {current.phase==='implementing' && outcome?.coordinatorTask && <div>
-        <p>Task {outcome.coordinatorTask.id} · {outcome.coordinatorTask.title}</p>
+      {current.phase==='implementing' && outcome?.coordinatorTask && <div className="flex flex-col gap-1.5">
+        <p className="m-0 text-xs">Task {outcome.coordinatorTask.id} · {outcome.coordinatorTask.title}</p>
         <Input aria-label="Результат действия владельца" value={comment} onChange={event=>setComment(event.target.value)} />
+        <div className="flex flex-wrap items-center gap-1.5">
         {(outcome.coordinatorTask.canWaive?[false,true]:[false]).map(waived=>
-          <Button key={String(waived)} variant="outline" disabled={!comment.trim()} onClick={async()=>{
+          <Button key={String(waived)} size="sm" variant="outline" disabled={!comment.trim()} onClick={async()=>{
             try{
               await rpc.call('coordinatorAction',{threadId,runId:current.id,revision:current.revision,taskId:outcome.coordinatorTask!.id,result:comment,waived});
               setComment('');setError('');
             }catch(e){setError(e instanceof Error?e.message:String(e));}
           }}>{waived?'Продолжить без коммита':'Подтвердить выполненное действие'}</Button>)}
+        </div>
         {error && <span role="alert">{error}</span>}
       </div>}
       {outcome && outcome.sources.length>0 && <details><summary>Отчёты исполнителей</summary>
         {outcome.sources.map((s,i)=><Button key={i} size="sm" variant="ghost" onClick={()=>navigate.toThread(s.threadId,{split:true})}>{s.role} · {s.threadId}</Button>)}</details>}
-      {current.phase==='plan_ready' && settings?.effective.control==='manual' && <div>
+      {current.phase==='plan_ready' && settings?.effective.control==='manual' && <div className="flex flex-col gap-1.5">
         <Input aria-label="Комментарий к плану" value={comment} onChange={event=>setComment(event.target.value)} />
+        <div className="flex flex-wrap items-center gap-1.5">
         {([['start_implementation','Начать реализацию'],['request_replanning','Вернуть на планирование'],['fast_fix','Исправить план']] as const).map(([action,label])=>
-          <Button key={action} variant="outline" disabled={action!=='start_implementation' && !comment.trim()} onClick={async()=>{
+          <Button key={action} size="sm" variant="outline" disabled={action!=='start_implementation' && !comment.trim()} onClick={async()=>{
             try { await rpc.call('readyAction',{threadId,runId:current.id,revision:current.revision,action,comment}); setComment('');setError(''); }
             catch(e){setError(e instanceof Error?e.message:String(e));}
           }}>{label}</Button>)}
+        </div>
         {error && <span role="alert">{error}</span>}
       </div>}
-      {current.phase === 'improving' && current.question && <div>
+      {current.phase === 'improving' && current.question && <div className="flex flex-col gap-1.5">
         <Input aria-label="ID поправок" value={ids} onChange={event => setIds(event.target.value)} />
-        {(['Все','Выбранные ID','Ничего'] as const).map(label => <Button key={label} variant="outline" disabled={label==='Выбранные ID' && !ids.trim()} onClick={async () => {
+        <div className="flex flex-wrap items-center gap-1.5">
+        {(['Все','Выбранные ID','Ничего'] as const).map(label => <Button key={label} size="sm" variant="outline" disabled={label==='Выбранные ID' && !ids.trim()} onClick={async () => {
           try { await rpc.call('chooseImprovements',{threadId,runId:current.id,revision:current.revision,ids:label==='Все'?'all':label==='Ничего'?[]:ids.trim().split(/[,\s]+/)}); setError(''); }
           catch (e) { setError(e instanceof Error ? e.message : String(e)); }
         }}>{label}</Button>)}
+        </div>
         {error && <span role="alert">{error}</span>}
       </div>}
       <details className="text-xs text-muted-foreground"><summary>Данные запуска</summary>
@@ -3076,21 +3201,14 @@ function HandoffRunCard() {
         </div>
       </details>
       {attempts?.filter(a => ['sent','reserved','uncertain'].includes(a.state)).map(a =>
-        <span key={a.id}>{a.role} · {a.threadId ?? 'ожидает назначения'}{a.reason ? ' · ' + a.reason : ''}</span>)}
+        <span key={a.id} className="break-words text-xs text-muted-foreground">{a.role} · {a.threadId ?? 'ожидает назначения'}{a.reason ? ' · ' + a.reason : ''}</span>)}
     </>}
+    </div>}
   </section>;
 }
 
 function InlineModeButtons() {
-  return useIsCompactViewport() ? null : <AifModeAction />;
-}
-
-function MobileModeButtons() {
-  const compact = useIsCompactViewport();
-  if (!compact) return null;
-  return <div role="group" aria-label="Режимы чата" className="flex items-center justify-end gap-1">
-    <AifModeAction />
-  </div>;
+  return <AifModeAction />;
 }
 
 function AifModeAction() {
@@ -3274,9 +3392,9 @@ function AifModeAction() {
     || (currentMode === 'aif'
       ? `AI Factory включён (${scopeNoun}) — нажмите, чтобы выключить`
       : currentMode === 'handoff'
-        ? `Handoff включён (${scopeNoun}) — нажмите, чтобы выключить`
+        ? 'Handoff включён — нажмите, чтобы выключить для этого треда'
         : preferredActiveMode === 'handoff'
-          ? `Включить Handoff (${scopeNoun}) · сейчас 0 токенов инструкции`
+          ? `Включить Handoff для этого треда (по умолчанию для ${scopeNoun}) · сейчас 0 токенов инструкции`
           : `Включить AI Factory (${scopeNoun}) · сейчас 0 токенов инструкции`);
 
   return <>
@@ -3452,7 +3570,7 @@ export default definePluginApp(app => {
   app.slots.experimental_codeFenceRenderer({ id: 'plan-document', languages: ['aif-plan'], component: PlanDocument });
   app.contentScripts.register({ id: 'plan-presentation', mount: mountPlanPresentation });
   app.composer.customize({ id: 'suggested-commands', scopes: ['thread'], banners: [{ id: 'commands', chrome: 'bare', component: SuggestedCommands }] });
-  app.composer.customize({ id: 'aif-mode', scopes: ['new-thread', 'thread'], actions: [{ id: 'aif-mode', component: InlineModeButtons }], banners: [{ id: 'handoff-run', chrome: 'bare', component: ComposerRunCard }, { id: 'mobile-modes', chrome: 'bare', component: MobileModeButtons }] });
+  app.composer.customize({ id: 'aif-mode', scopes: ['new-thread', 'thread'], actions: [{ id: 'aif-mode', component: InlineModeButtons }], banners: [{ id: 'handoff-run', chrome: 'bare', component: ComposerRunCard }] });
   app.composer.customize({ id: 'aif-mode-pill', scopes: ['new-thread', 'thread'], banners: [{ id: 'aif-pill', chrome: 'bare', component: AifPillStripper }] });
   app.slots.messageDirective({ id: 'aif-chat', component: Directive });
   app.slots.settingsSection({

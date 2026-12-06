@@ -94,7 +94,10 @@ export class HandoffStore {
           '\nПредыдущая попытка: '+recovery.reason+'\nКомментарий владельца: '+comment+
           (recovery.inCheckout?'\nИсправь результат в текущей основной рабочей папке Run. Перенос в неё уже завершён.':'')
       }:undefined);
-      if(!previous)return;
+      if(!previous){
+        this.db.prepare("UPDATE handoff_attempts SET reason=NULL WHERE runId=? AND state='reserved' AND reason IS NOT NULL").run(run.id);
+        return;
+      }
       const {id}=this.db.prepare("SELECT id FROM handoff_attempts WHERE runId=? ORDER BY rowid DESC LIMIT 1").get(run.id) as {id:string};
       this.db.prepare("UPDATE handoff_versions SET value=json_set(value,'$.attemptId',?) WHERE runId=? AND kind='ready' AND version='pending' AND json_extract(value,'$.attemptId')=?")
         .run(id,next.id,previous.id);

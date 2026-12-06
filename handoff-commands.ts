@@ -299,28 +299,48 @@ export function splitChainedCheckCommands(command: string): string[] | null {
   return parts;
 }
 
-/** Match an expected plan check command against recorded BB command executions, accepting safe top-level `&&` chains executed as separate commands and optional `cd <root> &&` prefixes. */
+/** Match an expected plan check command against recorded BB command executions, accepting safe top-level `&&` chains executed as separate commands in ascending seq order and optional `cd <root> &&` prefixes. */
 export function matchCommandEvidence<T extends { seq: number; command: string; exit: number; cwd?: string }>(
   facts: readonly T[],
   expected: string,
   root?: string,
 ): T | undefined {
-  const latestOf = (target: string) => facts.reduce<T | undefined>(
-    (last, fact) => matchesCheckCommand(fact.command, target, root ?? fact.cwd) && (!last || fact.seq > last.seq) ? fact : last,
+  const ordered = [...facts].sort((a, b) => a.seq - b.seq);
+  const matches = (fact: T, target: string) => matchesCheckCommand(fact.command, target, root ?? fact.cwd);
+  const direct = ordered.reduce<T | undefined>((last, fact) => matches(fact, expected) ? fact : last, undefined);
+  const parts = splitChainedCheckCommands(expected);
+  if (!parts) return direct;
+
+  const lastPartFailSeq = parts.map(part => ordered.reduce<number>(
+    (max, fact) => fact.exit !== 0 && matches(fact, part) ? Math.max(max, fact.seq) : max,
+    -Infinity,
+  ));
+  let chainedPass: T | undefined;
+  for (let end = ordered.length - 1; end >= 0; end--) {
+    const last = ordered[end]!;
+    if (last.exit !== 0 || last.seq <= lastPartFailSeq[parts.length - 1]! || !matches(last, parts[parts.length - 1]!)) continue;
+    let cursor = end;
+    let ok = true;
+    for (let p = parts.length - 2; p >= 0; p--) {
+      let found = -1;
+      for (let i = cursor - 1; i >= 0; i--) {
+        const candidate = ordered[i]!;
+        if (candidate.exit === 0 && candidate.seq > lastPartFailSeq[p]! && matches(candidate, parts[p]!)) {
+          found = i;
+          break;
+        }
+      }
+      if (found === -1) { ok = false; break; }
+      cursor = found;
+    }
+    if (ok) { chainedPass = last; break; }
+  }
+  const latestPartFail = ordered.reduce<T | undefined>(
+    (last, fact) => fact.exit !== 0 && parts.some(part => matches(fact, part)) ? fact : last,
     undefined,
   );
-  const direct = latestOf(expected);
-  if (direct) return direct;
-  const parts = splitChainedCheckCommands(expected);
-  if (!parts) return undefined;
-  let lastPass: T | undefined;
-  for (const part of parts) {
-    const matched = latestOf(part);
-    if (!matched) return undefined;
-    if (matched.exit !== 0) return matched;
-    if (!lastPass || matched.seq > lastPass.seq) lastPass = matched;
-  }
-  return lastPass;
+  const candidates = [direct, chainedPass, latestPartFail].filter((f): f is T => !!f);
+  return candidates.sort((a, b) => b.seq - a.seq)[0];
 }
 
 /** Compare workspace paths across macOS /private symlinks, trailing slashes and Windows separators/casing. */
