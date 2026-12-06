@@ -181,6 +181,8 @@ export class GateLedger {
         const next=events.at(-1)!.seq;if(next<=cursor)throw new Error('Неполный журнал изменений кодера.');cursor=next;
       }
       if(diff)proof.push({...origin,diff});
+      else if(receipt?.startSnapshot && receipt?.candidate && receipt?.checked)
+        proof.push({...origin,before:receipt.startSnapshot,after:receipt.candidate});
     }
     return proof;
   }

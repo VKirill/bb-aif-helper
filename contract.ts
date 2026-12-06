@@ -62,7 +62,11 @@ const rootInput = z.object({ root: z.string().min(1).max(4096) }).strict();
 const rootPlan = z.object({ root: z.string().min(1), options: planOptions });
 const runFolder = z.object({root:z.string(),runId:z.string().uuid()});
 const proofSource=z.object({snapshot:z.string().optional()});
-const proofSchema=z.array(z.union([proofSource.extend({diff:z.string()}),proofSource.extend({transfer:z.string()})]));
+const proofSchema=z.array(z.union([
+  proofSource.extend({diff:z.string()}),
+  proofSource.extend({transfer:z.string()}),
+  proofSource.extend({before:z.string(),after:z.string()}),
+]));
 export const hostContract = defineRpcContract({
   reviewHelper:{input:z.object({root:z.string(),operation:z.enum(['prepare','finish']),payload:z.string()}),output:z.string()},
   saveTaskReport:{input:runFolder.extend({file:z.string()}),output:z.object({file:z.string(),hash:z.string()})},

@@ -219,13 +219,14 @@ export async function applyPatch(input:{root:string;runId:string;id:string;recov
   return {applied:true as const};
 }
 
-export type Proof = (({diff:string} | {transfer:string}) & {snapshot?:string})[];
+export type Proof = (({diff:string} | {transfer:string} | {before:string; after:string}) & {snapshot?:string})[];
 
 export async function proofTree({root,runId,base,proof}:{root:string;runId:string;base:string;proof:Proof},current:string,index:string,storage=storageRoot()) {
   const folder=await vault(root,runId,storage);
   const {head}=await object<Snapshot>(folder,'snapshot',base);
   if(!head)throw new Error('В исходном снимке выполнения отсутствует Git HEAD.');
   const top=scalar(await git(root,['rev-parse','--show-toplevel']));
+  const prefix=scalar(await git(root,['rev-parse','--show-prefix']));
   await git(top,['merge-base','--is-ancestor',head,current]);
   await git(top,['read-tree',head],index);
   let ownerHead=head;
@@ -251,6 +252,37 @@ export async function proofTree({root,runId,base,proof}:{root:string;runId:strin
   }
 
   for(const source of proof){
+    if('before' in source){
+      const prev=await object<Snapshot>(folder,'snapshot',source.before);
+      const next=await object<Snapshot>(folder,'snapshot',source.after);
+      const observedHead=prev.head??undefined;
+      if(observedHead)await advanceOwner(observedHead);
+      const previous=ownerHead!==current?scalar(await git(top,['write-tree'],index)):null;
+      const beforeMap=new Map(prev.entries.map(e=>[e.file,e.image]));
+      const afterMap=new Map(next.entries.map(e=>[e.file,e.image]));
+      for(const file of new Set([...beforeMap.keys(),...afterMap.keys()])){
+        const prevImg=beforeMap.get(file)??null, nextImg=afterMap.get(file)??null;
+        if(JSON.stringify(prevImg)===JSON.stringify(nextImg))continue;
+        safeFile(root,file);
+        const repoPath=prefix+file;
+        if(!nextImg){
+          await git(top,['rm','--cached','--ignore-unmatch','--',repoPath],index);
+        }else{
+          const blobPath=path.join(folder,'blob-'+nextImg.hash);
+          const bytes=await readFile(blobPath);
+          if(digest(bytes)!==nextImg.hash)throw new Error('Снимок файла кодера повреждён: '+file);
+          const gitMode=nextImg.kind==='link'?'120000':(nextImg.mode&0o111)?'100755':'100644';
+          const hashArgs=nextImg.kind==='link'?['hash-object','-w','--',blobPath]:['hash-object','-w','--path='+repoPath,'--',blobPath];
+          const oid=scalar(await git(top,hashArgs));
+          await git(top,['update-index','--add','--cacheinfo',`${gitMode},${oid},${repoPath}`],index);
+        }
+      }
+      if(previous){
+        const files=await git(top,['diff','--cached',...changed,previous],index);
+        for(const file of files.toString().split('\0'))if(file)touched.add(file);
+      }
+      continue;
+    }
     let patch:string, observedHead:string|undefined;
     if('transfer' in source){
       const transfer=await object<Patch>(folder,'transfer',source.transfer);

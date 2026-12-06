@@ -335,3 +335,70 @@ test('matchCommandEvidence confirms safe top-level && chains run as separate com
   const cdFact = [{ seq: 16, command: `cd ${root} && ${expectedSingle}`, exit: 0, cwd: root }];
   assert.deepEqual(matchCommandEvidence(cdFact, expectedSingle), cdFact[0]);
 });
+
+test('commitProof and proofTree support verified snapshot-pair proofs for providers without turn/diff/updated events', async t => {
+  const { mkdtemp, writeFile, rm, unlink } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const exec = promisify(execFile);
+  const { captureCandidate, commitCandidate } = await import('../handoff-candidate.ts');
+  const { checkpointGroup } = await import('../handoff-checkpoint.ts');
+
+  const h = createFakePluginHost({ pluginId: 'aif-chat', agentSkillIds: ['aif-chat'], experimental_hostEntry: true });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const db = h.bb.storage.database();
+  const store = new HandoffStore(db, h.bb.log);
+  const ledger = new HandoffVerify(store, h.bb);
+  const run = store.start({ threadId: 'owner', hostId: 'host', projectId: 'p', environmentId: 'main', branch: 'main', settings: {}, request: 'test', contextRefs: [], constraints: [], messageId: 'start' });
+  db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(run.id);
+
+  // Set up a real temp repo and storage vault.
+  const root = await mkdtemp(join(tmpdir(), 'handoff-snap-proof-repo-'));
+  const storage = await mkdtemp(join(tmpdir(), 'handoff-snap-proof-vault-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const runGit = (...args: string[]) => exec('git', ['-C', root, ...args]);
+  await runGit('init', '-b', 'main');
+  await runGit('config', 'user.email', 'test@example.com');
+  await runGit('config', 'user.name', 'Test User');
+  await writeFile(join(root, 'a.txt'), 'v1\n');
+  await writeFile(join(root, 'del.txt'), 'remove me\n');
+  await writeFile(join(root, 'PLAN.md'), '# Plan\n- [x] Task 1\n');
+  await runGit('add', '.');
+  await runGit('commit', '-m', 'init');
+
+  const baseSnap = await captureCandidate({ root, runId: run.id, git: true, exclude: ['PLAN.md'] }, storage);
+  await writeFile(join(root, 'a.txt'), 'v2\n');
+  await writeFile(join(root, 'added.txt'), 'new file\n');
+  await unlink(join(root, 'del.txt'));
+  const afterSnap = await captureCandidate({ root, runId: run.id, git: true, exclude: ['PLAN.md'] }, storage);
+
+  // Provider emits NO turn/diff/updated events (like acp-antigravity / claude-code).
+  h.harness.sdk.stub('threads.events.list', () => []);
+  db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,turnId,message)
+    VALUES ('a1',?,'coder','1',1,'completed','{}','main','never','thr_acp','t1','work')`).run(run.id);
+  db.prepare("INSERT INTO handoff_versions VALUES (?,'task_result','a1',?)").run(run.id, JSON.stringify({
+    startSnapshot: baseSnap.id, candidate: afterSnap.id, checked: [{ seq: 1, command: 'test', cwd: root, exitCode: 0, outputRef: 'thr_acp#msg=1', report: null }],
+  }));
+
+  const proof = await ledger.commitProof(run, h.bb);
+  assert.deepEqual(proof, [{ snapshot: baseSnap.id, before: baseSnap.id, after: afterSnap.id }]);
+
+  // checkpointGroup replays the snapshot-pair proof cleanly onto base.
+  const ck = await checkpointGroup({
+    root, branch: 'main', docs: [{ path: 'PLAN.md', text: '# Plan\n- [x] Task 1\n' }],
+    accepted: { runId: run.id, base: baseSnap.id, candidate: afterSnap.id, proof },
+  }, storage);
+  assert.match(ck.sha, /^[a-f0-9]{40}$/);
+
+  // commitCandidate commits the verified changes cleanly.
+  const committed = await commitCandidate({
+    root, runId: run.id, branch: 'main', base: baseSnap.id, candidate: afterSnap.id, proof,
+  }, storage);
+  assert.equal(committed.status, 'committed');
+  assert.match(committed.sha ?? '', /^[a-f0-9]{40}$/);
+  assert.equal((await runGit('status', '--short')).stdout.trim(), '');
+});
