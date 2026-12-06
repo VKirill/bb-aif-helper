@@ -118,7 +118,7 @@ for (const nativeGrilling of [true,false]) test(`one accepted Enter and intervie
   checkSources(await instructions(parent) ?? '',context);
   const hook = live.harness.inspection.registrations.hooks['message.dispatch']!;
   const dispatch = makeMessageDispatchHookContext({thread:{id:parent},requestedExecution:planner,initiator:'user',senderThreadId:null});
-  assert.equal((await hook(dispatch)).action,'proceed');
+  assert.equal((await hook(dispatch)).action,'reject');
   assert.equal((await hook({...dispatch,originPluginId:'provider-codex'})).action,'proceed');
   const resource = {kind:'plugin' as const,pluginId:'aif-chat',itemId:'handoff:'+itemId,label:'Handoff'};
   assert.equal((await hook({...dispatch,input:{text:'@Handoffзадача',blocks:[{type:'text',text:'@Handoffзадача',mentions:[{start:0,end:8,resource}]}]}})).action,'proceed');
@@ -533,7 +533,7 @@ test('stopping Handoff on a thread in error status completes immediately without
   assert.equal(armed.mode, 'armed');
   assert.equal(updateCalls.length, 0, 'arming Handoff must never overwrite the open thread model');
 
-  // 2. Open-thread Handoff injects instructions via bb.agents.configure and allows plain messages without @Handoff pill.
+  // 2. Open-thread Handoff injects instructions via bb.agents.configure and requires one-time @Handoff context on the launching armed turn.
   const cfg = await live.harness.behavior.resolveAgentConfiguration(
     makePluginAgentConfigurationContext({ thread: { id: 'thr-err' }, project: { id: 'project' } }),
   );
@@ -542,6 +542,11 @@ test('stopping Handoff on a thread in error status completes immediately without
   assert.equal((await hook(makeMessageDispatchHookContext({
     thread: { id: 'thr-err', status: 'idle' }, project: { id: 'project' }, initiator: 'user',
     input: { text: 'пиши план', blocks: [{ type: 'text', text: 'пиши план', mentions: [] }] },
+  }))).action, 'reject');
+  const armResource = { kind: 'plugin' as const, pluginId: 'aif-chat', itemId: 'handoff:thr-err/' + armed.activation, label: 'Handoff' };
+  assert.equal((await hook(makeMessageDispatchHookContext({
+    thread: { id: 'thr-err', status: 'idle' }, project: { id: 'project' }, initiator: 'user',
+    input: { text: '@Handoffпиши план', blocks: [{ type: 'text', text: '@Handoffпиши план', mentions: [{ start: 0, end: 8, resource: armResource }] }] },
   }))).action, 'proceed');
 
   // 3. Simulate turn failure putting the thread into status='error', then stop Handoff — must NOT deadlock in 'stopping'.
@@ -561,4 +566,37 @@ test('stopping Handoff on a thread in error status completes immediately without
   const recovered = await live.harness.behavior.callRpc('handoffMode', { threadId: 'thr-err' }) as any;
   assert.equal(recovered.mode, 'off');
   assert.equal(recovered.reason, null);
+});
+
+test('enableHandoff fails pre-flight with a clear Russian message when Git HEAD/baseBranch is broken', async t => {
+  const errThread = makeThreadResponse({ id: 'thr-bad-git', projectId: 'project', environmentId: 'env', providerId: 'codex', status: 'idle', runtime: { displayStatus: 'idle' } });
+  const live = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
+    experimental_callHostRpc: async ({ method }) => {
+      if (method === 'handoffConfig') return 'normal';
+      if (method === 'handoffEntryFacts') return {
+        explore: true, grilling: true, branch: 'main',
+        gitError: 'Текущий коммит Git (HEAD) отсутствует или повреждён в этом репозитории. Почините Git или отключите Git в настройках «Цикл Handoff».',
+      };
+      throw new Error(method);
+    },
+  });
+  t.after(() => live.harness.lifecycle.dispose());
+  live.harness.sdk.stub('threads.get', () => errThread);
+  live.harness.sdk.stub('threads.list', () => [errThread]);
+  live.harness.sdk.stub('threads.interactions.list', () => []);
+  live.harness.sdk.stub('threads.defaultExecutionOptions', () => ({ model: 'planner', reasoningLevel: 'high' }));
+  live.harness.sdk.stub('threads.events.list', () => []);
+  live.harness.sdk.stub('environments.get', () => ({ id: 'env', projectId: 'project', hostId: 'host', path: '/project', status: 'ready', lifecycle: { phase: 'active' } }));
+  live.harness.sdk.stub('providers.models', async () => ({
+    providers: [{ id: 'codex', available: true }],
+    models: [{ model: 'planner', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+  }));
+  await plugin(live.bb);
+
+  await assert.rejects(
+    live.harness.behavior.callRpc('enableHandoff', { threadId: 'thr-bad-git', previous: null }),
+    /Текущий коммит Git \(HEAD\) отсутствует или повреждён/,
+  );
+  assert.equal((await live.harness.behavior.callRpc('handoffMode', { threadId: 'thr-bad-git' }) as any).mode, 'off');
 });

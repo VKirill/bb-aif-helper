@@ -77,7 +77,7 @@ export const hostContract = defineRpcContract({
   preparePlanBranch: { input: rootPlan.extend({ destination: destinationSchema }), output: z.object({ ok: z.literal(true) }) },
   loadManifest: { input: rootPlan.extend({ entry: z.string(), evidence: evidenceSchema }), output: manifestSchema },
   updatePlanBundle: { input: rootPlan.extend({ entry:z.string(), evidence:evidenceSchema, before:manifestSchema, after:z.array(documentSchema) }), output:manifestSchema },
-  handoffEntryFacts: { input: z.object({ root: z.string().min(1), gitEnabled: z.boolean(), inspectExplore: z.boolean().optional() }), output: z.object({ explore: z.boolean().optional(), grilling: z.boolean(), branch: z.string().nullable() }) },
+  handoffEntryFacts: { input: z.object({ root: z.string().min(1), gitEnabled: z.boolean(), baseBranch: z.string().optional(), inspectExplore: z.boolean().optional() }), output: z.object({ explore: z.boolean().optional(), grilling: z.boolean(), branch: z.string().nullable(), gitError: z.string().nullable().optional() }) },
   handoffConfig: { input: z.object({ root: z.string().min(1) }), output: z.enum(['normal','strict','lenient']), experimental_retryable: true },
   handoffGitConfig: { input: z.object({ root: z.string().min(1) }), output: projectGitSchema.partial(), experimental_retryable: true },
   handoffWorkspace: { input: z.object({ root: z.string().min(1), artifact: z.string().min(1) }).strict(),

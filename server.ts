@@ -172,7 +172,13 @@ export default async function plugin(bb: BbPluginApi) {
     const { effective, issues, offerResearch } = await handoffSettings(threadId, 'task', researchPatch);
     const plannerIssue = issues.find(issue => issue.startsWith(roleNames.planner) || (effective.explore && !systemDraft && issue.startsWith(roleNames.exploreModel)));
     if (plannerIssue) throw new Error(plannerIssue);
-    const facts = await host.call('handoffEntryFacts', { root: environment.path!, gitEnabled: effective.git, inspectExplore: effective.explore }, { hostId: environment.hostId });
+    const facts = await host.call('handoffEntryFacts', {
+      root: environment.path!,
+      gitEnabled: effective.git,
+      ...(effective.git && effective.createPlanBranch ? { baseBranch: effective.baseBranch } : {}),
+      inspectExplore: effective.explore,
+    }, { hostId: environment.hostId });
+    if (effective.git && facts.gitError) throw new Error(facts.gitError);
     if (effective.explore && facts.explore === false) throw new Error('Для исследования установите базовый навык aif-explore в проекте.');
     return { projectId: thread.projectId, environmentId: environment.id, hostId: environment.hostId, branch: facts.branch, threadProviderId: thread.providerId ?? null, settings: effective, nativeGrilling: facts.grilling,
       research: { explore: effective.explore, grilling: effective.grilling, exploreModel: effective.exploreModel, offered: offerResearch, environmentId: environment.id } };
@@ -387,6 +393,12 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const m = entry.view(ctx.thread.id);
     if (m.mode === 'arming' || m.mode === 'stopping') return { action: 'reject', message: m.reason ?? 'Дождитесь переключения режима.' };
+    if (m.mode === 'armed' && ctx.initiator === 'user' && !ctx.senderThreadId && !ctx.originPluginId && !ctx.queuedMessages.length) {
+      const itemId = 'handoff:' + ctx.thread.id + '/' + m.activation;
+      if (!ctx.input.blocks.some(p => p.type === 'text' && p.mentions.some(({resource}) =>
+        resource.kind === 'plugin' && resource.pluginId === 'aif-chat' && resource.itemId === itemId)))
+        return { action: 'reject', message: 'Дождитесь метки Handoff в поле ввода этого чата и отправьте сообщение ещё раз.' };
+    }
     return { action: 'proceed' };
   });
   const versionScopes = new Map<string, string>();

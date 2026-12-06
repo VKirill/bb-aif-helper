@@ -250,14 +250,24 @@ export async function installedHandoffSkill(read: Reader, name: string) {
   return found ? { text: found.skill, rel: found.dir } : null;
 }
 
-export async function handoffEntryFacts({ root, gitEnabled, inspectExplore = true }: { root: string; gitEnabled: boolean; inspectExplore?: boolean }) {
+export async function handoffEntryFacts({ root, gitEnabled, baseBranch, inspectExplore = true }: { root: string; gitEnabled: boolean; baseBranch?: string; inspectExplore?: boolean }) {
   const branch = gitEnabled ? (await git(root, ['branch','--show-current'])) || null : null;
+  let gitError: string | null = null;
+  if (gitEnabled) {
+    const ref = baseBranch || 'HEAD';
+    const commit = await git(root, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]);
+    if (!commit) {
+      gitError = baseBranch
+        ? `Базовая ветка Git «${baseBranch}» не найдена или повреждена в этом репозитории. Почините Git, укажите другую базовую ветку или отключите Git в настройках «Цикл Handoff».`
+        : 'Текущий коммит Git (HEAD) отсутствует или повреждён в этом репозитории. Почините Git или отключите Git в настройках «Цикл Handoff».';
+    }
+  }
   let skill: string | null = null;
   if (inspectExplore) {
     const read = new Reader(await fs.realpath(root));
     skill = (await installedHandoffSkill(read, 'aif-explore'))?.text ?? null;
   }
-  return { explore: !!skill, grilling: !!skill?.includes('<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->'), branch };
+  return { explore: !!skill, grilling: !!skill?.includes('<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->'), branch, ...(gitError ? { gitError } : {}) };
 }
 
 export async function inheritedVerifyMode(root: string) {

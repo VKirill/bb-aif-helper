@@ -2922,8 +2922,23 @@ function HandoffRunCard() {
   const run = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffStatus', input, enabled: !!threadId }).data;
   const draft = composer.draft;
   useEffect(() => {
-    if (draft.mentions.some(isHandoffPill)) removeModePills(composer, isHandoffPill);
-  }, [composer, draft]);
+    if (!mode) return;
+    const id = threadId + '/' + mode.activation;
+    const marker = draft.mentions.find(isHandoffPill);
+    const content = marker ? draft.text.slice(0,marker.from) + draft.text.slice(marker.to) : draft.text;
+    // Inject once on the first message that starts Handoff in an already-open thread
+    // (resumed sessions keep their initial system prompt); never on subsequent turns.
+    const needed = mode.mode === 'armed' && (!!content.trim() || !!draft.attachments.length);
+    if (marker && (!needed || marker.kind !== 'plugin' || marker.id !== id)) {
+      removeModePills(composer, isHandoffPill);
+    } else if (needed && !marker) {
+      composer.replace(current => ({
+        text: '@Handoff' + current.text,
+        mentions: [{kind:'plugin',pluginId:'aif-chat',provider:'handoff',id,label:'Handoff',from:0,to:8},
+          ...current.mentions.map(m => ({...m,from:m.from+8,to:m.to+8}))],
+      }));
+    }
+  }, [composer, draft, mode, threadId]);
   // A finished run still needs its owner's decision until the result is approved.
   const current = mode?.mode === 'active' || mode?.mode === 'stopping' || (mode?.mode === 'off' && run?.phase === 'done') ? run : null;
   const outcome = experimental_useRpcQuery({contract:rpcContract,method:'handoffOutcome',input,enabled:!!current}).data;
