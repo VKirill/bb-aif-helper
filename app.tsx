@@ -1,7 +1,7 @@
 import { Input } from '@/components/ui/input';
 import { useIsCompactViewport } from '@/components/ui/hooks/use-compact-viewport';
 import { GIT_SETTING_KEYS, type Research, profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_useThreadContextKind, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi, type PluginNewThreadPanelProps } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
@@ -2985,6 +2985,77 @@ function ComposerRunCard() {
     : <><HandoffRunCard /><AifActivationCard /></>;
 }
 
+const handoffStageLabels: Record<string, string> = {
+  grilling: 'Исследование',
+  planning: phaseNames.plan,
+  improving: 'Улучшение плана',
+  plan_ready: 'План готов',
+  implementing: 'Реализация',
+  verify: 'Проверка',
+  review: 'Ревью',
+  done: 'Готово',
+  verified: 'Завершено',
+};
+
+const handoffRoleLabels: Record<string, string> = {
+  planner: 'Планировщик',
+  coder: 'Исполнитель',
+  task_check: 'Проверка задачи',
+  improve: 'Улучшение плана',
+  peer: 'Второе мнение',
+  verify: 'Проверяющий',
+  review: 'Ревьюер',
+  tests: 'Тесты',
+  security: 'Безопасность',
+  fast_fix: 'Правка плана',
+  formatter: 'Форматирование плана',
+  check: 'Проверка',
+};
+
+function handoffAttemptModel(attempt: { reportedModel?: string | null; effective?: string | null; requested?: string | null }): string | null {
+  if (attempt.reportedModel) return attempt.reportedModel;
+  for (const raw of [attempt.effective, attempt.requested]) {
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as { model?: unknown };
+      if (typeof parsed?.model === 'string' && parsed.model.trim()) return parsed.model.trim();
+    } catch {}
+  }
+  return null;
+}
+
+function handoffPipelineStep(phase: string): number {
+  if (phase === 'grilling') return 0;
+  if (phase === 'planning' || phase === 'improving' || phase === 'plan_ready') return 1;
+  if (phase === 'implementing') return 2;
+  if (phase === 'verify') return 3;
+  if (phase === 'review') return 4;
+  return 5;
+}
+
+function handoffActivityHint(phase: string, activeCount: number, taskId: string | null): string | null {
+  switch (phase) {
+    case 'planning':
+      return 'Планировщик составляет план в фоне — отвечать не нужно, следующий этап запустится сам.';
+    case 'improving':
+      return 'Координатор проверяет и улучшает план в фоне.';
+    case 'plan_ready':
+      return 'План готов — передаю задачи в работу.';
+    case 'implementing':
+      return activeCount > 1
+        ? `Выполняются задачи параллельно (${activeCount}) в фоне.`
+        : taskId
+          ? `Выполняется задача ${taskId} в фоновом треде.`
+          : 'Выполняются задачи плана в фоновом треде.';
+    case 'verify':
+      return 'Независимая проверка кода и тестов по плану в фоне.';
+    case 'review':
+      return 'Независимое ревью изменений в фоне.';
+    default:
+      return null;
+  }
+}
+
 function HandoffRunCard() {
   const navigate=useBbNavigate();
   const rpc = useRpc<typeof rpcContract>();
@@ -3028,9 +3099,13 @@ function HandoffRunCard() {
   const settings = experimental_useRpcQuery({contract:rpcContract,method:'handoffSettings',input:{threadId,scope:'task'},enabled:current?.phase==='plan_ready'}).data;
   if (mode?.mode === 'off' && mode.reason && !current) return <p role="alert">{mode.reason}</p>;
   if (!mode || (mode.mode === 'off' && !current)) return null;
-  const stage = current?.phase === 'planning' ? phaseNames.plan
-    : mode.research && (current?.phase === 'grilling' || mode.mode === 'armed') ? researchStage(mode.research) : current?.phase;
+  const stage = current
+    ? (current.phase === 'grilling' && mode.research ? researchStage(mode.research) : (handoffStageLabels[current.phase] ?? current.phase))
+    : mode.research && mode.mode === 'armed'
+      ? researchStage(mode.research)
+      : undefined;
   const expanded = !compact || mobileExpanded;
+  const activeWorkers = (attempts ?? []).filter(a => ['sent', 'reserved', 'uncertain'].includes(a.state));
   const needsDecision = !!(current && (
     current.phase === 'done'
     || outcome?.manual
@@ -3038,13 +3113,33 @@ function HandoffRunCard() {
     || (current.phase === 'plan_ready' && settings?.effective.control === 'manual')
     || (current.phase === 'improving' && current.question)
   ));
-  const compactBadge = needsDecision
-    ? (current?.phase === 'done' ? 'Готово' : 'Нужно решение')
-    : current && ['verify', 'review'].includes(current.phase)
-      ? `V${current.verifyRound}/${current.verifyLimit} · R${current.reviewRound}/${current.reviewLimit}`
-      : current?.taskId
-        ? `Задача ${current.taskId}`
-        : null;
+  const isRunningInBg = !!(current && !current.stopping && !needsDecision && (
+    activeWorkers.length > 0 || ['planning', 'improving', 'plan_ready', 'implementing', 'verify', 'review'].includes(current.phase)
+  ));
+  const statusPill = current?.stopping
+    ? { label: 'Останавливается…', tone: 'muted' as const, pulse: false }
+    : needsDecision
+      ? { label: current?.phase === 'done' ? 'Готово' : 'Нужно решение', tone: 'accent' as const, pulse: false }
+      : isRunningInBg
+        ? { label: activeWorkers.length > 1 ? `В фоне: ${activeWorkers.length}` : 'Работает в фоне', tone: 'live' as const, pulse: true }
+        : current?.phase === 'grilling' && current.question
+          ? { label: 'Ждёт ответа', tone: 'muted' as const, pulse: false }
+          : current?.taskId
+            ? { label: `Задача ${current.taskId}`, tone: 'muted' as const, pulse: false }
+            : null;
+  const stepIndex = current ? handoffPipelineStep(current.phase) : -1;
+  const showExploreStep = !!(current && (current.phase === 'grilling' || mode.research?.explore !== false));
+  const pipelineSteps = current ? [
+    ...(showExploreStep ? [{ idx: 0, label: 'Исследование' }] : []),
+    { idx: 1, label: 'План' },
+    { idx: 2, label: 'Код' },
+    { idx: 3, label: 'Проверка' },
+    { idx: 4, label: 'Ревью' },
+    { idx: 5, label: 'Готово' },
+  ] : [];
+  const activityHint = current && !current.stopping && !needsDecision && !current.reason && !current.question
+    ? handoffActivityHint(current.phase, activeWorkers.length, current.taskId ?? null)
+    : null;
   return <section aria-label="Run Handoff" className={cn('flex min-w-0 flex-col rounded-xl border border-primary/25 bg-card text-sm shadow-xs', compact ? 'gap-1.5 px-2.5 py-1.5' : 'gap-1.5 px-3 py-2.5')} aria-live="polite">
     <div className="flex min-w-0 items-center justify-between gap-2">
       <div className="flex min-w-0 items-center gap-2">
@@ -3061,12 +3156,17 @@ function HandoffRunCard() {
             Verify {current.verifyRound}/{current.verifyLimit} · Review {current.reviewRound}/{current.reviewLimit}
           </span>
         )}
-        {compact && compactBadge && (
+        {statusPill && (
           <span className={cn(
-            'shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums',
-            needsDecision ? 'bg-primary/15 text-primary' : 'bg-muted text-muted-foreground',
+            'inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums',
+            statusPill.tone === 'live'
+              ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'
+              : statusPill.tone === 'accent'
+                ? 'bg-primary/15 text-primary'
+                : 'bg-muted text-muted-foreground',
           )}>
-            {compactBadge}
+            {statusPill.pulse && <span className="inline-block size-1.5 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" aria-hidden="true" />}
+            {statusPill.label}
           </span>
         )}
         {compact && (
@@ -3095,12 +3195,75 @@ function HandoffRunCard() {
     {mode.mode === 'armed' && error && <Callout tone="error" role="alert">{error}</Callout>}
     {mode.mode === 'armed' && <span className="text-xs text-muted-foreground">{mode.research?.explore === false ? 'Отправьте задачу для планирования.' : 'Отправьте задачу для исследования.'}</span>}
     {current && <>
-      {current.taskId && <small className="text-xs font-medium text-muted-foreground">Задача {current.taskId}</small>}
+      {pipelineSteps.length > 0 && (
+        <ol aria-label="Этапы Handoff" className="m-0 flex list-none flex-wrap items-center gap-1 p-0 text-[11px]">
+          {pipelineSteps.map((step, i) => {
+            const done = step.idx < stepIndex || current.phase === 'verified';
+            const activeStep = step.idx === stepIndex && current.phase !== 'verified';
+            return <Fragment key={step.idx}>
+              {i > 0 && <span className="text-muted-foreground/40 select-none" aria-hidden="true">→</span>}
+              <li
+                aria-current={activeStep ? 'step' : undefined}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 leading-tight',
+                  activeStep
+                    ? 'bg-primary/15 font-medium text-primary'
+                    : done
+                      ? 'text-muted-foreground'
+                      : 'text-muted-foreground/50',
+                )}
+              >
+                {done && <span aria-hidden="true">✓</span>}
+                {activeStep && isRunningInBg && <span className="inline-block size-1.5 animate-pulse rounded-full bg-primary motion-reduce:animate-none" aria-hidden="true" />}
+                <span>{step.label}</span>
+              </li>
+            </Fragment>;
+          })}
+        </ol>
+      )}
+      {activityHint && <p className="m-0 text-xs text-muted-foreground">{activityHint}</p>}
+      {current.taskId && !activityHint?.includes(`задача ${current.taskId}`) && <small className="text-xs font-medium text-muted-foreground">Задача {current.taskId}</small>}
       {current.reason && <span className="break-words text-xs text-muted-foreground">{current.reason}</span>}
       {current.question && (
         current.phase === 'grilling'
           ? <span className="text-xs text-muted-foreground">Ответьте на вопросы исследования выше, чтобы перейти к планированию.</span>
           : <p className="m-0 break-words text-xs text-foreground">{current.question}</p>
+      )}
+      {activeWorkers.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {activeWorkers.map(a => {
+            const roleLabel = handoffRoleLabels[a.role] ?? a.role;
+            const taskSuffix = a.taskId ? ` · Задача ${a.taskId}` : '';
+            const modelName = handoffAttemptModel(a);
+            const label = `${roleLabel}${taskSuffix}${modelName ? ' · ' + modelName : ''}`;
+            const statusText = a.reason ? ` · ${a.reason}` : !a.threadId ? ' · ожидает запуска' : '';
+            const dotClass = a.reason
+              ? 'bg-amber-500'
+              : 'animate-pulse bg-emerald-500 motion-reduce:animate-none';
+            return a.threadId ? (
+              <button
+                key={a.id}
+                type="button"
+                title={`Открыть фоновый тред ${a.threadId}`}
+                onClick={() => navigate.toThread(a.threadId!, { split: true })}
+                className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border/80 bg-muted/50 px-2 py-1 text-left text-xs text-foreground transition-colors hover:bg-muted"
+              >
+                <span className={cn('inline-block size-1.5 shrink-0 rounded-full', dotClass)} aria-hidden="true" />
+                <span className="truncate font-medium">{label}</span>
+                {statusText && <span className="truncate text-muted-foreground">{statusText}</span>}
+                <Icon name="ExternalLink" className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+              </button>
+            ) : (
+              <span
+                key={a.id}
+                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/60 bg-muted/40 px-2 py-1 text-xs text-muted-foreground"
+              >
+                <span className={cn('inline-block size-1.5 shrink-0 rounded-full', dotClass)} aria-hidden="true" />
+                <span className="truncate">{label}{statusText}</span>
+              </span>
+            );
+          })}
+        </div>
       )}
       {['done','verified'].includes(current.phase) && outcome?.summary && <p className="m-0 break-words text-xs text-muted-foreground">{outcome.summary}</p>}
       {outcome && (current.phase==='done'||outcome.manual) && <div className="flex flex-col gap-2">
@@ -3171,8 +3334,6 @@ function HandoffRunCard() {
         </div>
         {error && <span role="alert">{error}</span>}
       </div>}
-      {outcome && outcome.sources.length>0 && <details><summary>Отчёты исполнителей</summary>
-        {outcome.sources.map((s,i)=><Button key={i} size="sm" variant="ghost" onClick={()=>navigate.toThread(s.threadId,{split:true})}>{s.role} · {s.threadId}</Button>)}</details>}
       {current.phase==='plan_ready' && settings?.effective.control==='manual' && <div className="flex flex-col gap-1.5">
         <Input aria-label="Комментарий к плану" value={comment} onChange={event=>setComment(event.target.value)} />
         <div className="flex flex-wrap items-center gap-1.5">
@@ -3194,14 +3355,19 @@ function HandoffRunCard() {
         </div>
         {error && <span role="alert">{error}</span>}
       </div>}
-      <details className="text-xs text-muted-foreground"><summary>Данные запуска</summary>
-        <div className="grid gap-1 break-all py-1"><span>ID запуска · {current.id}</span>
-          {current.planVersion && <span>Версия плана · {current.planVersion}</span>}
-          {current.candidate && <span>Кандидат · {current.candidate}</span>}
-        </div>
-      </details>
-      {attempts?.filter(a => ['sent','reserved','uncertain'].includes(a.state)).map(a =>
-        <span key={a.id} className="break-words text-xs text-muted-foreground">{a.role} · {a.threadId ?? 'ожидает назначения'}{a.reason ? ' · ' + a.reason : ''}</span>)}
+      <div className="flex flex-wrap items-start gap-x-4 gap-y-1 text-xs text-muted-foreground">
+        {outcome && outcome.sources.length>0 && <details><summary className="cursor-pointer">Отчёты исполнителей ({outcome.sources.length})</summary>
+          <div className="flex flex-wrap gap-1 pt-1">
+            {outcome.sources.map((s,i)=><Button key={i} size="sm" variant="ghost" onClick={()=>navigate.toThread(s.threadId,{split:true})}>{s.role} · {s.threadId}</Button>)}
+          </div>
+        </details>}
+        <details><summary className="cursor-pointer">Данные запуска</summary>
+          <div className="grid gap-1 break-all py-1"><span>ID запуска · {current.id}</span>
+            {current.planVersion && <span>Версия плана · {current.planVersion}</span>}
+            {current.candidate && <span>Кандидат · {current.candidate}</span>}
+          </div>
+        </details>
+      </div>
     </>}
     </div>}
   </section>;

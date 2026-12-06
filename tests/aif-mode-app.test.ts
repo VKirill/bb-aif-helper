@@ -1064,3 +1064,41 @@ test('HandoffRunCard starts collapsed to a compact 1-line strip on mobile and ex
     else Reflect.deleteProperty(window, 'matchMedia');
   }
 });
+
+test('HandoffRunCard shows clear pipeline stepper, live background badge, Russian activity hint and clickable worker chip', async () => {
+  const banner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
+  const slot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_live_progress' } },
+    rpc: {
+      aifMode: () => modeView(false),
+      handoffMode: () => ({
+        mode: 'active', activation: 'act_p', reason: null, planner: null, previous: null, localAif: null,
+        research: { explore: true, grilling: true, exploreModel: null, offered: false, environmentId: 'env_1' },
+      }),
+      handoffStatus: () => ({
+        id: 'run_p', threadId: 'thr_live_progress', projectId: 'proj_test', environmentId: 'env_1', hostId: 'h1',
+        phase: 'planning', revision: 4, active: true, stopping: false, request: 'реализуй фичу',
+        question: null, reason: null, taskId: null, planVersion: null, candidate: null,
+        verifyRound: 0, verifyLimit: 3, reviewRound: 0, reviewLimit: 3,
+      }),
+      handoffOutcome: () => ({ manual: false, summary: null, sources: [] }),
+      handoffAttempts: () => [{
+        id: 'att-1', role: 'planner', taskId: null, round: 1, state: 'sent', reason: null,
+        threadId: 'thr_6iux5babuc', requestId: 'req-1', turnId: 'turn-1', sessionId: 'sess-1',
+        requested: JSON.stringify({ providerId: 'claude-code', model: 'claude-opus-5-5', reasoningLevel: 'high' }),
+        effective: null, reportedModel: null, fallback: null,
+      }],
+    },
+  });
+  try {
+    await slot.findByText('Handoff · Планирование');
+    assert.ok(slot.getByText('Работает в фоне'));
+    assert.ok(slot.getByText(/Планировщик составляет план в фоне/));
+    const stepper = slot.getByRole('list', { name: 'Этапы Handoff' });
+    assert.ok(within(stepper).getByText('Исследование'));
+    assert.equal(within(stepper).getByText('План').closest('li')?.getAttribute('aria-current'), 'step');
+    const workerBtn = slot.getByRole('button', { name: /Планировщик · claude-opus-5-5/ });
+    assert.equal(workerBtn.getAttribute('title'), 'Открыть фоновый тред thr_6iux5babuc');
+  } finally { slot.lifecycle.unmount(); }
+});
