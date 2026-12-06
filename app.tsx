@@ -3,7 +3,7 @@ import { useIsCompactViewport } from '@/components/ui/hooks/use-compact-viewport
 import { GIT_SETTING_KEYS, type Research, profileSchema, roleNames, type ModelRole, type Settings, type Profile, type Scope } from './handoff-settings.ts';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_useThreadContextKind, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_useThreadContextKind, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi, type PluginNewThreadPanelProps } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
 import { CHECKER_ROLES, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
 import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessHelp, type SkippableStepId } from './readiness.ts';
@@ -1044,18 +1044,27 @@ const toPlannerPicker = (p: NonNullable<Settings['planner']>): PickerValue => ({
   ...(p.serviceTier ? { serviceTier: p.serviceTier as PickerValue['serviceTier'] } : {}),
 });
 
-function PlannerRow({ threadId, environmentId, busy, providerName, showHints = false }: {
-  threadId: string;
+type SettingsTarget = { threadId?: string; projectId?: string; environmentId?: string; hostId?: string; path?: string; folderId?: string };
+const resolveSettingsInput = (threadId?: string, target?: SettingsTarget): SettingsTarget =>
+  target ?? (threadId ? { threadId } : {});
+const pickerRouting = (environmentId: string | null, hostId?: string | null) =>
+  environmentId ? { kind: 'environment' as const, environmentId } : hostId ? { kind: 'host' as const, hostId } : undefined;
+
+function PlannerRow({ threadId, target, environmentId, hostId = null, busy, providerName, showHints = false }: {
+  threadId?: string;
+  target?: SettingsTarget;
   environmentId: string | null;
+  hostId?: string | null;
   busy: boolean;
   providerName: (id: string | null) => string | null;
   showHints?: boolean;
 }) {
   const rpc = useRpc<typeof rpcContract>();
+  const scopeInput = resolveSettingsInput(threadId, target);
   const query = experimental_useRpcQuery({
     contract: rpcContract,
     method: 'handoffSettings',
-    input: { threadId, scope: 'project' },
+    input: { ...scopeInput, scope: 'project' },
   });
   const saved = query.data?.effective.planner ?? null;
   const savedKey = JSON.stringify(saved);
@@ -1088,7 +1097,7 @@ function PlannerRow({ threadId, environmentId, busy, providerName, showHints = f
     setSaving(true);
     setSaveError('');
     try {
-      await rpc.call('setHandoffSettings', { threadId, scope: 'project', patch: { planner: nextPlanner } });
+      await rpc.call('setHandoffSettings', { ...scopeInput, scope: 'project', patch: { planner: nextPlanner } });
       await query.refetch();
       if (mounted.current) {
         toast.success('Модель планировщика сохранена.');
@@ -1128,7 +1137,7 @@ function PlannerRow({ threadId, environmentId, busy, providerName, showHints = f
       {pick && <div className="flex min-w-0 flex-col gap-1">
         <span className="text-xs text-muted-foreground">Провайдер и модель</span>
         <ProviderModelPicker value={pick} onChange={setPick} disabled={locked} align="start"
-          routing={environmentId ? { kind: 'environment', environmentId } : undefined} className="max-w-full" />
+          routing={pickerRouting(environmentId, hostId)} className="max-w-full" />
       </div>}
       {saveError && <Callout tone="error" role="alert">{saveError}</Callout>}
       <div className="flex flex-wrap gap-2">
@@ -1140,8 +1149,8 @@ function PlannerRow({ threadId, environmentId, busy, providerName, showHints = f
 }
 
 /** One-line role row; the «Этот агент / Другая модель» editor opens on click and saves through setDelegation. */
-function ModelChoice({ role, saved, providerName, environmentId, busy, locked: lockedOuter, showHints = false, onSave }: {
-  role: DelegationRole; saved: DelegationChoice; providerName: (id: string | null) => string | null; environmentId: string | null; busy: boolean; locked: boolean; showHints?: boolean;
+function ModelChoice({ role, saved, providerName, environmentId, hostId = null, busy, locked: lockedOuter, showHints = false, onSave }: {
+  role: DelegationRole; saved: DelegationChoice; providerName: (id: string | null) => string | null; environmentId: string | null; hostId?: string | null; busy: boolean; locked: boolean; showHints?: boolean;
   onSave: (choice: DelegationChoice) => Promise<void>;
 }) {
   const text: { title: string; group: string; saved: string; self: string; shortHint: string; note: string; selfLabel?: string; selfBadge?: string } = roleText[role];
@@ -1205,7 +1214,7 @@ function ModelChoice({ role, saved, providerName, environmentId, busy, locked: l
       {mode === 'bb' && pick && <div className="flex min-w-0 flex-col gap-1">
         <span className="text-xs text-muted-foreground">Провайдер и модель</span>
         <ProviderModelPicker value={pick} onChange={setPick} disabled={locked} align="start"
-          routing={environmentId ? { kind: 'environment', environmentId } : undefined} className="max-w-full" />
+          routing={pickerRouting(environmentId, hostId)} className="max-w-full" />
       </div>}
       <div className="flex flex-wrap gap-2">
         <Hint text={busy ? 'Дождитесь, пока агент закончит текущую работу' : 'Сохранить выбор в проекте'}><Button type="button" size="sm" disabled={locked || busy || !dirty} onClick={() => void save()}>{saving ? 'Сохраняю…' : 'Сохранить'}</Button></Hint>
@@ -1248,6 +1257,7 @@ function StageModelRow({
   open,
   disabled,
   environmentId,
+  hostId = null,
   onToggle,
   onChange,
 }: {
@@ -1258,6 +1268,7 @@ function StageModelRow({
   open: boolean;
   disabled: boolean;
   environmentId: string | null;
+  hostId?: string | null;
   onToggle: () => void;
   onChange: (next: Settings[ModelRole]) => void;
 }) {
@@ -1293,7 +1304,7 @@ function StageModelRow({
               reasoningLevel: value.reasoningLevel as PickerValue['reasoningLevel'],
               ...(value.serviceTier ? { serviceTier: value.serviceTier } : {}),
             } : pickerSeed}
-            routing={environmentId ? { kind: 'environment', environmentId } : undefined}
+            routing={pickerRouting(environmentId, hostId)}
             onChange={pick => onChange({
               providerId: pick.providerId,
               model: pick.model,
@@ -1309,17 +1320,22 @@ function StageModelRow({
 
 function HandoffSettings({
   threadId,
+  target,
   environmentId,
+  hostId = null,
   activeMode = 'handoff',
   showHints = false,
 }: {
-  threadId: string;
+  threadId?: string;
+  target?: SettingsTarget;
   environmentId: string | null;
+  hostId?: string | null;
   activeMode?: WorkflowMode;
   showHints?: boolean;
 }) {
   const [scope, setScope] = useState<Scope>('project');
-  return <HandoffSettingsForm key={scope + threadId} {...{ threadId, environmentId, scope, activeMode, showHints }} setScope={setScope} />;
+  const scopeKey = threadId ?? target?.projectId ?? '';
+  return <HandoffSettingsForm key={scope + scopeKey} {...{ threadId, target, environmentId, hostId, scope, activeMode, showHints }} setScope={setScope} />;
 }
 
 function ResearchControls({value, environmentId, thread = false, change}: {
@@ -1344,7 +1360,7 @@ function ResearchControls({value, environmentId, thread = false, change}: {
       />
     </div>
     {value.explore && <>
-      <div className="flex min-h-8 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1.5">
+      {!thread && <div className="flex min-h-8 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1.5">
         <span className="text-xs text-muted-foreground">Модель исследования</span>
         <ProviderModelPicker
           className="max-w-full"
@@ -1356,7 +1372,7 @@ function ResearchControls({value, environmentId, thread = false, change}: {
             change({ exploreModel: { providerId: pick.providerId, model: pick.model, reasoningLevel: pick.reasoningLevel ?? null, ...(pick.serviceTier ? { serviceTier: pick.serviceTier } : {}) } });
           }}
         />
-      </div>
+      </div>}
       {error && <Callout tone="error" role="alert">{error}</Callout>}
       <div className="flex min-w-0 flex-col py-1">
         <div className="flex min-h-7 min-w-0 items-center justify-between gap-3">
@@ -1394,21 +1410,27 @@ function ResearchControls({value, environmentId, thread = false, change}: {
 
 function HandoffSettingsForm({
   threadId,
+  target,
   environmentId,
+  hostId = null,
   scope,
   setScope,
   activeMode = 'handoff',
   showHints = false,
 }: {
-  threadId: string;
+  threadId?: string;
+  target?: SettingsTarget;
   environmentId: string | null;
+  hostId?: string | null;
   scope: Scope;
   setScope: (scope: Scope) => void;
   activeMode?: WorkflowMode;
   showHints?: boolean;
 }) {
   const rpc = useRpc<typeof rpcContract>();
-  const query = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffSettings', input: { threadId, scope } });
+  const scopeInput = resolveSettingsInput(threadId, target);
+  const hasThread = Boolean(scopeInput.threadId);
+  const query = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffSettings', input: { ...scopeInput, scope } });
   const [patch, setPatch] = useState<Profile>({});
   const formId = useId();
   const [error, setError] = useState('');
@@ -1434,7 +1456,7 @@ function HandoffSettingsForm({
     >
       <option value="global">Общие</option>
       <option value="project">Проект</option>
-      <option value="task">Текущий Run</option>
+      {hasThread && <option value="task">Текущий Run</option>}
     </select>
   ) : undefined;
 
@@ -1474,7 +1496,7 @@ function HandoffSettingsForm({
     setError('');
     try {
       await rpc.call('setHandoffSettings', {
-        threadId,
+        ...scopeInput,
         scope,
         patch: profileSchema.parse(Object.fromEntries(keys.map(key => [key, patch[key]]))),
       });
@@ -1495,7 +1517,7 @@ function HandoffSettingsForm({
       setError('');
       try {
         await rpc.call('setHandoffSettings', {
-          threadId,
+          ...scopeInput,
           scope,
           patch: {},
           inheritKeys: [...GIT_SETTING_KEYS],
@@ -1523,6 +1545,7 @@ function HandoffSettingsForm({
       open={editRole === role}
       disabled={frozen || saving}
       environmentId={environmentId}
+      hostId={hostId}
       onToggle={() => setEditRole(prev => (prev === role ? null : role))}
       onChange={next => {
         setError('');
@@ -1860,8 +1883,9 @@ const roleHelp: Record<ModelRole, string> = {
   testsModel: 'Проверяет, нужны ли тесты и проверяют ли они требуемое поведение.', securityModel: 'Проверяет изменения на риски безопасности.',
 };
 
-function useDelegationView(threadId: string, notifyToast = false) {
-  const query = experimental_useRpcQuery({ contract: rpcContract, method: 'delegation', input: { threadId } });
+function useDelegationView(target: string | SettingsTarget, notifyToast = false) {
+  const input: SettingsTarget = typeof target === 'string' ? { threadId: target } : target;
+  const query = experimental_useRpcQuery({ contract: rpcContract, method: 'delegation', input, enabled: !!(input.threadId || input.projectId) });
   // A write answers with the new view at once; the tagged read replaces it when it lands.
   const [written, setView] = useState<DelegationView | null>(null);
   const [actionError, setError] = useState('');
@@ -1881,11 +1905,12 @@ function useDelegationView(threadId: string, notifyToast = false) {
   return { view, setView, error, setError, load: query.refetch, applied };
 }
 
-function DelegationSection({ threadId, environmentId, busy, showPlanner = false, showHints = false }: {
-  threadId: string; environmentId: string | null; busy: boolean; showPlanner?: boolean; showHints?: boolean;
+function DelegationSection({ threadId, target, environmentId, hostId = null, busy, showPlanner = false, showHints = false }: {
+  threadId?: string; target?: SettingsTarget; environmentId: string | null; hostId?: string | null; busy: boolean; showPlanner?: boolean; showHints?: boolean;
 }) {
   const rpc = useRpc<typeof rpcContract>();
-  const { view, setView, error, setError, applied } = useDelegationView(threadId, true);
+  const scopeInput = resolveSettingsInput(threadId, target);
+  const { view, setView, error, setError, applied } = useDelegationView(scopeInput, true);
   const [scoutsOpen, setScoutsOpen] = useState(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -1896,14 +1921,14 @@ function DelegationSection({ threadId, environmentId, busy, showPlanner = false,
   const save = (role: DelegationRole) => async (choice: DelegationChoice) => {
     setError('');
     try {
-      const next = await rpc.call('setDelegation', { threadId, choice, role });
+      const next = await rpc.call('setDelegation', { ...scopeInput, choice, role });
       if (mounted.current) setView(next);
     } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : String(e)); throw e; }
   };
   const changeDefaults = async (action: 'from-project' | 'apply' | 'clear') => {
     setError('');
     try {
-      const next = await rpc.call('setDelegationDefaults', { threadId, action });
+      const next = await rpc.call('setDelegationDefaults', { ...scopeInput, action });
       if (mounted.current) setView(next);
       toast.success(action === 'from-project' ? 'Умолчания взяты из этого проекта' : action === 'apply' ? 'Умолчания применены к этому проекту' : 'Умолчания очищены');
     } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : String(e)); }
@@ -1919,17 +1944,17 @@ function DelegationSection({ threadId, environmentId, busy, showPlanner = false,
     {view.foreign && <Callout>phases.implement в .ai-factory.json настроен на агента «{view.foreign}». Панель его не меняет.</Callout>}
     {view.error && <Callout tone="error">{view.error}</Callout>}
     <div className="flex min-w-0 flex-col divide-y divide-border">
-      {showPlanner && <PlannerRow threadId={threadId} environmentId={environmentId} busy={busy} providerName={providerName} showHints={showHints} />}
-      <ModelChoice role="implement" saved={view.choice} providerName={providerName} environmentId={environmentId} busy={busy} locked={!!view.foreign} showHints={showHints} onSave={save('implement')} />
+      {showPlanner && <PlannerRow target={scopeInput} environmentId={environmentId} hostId={hostId} busy={busy} providerName={providerName} showHints={showHints} />}
+      <ModelChoice role="implement" saved={view.choice} providerName={providerName} environmentId={environmentId} hostId={hostId} busy={busy} locked={!!view.foreign} showHints={showHints} onSave={save('implement')} />
       <DisclosureRow title="Разведчики" summary={scoutSummary} hint="Модели для веб- и код-разведки (/aif-plan, /aif-scout)" showHint={showHints} open={scoutsOpen} onToggle={() => setScoutsOpen(v => !v)}>
         <div className="flex min-w-0 flex-col divide-y divide-border">
-          <ModelChoice role="research" saved={view.research} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} showHints={showHints} onSave={save('research')} />
-          <ModelChoice role="research2" saved={view.research2} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} showHints={showHints} onSave={save('research2')} />
-          <ModelChoice role="research3" saved={view.research3} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} showHints={showHints} onSave={save('research3')} />
+          <ModelChoice role="research" saved={view.research} providerName={providerName} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('research')} />
+          <ModelChoice role="research2" saved={view.research2} providerName={providerName} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('research2')} />
+          <ModelChoice role="research3" saved={view.research3} providerName={providerName} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('research3')} />
         </div>
       </DisclosureRow>
-      <ModelChoice role="verify" saved={view.verify} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} showHints={showHints} onSave={save('verify')} />
-      <ModelChoice role="review" saved={view.review} providerName={providerName} environmentId={environmentId} busy={busy} locked={false} showHints={showHints} onSave={save('review')} />
+      <ModelChoice role="verify" saved={view.verify} providerName={providerName} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('verify')} />
+      <ModelChoice role="review" saved={view.review} providerName={providerName} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('review')} />
       <DefaultsSection view={view} busy={busy} showHints={showHints} onChange={changeDefaults} />
     </div>
     {error && <Callout tone="error" role="status">{error}</Callout>}
@@ -2567,9 +2592,19 @@ function composerEnvHint(env: NonNullable<PluginComposerApi['selection']>['envir
 const aifModeInput = (threadId: string | null, projectId: string | null, hint: ScopeEnvHint = {}) =>
   threadId ? { threadId } : projectId ? { projectId, ...hint } : {};
 
-function WorkflowModeSection({ threadId, showHints = false }: { threadId: string; showHints?: boolean }) {
+const newThreadEnvHints = new Map<string, ScopeEnvHint>();
+const newThreadEnvListeners = new Set<() => void>();
+function setNewThreadEnvHint(projectId: string, hint: ScopeEnvHint) {
+  const prev = newThreadEnvHints.get(projectId);
+  if (JSON.stringify(prev ?? {}) === JSON.stringify(hint)) return;
+  newThreadEnvHints.set(projectId, hint);
+  for (const listener of newThreadEnvListeners) listener();
+}
+
+function WorkflowModeSection({ threadId, target, showHints = false }: { threadId?: string; target?: SettingsTarget; showHints?: boolean }) {
   const rpc = useRpc<typeof rpcContract>();
-  const query = experimental_useRpcQuery({ contract: rpcContract, method: 'workflowMode', input: { threadId }, enabled: !!threadId });
+  const scopeInput = resolveSettingsInput(threadId, target);
+  const query = experimental_useRpcQuery({ contract: rpcContract, method: 'workflowMode', input: scopeInput, enabled: !!(scopeInput.threadId || scopeInput.projectId) });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const data = query.data;
@@ -2586,7 +2621,7 @@ function WorkflowModeSection({ threadId, showHints = false }: { threadId: string
     if (saving) return;
     setSaving(true); setError('');
     try {
-      await rpc.call('setWorkflowMode', { threadId, mode });
+      await rpc.call('setWorkflowMode', { ...scopeInput, mode });
       await query.refetch();
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setSaving(false); }
@@ -3087,6 +3122,10 @@ function AifModeAction() {
   const threadId = composer.scope.kind === 'thread' ? composer.scope.threadId : null;
   const projectId = composer.scope.kind === 'new-thread' ? composer.scope.projectId : null;
   const envHint = projectId ? composerEnvHint(composer.selection?.environment) : {};
+  const envHintKey = JSON.stringify(envHint);
+  useEffect(() => {
+    if (projectId) setNewThreadEnvHint(projectId, envHint);
+  }, [projectId, envHintKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const modeInput = aifModeInput(threadId, projectId, envHint);
   const query = experimental_useRpcQuery({ contract: rpcContract, method: 'aifMode', input: modeInput, enabled: !!threadId || !!projectId });
   const workflowQuery = experimental_useRpcQuery({ contract: rpcContract, method: 'workflowMode', input: modeInput, enabled: !!threadId || !!projectId });
@@ -3325,6 +3364,81 @@ function AifPillStripper() {
   return null;
 }
 
+/** Pre-thread settings panel registered in the New thread right side panel Actions list. */
+function NewThreadWorkflowPanel({ projectId }: PluginNewThreadPanelProps) {
+  const [showHints, setShowHints] = useState(false);
+  const [, setHintVersion] = useState(0);
+  useEffect(() => {
+    const onHint = () => setHintVersion(v => v + 1);
+    newThreadEnvListeners.add(onHint);
+    return () => { newThreadEnvListeners.delete(onHint); };
+  }, []);
+  const hint: ScopeEnvHint = projectId ? (newThreadEnvHints.get(projectId) ?? {}) : {};
+  const target: SettingsTarget = projectId ? { projectId, ...hint } : {};
+  const workflowQuery = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: 'workflowMode',
+    input: target,
+    enabled: !!projectId,
+  });
+  const activeMode: WorkflowMode = workflowQuery.data?.mode ?? 'off';
+  return (
+    <SurfaceProvider value="panel">
+      <div className="aif-panel h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain bg-muted/40 @container/aif px-1.5 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-3 sm:pt-3">
+        <div className="flex min-w-0 flex-col gap-3">
+          <div className="flex items-center justify-between gap-2 px-1">
+            <div className="flex min-w-0 items-center gap-2">
+              <FactoryIcon className="size-4 shrink-0 text-primary" />
+              <strong className="truncate text-sm font-semibold text-foreground">AI Factory · Настройки</strong>
+            </div>
+            <button
+              type="button"
+              aria-label="Показать подсказки к настройкам"
+              aria-pressed={showHints}
+              onClick={() => setShowHints(v => !v)}
+              className={cn(
+                'inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-xs font-semibold transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                showHints ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+              )}
+            >
+              ?
+            </button>
+          </div>
+          {!projectId ? (
+            <Section label="AI Factory" title="Выберите проект">
+              <p className="m-0 text-xs leading-relaxed text-muted-foreground">
+                Выберите проект в окне нового треда, чтобы посмотреть и настроить режим работы, исполнителей и цикл Handoff до старта чата.
+              </p>
+            </Section>
+          ) : (
+            <>
+              <WorkflowModeSection target={target} showHints={showHints} />
+              <DelegationSection
+                target={target}
+                environmentId={hint.environmentId ?? null}
+                hostId={hint.hostId ?? null}
+                busy={false}
+                showPlanner={activeMode === 'handoff'}
+                showHints={showHints}
+              />
+              <HandoffSettings
+                target={target}
+                environmentId={hint.environmentId ?? null}
+                hostId={hint.hostId ?? null}
+                activeMode={activeMode}
+                showHints={showHints}
+              />
+              <Section label="Дополнительно" title="Дополнительно">
+                <ChipScoringRow showHints={showHints} />
+              </Section>
+            </>
+          )}
+        </div>
+      </div>
+    </SurfaceProvider>
+  );
+}
+
 /** Plugin settings page section: previews exact tools, skills and system instructions injected per mode. */
 function SystemInstructionsSection() {
   const query = experimental_useRpcQuery({ contract: rpcContract, method: 'systemInstructionsPreview', input: {} });
@@ -3398,6 +3512,13 @@ export default definePluginApp(app => {
   app.slots.experimental_threadContextCardSection({ id: 'workflow', title: 'AI Factory', group: '9_aif', order: 10, component: ContextCard });
   app.experimental_icons.register({ name: 'aif-factory', component: FactoryIcon });
   app.slots.experimental_tab({ id: 'workflow', context: { kind: 'thread' }, availability: 'fixed', title: 'AI Factory', icon: 'aif-factory', layout: 'flush', component: WorkflowPanel });
+  app.slots.experimental_newThreadPanelAction({
+    id: 'workflow',
+    title: 'AI Factory',
+    icon: 'aif-factory',
+    layout: 'flush',
+    component: NewThreadWorkflowPanel,
+  });
   app.slots.experimental_threadAction({
     id: 'open-workflow', title: 'AI Factory', icon: 'aif-factory', group: '0_aif', placement: 'header',
     item: ({ experimental_panel }) => ({

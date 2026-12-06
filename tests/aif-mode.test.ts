@@ -369,3 +369,40 @@ test('systemInstructionsPreview returns exact tools, skills and instructions mat
     assert.equal(disabledPreview.enabled, false);
   } finally { await h.harness.lifecycle.dispose(); }
 });
+
+test('handoffSettings and delegation work with projectId scope before any thread exists', async () => {
+  const h = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
+    sdk: {
+      projects: { get: async () => ({ id: 'proj_pre', kind: 'standard', name: 'Pre', gitRemoteUrl: null, createdAt: 1, updatedAt: 1,
+        sources: [{ id: 's1', projectId: 'proj_pre', hostId: 'h1', path: '/workspace/pre', type: 'local_path', isDefault: true, createdAt: 1, updatedAt: 1 }] }) },
+      providers: {
+        list: async () => [{ id: 'codex', displayName: 'Codex', available: true }],
+        models: async () => ({ providers: [{ id: 'codex', available: true }], models: [{ model: 'gpt-6.2-sol', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] }),
+      },
+    },
+    experimental_callHostRpc: async ({ method }) => {
+      if (method === 'handoffConfig') return 'normal';
+      if (method === 'handoffGitConfig') return { git: true, baseBranch: 'main' };
+      if (method === 'delegation') return { choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' }, verify: { mode: 'self' }, review: { mode: 'self' }, configured: true, foreign: null, error: null };
+      throw new Error(method);
+    },
+  });
+  await plugin(h.bb);
+  try {
+    const del = await h.harness.behavior.callRpc('delegation', { projectId: 'proj_pre' }) as any;
+    assert.equal(del.configured, true);
+    assert.deepEqual(del.children, []);
+    assert.deepEqual(del.providers, [{ id: 'codex', name: 'Codex' }]);
+
+    const hs = await h.harness.behavior.callRpc('handoffSettings', { projectId: 'proj_pre', scope: 'project' }) as any;
+    assert.equal(hs.started, false);
+    assert.equal(hs.locked, false);
+
+    const saved = await h.harness.behavior.callRpc('setHandoffSettings', {
+      projectId: 'proj_pre', scope: 'project', patch: { planMode: 'ultra', explore: true },
+    }) as any;
+    assert.equal(saved.effective.planMode, 'ultra');
+    assert.equal(saved.effective.explore, true);
+  } finally { await h.harness.lifecycle.dispose(); }
+});

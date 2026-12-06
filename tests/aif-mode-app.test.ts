@@ -397,8 +397,8 @@ test('armed Handoff offers Explore for this thread only when menu research is of
     assert.ok(await slot.findByText('Отправьте задачу для планирования.'));
     assert.equal(slot.queryByText('Модель исследования'),null);
     fireEvent.click(await slot.findByLabelText('Исследование для этого треда'));
-    assert.ok(await slot.findByText('Модель исследования'));
-    assert.ok(slot.getByLabelText('Прожарка (Grilling)'));
+    assert.equal(slot.queryByText('Модель исследования'),null,'composer card uses the bottom composer picker instead of duplicating it');
+    assert.ok(await slot.findByLabelText('Прожарка (Grilling)'));
     slot.lifecycle.unmount(); research.offered=false; slot=mount();
     assert.ok(await slot.findByText('Отправьте задачу для исследования.'));
     assert.ok(slot.getByText('Handoff · Explore'));
@@ -853,4 +853,60 @@ test('plugin settingsSection previews exact system instructions, tools and skill
   try {
     await disabledSlot.findByText(/Переключатель «Карточки AI Factory в чате» выключен/);
   } finally { disabledSlot.lifecycle.unmount(); }
+});
+
+test('newThreadPanelAction exposes AI Factory and Handoff settings before starting a thread', async () => {
+  const action = app.newThreadPanelActions.find(a => a.id === 'workflow');
+  assert.ok(action, 'expected workflow newThreadPanelAction registration');
+  assert.equal(action.title, 'AI Factory');
+
+  const emptySlot = renderSlot(action, { projectId: null, params: null }, { pluginId: 'aif-chat', rpc: {} });
+  try {
+    await emptySlot.findByText(/Выберите проект в окне нового треда/);
+  } finally { emptySlot.lifecycle.unmount(); }
+
+  const calls: { method: string; input: any }[] = [];
+  const slot = renderSlot(action, { projectId: 'proj_pre', params: null }, {
+    pluginId: 'aif-chat',
+    rpc: {
+      workflowMode: (input: any) => {
+        calls.push({ method: 'workflowMode', input });
+        return { projectId: 'proj_pre', mode: 'handoff', scopeKey: 'project:proj_pre', scopeLevel: 'project', scopeLabel: 'SEO Cluster', inherited: false, projectMode: 'handoff' };
+      },
+      delegation: (input: any) => {
+        calls.push({ method: 'delegation', input });
+        return { choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' },
+          verify: { mode: 'self' }, review: { mode: 'self' }, checkersEnabled: { verify: true, review: true },
+          configured: true, foreign: null, error: null, providers: [{ id: 'codex', name: 'Codex' }], defaults: null, appliedDefaults: null, children: [] };
+      },
+      handoffSettings: (input: any) => {
+        calls.push({ method: 'handoffSettings', input });
+        return {
+          effective: {
+            planMode: 'full', control: 'automatic', explore: true, grilling: true, exploreModel: null,
+            planner: { providerId: 'codex', model: 'gpt-6.2-sol', reasoningLevel: 'high' },
+            improve: false, improveModel: null, improveLimit: 2, peer: false, peerModel: null,
+            coder: null, parallel: 1, verifier: null, reviewer: null, verifyLimit: 2, reviewLimit: 2,
+            strict: false, check: false, checkModel: null, coupling: false, tests: false, testsModel: null,
+            security: false, securityModel: null, git: true, baseBranch: 'main', branchPrefix: 'feature/',
+            createPlanBranch: false, skipPushPrompt: false,
+          },
+          offerResearch: false, overrides: {}, inheritedVerify: 'normal',
+          inheritedGit: { git: true, baseBranch: 'main', createPlanBranch: false, branchPrefix: 'feature/', skipPushPrompt: false },
+          gitInherited: true, issues: [], locked: false, started: false,
+        };
+      },
+      chipScoring: () => ({ connection: null, enabled: false, suggestFromContext: false, source: 'manual', catalogName: null, catalogAvailable: false, catalogNames: [], manualKeySet: false, lastError: null, lastScoredAt: null, lastRequestAt: null }),
+    },
+  });
+  try {
+    await slot.findByText(/Проект «SEO Cluster»/);
+    const executors = within(await slot.findByRole('region', { name: 'Исполнители' }));
+    await executors.findByRole('button', { name: 'Изменить: Планировщик' });
+    const cycle = within(await slot.findByRole('region', { name: 'Цикл Handoff' }));
+    const scopeSelect = cycle.getByLabelText('Уровень настроек') as HTMLSelectElement;
+    assert.deepEqual([...scopeSelect.options].map(o => o.value), ['global', 'project']);
+    assert.ok(calls.some(c => c.method === 'delegation' && c.input.projectId === 'proj_pre' && !c.input.threadId));
+    assert.ok(calls.some(c => c.method === 'handoffSettings' && c.input.projectId === 'proj_pre' && !c.input.threadId));
+  } finally { slot.lifecycle.unmount(); }
 });

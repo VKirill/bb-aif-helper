@@ -415,9 +415,11 @@ test('tagless new-thread Handoff binds via system draft without any @Handoff men
     return (q.order === 'desc' ? events.reverse() : events).slice(0, Number(q.limit));
   });
   live.harness.sdk.stub('environments.get', () => ({ id: 'env', projectId: 'project', hostId: 'host', path: '/project', status: 'ready', lifecycle: { phase: 'active' } }));
-  live.harness.sdk.stub('providers.models', async () => ({
-    providers: [{ id: 'codex', available: true }],
-    models: [{ model: planner.model, isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+  live.harness.sdk.stub('providers.models', async ({ providerId }: { providerId?: string } = {}) => ({
+    providers: [{ id: 'codex', available: true }, { id: 'antigravity', available: true }],
+    models: providerId === 'antigravity'
+      ? [{ model: 'gemini-4-neon', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }]
+      : [{ model: planner.model, isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
   }));
   await plugin(live.bb);
 
@@ -459,7 +461,31 @@ test('tagless new-thread Handoff binds via system draft without any @Handoff men
   assert.equal(started.request, 'Сделай фичу без тега');
   assert.equal(started.phase, 'grilling');
 
-  // 4. Cancelling a system draft suppresses binding on the next new thread (0 tokens).
+  // 4. Switching provider/model in the bottom composer picker is accepted without HTTP 409 and uses its skill prefix.
+  await live.harness.behavior.callRpc('prepareHandoffDraft', {
+    projectId: 'project', previous: planner, research: { explore: true, grilling: true }, system: true,
+  });
+  const altExec = { providerId: 'antigravity', model: 'gemini-4-neon', reasoningLevel: 'high' };
+  const altDispatch = makeMessageDispatchHookContext({
+    thread: { id: 'sys-new-alt', status: 'pending' }, project: { id: 'project' }, initiator: 'user',
+    senderThreadId: null, parentThreadId: null, requestedExecution: altExec,
+    input: { text: 'Ускорить кластеризацию', blocks: [{ type: 'text', text: 'Ускорить кластеризацию', mentions: [] }] },
+  });
+  assert.equal((await hook(altDispatch)).action, 'proceed');
+  draftRows.set('sys-new-alt', [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'r-alt', target: { kind: 'thread-start' }, initiator: 'user', input: altDispatch.input.blocks, execution: altExec } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'r-alt' }, data: { clientRequestId: 'r-alt', providerThreadId: 's-alt' } },
+  ]);
+  const altInstructions = await live.harness.behavior.callAgentTool('handoff_start', {}, { threadId: 'sys-new-alt', projectId: 'project' });
+  assert.match(String(altInstructions), /\/aif-explore --grilling/);
+  await live.harness.behavior.emitThreadEvent('experimental_thread.events', {
+    thread: makeThreadResponse({ ...thread('sys-new-alt'), status: 'idle' }), sequence: 2,
+  });
+  const altRun = await live.harness.behavior.callRpc('handoffStatus', { threadId: 'sys-new-alt' }) as { request: string; phase: string };
+  assert.equal(altRun.request, 'Ускорить кластеризацию');
+  assert.equal(altRun.phase, 'grilling');
+
+  // 5. Cancelling a system draft suppresses binding on the next new thread (0 tokens).
   const draft2 = await live.harness.behavior.callRpc('prepareHandoffDraft', {
     projectId: 'project', previous: planner, research: { explore: false }, system: true,
   }) as { id: string };

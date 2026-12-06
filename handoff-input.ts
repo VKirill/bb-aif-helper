@@ -21,7 +21,7 @@ const interviewInstructions = 'с дословным сообщением вла
 
 export class HandoffInput {
   constructor(private bb: BbPluginApi, private store: HandoffStore, private runtime: HandoffRuntime,
-    private prepare: (threadId: string, patch?: Partial<Research>) => Promise<Context>, private answer: (run: HandoffRun, text: string, seq: number) => void) {}
+    private prepare: (threadId: string, patch?: Partial<Research>, systemDraft?: boolean) => Promise<Context>, private answer: (run: HandoffRun, text: string, seq: number) => void) {}
 
   private get db() { return this.store.db; }
   private read(threadId: string): Mode | null {
@@ -88,15 +88,23 @@ export class HandoffInput {
   // consumed from the start of its journal, without stopping the session being opened.
   async startDraft(threadId: string, draft: HandoffDraft, systemDraft = false) {
     if (this.read(threadId)) return;
-    const context = await this.prepare(threadId, draft.offered ? draft.research : undefined);
-    const selected = context.settings.explore ? context.settings.exploreModel : context.settings.planner;
-    if (context.projectId !== draft.projectId || !selected || selected.model !== draft.selected.model ||
-      selected.reasoningLevel !== draft.selected.reasoningLevel || context.settings.explore !== draft.research.explore ||
+    const context = await this.prepare(threadId, draft.offered ? draft.research : undefined, systemDraft);
+    const defaultSelected = context.settings.explore ? context.settings.exploreModel : context.settings.planner;
+    const selected = systemDraft ? draft.selected : defaultSelected;
+    if (context.projectId !== draft.projectId || !selected ||
+      (!systemDraft && (selected.model !== draft.selected.model || selected.reasoningLevel !== draft.selected.reasoningLevel)) ||
+      context.settings.explore !== draft.research.explore ||
       (context.settings.explore && context.settings.grilling !== draft.research.grilling))
       throw new Error('Настройки Handoff изменились. Включите Handoff заново в этом треде.');
+    const settings = systemDraft && context.settings.explore
+      ? { ...context.settings, exploreModel: selected }
+      : context.settings;
+    const research = systemDraft && context.settings.explore
+      ? { ...context.research, exploreModel: selected }
+      : context.research;
     if (draft.offered && context.research.offered)
-      this.db.prepare('INSERT OR REPLACE INTO handoff_thread_research VALUES (?,?)').run(threadId,JSON.stringify(draft.research));
-    this.save(threadId,{...off,...context,fromDraft:true,systemDraft,mode:'armed',since:0,activation:draft.id,localAif:false,planner:selected,
+      this.db.prepare('INSERT OR REPLACE INTO handoff_thread_research VALUES (?,?)').run(threadId,JSON.stringify({ ...draft.research, ...(systemDraft && context.settings.explore ? { exploreModel: selected } : {}) }));
+    this.save(threadId,{...off,...context,settings,research,fromDraft:true,systemDraft,mode:'armed',since:0,activation:draft.id,localAif:false,planner:selected,
       previous:draft.previous,runId:null,toAif:false});
   }
   async updateResearch(threadId: string, activation: string, patch?: Partial<Research>) {
