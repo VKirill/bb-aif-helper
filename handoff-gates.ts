@@ -224,8 +224,9 @@ export class GateLedger {
       this.save(run,'execution','rework',rework);
       this.move(run,'request_rework',reason,{phase:'implementing',taskId,reason:null,...(source==='owner'?{candidate:run.candidate,reviewRound:0,verifyRound:0}:{})},{role:'coder',taskId,round:run.revision,selection:coder,resume:'never',
         message:[
+          `${skillPrefix(c.settings.coder?.providerId)}aif-implement @${m.entry}`,
           `REWORK REQUEST (${scope}) — THIS IS THE PRIMARY TASK`,
-          `Fix ONLY ${scope} following ${skillPrefix(c.settings.coder?.providerId)}aif-implement rules. This rework request supersedes the checklist state of the plan — do NOT treat checked [x] items as "already done". Do NOT create FIX_PLAN, switch branches, commit, edit plan files, or delegate to other agents.`,
+          `Fix ONLY ${scope}. This rework request supersedes the checklist state of the plan — do NOT treat checked [x] items as "already done". Do NOT create FIX_PLAN, switch branches, commit, edit plan files, or delegate to other agents.`,
           ...handoffWorkerHeader(run.id, c.root),
           `Rework source: ${source}. Candidate: ${run.candidate}`,
           `Original request: ${run.request}`,
@@ -237,10 +238,11 @@ export class GateLedger {
           reason,
           'FINDINGS_AND_OBSERVED_BEHAVIOR',
           'Rework protocol:',
-          '1) Identify which files and code paths need to change to resolve the findings above.',
-          '2) Make the minimal set of changes required; do NOT refactor unrelated code.',
+          '1) FIRST, briefly restate the rework request in your own words (1-2 sentences), referencing specific files, functions, or finding IDs.',
+          '2) Identify which files and code paths need to change; make the minimal set of changes required (do NOT refactor unrelated code).',
           '3) Run the relevant tests/build checks and verify the fix.',
-          '4) In your final report, explicitly list which finding IDs were resolved and which remain unresolved (with reasons).',
+          '4) If a finding cannot be satisfied inside this workspace (e.g. requires an external push/deploy or contradicts an earlier decision), state so EXPLICITLY in your final report — do NOT silently skip it or claim "already done".',
+          '5) In your final report, explicitly list which finding IDs were resolved and which remain unresolved (with reasons).',
         ].join('\n')});
     }).immediate();
   }

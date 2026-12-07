@@ -64,7 +64,7 @@ test('fresh per-model read-only attempts share the verified candidate and aggreg
     const a=store.db.prepare("SELECT requested,message,resume FROM handoff_attempts WHERE role=?").get(role) as {requested:string;message:string;resume:string};
     assert.equal(JSON.parse(a.requested).model,model);assert.equal(a.resume,'never');assert.match(a.message,/^\/plan /);
     for(const word of ['FULL CHANGE','SINCE R1','Native Verify'])assert.ok(a.message.includes(word));
-    if(role==='security')assert.match(a.message,/not applicable|Git is disabled/i);
+    if(role==='security')assert.match(a.message,/^\/plan \$aif-security-checklist\b[\s\S]*(?:not applicable|Git is disabled)/i);
     assert.match(a.message,/HANDOFF_MODE: 1/);
     complete(role,report(role,files,role==='security'?[f]:[]));
   }
@@ -419,4 +419,55 @@ test('canonical core: git=true Review sends stat-only summary without inline dif
 
   const bypassReply = shellHintReply.replace('"test-bench ."', '"/aif-commit"');
   assert.throws(() => reviewSource('review', { ...rev, value: bypassReply }, store.get(run.id), ['src/shared.ts'], ['1', '2']), /suggested_next\.command/);
+
+  // Canonical closure-first convergence guard: if round 1 had blocker review.R1, and round 2 closes R1
+  // but introduces a brand-new blocker review.R2, Handoff stops rework ping-pong and escalates to manual review.
+  const cfRun = store.start({ threadId: 'cf-owner', hostId: 'h', environmentId: 'e', projectId: 'p', branch: null,
+    settings: resolveSettings(model, { git: true, check: false, tests: false, security: false, reviewLimit: 3 }),
+    request: 'cf', contextRefs: [], constraints: [], messageId: 'cf-start' });
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(cfRun.id);
+  const cfManifest: Manifest = { version: 'v1', entry: 'PLAN.md', format: 'x',
+    documents: [{ path: 'PLAN.md', text: '- [x] Task 1: app' }],
+    tasks: [{ id: 1, title: 'app', phase: 1, source: 'plan', detail: 'app', dependsOn: [], kind: 'code', files: ['src/a.ts'], done: true }],
+    verification: 'ok' };
+  reviewer.save(cfRun, 'execution', 'base', 'base');
+  reviewer.save(cfRun, 'review', 'previous', { round: 1, candidate: 'cand-r1' });
+  reviewer.save(cfRun, 'review_packet', 'att-r1', { candidate: 'cand-r1', round: 1, sources: [] });
+  reviewer.save(cfRun, 'review_finish', 'att-r1', {
+    candidate: 'cand-r1', items: [], decisions: [],
+    finished: { output: '', warnings: [], counters: {}, review: { items: [] } },
+    bbReply: { output: '', error: null, warning: null, gate: { schema_version: 1, gate: 'review', status: 'fail', blocking: true,
+      blockers: [{ id: 'review.R1', severity: 'error', file: 'src/a.ts', summary: 'Old bug' }], affected_files: ['src/a.ts'], suggested_next: null } },
+  });
+  reviewer.move(cfRun, 'fixture-v', 'ok', { phase: 'verify', taskId: '1', planVersion: 'v1', candidate: 'cand-r2', verifyRound: 1 },
+    { role: 'verify', taskId: '1', round: 1, selection: model, message: 'verify' });
+  const cfVer = reviewer.attempt(store.get(cfRun.id), 'verify', 1)!;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent',threadId='v' WHERE id=?").run(cfVer.id);
+  store.recordResult({ attemptId: cfVer.id, runId: cfRun.id, candidate: 'cand-r2', planVersion: 'v1', taskId: '1' }, 'Verify pass');
+  reviewer.save(store.get(cfRun.id), 'verify', cfVer.id, { decision: 'review' });
+  reviewer.move(store.get(cfRun.id), 'fixture-r2', cfVer.id, { phase: 'review', reviewRound: 2 });
+  const cfCtx = { root: '/checkout', settings: resolveSettings(model, { git: true, check: false, tests: false, security: false, reviewLimit: 3 }),
+    brief: {}, read: async () => cfManifest, write: async () => cfManifest, capture: async () => 'cand-r2',
+    diff: async () => ({ files: ['src/a.ts'], diff: 'diff --git a/src/a.ts b/src/a.ts\n+const x = 1;\n' }),
+    patch: async () => ({ id: '' }), apply: async () => {}, helper };
+  await reviewer.advance(store.get(cfRun.id), cfCtx);
+  const cfRev = reviewer.attempt(store.get(cfRun.id), 'review', 2)!;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent',threadId='r2' WHERE id=?").run(cfRev.id);
+  const cfReply = fence('handoff-review', {
+    candidate: 'cand-r2', round: 2, observations: 'R1 fixed, found new R2',
+    changes: [{ file: 'src/a.ts', taskId: '1', reason: 'fix', behavior: true }],
+    resolved: [{ id: 'review.R1', evidence: 'Fixed in src/a.ts', basisFiles: ['src/a.ts'] }],
+    items: [{ id: 'review.R2', section: 'critical', text: 'Brand new blocker', files: ['src/a.ts'],
+      input: 'in', expected: 'exp', actual: 'act', impact: 'imp', evidence: 'ev', mandatory: true, basisFiles: ['src/a.ts'], taskIds: [1] }],
+  }) + '\n' + fence('aif-gate-result', {
+    schema_version: 1, gate: 'review', status: 'fail', blocking: true, affected_files: ['src/a.ts'],
+    blockers: [{ id: 'review.R2', severity: 'error', file: 'src/a.ts', summary: 'Brand new blocker' }],
+    suggested_next: { command: '/aif-fix', reason: 'Fix R2' },
+  });
+  store.recordResult({ attemptId: cfRev.id, runId: cfRun.id, candidate: 'cand-r2', planVersion: 'v1', taskId: '1' }, cfReply);
+  await reviewer.advance(store.get(cfRun.id), cfCtx);
+  const afterCf = store.get(cfRun.id);
+  assert.equal(afterCf.phase, 'review', 'closure-first must stop rework ping-pong in review phase');
+  assert.match(afterCf.reason ?? '', /Все прежние блокеры Review закрыты.*review\.R2/);
+  assert.ok(reviewer.read(afterCf, 'manual', String(afterCf.revision)), 'closure-first must save manual review pause');
 });

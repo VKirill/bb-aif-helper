@@ -36,12 +36,53 @@ export function improveArguments(input: string) {
   return { list,peer,target,args:[...args,rest].filter(Boolean).join(' ') };
 }
 
+function replaceUniquePatch(text: string, before: string, after: string): string | null {
+  const parts = text.split(before);
+  if (parts.length === 2) return text.replace(before, () => after);
+  if (parts.length > 2) return null;
+  // Tolerate CRLF vs LF and trailing horizontal whitespace differences on whole-line blocks,
+  // while still requiring a single unambiguous match.
+  const normBefore = before.replace(/\r\n/g, '\n');
+  const trailingNl = normBefore.endsWith('\n');
+  const needles = (trailingNl ? normBefore.slice(0, -1) : normBefore)
+    .split('\n')
+    .map(line => line.replace(/[ \t]+$/, ''));
+  if (!needles.length) return null;
+  const lines: Array<{ norm: string; start: number; contentEnd: number; fullEnd: number }> = [];
+  let offset = 0;
+  for (const raw of text.match(/[^\n]*\n|[^\n]+/g) ?? []) {
+    const content = raw.replace(/\r?\n$/, '');
+    lines.push({
+      norm: content.replace(/[ \t]+$/, ''),
+      start: offset,
+      contentEnd: offset + content.length,
+      fullEnd: offset + raw.length,
+    });
+    offset += raw.length;
+  }
+  const hits: Array<{ start: number; end: number }> = [];
+  for (let i = 0; i <= lines.length - needles.length; i++) {
+    let ok = true;
+    for (let k = 0; k < needles.length; k++) {
+      if (lines[i + k].norm !== needles[k]) { ok = false; break; }
+    }
+    if (ok) {
+      const last = lines[i + needles.length - 1];
+      hits.push({ start: lines[i].start, end: trailingNl ? last.fullEnd : last.contentEnd });
+      if (hits.length > 1) return null;
+    }
+  }
+  if (hits.length !== 1) return null;
+  return text.slice(0, hits[0].start) + after + text.slice(hits[0].end);
+}
+
 export function changedDocuments(m: Manifest, proposals: Proposal[]) {
   const docs = m.documents.map(d => ({ ...d }));
   for (const p of proposals) for (const ed of p.edits) {
     const doc = docs.find(d => d.path === ed.path);
-    if (!doc || doc.text.split(ed.before).length !== 2) throw new Error('Правку ' + p.id + ' нельзя однозначно применить в ' + ed.path);
-    doc.text = doc.text.replace(ed.before,() => ed.after);
+    const next = doc ? replaceUniquePatch(doc.text, ed.before, ed.after) : null;
+    if (!doc || next === null) throw new Error('Правку ' + p.id + ' нельзя однозначно применить в ' + ed.path);
+    doc.text = next;
   }
   return docs;
 }

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
 import { HandoffStore } from '../handoff-store.ts';
-import { HandoffImprove, improveArguments } from '../handoff-improve.ts';
+import { changedDocuments, HandoffImprove, improveArguments } from '../handoff-improve.ts';
 import type { Manifest } from '../handoff-plan-model.ts';
 import { resolveSettings, type Profile } from '../handoff-settings.ts';
 
@@ -76,4 +76,15 @@ test('a change during peer review invalidates its findings',async t=>{
   await f.step();assert.equal(f.run().planVersion,'v1');
   f.reply('peer',{version:'v1',additions:[],opinions:[{id:'A',verdict:'approve',reason:'да'}]});await f.step();
   assert.equal(f.run().planVersion,'v8');await f.step();assert.equal(f.text(),'внешний');
+});
+
+test('changedDocuments tolerates CRLF and trailing whitespace on unique blocks while rejecting ambiguity',()=>{
+  const base: Manifest = { version:'v1', entry:'plan.md', format:'x',
+    documents:[{ path:'plan.md', text:'## Tasks  \r\n- [ ] Task 1: alpha   \r\n- [ ] Task 2: beta\r\n' }],
+    tasks:[], verification:'' };
+  const patched = changedDocuments(base, [proposal('W1', '## Tasks\n- [ ] Task 1: alpha', '## Tasks\n- [ ] Task 1: alpha refined')]);
+  assert.match(patched[0].text, /Task 1: alpha refined\r\n- \[ \] Task 2: beta/);
+
+  const dup: Manifest = { ...base, documents:[{ path:'plan.md', text:'line A  \nline A\n' }] };
+  assert.throws(() => changedDocuments(dup, [proposal('W2', 'line A', 'line B')]), /нельзя однозначно применить/);
 });

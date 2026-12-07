@@ -22,8 +22,10 @@ export function coderEffect(run:HandoffRun,m:Manifest,t:Task,c:GroupContext,grou
   if(!c.settings.coder)throw new Error('Выберите модель кодера.');
   const copy=group.ids.length>1 ? {basePath:group.root,ref:group.sha!,name:'handoff-'+run.id+'-'+run.revision+'-'+t.id}:undefined;
   const message = [
-    `Implement ONLY the assigned Task ${t.id} following ${skillPrefix(c.settings.coder.providerId)}aif-implement rules. Do not execute other tasks, spawn child threads, commit/push, or switch branches. The coordinator owns the plan checklist — treat plan files as read-only.`,
+    `${skillPrefix(c.settings.coder.providerId)}aif-implement @${m.entry}`,
+    `Implement ONLY the assigned Task ${t.id}. Do not execute other tasks, spawn child threads, commit/push, or switch branches. The coordinator owns the plan checklist — treat plan files as read-only.`,
     ...handoffWorkerHeader(run.id, copy ? null : (c.root ?? null)),
+    'HANDOFF_SKIP_REVIEW: 0',
     `Original request: ${run.request}`,
     'Brief and constraints: ' + compactBrief(c.brief),
     `Plan: @${m.entry} · document set version ${m.version}`,

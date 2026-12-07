@@ -395,7 +395,7 @@ export class HandoffReview extends GateLedger{
         const instructions={
           review:`${checkCommands(c.settings).review} in draft-preparation mode. Hand off the draft to the coordinator before prepare/dispatch/finish — Handoff orchestrates all additional roles. Review changed code for correctness, regression risks, performance, and maintainability.`,
           tests:'Audit test quality. Report protected behaviors, real defects, prior coverage, weakened assertions, excessive mocking, and coverage gaps. Compare existing checks before and after the change.',
-          security:`Perform a read-only static security audit using ${skillPrefix(selection.providerId)}aif-security-checklist on the changed code and diff (auth, validation, secrets, injection, unsafe shell/file handling). `+(c.settings.git?'Use available project evidence.':'Git is disabled — skip scripts/audit.sh and all Git commands (tracking .env is not applicable); verify all remaining applicable criteria against the workspace snapshot.'),
+          security:`${skillPrefix(selection.providerId)}aif-security-checklist\nPerform a read-only static security audit on the changed code and diff (auth, validation, secrets, injection, unsafe shell/file handling). `+(c.settings.git?'Use available project evidence.':'Git is disabled — skip scripts/audit.sh and all Git commands (tracking .env is not applicable); verify all remaining applicable criteria against the workspace snapshot.'),
         };
         const diffSection = c.settings.git
           ? [
@@ -606,6 +606,21 @@ export class HandoffReview extends GateLedger{
       this.move(run,'accepted',intent.key,{phase:'done',reason:intent.reason});
     }).immediate();
   }
+  private priorBlockingIds(run:HandoffRun):Set<string>{
+    const previous=this.read<{round:number;candidate:string}>(run,'review','previous');
+    if(!previous||run.reviewRound<=1)return new Set();
+    const row=this.db.prepare(`SELECT f.value FROM handoff_versions p JOIN handoff_versions f
+      ON f.runId=p.runId AND f.kind='review_finish' AND f.version=p.version
+      WHERE p.runId=? AND p.kind='review_packet' AND json_extract(p.value,'$.candidate')=? AND json_extract(p.value,'$.round')=?
+      ORDER BY p.rowid DESC LIMIT 1`).get(run.id,previous.candidate,previous.round) as {value:string}|undefined;
+    if(!row)return new Set();
+    const saved=JSON.parse(row.value) as SavedReview;
+    const ids=new Set<string>(saved.bbReply?.gate?.blockers.map(b=>b.id)??[]);
+    for(const d of saved.decisions??[]){
+      if(d.assessment==='UNCLEAR'&&saved.items?.some(i=>i.id===d.id&&i.mandatory))ids.add(d.id);
+    }
+    return ids;
+  }
   async advance(run:HandoffRun,c:ReviewContext){
     if(this.read(run,'manual',String(run.revision)))return;
     const intent=this.read<Parameters<HandoffReview['finishAccepted']>[2]>(run,'accepting',run.candidate!);
@@ -631,6 +646,7 @@ export class HandoffReview extends GateLedger{
       await this.finishAccepted(run,c,intent);
       return;
     }
+    const priorBlockers=this.priorBlockingIds(run);
     this.db.transaction(()=>{
       this.save(run,'review','previous',{round:packet.round,candidate:packet.candidate});
       const blockers=result.bbReply.gate?.blockers??[];
@@ -639,6 +655,18 @@ export class HandoffReview extends GateLedger{
       const open=new Map(unclear.map(item=>[item.id,item]));
       for(const item of result.finished.review.items){
         if(blockerIds.has(item.id)||result.bbReply.gate?.status==='warn')open.set(item.id,item);
+      }
+      // Canonical closure-first convergence guard (matches upstream reviewGate.ts):
+      // when all prior blockers were resolved but Review introduces brand-new blockers,
+      // stop rework ping-pong and escalate to manual owner review.
+      if(verdict.decision==='rework_requested' && priorBlockers.size>0){
+        const currentIds=new Set([...blockerIds,...unclear.map(item=>item.id)]);
+        const stillBlocking=[...currentIds].filter(id=>priorBlockers.has(id));
+        const newBlockers=[...currentIds].filter(id=>!priorBlockers.has(id));
+        if(stillBlocking.length===0 && newBlockers.length>0){
+          verdict={decision:'manual_review_required',
+            reason:`Все прежние блокеры Review закрыты, но найдены новые (${newBlockers.join(', ')}) — требуется решение владельца. ${verdict.reason}`};
+        }
       }
       const scopes=[...open.values()].map(item=>({id:item.id,taskIds:item.taskIds,files:item.files.length?item.files:item.basisFiles}));
       if(failed && !scopes.length && !blockers.length)scopes.push({id:failed.command,taskIds:undefined,files:[]});

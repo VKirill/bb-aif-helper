@@ -121,28 +121,38 @@ export class HandoffPlanning {
       if (savedAnswer) feedback = 'Owner answered the planning question: ' + savedAnswer;
       else {
         try {
-          const result = answer.parse(reportBlock('handoff-plan',attempt.value));
-          if (result.kind === 'question') {
-            const latest = await this.bb.sdk.threads.events.list({ threadId: run.threadId, order: 'desc', limit: '1' });
-            this.db.transaction(() => {
-              this.save(run,'question_after',attempt.id,latest[0]?.seq ?? 0);
-              this.store.transition(this.event(run,'owner_question',attempt.id),{ question: [result.question,...result.options].join('\n'), reason: null });
-            }).immediate();
-            return;
+          let writtenEntry: string | null = null;
+          if (/^```handoff-plan\b/m.test(attempt.value)) {
+            const result = answer.parse(reportBlock('handoff-plan',attempt.value));
+            if (result.kind === 'question') {
+              const latest = await this.bb.sdk.threads.events.list({ threadId: run.threadId, order: 'desc', limit: '1' });
+              this.db.transaction(() => {
+                this.save(run,'question_after',attempt.id,latest[0]?.seq ?? 0);
+                this.store.transition(this.event(run,'owner_question',attempt.id),{ question: [result.question,...result.options].join('\n'), reason: null });
+              }).immediate();
+              return;
+            }
+            if (result.entry !== p.destination.entry) throw new Error('Путь результата отличается от зарезервированного.');
+            writtenEntry = result.entry;
+          } else {
+            // Canonical fallback (matches upstream planner.ts readPlanFromDisk): if the planner
+            // wrote a valid plan directly to the reserved entry path but omitted the handoff-plan
+            // JSON fence, load and validate the file from disk instead of wasting a retry turn.
+            writtenEntry = p.destination.entry;
           }
-          if (result.entry !== p.destination.entry) throw new Error('Путь результата отличается от зарезервированного.');
           const manifest = await this.ops.load(run,p.options,p.destination,p.brief);
           this.db.transaction(() => {
             this.save(run,'plan',manifest.version,manifest);
             this.store.transition(this.event(run,'plan_format',manifest.version),{ planVersion: manifest.version, phase: s.improve ? 'improving' : 'plan_ready', reason: null });
           }).immediate();
+          void writtenEntry;
           return;
         } catch (e) { feedback = 'Fix the plan or final handoff-plan block: ' + (e instanceof Error ? e.message : String(e)); }
       }
     } else await this.ops.prepare(run,p.options,p.destination);
     const d = p.destination;
     const prompt = [
-      `${skillPrefix(s.planner?.providerId)}aif-plan ${s.planMode}`,
+      `${skillPrefix(s.planner?.providerId)}aif-plan ${s.planMode} @${d.entry}`,
       ...handoffWorkerHeader(run.id, d.checkout, s.git ? { branchPrepared: d.prepared, branchName: d.branch } : undefined),
       'Effective configuration for this run only: ' + JSON.stringify({ git:{ enabled:s.git,create_branches:false },paths:{ plan:d.plan,plans:d.plans } }),
       `Selected topic slug: ${p.options.slug}. Always write the final plan to ${d.entry}.`,

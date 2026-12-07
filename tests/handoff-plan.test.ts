@@ -516,6 +516,7 @@ test('question, verified quote and planner packet survive reload without restart
     store.recordResult({attemptId:a.id,runId:run.id,taskId:null,candidate:null,planVersion:null},fence('handoff-plan',value));
   }
   assert.match(attempt().message,/Второй — два элемента/); assert.doesNotMatch(attempt().message,/HANDOFF_BRANCH_PREPARED/);
+  assert.match(attempt().message,/^\$aif-plan full @/);
   result({kind:'question',question:'Какой цвет?',options:['Синий','Зелёный']}); await engine.advance('owner');
   h = await h.harness.lifecycle.reload(plugin); ({store,engine}=setup());
   assert.match(store.get(run.id).question!,/Какой цвет/);
@@ -526,7 +527,11 @@ test('question, verified quote and planner packet survive reload without restart
   assert.match(attempt().message,/HANDOFF_MODE: 1/);
   const o = {...initial(),runId:run.id};
   const dest = await planDestination({root,options:o}); await write(root,dest.entry,body(o));
-  result({kind:'written',entry:dest.entry}); await engine.advance('owner');
+  // Even without a handoff-plan JSON fence, planner falls back to reading the valid plan file from disk.
+  const noFenceAttempt = attempt();
+  store.db.prepare("UPDATE handoff_attempts SET state='sent' WHERE id=?").run(noFenceAttempt.id);
+  store.recordResult({attemptId:noFenceAttempt.id,runId:run.id,taskId:null,candidate:null,planVersion:null},'Plan saved to ' + dest.entry);
+  await engine.advance('owner');
   assert.equal(store.get(run.id).phase,'plan_ready');
   assert.equal(store.db.prepare("SELECT id FROM handoff_attempts WHERE role='grilling'").all().length,1);
   store.db.prepare("UPDATE handoff_settings SET value=json_set(value,'$.control','manual') WHERE runId=?").run(run.id);
