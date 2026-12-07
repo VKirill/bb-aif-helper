@@ -722,7 +722,7 @@ test('P0-2 & P1-A4: Original Request with Markdown headings validates, planner r
   store.db.prepare("INSERT INTO handoff_versions VALUES (?,'planning','packet',?)").run(run2.id, JSON.stringify({
     options: { ...options, runId: run2.id }, destination: d, brief,
   }));
-  store.transition({ runId: run2.id, revision: 1, phase: 'grilling', eventId: 'p0', decision: 'plan', basis: 'test' }, { phase: 'planning' }, undefined, { checkout: root, artifact: root + '/other.md', exists: false });
+  store.transition({ runId: run2.id, revision: 1, phase: 'grilling', eventId: 'p0', decision: 'plan', basis: 'test' }, { phase: 'planning' }, undefined, { checkout: root + '-cap', artifact: root + '-cap/PLAN.md', exists: false });
   const planning = new HandoffPlanning(store, h.bb, {
     destination: async () => d,
     prepare: async () => ({ ok: true as const }),
