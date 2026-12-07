@@ -17,7 +17,7 @@ type Mode = View & { since: number; readThrough?: number; projectId: string; env
 type Rows = Awaited<ReturnType<BbPluginApi['sdk']['threads']['events']['list']>>;
 type Context = { projectId: string; environmentId: string; hostId: string; branch: string | null; threadProviderId?: string | null; settings: Settings; nativeGrilling: boolean; research: NonNullable<View['research']> };
 const settledStatus = (status?: string | null) => status === 'idle' || status === 'error';
-const isThreadNotFound = (error: unknown) => {
+export const isThreadNotFound = (error: unknown) => {
   const status = typeof error === 'object' && error !== null && 'status' in error ? (error as { status?: unknown }).status : null;
   if (status === 404) return true;
   const msg = error instanceof Error ? error.message : String(error ?? '');

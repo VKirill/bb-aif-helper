@@ -3334,7 +3334,7 @@ function HandoffRunCard() {
       {['done','verified'].includes(current.phase) && outcome?.summary && <p className="m-0 break-words text-xs text-muted-foreground">{outcome.summary}</p>}
       {outcome && (current.phase==='done'||outcome.manual) && (() => {
         const guidance = current.phase !== 'done' && outcome.manual
-          ? handoffRecoveryGuidance(current.reason, current.phase, current.taskId)
+          ? handoffRecoveryGuidance(current.reason, current.phase, current.taskId, { isRecovery: outcome.recovery })
           : null;
         return <div className="flex flex-col gap-2">
           {outcome.recoveryFix?.state === 'running' ? (
@@ -3445,7 +3445,7 @@ function HandoffRunCard() {
             onChange={event=>setComment(event.target.value)}
           />
           <div className="flex flex-wrap items-center gap-1.5">
-            {(current.phase==='done'?['approve_done','request_changes'] as const:current.phase==='review'&&outcome?.manual?['restart','approve_done'] as const:['restart'] as const).map(action=>
+            {(current.phase==='done'?['approve_done','request_changes'] as const:outcome?.manualReview?['restart','approve_done'] as const:['restart'] as const).map(action=>
               <Button key={action} size="sm" variant={(action==='approve_done' && current.phase==='done') || (action==='restart' && !!comment.trim()) ? 'default' : 'outline'} disabled={fixingRecovery || (action!=='approve_done'&&!comment.trim())} onClick={async()=>{
                 try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment});setComment('');setError('');}
                 catch(e){setError(e instanceof Error?e.message:String(e));}

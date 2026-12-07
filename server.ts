@@ -6,7 +6,7 @@ import { HandoffReady } from './handoff-ready.ts';
 import { HandoffImprove } from './handoff-improve.ts';
 import type { HandoffRun } from './model.ts';
 import { HandoffPlanning } from './handoff-planning.ts';
-import { HandoffInput } from './handoff-input.ts';
+import { HandoffInput, isThreadNotFound } from './handoff-input.ts';
 import { setTimeout as wait } from 'node:timers/promises';
 import { researchSchema, type Research, profileSchema, selection as roleSelection, resolveSettings, enabledRoles, roleNames, type Scope, type Profile, type Settings, type ProjectGit, projectGitSchema, delegationToHandoffLayer, isGitInherited, stripSharedRoleOverrides } from './handoff-settings.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
@@ -266,7 +266,12 @@ export default async function plugin(bb: BbPluginApi) {
             }
           }
         } catch (error) {
-          bb.log.warn(`handoff recovery-fix poll failed run=${run.id}: ${errMessage(error)}`);
+          if (isThreadNotFound(error)) {
+            saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Тред исправления был удалён до завершения.' });
+            bb.rpc.experimental_invalidate([threadTag(threadId)]);
+          } else {
+            bb.log.warn(`handoff recovery-fix poll failed run=${run.id}: ${errMessage(error)}`);
+          }
         }
       }
       return;
@@ -1482,8 +1487,12 @@ export default async function plugin(bb: BbPluginApi) {
           ...(roundRoles.has(a.role)&&typeof a.round==='number'&&a.round>0?{round:a.round}:{}),
         }];
       }):[];
-      const fix=run && handoff.recovery(run) ? readRecoveryFix(run) : null;
-      return {manual:!!(run && (handoff.recovery(run) || reviewer.read(run,'manual',String(run.revision)))),
+      const recovery=run ? handoff.recovery(run) : null;
+      const manualGate=run ? reviewer.read(run,'manual',String(run.revision)) : null;
+      const fix=run && recovery ? readRecoveryFix(run) : null;
+      return {manual:!!(recovery || manualGate),
+        manualReview:!!(run && run.phase==='review' && !recovery && manualGate),
+        recovery:!!recovery,
         ...(task?{coordinatorTask:{id:task.id,title:task.title,canWaive:task.kind==='commit'&&settings?.git===false}}:{}),
         ...(fix?{recoveryFix:{threadId:fix.threadId,label:fix.label,state:fix.state,error:fix.error??null}}:{}),
         summary:out?[out.reason,'Коммит '+out.commit.status+(out.commit.sha?' '+out.commit.sha:''),...out.warnings,...results.coordinatorNotes(run!)].join(' · '):null,

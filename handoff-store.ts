@@ -90,6 +90,9 @@ export class HandoffStore {
       const rebuildOversized=!!(previous && previous.state==='failed' && ['review','tests','security','check'].includes(previous.role) && previous.message.length>120_000);
       if(rebuildOversized){
         this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE id=?").run(previous.id);
+        if(previous.role==='check'){
+          this.db.prepare("DELETE FROM handoff_versions WHERE runId=? AND kind='review_prepared'").run(run.id);
+        }
         this.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'resume-'+run.revision,decision:'resume_phase',basis:comment},{reason:null});
         return;
       }

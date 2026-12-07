@@ -245,3 +245,80 @@ test('reviewSource and collect accept bare string blocker IDs and pre-prefixed i
   assert.equal(store.get(run.id).phase, 'done');
   assert.equal(store.get(run.id).reason, 'Accepted after manual review');
 });
+
+test('compactReviewDiff handles candidateDiff worktree/index headers, binary blobs, and git diff cleanly, and oversized check resume clears review_prepared cache', async t => {
+  const candidateStyle = [
+    'diff worktree "src/a.ts" file 100644 h1 → file 100644 h2',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,1 +1,300 @@',
+    ...Array(200).fill('+const a = 1;'),
+    'diff index "src/a.ts" file 100644 h1 → file 100644 h3',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,1 +1,1 @@',
+    '+export const staged = true;',
+    'diff worktree "assets/logo.png" absent - - → file 100644 h4',
+    'Binary blobs - h4',
+    'before-base64 ',
+    'after-base64 ' + 'QUFB'.repeat(400),
+    'diff worktree "bun.lockb" file 100644 h5 → file 100644 h6',
+    'Binary blobs h5 h6',
+    'before-base64 ' + 'QkJC'.repeat(200),
+    'after-base64 ' + 'Q0ND'.repeat(200),
+    'diff worktree "src/focus.ts" file 100644 h7 → file 100644 h8',
+    '--- a/src/focus.ts',
+    '+++ b/src/focus.ts',
+    '@@ -1,1 +1,1 @@',
+    '+export const ok = true;',
+  ].join('\n');
+  const compactCandidate = compactReviewDiff(
+    candidateStyle,
+    ['src/a.ts', 'assets/logo.png', 'bun.lockb', 'src/focus.ts'],
+    2000,
+    new Set(['src/focus.ts']),
+  );
+  assert.doesNotMatch(compactCandidate, /unknown \(\+0\/-0\)/);
+  assert.match(compactCandidate, /- assets\/logo\.png \(binary omitted\)/);
+  assert.match(compactCandidate, /- bun\.lockb \(binary, lockfile omitted\)/);
+  assert.doesNotMatch(compactCandidate, /after-base64 QUFB/);
+  assert.match(compactCandidate, /diff worktree "src\/focus\.ts"/);
+  assert.match(compactCandidate, /export const ok = true/);
+
+  const gitDiff = [
+    'diff --git a/src/one.ts b/src/one.ts',
+    'index 111..222 100644',
+    '--- a/src/one.ts',
+    '+++ b/src/one.ts',
+    '@@ -1 +1,120 @@',
+    ...Array(120).fill('+const one = 1;'),
+    'diff --git a/src/two.ts b/src/two.ts',
+    'index 333..444 100644',
+    '--- a/src/two.ts',
+    '+++ b/src/two.ts',
+    '@@ -1 +1 @@',
+    '+const two = 2;',
+  ].join('\n');
+  const compactGit = compactReviewDiff(gitDiff, ['src/one.ts', 'src/two.ts'], 1800, new Set(['src/two.ts']));
+  assert.equal((compactGit.match(/^- src\/one\.ts /gm) ?? []).length, 1);
+  assert.equal((compactGit.match(/^- src\/two\.ts /gm) ?? []).length, 1);
+  assert.match(compactGit, /diff --git a\/src\/two\.ts b\/src\/two\.ts[\s\S]*const two = 2/);
+
+  const h = createFakePluginHost({ pluginId: 'aif-chat', experimental_hostEntry: true, agentSkillIds: ['aif-chat'] });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const settings = resolveSettings({ providerId: 'codex', model: 'm', reasoningLevel: null }, { git: false });
+  const run = store.start({ threadId: 'owner', projectId: 'p', environmentId: 'e', hostId: 'h', branch: null, settings, request: 'req', messageId: 'm2', contextRefs: [], constraints: [] });
+  const moved = store.transition({ runId: run.id, phase: run.phase, revision: run.revision, eventId: 'chk', decision: 'chk', basis: 'chk' }, { phase: 'review', candidate: 'c1', planVersion: 'p1', reviewRound: 1 }, {
+    role: 'check', round: 1, taskId: null, selection: settings.reviewer!, message: 'Y'.repeat(130_000), resume: 'never',
+  });
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'review_prepared','rev-attempt-1',?)").run(run.id, JSON.stringify({ huge: true }));
+  const bad = store.db.prepare("SELECT id FROM handoff_attempts WHERE runId=? AND role='check'").get(run.id) as { id: string };
+  store.db.prepare("UPDATE handoff_attempts SET state='failed' WHERE id=?").run(bad.id);
+  const { HandoffAttemptError } = await import('../handoff-store.ts');
+  store.pause(moved, new HandoffAttemptError(bad.id, 'Context overflow'));
+  store.resume(store.get(run.id), 'Повторить check');
+  assert.equal((store.db.prepare('SELECT state FROM handoff_attempts WHERE id=?').get(bad.id) as { state: string }).state, 'cancelled');
+  assert.equal(store.db.prepare("SELECT 1 FROM handoff_versions WHERE runId=? AND kind='review_prepared'").get(run.id), undefined);
+});

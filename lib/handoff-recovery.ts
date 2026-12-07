@@ -22,6 +22,7 @@ export function handoffRecoveryGuidance(
   reason: string | null | undefined,
   phase: string,
   taskId?: string | null,
+  options?: { isRecovery?: boolean },
 ): RecoveryGuidance {
   const text = (reason ?? '').trim();
   const dirtyFile = DIRTY_FILE_RE.exec(text)?.[1]?.trim();
@@ -126,7 +127,7 @@ export function handoffRecoveryGuidance(
     };
   }
 
-  if (phase === 'verify' && /Нет подтверждения чтения всех документов|Нет результата обязательных критериев|Отсутствуют свидетельства Verify|Нет итогового Verify gate|Verify проверял другую редакцию/i.test(text)) {
+  if (phase === 'verify' && !options?.isRecovery && /Нет подтверждения чтения всех документов|Нет результата обязательных критериев|Отсутствуют свидетельства Verify|Нет итогового Verify gate|Verify проверял другую редакцию/i.test(text)) {
     return {
       hint: 'Предыдущий прогон Verify не прошёл проверку формата или журнала команд BB. Можно сразу перезапустить Verify с новыми правилами или отправить конкретные задачи (Task N) в доработку:',
       placeholder: 'Task N и описание исправления (если хотите сразу отправить в доработку)',
@@ -148,6 +149,29 @@ export function handoffRecoveryGuidance(
     };
   }
 
+  const isTechnicalFailure = !!options?.isRecovery || /Попытка прервана|не содержит отчёта|не подтверждены журналом|не проявляет активности|Сбой|Проверяющий не завершил работу|Перепроверка прервана|В журнале Review отсутствует команда|context overflow|Превышен лимит контекста|Не хватает материалов по блокеру|Нет действительного .* gate|Ответ относится к другой версии/i.test(text);
+  if (isTechnicalFailure && !/Укажите Task N/i.test(text)) {
+    return {
+      hint: 'Фоновая попытка прервалась или завершилась технической ошибкой. Можно сразу повторить шаг в один клик:',
+      placeholder: 'Или введите уточняющий комментарий для повтора',
+      options: [
+        {
+          id: 'retry-full',
+          label: 'Повторить шаг и проверки',
+          comment: 'Повтори попытку целиком и прогони все обязательные проверки.',
+          mode: 'instant_resume',
+          recommended: true,
+        },
+        {
+          id: 'continue-current',
+          label: 'Продолжить с текущими файлами',
+          comment: 'Продолжи с учётом текущего состояния рабочей папки и заверши проверку.',
+          mode: 'instant_resume',
+        },
+      ],
+    };
+  }
+
   if (/Укажите Task N/i.test(text) || phase === 'verify' || phase === 'review') {
     const mentioned = [...new Set([...text.matchAll(/"taskIds"\s*:\s*\[([^\]]+)\]/g)].flatMap(m => [...m[1].matchAll(/\d+/g)].map(n => n[0])))];
     const targetTasks = mentioned.length ? mentioned : [taskId?.trim() || '1'];
@@ -164,7 +188,7 @@ export function handoffRecoveryGuidance(
           mode: 'fill_comment',
           recommended: true,
         },
-        ...(phase === 'verify' ? [{
+        ...(phase === 'verify' && !options?.isRecovery ? [{
           id: 'reverify-fallback',
           label: 'Перезапустить Verify',
           comment: 'Повторный запуск Verify.',
@@ -175,28 +199,6 @@ export function handoffRecoveryGuidance(
           comment: `${commentTasks}: проверь критерии плана и обнови отчёт без лишних правок.`,
           mode: 'fill_comment' as const,
         }]),
-      ],
-    };
-  }
-
-  if (/Попытка прервана|не содержит отчёта|не подтверждены журналом|не проявляет активности|Сбой/i.test(text)) {
-    return {
-      hint: 'Фоновая попытка прервалась или не подтвердила проверки. Можно сразу повторить шаг в один клик:',
-      placeholder: 'Или введите уточняющий комментарий для повтора',
-      options: [
-        {
-          id: 'retry-full',
-          label: 'Повторить шаг и проверки',
-          comment: 'Повтори попытку целиком и прогони все обязательные проверки.',
-          mode: 'instant_resume',
-          recommended: true,
-        },
-        {
-          id: 'continue-current',
-          label: 'Продолжить с текущими файлами',
-          comment: 'Продолжи с учётом текущего состояния рабочей папки и заверши проверку.',
-          mode: 'instant_resume',
-        },
       ],
     };
   }

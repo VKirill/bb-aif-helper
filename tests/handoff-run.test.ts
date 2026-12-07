@@ -517,3 +517,68 @@ test('HandoffInput abandons a deleted (404) thread instead of retrying forever',
   assert.equal(input.view('thr_deleted_404').mode, 'off');
   assert.equal(store.get(run.id).stopping, true);
 });
+
+test('handoffOutcome distinguishes technical review recovery from manual review pause, recovery guidance retries crashes in verify/review, and 404 unlocks recoveryFix', async t => {
+  const { handoffRecoveryGuidance } = await import('../lib/handoff-recovery.ts');
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const run = store.start(origin);
+  const inReview = store.transition({ runId: run.id, revision: run.revision, phase: run.phase, eventId: 'to-review', decision: 'review', basis: 'test' }, { phase: 'review' });
+
+  // Technical pause (recovery) in phase === 'review' must NOT expose manualReview=true.
+  store.pause(inReview, new Error('Проверяющий не завершил работу.'));
+  const paused = store.get(run.id);
+  const techOutcome = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as { manual: boolean; manualReview?: boolean; recovery?: boolean };
+  assert.equal(techOutcome.manual, true);
+  assert.equal(techOutcome.recovery, true);
+  assert.equal(techOutcome.manualReview, false);
+
+  // Technical crash in review or verify must offer 1-click instant_resume instead of Task N.
+  for (const [phase, reason] of [
+    ['review', 'Проверяющий не завершил работу.'],
+    ['review', 'Перепроверка прервана.'],
+    ['review', 'В журнале Review отсутствует команда: npm test'],
+    ['verify', 'Попытка прервана.'],
+  ] as const) {
+    const g = handoffRecoveryGuidance(reason, phase, '4', { isRecovery: true });
+    assert.equal(g.options[0].mode, 'instant_resume', `expected instant_resume for ${phase}: ${reason}`);
+  }
+  const manualVerifyGuidance = handoffRecoveryGuidance('Укажите Task N для исправления Verify.', 'verify', '4', { isRecovery: false });
+  assert.equal(manualVerifyGuidance.options[0].mode, 'fill_comment');
+  assert.equal(manualVerifyGuidance.options[1].mode, 'reverify');
+
+  // If recoveryFix child thread returns 404, polling marks it failed so manual UI unlocks.
+  store.db.prepare('INSERT INTO handoff_modes VALUES (?,?)').run(origin.threadId, JSON.stringify({
+    mode: 'active', since: 0, projectId: origin.projectId, environmentId: origin.environmentId,
+    hostId: origin.hostId, branch: 'main', settings: {}, runId: run.id, toAif: false,
+    previous: null, planner: null, activation: 'act', reason: null, localAif: false,
+  }));
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'recovery_fix',?,?)").run(
+    run.id, String(paused.revision), JSON.stringify({ threadId: 'thr_gone_404', label: 'Fix', resumeComment: 'done', state: 'running', error: null }),
+  );
+  h.harness.sdk.stub('threads.get', ({ threadId }: { threadId: string }) => {
+    if (threadId === 'thr_gone_404') throw Object.assign(new Error('HTTP 404: Thread not found'), { status: 404 });
+    return makeThreadResponse({ id: threadId, projectId: origin.projectId, environmentId: origin.environmentId, status: 'idle' });
+  });
+  h.harness.sdk.stub('threads.events.list', () => []);
+  await h.harness.behavior.emitThreadEvent('experimental_thread.events', {
+    thread: makeThreadResponse({ id: 'thr_gone_404', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'idle' }),
+    sequence: 1,
+  });
+  const after404 = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as { recoveryFix?: { state: string; error: string | null } };
+  assert.equal(after404.recoveryFix?.state, 'failed');
+  assert.match(after404.recoveryFix?.error ?? '', /удалён/i);
+
+  // Genuine manual Review pause (without recovery) exposes manualReview=true.
+  store.resume(paused, 'Повторить');
+  const resumed = store.get(run.id);
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'manual',?,?)").run(
+    run.id, String(resumed.revision), JSON.stringify({ reason: 'Manual review required' }),
+  );
+  const manualOutcome = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as { manual: boolean; manualReview?: boolean; recovery?: boolean };
+  assert.equal(manualOutcome.manual, true);
+  assert.equal(manualOutcome.recovery, false);
+  assert.equal(manualOutcome.manualReview, true);
+});
