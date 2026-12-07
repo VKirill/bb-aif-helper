@@ -3289,7 +3289,7 @@ function HandoffRunCard() {
       )}
       {activityHint && <p className="m-0 text-xs text-muted-foreground">{activityHint}</p>}
       {current.taskId && !activityHint?.includes(`задача ${current.taskId}`) && <small className="text-xs font-medium text-muted-foreground">Задача {current.taskId}</small>}
-      {current.reason && <span className="break-words text-xs text-muted-foreground">{current.reason}</span>}
+      {current.reason && !(['done', 'verified'].includes(current.phase) && outcome?.summary?.startsWith(current.reason)) && <span className="break-words text-xs text-muted-foreground">{current.reason}</span>}
       {current.question && (
         current.phase === 'grilling'
           ? <span className="text-xs text-muted-foreground">Ответьте на вопросы исследования выше, чтобы перейти к планированию.</span>

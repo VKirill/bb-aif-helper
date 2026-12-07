@@ -364,12 +364,13 @@ test('completed Handoff card shows local result, sessions and explicit owner act
   const calls:unknown[]=[];
   const slot=renderSlot(banner,{}, {composer:{scope:{kind:'thread',threadId:'owner'}},rpc:{
     handoffMode:()=>({mode:'off',previous:null,activation:null,planner:null,reason:null,localAif:null}),
-    handoffStatus:()=>({id:'run',phase:'done',revision:42,candidate:'candidate',planVersion:'v'}),
+    handoffStatus:()=>({id:'run',phase:'done',revision:42,candidate:'candidate',planVersion:'v',reason:'Review принят'}),
     handoffAttempts:()=>[],handoffOutcome:()=>({manual:false,summary:'Review принят · Коммит not_required',sources:[{role:'review',threadId:'review-2'}]}),
     outcomeAction:input=>{calls.push(input);return {};},
   }});
   try{
     await slot.findByText(/Коммит not_required/);
+    assert.equal(slot.queryAllByText(/Review принят/).length, 1);
     const reviewBtn = await slot.findByRole('button', { name: 'Ревью' });
     assert.match(reviewBtn.getAttribute('title') ?? '', /review-2/);
     const metadata=slot.getByText(/ID запуска/).closest('details')!;
