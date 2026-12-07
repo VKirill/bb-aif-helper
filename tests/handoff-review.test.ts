@@ -390,4 +390,15 @@ test('canonical core: git=true Review sends stat-only summary without inline dif
   assert.ok(validated);
   assert.equal(validated.items.length, 0, 'resolved finding must not be resurrected as (confidence: low)');
   assert.equal(validated.finished.output.includes('review-validation-failed'), false);
+
+  // Comma-separated multi-task changes[].taskId (e.g. "1,2") expands cleanly and validates against tasks.
+  const multiTaskReply = fence('handoff-review', {
+    candidate: 'new', round: 1, observations: 'Shared helper',
+    changes: [{ file: 'src/shared.ts', taskId: '1,2', reason: 'Shared helper', behavior: true }],
+    items: [],
+  }) + '\n' + fence('aif-gate-result', {
+    schema_version: 1, gate: 'review', status: 'pass', blocking: false, affected_files: ['src/shared.ts'], blockers: [],
+  });
+  const parsedMulti = reviewSource('review', { ...rev, value: multiTaskReply }, store.get(run.id), ['src/shared.ts'], ['1', '2']);
+  assert.deepEqual(parsedMulti.draft.changes.map(ch => ch.taskId), ['1', '2']);
 });

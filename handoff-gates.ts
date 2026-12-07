@@ -224,9 +224,7 @@ export class GateLedger {
       this.save(run,'execution','rework',rework);
       this.move(run,'request_rework',reason,{phase:'implementing',taskId,reason:null,...(source==='owner'?{candidate:run.candidate,reviewRound:0,verifyRound:0}:{})},{role:'coder',taskId,round:run.revision,selection:coder,resume:'never',
         message:[
-          '================================================',
-          '  REWORK REQUEST — THIS IS THE PRIMARY TASK',
-          '================================================',
+          `REWORK REQUEST (${scope}) — THIS IS THE PRIMARY TASK`,
           `Fix ONLY ${scope} following ${skillPrefix(c.settings.coder?.providerId)}aif-implement rules. This rework request supersedes the checklist state of the plan — do NOT treat checked [x] items as "already done". Do NOT create FIX_PLAN, switch branches, commit, edit plan files, or delegate to other agents.`,
           ...handoffWorkerHeader(run.id, c.root),
           `Rework source: ${source}. Candidate: ${run.candidate}`,

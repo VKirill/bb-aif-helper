@@ -15,14 +15,18 @@ const finding=z.object({id:z.string().regex(/^[\w.-]{1,100}$/),section:z.enum(['
   files:z.array(z.string()),input:z.string(),expected:z.string(),actual:z.string(),impact:z.string(),evidence:z.string(),
   mandatory:z.boolean(),basisFiles:z.array(z.string()),taskIds:z.array(taskIdNum).optional()});
 const observation=z.string().trim().min(1);
-const changeTaskId = z.union([
-  z.number().int().positive().transform(String),
-  z.string().trim().min(1).transform(v => /^T\d+$/i.test(v) ? v.slice(1) : v),
-]);
+const changeTaskIds = z.union([
+  z.number().int().positive().transform(v => [String(v)]),
+  z.array(z.union([z.number().int().positive().transform(String), z.string().trim().min(1)])).min(1),
+  z.string().trim().min(1).transform(v => v.split(/[,;\s/+]+/).filter(Boolean)),
+]).transform(list => list.map(s => String(s).replace(/^(?:Task|T)/i, '').trim()).filter(Boolean))
+  .refine(list => list.length > 0);
+const changeEntry = z.object({ file: z.string(), taskId: changeTaskIds, reason: z.string().trim().min(1), behavior: z.boolean() })
+  .transform(({ taskId, ...rest }) => taskId.map(id => ({ ...rest, taskId: id })));
 const draft=z.object({candidate:z.string(),round:z.number(),items:z.array(finding),
   observations:z.union([observation,z.array(observation).min(1).transform(lines=>lines.join('\n'))]),
   resolved:z.array(z.object({id:z.string(),evidence:z.string().trim().min(1),basisFiles:z.array(z.string()).min(1)})).default([]),
-  changes:z.array(z.object({file:z.string(),taskId:changeTaskId,reason:z.string().trim().min(1),behavior:z.boolean()})).default([])});
+  changes:z.array(changeEntry).default([]).transform(groups => groups.flat())});
 export type Finding=z.infer<typeof finding>;
 type Role='review'|'tests'|'security';
 const prefixedId=(role:Role,id:string)=>id.startsWith(role+'.')?id:role+'.'+id;
