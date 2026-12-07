@@ -3656,22 +3656,7 @@ function AifModeAction() {
   const fresh = useNewHandoff(composer);
   const localFactory = !!projectId && composer.draft.mentions.some(isLocalFactoryPill);
   const mode = handoff.data;
-  const [confirmTarget, setConfirmTarget] = useState<'off' | 'aif' | null>(null);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const menuWrapRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onDown = (event: PointerEvent) => {
-      if (menuWrapRef.current && !menuWrapRef.current.contains(event.target as Node)) setMenuOpen(false);
-    };
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setMenuOpen(false); };
-    document.addEventListener('pointerdown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('pointerdown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [menuOpen]);
+  const [confirm, setConfirm] = useState(false);
   const hasProvider = !!composer.selection?.providerId;
   useEffect(() => {
     if (!projectId || threadId || !workflowView || workflowQuery.isFetching || workflowView.projectId !== projectId) return;
@@ -3737,7 +3722,7 @@ function AifModeAction() {
     if (!threadId) {
       markManualDraftScope();
       if (fresh.on && await fresh.change(false, undefined, toAif)) {
-        setConfirmTarget(null);
+        setConfirm(false);
         if (toAif) void rememberMode('aif');
       }
       return;
@@ -3746,7 +3731,7 @@ function AifModeAction() {
     try {
       await rpc.call('stopHandoff', { threadId, toAif, remember: toAif });
       if (toAif) await rememberMode('aif');
-      setConfirmTarget(null);
+      setConfirm(false);
       await handoff.refetch();
       await query.refetch();
       await workflowQuery.refetch();
@@ -3785,26 +3770,10 @@ function AifModeAction() {
   const isOn = currentMode !== 'off';
   const preferredActiveMode: 'aif' | 'handoff' = workflowView?.mode === 'handoff' ? 'handoff' : 'aif';
 
-  async function switchToMode(targetMode: WorkflowMode) {
-    setMenuOpen(false);
-    if (pending || fresh.busy || targetMode === currentMode) return;
-    if (targetMode === 'handoff') {
-      await enableHandoffNow();
-      return;
-    }
-    if (handoffOn) {
-      if (threadId && mode?.mode === 'active') { setConfirmTarget(targetMode); return; }
-      await stopHandoff(targetMode === 'aif');
-      return;
-    }
-    await setAifEnabled(targetMode === 'aif');
-  }
-
   async function toggleMode() {
     if (pending || fresh.busy) return;
-    setMenuOpen(false);
     if (handoffOn) {
-      if (threadId && mode?.mode === 'active') { setConfirmTarget('off'); return; }
+      if (threadId && mode?.mode === 'active') { setConfirm(true); return; }
       await stopHandoff(false);
       return;
     }
@@ -3846,7 +3815,7 @@ function AifModeAction() {
           ? `Включить Handoff для этого треда (по умолчанию для ${scopeNoun}) · сейчас 0 токенов инструкции`
           : `Включить AI Factory (${scopeNoun}) · сейчас 0 токенов инструкции`);
 
-  return <div ref={menuWrapRef} className="relative inline-flex items-center">
+  return <>
     <button
       type="button"
       aria-label="Режим работы AI Factory"
@@ -3858,72 +3827,21 @@ function AifModeAction() {
       onClick={() => void toggleMode()}
       style={buttonStyle}
       className={cn(
-        'aif-mode-button grid size-7 cursor-pointer place-items-center rounded-l-md rounded-r-none outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
+        'aif-mode-button grid size-7 cursor-pointer place-items-center rounded-md outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
         isOn ? 'hover:brightness-110' : 'text-muted-foreground hover:bg-state-hover hover:text-foreground',
       )}
     >
       {showHandoffIcon ? <HandoffIcon className="size-4" /> : <FactoryIcon className="size-4" />}
     </button>
-    <button
-      type="button"
-      aria-label="Выбрать режим работы"
-      aria-haspopup="menu"
-      aria-expanded={menuOpen}
-      title="Выбрать режим: Выкл · AI Factory · Handoff"
-      disabled={triggerDisabled}
-      onPointerDown={keepComposerFocus}
-      onClick={() => setMenuOpen(v => !v)}
-      style={buttonStyle}
-      className={cn(
-        'grid h-7 w-4 cursor-pointer place-items-center rounded-r-md border-l border-current/15 outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
-        isOn ? 'hover:brightness-110' : 'text-muted-foreground hover:bg-state-hover hover:text-foreground',
-      )}
-    >
-      <Icon name="ChevronDown" className="size-3" aria-hidden="true" />
-    </button>
-    {menuOpen && (
-      <div
-        role="menu"
-        aria-label="Режим работы в этом чате"
-        className="absolute right-0 bottom-full z-50 mb-1.5 min-w-[176px] rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-      >
-        {([
-          { value: 'off', label: 'Выкл', note: 'обычный чат' },
-          { value: 'aif', label: 'AI Factory', note: 'ручной + кнопки' },
-          { value: 'handoff', label: 'Handoff', note: 'автономный цикл' },
-        ] as const).map(opt => {
-          const active = currentMode === opt.value;
-          return (
-            <button
-              key={opt.value}
-              type="button"
-              role="menuitemradio"
-              aria-checked={active}
-              onPointerDown={keepComposerFocus}
-              onClick={() => void switchToMode(opt.value)}
-              className={cn(
-                'flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-muted',
-                active && 'bg-primary/10 font-medium text-foreground',
-              )}
-            >
-              <span className="truncate">{opt.label}</span>
-              <span className="shrink-0 text-[10px] text-muted-foreground">{opt.note}</span>
-            </button>
-          );
-        })}
-      </div>
-    )}
     {(actionError || fresh.error) && <span role="alert" className="text-xs">{actionError || fresh.error}</span>}
-    {confirmTarget !== null && <Dialog open={confirmTarget !== null} onOpenChange={open => { if (!open) setConfirmTarget(null); }}><DialogContent>
-      <DialogTitle>{confirmTarget === 'aif' ? 'Остановить Handoff и перейти в AI Factory?' : 'Остановить активный Handoff?'}</DialogTitle>
+    {confirm && <Dialog open={confirm} onOpenChange={setConfirm}><DialogContent>
+      <DialogTitle>Остановить активный Handoff?</DialogTitle>
       <DialogFooter>
-        <Button variant="outline" onClick={() => setConfirmTarget(null)}>Продолжить Handoff</Button>
-        <Button disabled={pending || fresh.busy} onClick={() => void stopHandoff(confirmTarget === 'aif')}>
-          {confirmTarget === 'aif' ? 'Перейти в AI Factory' : 'Остановить Handoff'}
-        </Button>
+        <Button variant="outline" onClick={() => setConfirm(false)}>Продолжить Handoff</Button>
+        <Button disabled={pending || fresh.busy} onClick={() => void stopHandoff(false)}>Остановить Handoff</Button>
       </DialogFooter>
     </DialogContent></Dialog>}
-  </div>;
+  </>;
 }
 
 /** Composer banner (invisible): a typed `@AI Factory` never stays in a `/aif-…` command, where its text would become arguments. */

@@ -1263,39 +1263,19 @@ test('HandoffRunCard renders worker reports with Russian labels, sequence arrows
   } finally { slot.lifecycle.unmount(); }
 });
 
-test('composer mode menu natively switches an open thread between Handoff and manual AI Factory', async () => {
-  const stopCalls: unknown[] = [];
-  const workflowCalls: unknown[] = [];
-  let hMode: { mode: string; activation: string | null; reason: null; planner: null; previous: null; localAif: boolean | null } = { mode: 'armed', activation: 'act_menu', reason: null, planner: null, previous: null, localAif: null };
-  let aifOn = false;
+test('single composer button stays one clean toggle without extra dropdown arrows and reflects project/section mode', async () => {
   const slot = renderSlot(modeAction, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_switch' }, selection: priorHandoffSelection },
+    composer: { scope: { kind: 'thread', threadId: 'thr_single' }, selection: priorHandoffSelection },
     rpc: {
-      aifMode: () => modeView(aifOn),
-      workflowMode: () => workflowView(hMode.mode === 'armed' ? 'handoff' : aifOn ? 'aif' : 'off'),
-      handoffMode: () => hMode,
-      stopHandoff: (input: any) => {
-        stopCalls.push(input);
-        hMode = { ...hMode, mode: 'off', activation: null, localAif: input.toAif };
-        aifOn = !!input.toAif;
-        return hMode;
-      },
-      setWorkflowMode: (input: any) => {
-        workflowCalls.push(input);
-        return workflowView(input.mode);
-      },
+      aifMode: () => modeView(true),
+      workflowMode: () => workflowView('aif'),
+      handoffMode: () => ({ mode: 'off', activation: null, reason: null, planner: null, previous: null, localAif: null }),
     },
   });
   try {
     const trigger = await slot.findByRole('button', { name: 'Режим работы AI Factory' });
-    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'handoff'));
-    fireEvent.click(await slot.findByRole('button', { name: 'Выбрать режим работы' }));
-    const menu = await slot.findByRole('menu', { name: 'Режим работы в этом чате' });
-    fireEvent.click(within(menu).getByRole('menuitemradio', { name: /AI Factory/ }));
-    await waitFor(() => assert.equal(stopCalls.length, 1));
-    assert.deepEqual(stopCalls[0], { threadId: 'thr_switch', toAif: true, remember: true });
     await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'aif'));
-    assert.ok(workflowCalls.some((c: any) => c.mode === 'aif'));
+    assert.equal(slot.queryByRole('button', { name: 'Выбрать режим работы' }), null);
   } finally { slot.lifecycle.unmount(); }
 });
