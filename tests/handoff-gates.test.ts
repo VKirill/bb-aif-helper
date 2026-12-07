@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
 import { HandoffStore } from '../handoff-store.ts';
-import { HandoffVerify,verifyOutcome,verifyCriteria } from '../handoff-gates.ts';
+import { HandoffVerify,verifyOutcome,verifyCriteria,attributeRework } from '../handoff-gates.ts';
 import type { Manifest } from '../handoff-plan-model.ts';
 import { captureCandidate,candidateDiff } from '../handoff-candidate.ts';
 import { resolveSettings } from '../handoff-settings.ts';
@@ -515,4 +515,31 @@ test('matchCommandEvidence compares direct vs split seq freshness, enforces asce
   });
   const parsed = reviewSource('review', { id: 'rev-1', state: 'completed', threadId: 't-rev', turnId: 'u-1', value: revText, requested: '{}', reportedModel: null, role: 'review', message: '' }, revRun, ['src/a.ts'], ['1']);
   assert.equal(parsed.draft.changes[0]?.taskId, '1');
+});
+
+test('attributeRework treats a shared-file blocker as resolved when all owning tasks are already matched, and still flags uncovered ambiguity', () => {
+  const multi: Manifest = {
+    entry: 'PLAN.md', format: 'x', version: 'v1', documents: [], verification: '',
+    tasks: [
+      { id: 12, title: 'UI primitives', detail: '', done: true, files: ['components/ui/tabs.tsx'], dependsOn: [], phase: 1, kind: 'code', source: 'PLAN.md' },
+      { id: 16, title: 'Card shell', detail: '', done: true, files: ['src/client-card.tsx'], dependsOn: [12], phase: 2, kind: 'code', source: 'PLAN.md' },
+      { id: 17, title: 'Card tabs', detail: '', done: true, files: ['src/client-card.tsx'], dependsOn: [16], phase: 2, kind: 'code', source: 'PLAN.md' },
+    ],
+  };
+  // All owners of src/client-card.tsx (16, 17) are already covered by the `plan` scope -> no false manual pause!
+  const covered = attributeRework(multi, [
+    { id: 'T12', taskIds: [12] },
+    { id: 'plan', taskIds: [12, 16, 17] },
+    { id: 'ARCH-1', files: ['src/client-card.tsx'] },
+  ]);
+  assert.deepEqual(covered.taskIds.sort((a, b) => a - b), [12, 16, 17]);
+  assert.deepEqual(covered.unresolved, []);
+
+  // Without explicit coverage of both owners, the shared file remains ambiguous (unresolved).
+  const ambiguous = attributeRework(multi, [
+    { id: 'T12', taskIds: [12] },
+    { id: 'ARCH-1', files: ['src/client-card.tsx'] },
+  ]);
+  assert.deepEqual(ambiguous.taskIds, [12]);
+  assert.deepEqual(ambiguous.unresolved, ['ARCH-1']);
 });

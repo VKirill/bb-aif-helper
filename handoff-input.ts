@@ -17,6 +17,12 @@ type Mode = View & { since: number; readThrough?: number; projectId: string; env
 type Rows = Awaited<ReturnType<BbPluginApi['sdk']['threads']['events']['list']>>;
 type Context = { projectId: string; environmentId: string; hostId: string; branch: string | null; threadProviderId?: string | null; settings: Settings; nativeGrilling: boolean; research: NonNullable<View['research']> };
 const settledStatus = (status?: string | null) => status === 'idle' || status === 'error';
+const isThreadNotFound = (error: unknown) => {
+  const status = typeof error === 'object' && error !== null && 'status' in error ? (error as { status?: unknown }).status : null;
+  if (status === 404) return true;
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  return /\b404\b|thread not found|not_found/i.test(msg);
+};
 const off: View = { mode: 'off', previous: null, planner: null, activation: null, reason: null, localAif: null };
 const interviewInstructions = 'с дословным сообщением владельца как темой. Перед текстом темы поставь слово «Тема:», чтобы первые слова запроса всегда оставались частью темы. Веди интервью в этом треде. Ответы продолжают начатое интервью. Когда решений для плана достаточно, верни итоговую сводку. Для seq используй события client/turn/requested в bb thread log --self --json. ' + briefInstructions;
 
@@ -205,39 +211,59 @@ export class HandoffInput {
     return this.db.prepare("SELECT threadId FROM handoff_modes WHERE json_extract(mode,'$.mode') <> 'off' AND (? IS NULL OR json_extract(mode,'$.projectId')=?)").all(projectId ?? null,projectId ?? null) as { threadId: string }[];
   }
 
+  private abandonMissingThread(threadId: string, m: Mode) {
+    if (m.runId) {
+      const run = this.store.get(m.runId);
+      if (run.phase !== 'done' && run.phase !== 'verified' && run.phase !== 'stopped' && !run.stopping) {
+        this.store.transition({ runId: run.id, eventId: 'missing-thread-' + run.revision, phase: run.phase, revision: run.revision,
+          decision: 'stop', basis: 'Исходный тред удалён.' }, { stopping: true, reason: 'Исходный тред удалён.' });
+      }
+    }
+    this.save(threadId, { ...m, mode: 'off', planner: null, reason: null, localAif: null });
+    this.bb.log.info(`handoff abandoned missing thread=${threadId}`);
+  }
+
   async refresh(threadId: string) {
     const m = this.read(threadId);
     if (!m || m.mode === 'off') return;
-    if (m.mode === 'pending_if_busy' || m.mode === 'arming') {
-      if (!(await this.busy(threadId))) {
-        const ctx = await this.prepare(threadId);
-        await this.arm(threadId,{...m,...ctx,planner:ctx.settings.explore ? ctx.settings.exploreModel : ctx.settings.planner});
+    try {
+      if (m.mode === 'pending_if_busy' || m.mode === 'arming') {
+        if (!(await this.busy(threadId))) {
+          const ctx = await this.prepare(threadId);
+          await this.arm(threadId,{...m,...ctx,planner:ctx.settings.explore ? ctx.settings.exploreModel : ctx.settings.planner});
+        }
+        return;
       }
-      return;
+      if (m.mode === 'stopping' || (m.runId && ['done','verified'].includes(this.store.get(m.runId).phase))) {
+        await this.finish(threadId, m); return;
+      }
+      if (m.runId) {
+        const current = this.store.get(m.runId);
+        if (current.phase !== 'grilling' && !(current.phase === 'planning' && current.question)) return;
+      }
+      if (m.readThrough !== undefined) {
+        const probe = await this.bb.sdk.threads.events.list({ threadId, afterSeq: String(m.readThrough), order: 'asc', limit: '1' });
+        if (!probe.length) return;
+      }
+      const rows: Rows = [];
+      let afterSeq = String(m.since);
+      for (;;) {
+        const page = await this.bb.sdk.threads.events.list({ threadId, afterSeq, order: 'asc', limit: '100',
+          types: ['client/turn/requested','turn/input/accepted','item/completed','turn/completed','system/userQuestion/lifecycle','system/interaction/lifecycle'] });
+        rows.push(...page);
+        if (page.length < 100) break;
+        const cursor = String(page.at(-1)!.seq);
+        if (cursor === afterSeq) throw new Error('BB не вернул следующую страницу журнала интервью.');
+        afterSeq = cursor;
+      }
+      if (rows.length) this.db.transaction(() => this.consume(threadId, m, rows)).immediate();
+    } catch (error) {
+      if (isThreadNotFound(error)) {
+        this.abandonMissingThread(threadId, m);
+        return;
+      }
+      throw error;
     }
-    if (m.mode === 'stopping' || (m.runId && ['done','verified'].includes(this.store.get(m.runId).phase))) {
-      await this.finish(threadId, m); return;
-    }
-    if (m.runId) {
-      const current = this.store.get(m.runId);
-      if (current.phase !== 'grilling' && !(current.phase === 'planning' && current.question)) return;
-    }
-    if (m.readThrough !== undefined) {
-      const probe = await this.bb.sdk.threads.events.list({ threadId, afterSeq: String(m.readThrough), order: 'asc', limit: '1' });
-      if (!probe.length) return;
-    }
-    const rows: Rows = [];
-    let afterSeq = String(m.since);
-    for (;;) {
-      const page = await this.bb.sdk.threads.events.list({ threadId, afterSeq, order: 'asc', limit: '100',
-        types: ['client/turn/requested','turn/input/accepted','item/completed','turn/completed','system/userQuestion/lifecycle','system/interaction/lifecycle'] });
-      rows.push(...page);
-      if (page.length < 100) break;
-      const cursor = String(page.at(-1)!.seq);
-      if (cursor === afterSeq) throw new Error('BB не вернул следующую страницу журнала интервью.');
-      afterSeq = cursor;
-    }
-    if (rows.length) this.db.transaction(() => this.consume(threadId, m, rows)).immediate();
   }
 
   private consume(threadId: string, m: Mode, rows: Rows) {

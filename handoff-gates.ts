@@ -55,6 +55,7 @@ export function attributeRework(m:Manifest,scopes:FixScope[],changes:{file:strin
   const tasks=m.tasks.filter(task=>task.kind==='code');
   const matches=new Set<number>();
   const unresolved=new Set<string>();
+  const deferred:{id:string;owners:number[]}[]=[];
   for(const scope of scopes){
     const id=scope.id??'замечание';
     if(scope.taskIds?.length){
@@ -71,8 +72,12 @@ export function attributeRework(m:Manifest,scopes:FixScope[],changes:{file:strin
       const owners=tasks.filter(task=>recorded.length
         ?recorded.some(change=>change.taskId===String(task.id)):filesOverlap(task.files,[file]));
       if(owners.length===1)matches.add(owners[0].id);
+      else if(owners.length>1)deferred.push({id,owners:owners.map(task=>task.id)});
       else unresolved.add(id);
     }
+  }
+  for(const item of deferred){
+    if(!item.owners.every(taskId=>matches.has(taskId)))unresolved.add(item.id);
   }
   if(!scopes.length&&tasks.length===1)matches.add(tasks[0].id);
   return {taskIds:[...matches],unresolved:[...unresolved]};

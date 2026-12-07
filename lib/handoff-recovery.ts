@@ -149,24 +149,32 @@ export function handoffRecoveryGuidance(
   }
 
   if (/Укажите Task N/i.test(text) || phase === 'verify' || phase === 'review') {
-    const num = taskId?.trim() || '1';
+    const mentioned = [...new Set([...text.matchAll(/"taskIds"\s*:\s*\[([^\]]+)\]/g)].flatMap(m => [...m[1].matchAll(/\d+/g)].map(n => n[0])))];
+    const targetTasks = mentioned.length ? mentioned : [taskId?.trim() || '1'];
+    const labelTasks = targetTasks.length === 1 ? `Task ${targetTasks[0]}` : `Task ${targetTasks.join(', ')}`;
+    const commentTasks = targetTasks.map(n => `Task ${n}`).join(', ');
     return {
       hint: 'Проверка или ревью требуют указать номер задачи плана (Task N) для доработки. Выберите вариант или уточните номер ниже:',
       placeholder: 'Task N и описание исправления',
       options: [
         {
           id: 'fix-task',
-          label: `Доработать Task ${num}`,
-          comment: `Task ${num}: исправь замечания проверки и заново прогони тесты.`,
+          label: `Доработать ${labelTasks}`,
+          comment: `${commentTasks}: исправь замечания проверки и заново прогони тесты.`,
           mode: 'fill_comment',
           recommended: true,
         },
-        {
+        ...(phase === 'verify' ? [{
+          id: 'reverify-fallback',
+          label: 'Перезапустить Verify',
+          comment: 'Повторный запуск Verify.',
+          mode: 'reverify' as const,
+        }] : [{
           id: 'recheck-task',
-          label: `Перепроверить Task ${num}`,
-          comment: `Task ${num}: проверь критерии плана и обнови отчёт без лишних правок.`,
-          mode: 'fill_comment',
-        },
+          label: `Перепроверить ${labelTasks}`,
+          comment: `${commentTasks}: проверь критерии плана и обнови отчёт без лишних правок.`,
+          mode: 'fill_comment' as const,
+        }]),
       ],
     };
   }

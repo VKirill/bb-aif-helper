@@ -282,7 +282,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.background.service('handoff-input', { async start(signal) {
     while (!signal.aborted) {
       for (const { threadId } of entry.pendingThreads()) {
-        try { await refreshEntry(threadId); } catch { bb.log.warn(`handoff reconcile failed thread=${threadId}`); }
+        try { await refreshEntry(threadId); } catch (error) { bb.log.warn(`handoff reconcile failed thread=${threadId}: ${errMessage(error)}`); }
       }
       await wait(2000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
     }

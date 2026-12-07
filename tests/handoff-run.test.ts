@@ -496,3 +496,24 @@ test('handoffRecoveryFix spawns a scoped repair thread and auto-resumes the paus
   assert.equal(resumed.reason, null);
   assert.ok(resumed.revision > paused.revision);
 });
+
+test('HandoffInput abandons a deleted (404) thread instead of retrying forever', async t => {
+  const { HandoffInput } = await import('../handoff-input.ts');
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb);
+  const input = new HandoffInput(h.bb, store, runtime, async () => { throw new Error('unused'); }, () => {});
+  const run = store.start({ ...origin, threadId: 'thr_deleted_404' });
+  store.db.prepare('INSERT OR REPLACE INTO handoff_modes VALUES (?,?)').run(
+    'thr_deleted_404',
+    JSON.stringify({ mode: 'active', activation: 'a1', previous: null, planner: null, reason: null, localAif: null, since: 0, projectId: 'project', environmentId: 'env', hostId: 'host', branch: 'main', settings: {}, runId: run.id, toAif: false }),
+  );
+  h.harness.sdk.stub('threads.events.list', () => { throw new Error('HTTP 404: Thread not found'); });
+  assert.equal(input.pendingThreads().some(row => row.threadId === 'thr_deleted_404'), true);
+  await input.refresh('thr_deleted_404');
+  assert.equal(input.pendingThreads().some(row => row.threadId === 'thr_deleted_404'), false);
+  assert.equal(input.view('thr_deleted_404').mode, 'off');
+  assert.equal(store.get(run.id).stopping, true);
+});
