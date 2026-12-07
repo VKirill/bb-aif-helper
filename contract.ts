@@ -19,11 +19,20 @@ export const delegationViewSchema = delegationStateSchema.extend({
   appliedDefaults: z.string().nullable(),
   checkersEnabled: checkerToggleSchema,
 });
+export const workspaceProbeSchema = z.object({
+  exists: z.boolean(),
+  configured: z.boolean(),
+  isEmpty: z.boolean(),
+  hasGit: z.boolean(),
+  hasGitHead: z.boolean(),
+});
+export type WorkspaceProbe = z.infer<typeof workspaceProbeSchema>;
 export const aifModeViewSchema = z.object({
   projectId: z.string(),
   on: z.boolean(),
   configured: z.boolean().nullable(),
   needsActivation: z.boolean().optional(),
+  workspace: workspaceProbeSchema.nullable().optional(),
 });
 export const workflowModeSchema = z.enum(WORKFLOW_MODES);
 export const workflowModeScopeInput = z.object({
@@ -88,6 +97,7 @@ export const hostContract = defineRpcContract({
   resolveSkillFile: { input: z.object({ root: z.string().min(1).max(4096), skill: z.string().regex(/^aif(?:-[a-z0-9]+)*$/) }).strict(),
     output: z.object({ path: z.string().nullable() }), experimental_retryable: true },
   collect: { input: hostInputSchema, output: snapshotSchema, experimental_retryable: true },
+  probeWorkspace: { input: rootInput, output: workspaceProbeSchema, experimental_retryable: true },
   delegation: { input: z.object({ root: z.string().min(1).max(4096) }).strict(), output: delegationStateSchema, experimental_retryable: true },
   setDelegation: { input: z.object({ root: z.string().min(1).max(4096), choice: delegationChoiceSchema, role: delegationRoleSchema.optional() }).strict(), output: delegationStateSchema },
   watch: { input: z.object({ root: z.string().min(1).max(4096) }).strict(), output: z.object({ ok: z.literal(true) }) },

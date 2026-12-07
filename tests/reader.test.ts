@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { collectSnapshot, inheritedGitConfig, parseYaml, safeRelative, taskList, lastGate } from '../reader.ts';
+import { collectSnapshot, inheritedGitConfig, parseYaml, probeWorkspace, safeRelative, taskList, lastGate } from '../reader.ts';
 import { DEFAULT_PROJECT_GIT } from '../handoff-settings.ts';
 import { fixture } from './fixtures.ts';
 import { markPlanVerified } from '../plan-document.ts';
@@ -559,5 +560,33 @@ test('collect falls back to installed project skills for acp-antigravity when BB
     assert.ok(s.skills.includes('aif-implement'), 'acp-antigravity must resolve installed project aif-implement');
   } finally {
     await f.cleanup();
+  }
+});
+
+test('probeWorkspace classifies missing, empty, unconfigured-with-code, and configured git workspaces', async () => {
+  const exec = promisify(execFile);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'aif-probe-'));
+  try {
+    const missing = await probeWorkspace(path.join(root, 'does-not-exist'));
+    assert.deepEqual(missing, { exists: false, configured: false, isEmpty: true, hasGit: false, hasGitHead: false });
+
+    const empty = await probeWorkspace(root);
+    assert.deepEqual(empty, { exists: true, configured: false, isEmpty: true, hasGit: false, hasGitHead: false });
+
+    await exec('git', ['init', '-b', 'main'], { cwd: root });
+    const gitNoHead = await probeWorkspace(root);
+    assert.deepEqual(gitNoHead, { exists: true, configured: false, isEmpty: true, hasGit: true, hasGitHead: false });
+
+    await fs.writeFile(path.join(root, 'README.md'), '# Demo\n');
+    const withCodeNoAif = await probeWorkspace(root);
+    assert.deepEqual(withCodeNoAif, { exists: true, configured: false, isEmpty: false, hasGit: true, hasGitHead: false });
+
+    await fs.writeFile(path.join(root, '.ai-factory.json'), JSON.stringify({ version: '2.23.0', agents: [{ id: 'claude' }] }));
+    await exec('git', ['add', '-A'], { cwd: root });
+    await exec('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init'], { cwd: root });
+    const configured = await probeWorkspace(root);
+    assert.deepEqual(configured, { exists: true, configured: true, isEmpty: false, hasGit: true, hasGitHead: true });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
   }
 });

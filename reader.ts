@@ -306,6 +306,38 @@ export async function inheritedGitOverrides(root: string): Promise<Partial<Proje
 export async function inheritedGitConfig(root: string): Promise<ProjectGit> {
   return projectGitSchema.parse({ ...DEFAULT_PROJECT_GIT, ...(await inheritedGitOverrides(root)) });
 }
+
+const PROBE_IGNORED_ENTRIES = new Set([
+  '.git', '.DS_Store', 'Thumbs.db', 'desktop.ini',
+  '.bb', '.bb-aif-helper', '.ai-factory', '.ai-factory.json',
+  '.claude', '.codex', '.gemini', '.agents', '.cursor', '.opencode', '.windsurf',
+]);
+
+export async function probeWorkspace(
+  rawRoot: string,
+  signal?: AbortSignal,
+): Promise<{ exists: boolean; configured: boolean; isEmpty: boolean; hasGit: boolean; hasGitHead: boolean }> {
+  let root: string;
+  try {
+    const st = await fs.stat(rawRoot);
+    if (!st.isDirectory()) return { exists: false, configured: false, isEmpty: true, hasGit: false, hasGitHead: false };
+    root = await fs.realpath(rawRoot);
+  } catch {
+    return { exists: false, configured: false, isEmpty: true, hasGit: false, hasGitHead: false };
+  }
+  const read = new Reader(root);
+  const [meta, entries, inside, head] = await Promise.all([
+    read.json('.ai-factory.json').catch(() => null),
+    fs.readdir(root).catch(() => [] as string[]),
+    git(root, ['rev-parse', '--is-inside-work-tree'], signal),
+    git(root, ['rev-parse', '--verify', 'HEAD'], signal),
+  ]);
+  const configured = !!meta && typeof meta === 'object' && !Array.isArray(meta) && Object.keys(meta).length > 0;
+  const isEmpty = !entries.some(name => !PROBE_IGNORED_ENTRIES.has(name));
+  const hasGit = inside === 'true';
+  const hasGitHead = hasGit && !!head && /^[0-9a-f]{40,}$/i.test(head);
+  return { exists: true, configured, isEmpty, hasGit, hasGitHead };
+}
 export async function collectSnapshot(input: HostInput, signal?: AbortSignal): Promise<Snapshot> {
   const root = await fs.realpath(input.root);
   if (!(await fs.stat(root)).isDirectory()) throw new Error('Рабочая папка недоступна.');

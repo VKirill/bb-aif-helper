@@ -518,3 +518,46 @@ test('setWorkflowMode in an open thread arms Handoff immediately and flags mid-t
     assert.equal(aif.needsActivation, true);
   } finally { await h.harness.lifecycle.dispose(); }
 });
+
+test('new-thread aifMode probes workspace within project sources and refuses probing paths outside project sources', async () => {
+  const probedRoots: string[] = [];
+  const h = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
+    experimental_callHostRpc: async ({ method, input }: any) => {
+      if (method === 'probeWorkspace') {
+        probedRoots.push(input.root);
+        return {
+          exists: true,
+          configured: input.root.endsWith('/ready'),
+          isEmpty: input.root.endsWith('/empty'),
+          hasGit: !input.root.endsWith('/empty'),
+          hasGitHead: input.root.endsWith('/ready'),
+        };
+      }
+      return structuredClone(snapshot);
+    },
+  });
+  h.harness.sdk.stub('projects.get', () => ({
+    id: 'proj_probe', kind: 'standard', name: 'Products', gitRemoteUrl: null, createdAt: 1, updatedAt: 1,
+    sources: [{ id: 's1', projectId: 'proj_probe', hostId: 'h1', path: '/workspace/products', type: 'local_path', isDefault: true, createdAt: 1, updatedAt: 1 }],
+  }));
+  await plugin(h.bb);
+  try {
+    const rpc = h.harness.behavior.callRpc.bind(h.harness.behavior);
+
+    // Allowed child section inside project source: probed cleanly.
+    const emptyView = await rpc('aifMode', { projectId: 'proj_probe', hostId: 'h1', path: '/workspace/products/empty' }) as any;
+    assert.equal(emptyView.configured, false);
+    assert.deepEqual(emptyView.workspace, { exists: true, configured: false, isEmpty: true, hasGit: false, hasGitHead: false });
+
+    const readyView = await rpc('aifMode', { projectId: 'proj_probe', hostId: 'h1', path: '/workspace/products/ready' }) as any;
+    assert.equal(readyView.configured, true);
+    assert.deepEqual(readyView.workspace, { exists: true, configured: true, isEmpty: false, hasGit: true, hasGitHead: true });
+
+    // Path outside project sources: never sent to host probeWorkspace.
+    const outsideView = await rpc('aifMode', { projectId: 'proj_probe', hostId: 'h1', path: '/etc/secret' }) as any;
+    assert.equal(outsideView.configured, null);
+    assert.equal(outsideView.workspace, undefined);
+    assert.deepEqual(probedRoots, ['/workspace/products/empty', '/workspace/products/ready']);
+  } finally { await h.harness.lifecycle.dispose(); }
+});

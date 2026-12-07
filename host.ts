@@ -8,7 +8,7 @@ import { planDestination, preparePlanBranch, loadManifest, updatePlanBundle } fr
 import { experimental_defineHostEntry } from '@get-bb/plugin-sdk';
 import type { ExperimentalHostRpcContext, ExperimentalHostWatchEvent } from '@get-bb/plugin-sdk';
 import { hostContract, hostSignals } from './contract.ts';
-import { collectSnapshot, inheritedVerifyMode, inheritedGitOverrides, handoffEntryFacts } from './reader.ts';
+import { collectSnapshot, inheritedVerifyMode, inheritedGitOverrides, handoffEntryFacts, probeWorkspace } from './reader.ts';
 import { readDelegation, writeDelegation } from './delegation.ts';
 import { savePlanDocument, markPlanVerified } from './plan-document.ts';
 import { WATCH_IGNORED, relevantChange } from './live-updates.ts';
@@ -82,6 +82,7 @@ export default experimental_defineHostEntry({
       await readDelegation(input.root).catch(() => undefined);
       return collectSnapshot(input, context.signal);
     },
+    probeWorkspace: (input, context) => probeWorkspace(input.root, context.signal),
     delegation: input => readDelegation(input.root),
     setDelegation: input => writeDelegation(input.root, input.choice, input.role),
     savePlan: async (input, context) => {

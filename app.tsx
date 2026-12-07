@@ -14,7 +14,7 @@ import { updateInVersionDetails, VERSION_TTL } from './versions.ts';
 import { contextSetupInDetails } from './workflow.ts';
 import { chipDraft, compactSuggestionLabel, isCommandDraft } from './suggestions.ts';
 import { AIF_MENTION, type WorkflowMode } from './aif-mode.ts';
-import { isBasicPlanPath, usesBasicWorkflow, isCompletedPlan } from './basic-workflow.ts';
+import { isBasicPlanPath, usesBasicWorkflow, isCompletedPlan, preThreadInstallPrompt, preThreadBootstrapPlanPrompt } from './basic-workflow.ts';
 import { mountPlanPresentation } from './plan-presentation.ts';
 import { sessionBriefBlocked } from './session-brief.ts';
 import { preparationCommands, preparationHelp, requiredPreparationComplete } from './project-preparation.ts';
@@ -3007,9 +3007,167 @@ function AifActivationCard() {
   );
 }
 
+function NewThreadSetupCard() {
+  const composer = useComposer();
+  const projectId = composer.scope.kind === 'new-thread' ? composer.scope.projectId : null;
+  const envHint = projectId ? composerEnvHint(composer.selection?.environment) : {};
+  const envHintKey = JSON.stringify(envHint);
+  const modeInput = aifModeInput(null, projectId, envHint);
+  const aifQuery = experimental_useRpcQuery({ contract: rpcContract, method: 'aifMode', input: modeInput, enabled: !!projectId });
+  const workflowQuery = experimental_useRpcQuery({ contract: rpcContract, method: 'workflowMode', input: modeInput, enabled: !!projectId });
+  const fresh = useNewHandoff(composer);
+  const [dismissed, setDismissed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const handoffOn = fresh.on;
+  const aifOn = !!aifQuery.data?.on && !handoffOn;
+  const active = aifOn || handoffOn;
+  const workspace = aifQuery.data?.workspace ?? null;
+  const configured = aifQuery.data?.configured ?? workspace?.configured ?? null;
+  const missingAif = configured === false;
+  const missingGitForHandoff = handoffOn && !!workspace && !workspace.hasGitHead;
+  const needsSetup = active && (missingAif || missingGitForHandoff);
+
+  useEffect(() => {
+    setDismissed(false);
+    setError('');
+  }, [projectId, envHintKey, needsSetup]);
+
+  if (!projectId || !needsSetup || dismissed) return null;
+
+  const isEmpty = workspace?.isEmpty === true;
+  const scopeNoun = workflowQuery.data?.scopeLevel === 'section' ? 'этом разделе' : 'этом проекте';
+  const onlyMissingGit = !missingAif && missingGitForHandoff;
+
+  async function submitPrompt(prompt: string) {
+    if (busy || fresh.busy || composer.isRunning || composer.isSubmitting) return;
+    setBusy(true);
+    setError('');
+    try {
+      if (fresh.on) await fresh.change(false);
+      flushSync(() => composer.replace({ text: prompt, mentions: [] }));
+      await composer.submit({ experimental_mode: 'queue-if-active' });
+      setDismissed(true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function installOnly() {
+    const prompt = onlyMissingGit
+      ? 'Пользователь хочет подготовить Git-репозиторий для работы Handoff в текущем разделе: если Git ещё не инициализирован — выполни `git init` и добавь базовый `.gitignore`; затем проверь файлы и сделай базовый начальный коммит (`chore: init repository`), чтобы появился валидный `HEAD`. Не удаляй и не перезаписывай пользовательские файлы.'
+      : preThreadInstallPrompt({
+        providerId: composer.selection?.providerId,
+        isEmpty,
+        hasGit: workspace?.hasGit,
+        hasGitHead: workspace?.hasGitHead,
+      });
+    await submitPrompt(prompt);
+  }
+
+  async function bootstrapAndPlan() {
+    const clean = stripDraftPills(composer.draft, m => isHandoffPill(m) || isPreparingHandoff(m) || isAifPill(m));
+    const idea = clean.text.trim();
+    if (!idea) {
+      setError('Опишите идею нового проекта в поле ввода ниже или нажмите «Только установить AI Factory».');
+      composer.focus();
+      return;
+    }
+    await submitPrompt(preThreadBootstrapPlanPrompt({
+      idea,
+      providerId: composer.selection?.providerId,
+      hasGit: workspace?.hasGit,
+      hasGitHead: workspace?.hasGitHead,
+    }));
+  }
+
+  const heading = onlyMissingGit
+    ? 'Для Handoff нужен первый коммит Git'
+    : isEmpty
+      ? 'Новый пустой раздел · AI Factory не настроен'
+      : `AI Factory не установлен в ${scopeNoun}`;
+
+  const description = onlyMissingGit
+    ? `В ${scopeNoun} уже есть AI Factory, но ещё нет коммита Git (HEAD) — без него Handoff не сможет создавать ветки и worktree.`
+    : isEmpty
+      ? `В папке ещё нет файлов проекта${workspace?.hasGitHead === false ? ' и первого коммита Git' : ''}. Опишите идею в поле ввода — агент инициализирует Git и AI Factory, создаст DESCRIPTION.md / ARCHITECTURE.md по задаче и подготовит первый план.`
+      : `В папке нет .ai-factory.json — команды /aif-plan, /aif-implement и Handoff заработают после установки.${missingGitForHandoff ? ' Также потребуется первый коммит Git для Handoff.' : ''}`;
+
+  return (
+    <section
+      aria-label="Установка AI Factory"
+      className="flex flex-col gap-2 rounded-xl border border-orange-500/40 bg-orange-500/10 p-3 text-sm"
+      aria-live="polite"
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="grid size-6 shrink-0 place-items-center rounded-md text-white" style={{ background: handoffOn ? '#8B2D8B' : '#EA580C' }}>
+            {handoffOn ? <HandoffIcon className="size-3.5" /> : <FactoryIcon className="size-3.5" />}
+          </span>
+          <strong className="text-sm font-semibold leading-snug text-foreground">{heading}</strong>
+        </div>
+        <button
+          type="button"
+          aria-label="Скрыть карточку установки"
+          onClick={() => setDismissed(true)}
+          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+        >
+          <Icon name="X" className="size-3.5" aria-hidden="true" />
+        </button>
+      </div>
+      <p className="m-0 text-xs leading-relaxed text-muted-foreground">{description}</p>
+      <div className="flex flex-wrap items-center gap-2">
+        {isEmpty && !onlyMissingGit ? (
+          <>
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy || fresh.busy || composer.isRunning || composer.isSubmitting}
+              onClick={() => void bootstrapAndPlan()}
+              style={{ background: '#EA580C', color: '#fff' }}
+              className="hover:brightness-110"
+            >
+              Инициализировать и спланировать
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy || fresh.busy || composer.isRunning || composer.isSubmitting}
+              onClick={() => void installOnly()}
+            >
+              Только установить AI Factory
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy || fresh.busy || composer.isRunning || composer.isSubmitting}
+              onClick={() => void installOnly()}
+              style={{ background: onlyMissingGit ? '#8B2D8B' : '#EA580C', color: '#fff' }}
+              className="hover:brightness-110"
+            >
+              {onlyMissingGit ? 'Подготовить Git-коммит' : 'Установить AI Factory'}
+            </Button>
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setDismissed(true)}>
+              Без установки
+            </Button>
+          </>
+        )}
+      </div>
+      {error && <Callout tone="error" role="alert">{error}</Callout>}
+    </section>
+  );
+}
+
 function ComposerRunCard() {
   return useComposer().scope.kind === 'new-thread'
-    ? <NewHandoffCard />
+    ? <><NewHandoffCard /><NewThreadSetupCard /></>
     : <><HandoffRunCard /><AifActivationCard /></>;
 }
 

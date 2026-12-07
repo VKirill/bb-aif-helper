@@ -14,7 +14,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { HandoffRuntime } from './handoff-runtime.ts';
 import { HandoffStore, handoffMigration } from './handoff-store.ts';
 import { z } from 'zod';
-import { hostContract, hostSignals, rpcContract, type HandoffDraft, type ChipScoringInput, type ChipScoringView, type DelegationView, type WorkflowModeView } from './contract.ts';
+import { hostContract, hostSignals, rpcContract, workspaceProbeSchema, type HandoffDraft, type ChipScoringInput, type ChipScoringView, type DelegationView, type WorkflowModeView, type WorkspaceProbe } from './contract.ts';
 import { CHECKER_ROLES, DELEGATION_ROLES, checkerToggleSchema, delegationDefaultsSchema, modelSpec } from './model.ts';
 import { sameWorkspaceDir } from './handoff-commands.ts';
 import { childModel, type ChildModel } from './child-model.ts';
@@ -27,7 +27,7 @@ import { blockedByGate } from './gate.ts';
 import { attachChatChecks, readChatChecks, type ChatCheck, type HistoryRow } from './check-history.ts';
 import { lockUnchangedChecks, unchangedCheck, unchangedReason } from './check-actions.ts';
 import { SnapshotCache } from './snapshot-cache.ts';
-import { AIF_MENTION, WORKFLOW_MODES, aifMentionItems, aifModeInstructions, projectScopeKey, resolveCanonicalScope, resolveEffectiveWorkflowMode, scopeLookupKeys, shouldContribute, type ResolvedScope, type ScopeLocation, type WorkflowMode } from './aif-mode.ts';
+import { AIF_MENTION, WORKFLOW_MODES, aifMentionItems, aifModeInstructions, normalizeScopePath, projectScopeKey, resolveCanonicalScope, resolveEffectiveWorkflowMode, scopeLookupKeys, shouldContribute, type ResolvedScope, type ScopeLocation, type WorkflowMode } from './aif-mode.ts';
 import { versionSampleFresh } from './versions.ts';
 import { DECISIONS_URL, chipContext, decisionsRequest, decisionsResponseSchema, probabilitiesFor, scoringErrorMessage, scoringKey } from './chip-scoring.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './live-updates.ts';
@@ -514,7 +514,20 @@ export default async function plugin(bb: BbPluginApi) {
       return found ? { hostId: found.hostId, path: found.path, name: found.name } : null;
     } catch { return null; }
   }
-  async function resolveWorkflowScope(input: WorkflowScopeInput): Promise<{ threadId?: string; scope: ResolvedScope }> {
+  type WorkspaceRef = { hostId: string; path: string };
+  const isAllowedWorkspacePath = (hostId: string, targetPath: string, sources: readonly { hostId: string; path: string }[]) => {
+    const target = normalizeScopePath(targetPath);
+    if (!target || target.split('/').includes('..')) return false;
+    return sources.some(s => {
+      if (s.hostId !== hostId || !s.path) return false;
+      const base = normalizeScopePath(s.path);
+      if (!base) return false;
+      return sameWorkspaceDir(base, target)
+        || target.startsWith(base + '/')
+        || target.toLowerCase().startsWith(base.toLowerCase() + '/');
+    });
+  };
+  async function resolveWorkflowScope(input: WorkflowScopeInput): Promise<{ threadId?: string; scope: ResolvedScope; workspace: WorkspaceRef | null }> {
     if ((input.threadId ? 1 : 0) + (input.projectId ? 1 : 0) !== 1) throw new Error('Укажите ровно один параметр: threadId или projectId.');
     let projectId: string;
     let hostId: string | null = input.hostId ?? null;
@@ -522,6 +535,7 @@ export default async function plugin(bb: BbPluginApi) {
     let sectionId: string | null = null;
     let sectionName: string | null = null;
     let explicitSection = false;
+    let trustedWorkspace = false;
     if (input.threadId) {
       const thread = await bb.sdk.threads.get({ threadId: input.threadId });
       projectId = thread.projectId;
@@ -533,6 +547,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (env && env.projectId === projectId && env.path && env.workspaceProvisionType !== 'managed-worktree') {
           hostId = env.hostId;
           path = env.path;
+          trustedWorkspace = true;
         }
       }
     } else {
@@ -543,6 +558,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (env && env.projectId === projectId && env.path && env.workspaceProvisionType !== 'managed-worktree') {
           hostId = env.hostId;
           path = env.path;
+          trustedWorkspace = true;
         }
       } else if (input.folderId) {
         const folder = await resolveProjectFolderById(projectId, input.folderId);
@@ -551,6 +567,7 @@ export default async function plugin(bb: BbPluginApi) {
           path = folder.path;
           sectionName = folder.name ?? null;
           explicitSection = true;
+          trustedWorkspace = true;
         } else {
           sectionId = input.folderId;
         }
@@ -559,11 +576,21 @@ export default async function plugin(bb: BbPluginApi) {
     let project: Awaited<ReturnType<typeof bb.sdk.projects.get>> | null = null;
     try { project = await bb.sdk.projects.get({ projectId }); } catch { project = null; }
     const sources = project?.sources?.map(s => ({ hostId: s.hostId, path: s.path })) ?? null;
+    let workspace: WorkspaceRef | null = null;
+    if (hostId && path) {
+      if (trustedWorkspace || (sources && sources.length > 0 && isAllowedWorkspacePath(hostId, path, sources))) {
+        workspace = { hostId, path };
+      }
+    } else if (project?.sources?.length) {
+      const localSources = project.sources.filter(s => s.hostId && s.path && (!hostId || s.hostId === hostId));
+      const fallback = localSources.find(s => s.isDefault) ?? localSources[0];
+      if (fallback?.hostId && fallback.path) workspace = { hostId: fallback.hostId, path: fallback.path };
+    }
     const scope = resolveCanonicalScope(
       { projectId, hostId, path, sectionId, sectionName, projectName: project?.name ?? null, explicitSection },
       sources,
     );
-    return { threadId: input.threadId, scope };
+    return { threadId: input.threadId, scope, workspace };
   }
   const cache = new SnapshotCache({
     read(key) {
@@ -1315,10 +1342,39 @@ export default async function plugin(bb: BbPluginApi) {
       if (prior.length > 0) addBounded(threadNeedsActivation, threadId);
     } catch {}
   }
-  async function aifModeView(threadId: string | undefined, projectId: string, on: boolean) {
-    const configured = threadId ? await status({ threadId, target: '', phase: 'unknown' }).then(s => s.configured).catch(() => null) : null;
+  const WORKSPACE_PROBE_TTL_MS = 10_000;
+  const workspaceProbeCache = new Map<string, { at: number; path: string; value: WorkspaceProbe }>();
+  async function probeWorkspaceCached(workspace: WorkspaceRef | null): Promise<WorkspaceProbe | null> {
+    if (!workspace) return null;
+    const key = `${workspace.hostId}:${normalizeScopePath(workspace.path)}`;
+    const cached = workspaceProbeCache.get(key);
+    if (cached && Date.now() - cached.at < WORKSPACE_PROBE_TTL_MS) return cached.value;
+    try {
+      const raw = await host.call('probeWorkspace', { root: workspace.path }, { hostId: workspace.hostId });
+      const parsed = workspaceProbeSchema.safeParse(raw);
+      if (!parsed.success) return null;
+      if (!workspaceProbeCache.has(key) && workspaceProbeCache.size >= 100) {
+        workspaceProbeCache.delete(workspaceProbeCache.keys().next().value!);
+      }
+      workspaceProbeCache.set(key, { at: Date.now(), path: workspace.path, value: parsed.data });
+      return parsed.data;
+    } catch {
+      return null;
+    }
+  }
+  async function aifModeView(threadId: string | undefined, projectId: string, on: boolean, workspace: WorkspaceRef | null = null) {
+    const probe = threadId ? null : await probeWorkspaceCached(workspace);
+    const configured = threadId
+      ? await status({ threadId, target: '', phase: 'unknown' }).then(s => s.configured).catch(() => null)
+      : (probe ? probe.configured : null);
     const needsActivation = Boolean(threadId && on && threadNeedsActivation.has(threadId));
-    return { projectId, on, configured, ...(needsActivation ? { needsActivation: true } : {}) };
+    return {
+      projectId,
+      on,
+      configured,
+      ...(needsActivation ? { needsActivation: true } : {}),
+      ...(probe ? { workspace: probe } : {}),
+    };
   }
   const chipScoreCache = new Map<string, Record<string, number>>();
   const chipScoreInflight = new Set<string>();
@@ -2004,14 +2060,14 @@ export default async function plugin(bb: BbPluginApi) {
       return { sent: true, message: 'Команда отправлена в этот чат.', ...(action.id === 'basic-explore' || chatPlan && action.id === 'basic-implement' ? { newTask: true } : {}) };
     }),
     aifMode: async input => {
-      const { threadId, scope } = await resolveWorkflowScope(input);
+      const { threadId, scope, workspace } = await resolveWorkflowScope(input);
       const modeOn = readEffectiveMode(scope).mode === 'aif';
       const override = threadId ? threadAifOverrides.get(threadId) : undefined;
       const on = threadId ? !entry.suppressesAif(threadId) && (override ?? entry.view(threadId).localAif ?? modeOn) : modeOn;
-      return aifModeView(threadId, scope.projectId, on);
+      return aifModeView(threadId, scope.projectId, on, workspace);
     },
     setAifMode: input => serial(`aif-mode:${input.projectId ?? input.threadId}`, async () => {
-      const { threadId, scope } = await resolveWorkflowScope(input);
+      const { threadId, scope, workspace } = await resolveWorkflowScope(input);
       const changeMode = async () => {
         if (threadId) {
           if (entry.suppressesAif(threadId)) throw new Error('Сначала подтвердите остановку Handoff.');
@@ -2035,7 +2091,7 @@ export default async function plugin(bb: BbPluginApi) {
       };
       if (threadId) await serial('handoff:' + threadId, changeMode);
       else await changeMode();
-      return aifModeView(threadId, scope.projectId, input.on);
+      return aifModeView(threadId, scope.projectId, input.on, workspace);
     }),
     workflowMode: async input => {
       const { scope } = await resolveWorkflowScope(input);
@@ -2100,6 +2156,9 @@ export default async function plugin(bb: BbPluginApi) {
   const liveKey = (hostId: string, root: string) => `${hostId}:${root}`;
   const errMessage = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 500);
   const invalidateRoot = (hostId: string, root: string) => {
+    for (const [key, item] of workspaceProbeCache) {
+      if (sameWorkspaceDir(item.path, root)) workspaceProbeCache.delete(key);
+    }
     const threadIds = new Set<string>();
     cache.invalidate(key => {
       let match = false;
@@ -2544,5 +2603,5 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.delete(`suggestions-dismissed:${thread.id}`);
     await bb.storage.kv.delete(`updating-versions:${thread.id}`); versionScopes.delete(thread.id);
   });
-  bb.onDispose(() => { disposed = true; liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); lastActiveWorkflowModes.clear(); });
+  bb.onDispose(() => { disposed = true; liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); lastActiveWorkflowModes.clear(); workspaceProbeCache.clear(); });
 }

@@ -1299,3 +1299,89 @@ test('single composer button stays one clean toggle without extra dropdown arrow
     assert.equal(slot.queryByRole('button', { name: 'Выбрать режим работы' }), null);
   } finally { slot.lifecycle.unmount(); }
 });
+
+test('NewThreadSetupCard offers install for existing unconfigured project and bootstrap+plan for empty section', async () => {
+  const { createElement, useLayoutEffect } = await import('react');
+  const { useComposer } = await import('@get-bb/plugin-sdk/app');
+  const banner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
+
+  // 1) Existing non-empty project without AI Factory when mode is ON.
+  let capturedInstall = '';
+  function InstallWrapper() {
+    const c = useComposer();
+    useLayoutEffect(() => { if (c.text.includes('ai-factory init')) capturedInstall = c.text; }, [c.text]);
+    return createElement(banner.component, {});
+  }
+  const existingSlot = renderSlot({ component: InstallWrapper }, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'new-thread', projectId: 'proj_exist' }, selection: priorHandoffSelection },
+    rpc: {
+      aifMode: () => ({
+        projectId: 'proj_exist', on: true, configured: false,
+        workspace: { exists: true, configured: false, isEmpty: false, hasGit: true, hasGitHead: true },
+      }),
+      workflowMode: () => ({
+        projectId: 'proj_exist', mode: 'aif', scopeKey: 'project:proj_exist',
+        scopeLevel: 'project', scopeLabel: 'Demo', inherited: false, projectMode: 'aif',
+      }),
+    },
+  });
+  try {
+    await existingSlot.findByText('AI Factory не установлен в этом проекте');
+    fireEvent.click(await existingSlot.findByRole('button', { name: 'Установить AI Factory' }));
+    await waitFor(() => assert.equal(existingSlot.inspection.composer.submits.length, 1));
+    assert.match(capturedInstall, /ai-factory init --agents codex --skills all/);
+  } finally { existingSlot.lifecycle.unmount(); }
+
+  // 2) Brand-new empty section without files or Git HEAD: requires idea for bootstrap+plan, then submits bootstrap prompt.
+  let capturedBootstrap = '';
+  function BootstrapWrapper() {
+    const c = useComposer();
+    useLayoutEffect(() => { if (c.text.includes('DESCRIPTION.md')) capturedBootstrap = c.text; }, [c.text]);
+    return createElement(banner.component, {});
+  }
+  const emptySlot = renderSlot({ component: BootstrapWrapper }, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'new-thread', projectId: 'proj_empty' }, selection: priorHandoffSelection, text: '' },
+    rpc: {
+      aifMode: () => ({
+        projectId: 'proj_empty', on: true, configured: false,
+        workspace: { exists: true, configured: false, isEmpty: true, hasGit: false, hasGitHead: false },
+      }),
+      workflowMode: () => ({
+        projectId: 'proj_empty', mode: 'aif', scopeKey: 'folder:proj_empty:h1:/workspace/new-app',
+        scopeLevel: 'section', scopeLabel: 'new-app', inherited: false, projectMode: 'off',
+      }),
+    },
+  });
+  try {
+    await emptySlot.findByText('Новый пустой раздел · AI Factory не настроен');
+    fireEvent.click(await emptySlot.findByRole('button', { name: 'Инициализировать и спланировать' }));
+    await emptySlot.findByRole('alert');
+    assert.equal(emptySlot.inspection.composer.submits.length, 0);
+
+    await emptySlot.behavior.setComposerText('Сделать Telegram-бота для трекинга задач');
+    fireEvent.click(await emptySlot.findByRole('button', { name: 'Инициализировать и спланировать' }));
+    await waitFor(() => assert.equal(emptySlot.inspection.composer.submits.length, 1));
+    assert.match(capturedBootstrap, /git init/);
+    assert.match(capturedBootstrap, /DESCRIPTION\.md/);
+    assert.match(capturedBootstrap, /Сделать Telegram-бота для трекинга задач/);
+  } finally { emptySlot.lifecycle.unmount(); }
+
+  // 3) Hidden when mode is OFF or when AI Factory is already configured.
+  const hiddenSlot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'new-thread', projectId: 'proj_off' }, selection: priorHandoffSelection },
+    rpc: {
+      aifMode: () => ({
+        projectId: 'proj_off', on: false, configured: false,
+        workspace: { exists: true, configured: false, isEmpty: true, hasGit: false, hasGitHead: false },
+      }),
+      workflowMode: () => workflowView('off'),
+    },
+  });
+  try {
+    await act(async () => {});
+    assert.equal(hiddenSlot.queryByRole('region', { name: 'Установка AI Factory' }), null);
+  } finally { hiddenSlot.lifecycle.unmount(); }
+});
