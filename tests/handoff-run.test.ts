@@ -745,3 +745,64 @@ test('HandoffRuntime attaches native BB skill mentions when available and falls 
   assert.equal(spawned[1].input?.[1].visibility, 'agent-only');
   assert.match(spawned[1].input?.[1].text ?? '', /\.claude\/skills\/aif-implement\/SKILL\.md/);
 });
+
+test('P0-1: deleted worker thread (404) lets Stop cancel the attempt and release the workspace, and Stop skips unrelated owner turns', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const run = store.start(origin);
+  store.transition({ runId: run.id, eventId: 'res-ws', phase: run.phase, revision: run.revision, decision: 'plan', basis: 'ws' },
+    { phase: 'planning' }, { ...effect, role: 'planner', taskId: null, round: 1 }, { checkout: '/proj', artifact: '/proj/PLAN.md', exists: false });
+  const a = store.db.prepare('SELECT id FROM handoff_attempts WHERE runId=?').get(run.id) as { id: string };
+  store.db.prepare("UPDATE handoff_attempts SET state='sent', threadId='deleted-worker' WHERE id=?").run(a.id);
+
+  // Worker thread was deleted in BB (404).
+  h.harness.sdk.stub('threads.get', () => {
+    const err = Object.assign(new Error('HTTP 404: Thread not found'), { name: 'BbHttpError', status: 404, code: 'thread_not_found' });
+    throw err;
+  });
+  const runtime = new HandoffRuntime(store, h.bb);
+  await runtime.stop(run.id);
+  assert.equal(store.get(run.id).phase, 'stopped');
+  assert.equal((store.db.prepare('SELECT COUNT(*) AS n FROM handoff_reservations WHERE runId=?').get(run.id) as { n: number }).n, 0);
+
+  // Separate run: Stop must NOT call threads.stop when a newer unrelated turn is running on the thread.
+  const run2 = store.start({ ...origin, threadId: 'owner-foreign', messageId: 'm-foreign' });
+  store.transition({ runId: run2.id, eventId: 'p2', phase: run2.phase, revision: run2.revision, decision: 'plan', basis: 'ws2' },
+    { phase: 'planning' }, { ...effect, role: 'planner', taskId: null, round: 1, message: 'plan prompt' }, { checkout: '/proj2', artifact: '/proj2/PLAN.md', exists: false });
+  const a2 = store.db.prepare('SELECT id, message FROM handoff_attempts WHERE runId=?').get(run2.id) as { id: string; message: string };
+  store.db.prepare("UPDATE handoff_attempts SET state='sent', threadId='shared-worker' WHERE id=?").run(a2.id);
+  const stopCalls: string[] = [];
+  h.harness.sdk.stub('threads.get', () => makeThreadResponse({ id: 'shared-worker', parentThreadId: run2.threadId, projectId: run2.projectId, environmentId: run2.environmentId, providerId: 'codex', status: 'active' }));
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  h.harness.sdk.stub('threads.stop', ({ threadId }: { threadId: string }) => { stopCalls.push(threadId); return { ok: true }; });
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'r1', input: [{ type: 'text', text: a2.message }] } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 't1' }, data: { clientRequestId: 'r1', providerThreadId: 's1' } },
+    { seq: 3, type: 'turn/completed', scope: { kind: 'turn', turnId: 't1' }, data: { status: 'completed' } },
+    { seq: 4, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'r2', input: [{ type: 'text', text: 'Owner manual follow-up' }] } },
+  ]);
+  await runtime.stop(run2.id);
+  assert.deepEqual(stopCalls, []);
+  assert.equal(store.get(run2.id).phase, 'stopped');
+});
+
+test('P1-A5: waiting workspace reservation does not churn revision on identical waiting reason', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const blocker = store.start(origin);
+  store.transition({ runId: blocker.id, eventId: 'b1', phase: blocker.phase, revision: blocker.revision, decision: 'plan', basis: 'b' },
+    { phase: 'planning' }, undefined, { checkout: '/shared', artifact: '/shared/P1.md', exists: false });
+
+  const waiter = store.start({ ...origin, threadId: 'owner-wait', messageId: 'mw' });
+  const r1 = store.transition({ runId: waiter.id, eventId: 'w1', phase: waiter.phase, revision: waiter.revision, decision: 'plan', basis: 'w' },
+    { phase: 'planning' }, undefined, { checkout: '/shared', artifact: '/shared/P2.md', exists: false });
+  assert.equal(r1.revision, 2);
+  assert.match(r1.reason ?? '', /заняты другим Run/);
+  const r2 = store.transition({ runId: waiter.id, eventId: 'w2', phase: r1.phase, revision: r1.revision, decision: 'plan', basis: 'w' },
+    { phase: 'planning' }, undefined, { checkout: '/shared', artifact: '/shared/P2.md', exists: false });
+  assert.equal(r2.revision, 2, 'identical waiting reason must not increment revision');
+});

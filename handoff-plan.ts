@@ -5,7 +5,8 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import type { z } from 'zod';
 import { Reader, installedHandoffSkill, parseYaml, safeRelative } from './reader.ts';
-import { checkCommandsInMarkdown, markdownOutsideFences, parseCheckCommands } from './handoff-commands.ts';
+import { checkCommandsInMarkdown, markdownOutsideFences, parseCheckCommands, taskCheckCommands } from './handoff-commands.ts';
+export { taskCheckCommands };
 import { parsePlanTasksWithDetails } from './parallel-plan.ts';
 import { handoffWorkspace } from './handoff-workspace.ts';
 import type { Destination, Manifest, PlanOptions, evidenceSchema } from './handoff-plan-model.ts';
@@ -70,6 +71,28 @@ export async function preparePlanBranch({ root, options: o, destination: d }: In
   return { ok: true as const };
 }
 
+const KNOWN_PLAN_HEADING = /^## (?:Settings|Goal|Цель|Scope|Границы|Requirements Reconciliation|Research Context|Контекст исследования|Architecture and Decisions|Архитектура и решения|Cross-Phase Dependencies|Межфазные зависимости|Зависимости между фазами|Phase Index|Проверенные факты|Допущения|Tasks|Задачи|Definition of Done|Verification|Критерии готовности|Проверки|Приёмка|Commit Plan)(?: .*)?$/i;
+
+function originalRequestMatches(doc: string, expectedRequest: string): boolean {
+  const expected = expectedRequest.replace(/\r\n/g, '\n').trim();
+  const standard = section(doc, /^## (Original Request|Исходный запрос)$/).replace(/\r\n/g, '\n');
+  if (standard === expected) return true;
+  // When the owner's verbatim request itself contains `#` or `##` headings,
+  // extract up to the next recognized top-level plan heading (and unwrap an optional fence).
+  const lines = doc.replace(/\r\n/g, '\n').split('\n');
+  const headings = markdownOutsideFences(doc.replace(/\r\n/g, '\n')).split('\n');
+  const at = headings.findIndex(line => /^## (Original Request|Исходный запрос)$/.test(line));
+  if (at < 0) return false;
+  let next = -1;
+  for (let i = at + 1; i < headings.length; i++) {
+    if (KNOWN_PLAN_HEADING.test(headings[i])) { next = i; break; }
+  }
+  const raw = lines.slice(at + 1, next < 0 ? undefined : next).join('\n').trim();
+  if (raw === expected) return true;
+  const fenced = raw.match(/^(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n\1$/);
+  return !!fenced && fenced[2].trim() === expected;
+}
+
 function section(doc: string, heading: RegExp, preserveIndent = false) {
   const lines = doc.split(/\r?\n/);
   const headings = markdownOutsideFences(doc).split(/\r?\n/);
@@ -93,17 +116,6 @@ async function installedFormat(read: Reader) {
   if (!/^version:\s*1\.\d+\.\d+\s*$/m.test(skill.text) || !validTask || !validUltra)
     throw new Error('Установленная версия шаблона aif-plan не поддерживается.');
   return 'aif-plan/1.0.0:' + digest(taskFormat) + ':' + digest(ultraFormat);
-}
-
-export function taskCheckCommands(manifest: Manifest, tasks = manifest.tasks) {
-  const entry = tasks.some(task => task.source === manifest.entry)
-    ? manifest.documents.find(document => document.path === manifest.entry)
-    : undefined;
-  const checklist = new Map((entry ? parsePlanTasksWithDetails(entry.text) : []).map(task => [task.id,task.markdown]));
-  return tasks.map(task => {
-    const markdown = task.source === manifest.entry ? checklist.get(task.id) : undefined;
-    return {task,commands:checkCommandsInMarkdown(markdown ?? task.detail)};
-  });
 }
 
 type ManifestInput = Input & { entry: string; evidence: z.infer<typeof evidenceSchema> };
@@ -130,7 +142,7 @@ export async function loadManifest({ root, options, entry, evidence }: ManifestI
     if (!field.test(settings)) fail(entry,'не заполнено поле настроек ' + field.source);
   }
   if (settings.includes('methodology: tdd') && !/^- TDD granularity: (task-based|feature-based)$/m.test(settings)) fail(entry,'TDD granularity');
-  if (section(doc,/^## (Original Request|Исходный запрос)$/) !== evidence.request.trim()) fail(entry,'исходный запрос изменился.');
+  if (!originalRequestMatches(doc, evidence.request)) fail(entry,'исходный запрос изменился.');
   if (evidence.brief.reconciliation && !section(doc,/^## Requirements Reconciliation$/)) fail(entry,'нет Requirements Reconciliation.');
   if (evidence.brief.research && !section(doc,/^## (Research Context|Контекст исследования)$/).includes(evidence.brief.research)) fail(entry,'нет ссылки на выбранный RESEARCH.md.');
   if (evidence.layout === 'task-based' && /^## Commit Plan$/m.test(doc)) fail(entry,'совмещены варианты оформления коммитов.');

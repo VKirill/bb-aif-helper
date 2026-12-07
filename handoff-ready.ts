@@ -71,8 +71,10 @@ export class HandoffReady {
   }
 
   private async start(run:HandoffRun,c:Context,m:Manifest) {
-    const group=await prepareGroup(this.store,run,m,c);
-    reserveGroup(this.store,run,m,c,group,true);
+    const current=await c.read();
+    if(current.version!==m.version) throw new Error('План на диске изменился после утверждения. Перечитайте план перед запуском.');
+    const group=await prepareGroup(this.store,run,current,c);
+    reserveGroup(this.store,run,current,c,group,true);
   }
   async action(run:HandoffRun,c:Context,action:ReadyAction,comment:string) {
     if(run.phase!=='plan_ready'||run.stopping||c.settings.control!=='manual'||this.artifact(run,'ready','pending')) throw new Error('Ручное действие сейчас недоступно.');

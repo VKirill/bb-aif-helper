@@ -665,3 +665,77 @@ for(const exit of [0,1])for(const withReport of [false,true])test('manual fast_f
   assert.equal(calls.length,1);assert.equal(count('task_check'),1);
 
 });
+
+test('P0-2 & P1-A4: Original Request with Markdown headings validates, planner retries cap at 3, and HandoffReady rejects stale plan on disk', async t => {
+  const root = await project(t);
+  const options = { ...initial(), mode: 'fast' as const };
+  const headingRequest = '# Title in request\n## Subheading\nImplement feature X cleanly.';
+  const md = [
+    `<!-- handoff:task:${options.runId} -->`,
+    '# Plan: Feature X',
+    'Branch: main',
+    'Created: 2026-12-07',
+    '## Original Request',
+    headingRequest,
+    '## Settings',
+    '- Testing: yes',
+    '- Logging: minimal',
+    '- Docs: no',
+    '- Commit strategy: incremental',
+    '- Development methodology: implementation-first',
+    '## Goal',
+    'Goal: Feature X. Out of scope: unrelated modules.',
+    '## Tasks',
+    '- [ ] Task 1: Build X. Files: `app.js`. Depends on none.',
+    '  Verification: `node --check app.js`',
+    '  Expected outcome: syntax check exits 0.',,
+    '## Definition of Done',
+    '- `node --check app.js`',
+  ].join('\n');
+  const d = await planDestination({ root, options });
+  await write(root, d.entry, md);
+  const loaded = await loadManifest({ root, options, entry: d.entry, evidence: { ...evidence, request: headingRequest } });
+  assert.equal(loaded.tasks.length, 1);
+
+  // HandoffReady must reject starting when plan changed on disk after approval.
+  const h = createFakePluginHost({ pluginId: 'aif-chat', agentSkillIds: ['aif-chat'], experimental_hostEntry: true });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const settings = resolveSettings({ providerId: 'codex', model: 'test', reasoningLevel: null }, { control: 'manual', git: false });
+  const run = store.start({ threadId: 'owner-stale', hostId: 'host', projectId: 'p', environmentId: 'env', branch: null, settings, request: headingRequest, contextRefs: [], constraints: [], messageId: 'rs' });
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'plan',?,?)").run(run.id, loaded.version, JSON.stringify(loaded));
+  store.transition({ runId: run.id, revision: 1, phase: 'grilling', eventId: 'pr', decision: 'ready', basis: 'test' }, { phase: 'plan_ready', planVersion: loaded.version }, undefined, d);
+  await write(root, d.entry, md + '\n<!-- owner edited on disk -->\n');
+  const ready = new HandoffReady(store);
+  await assert.rejects(
+    ready.action(store.get(run.id), {
+      settings, brief, root,
+      read: () => loadManifest({ root, options, entry: d.entry, evidence: { ...evidence, request: headingRequest } }),
+      write: async () => loaded,
+    }, 'start_implementation', ''),
+    /изменился после утверждения/,
+  );
+
+  // Planner retries cap at 3 consecutive validation failures and pause the Run.
+  const run2 = store.start({ threadId: 'owner-cap', hostId: 'host', projectId: 'p', environmentId: 'env', branch: null, settings, request: headingRequest, contextRefs: [], constraints: [], messageId: 'rc' });
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'planning','packet',?)").run(run2.id, JSON.stringify({
+    options: { ...options, runId: run2.id }, destination: d, brief,
+  }));
+  store.transition({ runId: run2.id, revision: 1, phase: 'grilling', eventId: 'p0', decision: 'plan', basis: 'test' }, { phase: 'planning' }, undefined, { checkout: root, artifact: root + '/other.md', exists: false });
+  const planning = new HandoffPlanning(store, h.bb, {
+    destination: async () => d,
+    prepare: async () => ({ ok: true as const }),
+    load: async () => { throw new Error('broken plan'); },
+  });
+  for (let i = 1; i <= 3; i++) {
+    const id = `pl-${i}`;
+    store.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,state,requested,environmentId,resume,message)
+      VALUES (?,?,'planner',NULL,1,'completed','{}','env','never','msg')`).run(id, run2.id);
+    store.db.prepare('INSERT INTO handoff_results VALUES (?,?)').run(id, 'no fence');
+  }
+  await planning.advance(run2.threadId);
+  const paused = store.get(run2.id);
+  assert.ok(store.recovery(paused), 'planner must pause after 3 validation failures');
+  assert.match(paused.reason ?? '', /3 попыт/);
+});

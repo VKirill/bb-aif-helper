@@ -65,9 +65,9 @@ export function parseReplyGate(text: string, { allowVerifyCommitSuggestion = fal
     return result(gate, 'Противоречивые status, blocking и blockers. Следующий шаг не подтверждён.');
   }
   const next = gate.suggested_next?.command;
-  const verifyCommitSuggestion = allowVerifyCommitSuggestion && gate.gate === 'verify'
+  const passCommitSuggestion = (gate.gate === 'verify' || gate.gate === 'review')
     && next?.replace(/^\$/, '/') === '/aif-commit';
-  if (gate.status === 'pass' && next != null && !verifyCommitSuggestion) return result(gate, 'При PASS suggested_next.command должен быть null; следующий шаг указывается в тексте ответа.');
+  if (gate.status === 'pass' && next != null && !(passCommitSuggestion && (allowVerifyCommitSuggestion || gate.gate === 'verify' || gate.gate === 'review'))) return result(gate, 'При PASS suggested_next.command должен быть null; следующий шаг указывается в тексте ответа.');
   // Codex emits $skill, other runtimes /skill. Normalize only for validation;
   // retain the original gate data and all gate-specific restrictions.
   if (next && (!allowed[gate.gate].includes(next.replace(/^\$/, '/')) || blockedByGate(next.slice(1), gate))) {

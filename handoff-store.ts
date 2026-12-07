@@ -147,6 +147,7 @@ export class HandoffStore {
       }
       let reason: string | null = null;
       if (workspace) reason = this.reserveWorkspace(run, workspace);
+      if (reason && run.reason === reason) return run;
       const next = handoffRunSchema.parse({ ...run, ...(reason ? { reason } : changes), revision: run.revision + 1 });
       if (!reason && effect) {
         if (next.stopping) throw new Error('Остановка Run уже началась.');

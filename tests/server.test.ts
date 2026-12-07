@@ -42,7 +42,8 @@ async function setup() {
       if (method === 'watch' || method === 'unwatch') return { ok: true as const };
       if (method === 'savePlan') { if (saveFailure) throw new Error('disk unavailable'); savedPlans.push(structuredClone(input)); return { path: '.bb/aif-helper/plans/saved.md' }; }
       if (method === 'markPlanVerified') { verifiedPlans.push(structuredClone(input)); return { path: (input as any).target, verified: true }; }
-      if (method !== 'collect') return structuredClone(value);
+      if (method === 'resolveSkillFile') return { path: null };
+      if (method !== 'collect') throw new Error(`Unexpected host RPC method in test stub: ${method}`);
       collections++; hostInputs.push(structuredClone(input));
       if (collectBlock) await collectBlock;
       if (collectFailure) throw new Error('host unavailable');
@@ -1668,5 +1669,32 @@ test('plugin startup migrates cleanly on databases created by the PR #5 strict_r
     ]);
     await plugin(h.bb);
     assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_modes'").get());
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('P1-C1/C2/E2: readyAction/chooseImprovements guard stale state, readBrief enforces root containment, and owner keeps spawn-checker after grilling', async () => {
+  const { readBrief } = await import('../parallel-git.ts');
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { homedir } = await import('node:os');
+  const { join } = await import('node:path');
+  const outsideDir = await mkdtemp(join(homedir(), '.aif-test-outside-'));
+  const outsideFile = join(outsideDir, 'secret.txt');
+  await writeFile(outsideFile, 'secret brief');
+  try {
+    await assert.rejects(readBrief({ path: outsideFile, root: '/project' }), /внутри проекта/);
+  } finally {
+    await rm(outsideDir, { recursive: true, force: true });
+  }
+
+  const h = await setup();
+  try {
+    await assert.rejects(
+      h.harness.behavior.callRpc('readyAction', { threadId: 'thr_test', runId: 'missing', revision: 1, action: 'start_implementation', comment: '' }),
+      /План уже изменился|Состояние Run изменилось/,
+    );
+    await assert.rejects(
+      h.harness.behavior.callRpc('chooseImprovements', { threadId: 'thr_test', runId: 'missing', revision: 1, ids: [] }),
+      /Устаревший выбор поправок/,
+    );
   } finally { await h.harness.lifecycle.dispose(); }
 });

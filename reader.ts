@@ -363,7 +363,15 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     agent = shared.find((v: any) => v.id === sibling) ?? shared.find((v: any) => v.id === 'universal');
     if (agent) s.diagnostics.push(`Для ${input.runtime} используется общая установка ${agent.id} в .agents/skills.`);
   }
-  if (!agent && input.providerSkills === undefined && installs.length === 1) { agent = installs[0]; s.runtime = String(agent.id); }
+  if (!agent && !input.providerSkills?.length && installs.length === 1) {
+    agent = installs[0];
+    if (input.providerSkills === undefined) s.runtime = String(agent.id);
+    else s.diagnostics.push(`Для ${input.runtime} использованы проектные навыки из ${agent.id} (${str(agent.skillsDir) ?? '.ai-factory.json'}).`);
+  }
+  if (!agent && !input.providerSkills?.length && input.runtime.startsWith('acp-') && installs.length > 1) {
+    agent = installs.find((v: any) => v.id === 'universal') ?? installs.find((v: any) => v.id === 'claude') ?? installs[0];
+    if (agent) s.diagnostics.push(`Для ${input.runtime} использованы проектные навыки из ${agent.id} (${str(agent.skillsDir) ?? '.ai-factory.json'}).`);
+  }
   if (!agent && s.configured && input.providerSkills?.length) {
     s.skills.push(...input.providerSkills);
     s.diagnostics.push(`Для ${input.runtime} использованы проектные навыки из каталога BB.`);

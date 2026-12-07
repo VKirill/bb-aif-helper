@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFile, lstat, mkdir, mkdtemp, readdir, rm, rmdir, stat, unlink, utimes, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rm, rmdir, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -39,9 +39,10 @@ export async function removePath(p: string): Promise<void> {
 /** Every copy lives here, so removal never touches a folder this plugin did not make. */
 export const worktreesRoot = () => path.join(homedir(), '.bb-aif-helper', 'worktrees');
 export const WORKTREE_NAME = /^[A-Za-z0-9._-]{1,120}$/;
+const caseFoldPath = (p: string) => process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p;
 /** True for a path inside a copy made here: such a folder belongs to a parallel worker. */
 export function insideWorktrees(p: string): boolean {
-  const inside = path.relative(worktreesRoot(), path.resolve(p));
+  const inside = path.relative(caseFoldPath(worktreesRoot()), caseFoldPath(path.resolve(p)));
   return !!inside && inside !== '..' && !inside.startsWith('..' + path.sep) && !path.isAbsolute(inside);
 }
 
@@ -159,7 +160,9 @@ export async function createWorktree(input: { basePath: string; name: string; re
 /** Removes a copy made by createWorktree; a copy that is already gone counts as removed. */
 export async function removeWorktree(input: { basePath: string; root: string }): Promise<{ removed: true }> {
   const root = path.resolve(input.root);
-  const inside = path.relative(worktreesRoot(), root);
+  const wtRoot = await realpath(worktreesRoot()).catch(() => worktreesRoot());
+  const canonicalTarget = await realpath(root).catch(() => root);
+  const inside = path.relative(caseFoldPath(wtRoot), caseFoldPath(canonicalTarget));
   // `..demo-1a2b3c4d` (a repository named `..demo`) is inside; only `..` itself or `../…` leaves the folder.
   if (!inside || inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside)) throw new Error(`${root} не копия AI Factory`);
   if (!(await exists(root))) {

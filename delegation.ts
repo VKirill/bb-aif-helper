@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { chmod, cp, lstat, mkdir, readFile, realpath, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { CHECKER_ROLES, RESEARCH_ROLES } from './model.ts';
+import { CHECKER_ROLES, RESEARCH_ROLES, modelSpec } from './model.ts';
 import { insideWorktrees } from './worktree.ts';
 import type { CheckerRole, DelegationChoice, DelegationRole, DelegationState, ResearchRole } from './model.ts';
-export { CHECKER_ROLES, DELEGATION_ROLES, RESEARCH_ROLES, checkerToggleSchema, delegationChoiceSchema, delegationDefaultsSchema, delegationRoleSchema, delegationStateSchema } from './model.ts';
+export { CHECKER_ROLES, DELEGATION_ROLES, RESEARCH_ROLES, checkerToggleSchema, delegationChoiceSchema, delegationDefaultsSchema, delegationRoleSchema, delegationStateSchema, modelSpec } from './model.ts';
 export type { CheckerRole, CheckerToggle, DelegationChoice, DelegationDefaults, DelegationRole, DelegationState, ResearchRole } from './model.ts';
 
 // Code delegation: /aif-implement hands each plan task to a BB thread on the
@@ -55,10 +55,6 @@ const TIMEOUT_MS = 4 * 60 * 60 * 1000;
 // AI Factory keeps only agent/model/timeoutMs of a phase, so the whole BB
 // selection lives in `model`: provider/model?reasoning=high&tier=fast.
 // The model part may itself contain "/" or ":" (OpenRouter, Ollama ids).
-export function modelSpec(c: Extract<DelegationChoice, { mode: 'bb' }>) {
-  const query = [c.reasoning && `reasoning=${c.reasoning}`, c.tier && `tier=${c.tier}`, c.parallel && `parallel=${c.parallel}`].filter(Boolean).join('&');
-  return `${c.providerId}/${c.model}${query ? `?${query}` : ''}`;
-}
 export function parseSpec(value: unknown): DelegationChoice | null {
   const m = typeof value === 'string' ? /^([\w.-]{1,100})\/([^\s?&#]{1,200})(?:\?([\w.=&-]{1,200}))?$/.exec(value) : null;
   if (!m) return null;

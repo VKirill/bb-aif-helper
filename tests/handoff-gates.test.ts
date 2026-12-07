@@ -584,4 +584,17 @@ test('verifyOutcome proceeds to Review on nonblocking WARN with 0 defects/blocke
   assert.deepEqual(phased.deferred, ['test-bench .']);
   const critPostPush = verifyCriteria({ ...twoTaskPlan, verification: withPostPush }, brief);
   assert.deepEqual(critPostPush.flatMap(c => c.command ? [c.command] : []), ['npm test']);
+
+  // Chained commands like `npm test && test-bench .` keep local checks runnable and defer only the post-push part.
+  const chainedPostPush = [
+    '- [ ] Chained offline + post-push:',
+    '  Проверка: `npm run typecheck && npm test && test-bench .`',
+    '- Review: combined check.',
+    '  Проверка: `node smoke.cjs && git push`',
+  ].join('\n');
+  const phasedChained = checksByPhase(chainedPostPush);
+  assert.deepEqual(phasedChained.review, ['node smoke.cjs']);
+  assert.deepEqual(phasedChained.deferred, ['git push']);
+  const critChained = verifyCriteria({ ...twoTaskPlan, verification: chainedPostPush }, brief);
+  assert.deepEqual(critChained.flatMap(c => c.command ? [c.command] : []), ['npm run typecheck', 'npm test']);
 });

@@ -91,7 +91,7 @@ function unique(ids: string[]) {
 }
 
 type Round = { version: string; round: number; status: 'improve'|'peer'|'choice'|'write'|'closed';
-  proposals: Proposal[]; opinions: Opinion[]; selected: string[]; subsetChecked: boolean; after?: Manifest['documents']; reason?: string };
+  proposals: Proposal[]; opinions: Opinion[]; selected: string[]; subsetChecked: boolean; after?: Manifest['documents']; reason?: string; refineCount?: number; refineFingerprint?: string };
 type Context = { settings: Settings; brief: unknown; read(): Promise<Manifest>; write(m: Manifest, after: Manifest['documents']): Promise<Manifest> };
 export class HandoffImprove {
   constructor(private store: HandoffStore) {}
@@ -242,7 +242,13 @@ export class HandoffImprove {
             if (!o.revised || o.revised.id!==o.id) throw new Error('Peer не вернул уточнённую формулировку.');
             r.proposals[r.proposals.findIndex(p=>p.id===o.id)]=o.revised;
           }
-          this.send(run,c,current,r,true); return;
+          const fp = JSON.stringify(r.proposals);
+          const refineCount = (r.refineCount ?? 0) + 1;
+          if (refineCount <= 2 && fp !== r.refineFingerprint) {
+            r.refineCount = refineCount;
+            r.refineFingerprint = fp;
+            this.send(run,c,current,r,true); return;
+          }
         }
       }
     } catch (error) { throw new HandoffAttemptError(row.id,error); }

@@ -121,7 +121,6 @@ export class HandoffPlanning {
       if (savedAnswer) feedback = 'Owner answered the planning question: ' + savedAnswer;
       else {
         try {
-          let writtenEntry: string | null = null;
           if (/^```handoff-plan\b/m.test(attempt.value)) {
             const result = answer.parse(reportBlock('handoff-plan',attempt.value));
             if (result.kind === 'question') {
@@ -133,21 +132,27 @@ export class HandoffPlanning {
               return;
             }
             if (result.entry !== p.destination.entry) throw new Error('Путь результата отличается от зарезервированного.');
-            writtenEntry = result.entry;
-          } else {
-            // Canonical fallback (matches upstream planner.ts readPlanFromDisk): if the planner
-            // wrote a valid plan directly to the reserved entry path but omitted the handoff-plan
-            // JSON fence, load and validate the file from disk instead of wasting a retry turn.
-            writtenEntry = p.destination.entry;
           }
           const manifest = await this.ops.load(run,p.options,p.destination,p.brief);
           this.db.transaction(() => {
             this.save(run,'plan',manifest.version,manifest);
             this.store.transition(this.event(run,'plan_format',manifest.version),{ planVersion: manifest.version, phase: s.improve ? 'improving' : 'plan_ready', reason: null });
           }).immediate();
-          void writtenEntry;
           return;
-        } catch (e) { feedback = 'Fix the plan or final handoff-plan block: ' + (e instanceof Error ? e.message : String(e)); }
+        } catch (e) {
+          feedback = 'Fix the plan or final handoff-plan block: ' + (e instanceof Error ? e.message : String(e));
+          const lastAnswerRow = this.db.prepare(
+            "SELECT MAX(a.rowid) AS r FROM handoff_attempts a JOIN handoff_versions v ON v.runId=a.runId AND v.kind='answer' AND v.version=a.id WHERE a.runId=? AND a.role='planner'",
+          ).get(run.id) as { r: number | null } | undefined;
+          const afterRow = lastAnswerRow?.r ?? 0;
+          const failures = (this.db.prepare(
+            "SELECT COUNT(*) AS n FROM handoff_attempts a WHERE a.runId=? AND a.role='planner' AND a.state='completed' AND a.rowid>? AND NOT EXISTS (SELECT 1 FROM handoff_versions v WHERE v.runId=a.runId AND v.kind='question_after' AND v.version=a.id)",
+          ).get(run.id, afterRow) as { n: number }).n;
+          if (failures >= 3) {
+            this.store.pause(run, new Error(`Планировщик не смог подготовить валидный план за ${failures} попытки: ${e instanceof Error ? e.message : String(e)}`));
+            return;
+          }
+        }
       }
     } else await this.ops.prepare(run,p.options,p.destination);
     const d = p.destination;

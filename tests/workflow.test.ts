@@ -104,7 +104,9 @@ test('OpenSpec rules action stays bound to the selected change rather than resol
 });
 test('unavailable skills remain disabled and unknown target is not guessed', () => {
   assert(!workflowActions(snapshot({ skills: [] }))[0].available);
-  assert.deepEqual(workflowActions(snapshot({ target: null, candidates: [{ path: 'a', title: 'a', kind: 'full' }, { path: 'b', title: 'b', kind: 'full' }] })).filter(a => a.group === 'next' || a.group === 'check'), []);
+  const ambiguous = workflowActions(snapshot({ target: null, candidates: [{ path: 'a', title: 'a', kind: 'full' }, { path: 'b', title: 'b', kind: 'full' }] }))
+    .filter(a => a.group === 'next' || a.group === 'check');
+  assert.deepEqual(ambiguous.map(a => a.id), ['plan', 'explore']);
 });
 test('quality and CI actions do not label configuration as a successful check', () => {
   const a = workflowActions(snapshot());

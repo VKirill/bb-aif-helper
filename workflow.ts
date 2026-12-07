@@ -92,7 +92,6 @@ export function workflowActions(s: Snapshot): Action[] {
     add('commit', 'Подготовить коммит', 'aif-commit', 'next', 'В текущем проекте есть незакоммиченные файлы; сначала проверить diff и состав коммита', '');
   }
   if (!s.target) {
-    if (s.candidates.length > 1) return [...result, ...maintenance];
     add('plan', 'Составить план', 'aif-plan', 'next', 'Подготовить план новой задачи', hub ? ' full' : '');
     if (!hub && s.phase === 'explore') add('fix-new', 'Исправить проблему', 'aif-fix', 'next', 'Для исследованного дефекта; команда уточнит fix-now / plan-first', '');
     add('explore', 'Продолжить исследование', 'aif-explore', 'next', 'Уточнить требования до реализации', '');

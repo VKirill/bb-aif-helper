@@ -4,8 +4,7 @@ import { type Group, type GroupContext, type Task,prepareGroup,reserveGroup,waiv
 import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
 import type { Manifest } from './handoff-plan-model.ts';
-import { matchCommandEvidence, sameWorkspaceDir } from './handoff-commands.ts';
-import { taskCheckCommands } from './handoff-plan.ts';
+import { matchCommandEvidence, sameWorkspaceDir, taskCheckCommands } from './handoff-commands.ts';
 import {gateFacts,verifyCriteria,verifyOutcome,type GateAttempt} from './handoff-gates.ts';
 import { handoffWorkerHeader } from './handoff-settings.ts';
 import { compactReviewDiff, diffStatSummary, reviewVerdict, type ReviewPacket, type SavedReview } from './handoff-review.ts';

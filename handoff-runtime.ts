@@ -32,8 +32,17 @@ function isSpawnRejected(error: unknown) {
   if (!(error instanceof Error) || error.name !== 'BbHttpError' || !('status' in error) || !('code' in error)) return false;
   // Only BB refusals known to precede the first dispatch settle a possibly delivered spawn.
   if (error.status === 400) return true;
-  if (error.status === 404) return error.code === 'project_not_found';
+  if (error.status === 404) return error.code === 'project_not_found' || error.code === 'thread_not_found';
   return isWorktreeSpawnRejected(error);
+}
+
+function isMissingThreadError(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  const status = (error as { status?: unknown }).status;
+  const code = (error as { code?: unknown }).code;
+  if (status === 404) return true;
+  if (typeof code === 'string' && /not_found|deleted|missing/i.test(code)) return true;
+  return /\b404\b|thread\s+not\s+found|not\s+found|deleted/i.test(error.message);
 }
 const textMatches = (parts: readonly { type: string; text?: string }[], message: string) =>
   parts.some(part => part.type === 'text' && (part.text === message || (message.startsWith('/plan ') && part.text === message.slice(6))));
@@ -273,7 +282,17 @@ export class HandoffRuntime {
           visibility: 'agent-only',
         });
       }
-      await this.threads.send({ threadId: target.id, input, mode: 'start', ...execution });
+      try {
+        await this.threads.send({ threadId: target.id, input, mode: 'start', ...execution });
+      } catch (error) {
+        if (!isSpawnRejected(error)) throw error;
+        const detail = error instanceof Error && error.message ? `${spawnRejected} ${error.message}` : spawnRejected;
+        this.db.prepare("UPDATE handoff_attempts SET state='reserved', threadId=NULL, reason=? WHERE id=? AND state='uncertain'")
+          .run(spawnRejected, a.id);
+        this.store.pause(this.store.get(run.id), new Error(detail));
+        this.bb.log.warn(`handoff send rejected attempt=${a.id}`);
+        return;
+      }
     } else {
       const readOnly = ['peer','review','tests','security','check'].includes(a.role);
       const usePlanCommand = readOnly && a.message.startsWith('/plan ') && await this.supportsPlanMode(a.environmentId, selection.providerId);
@@ -346,12 +365,23 @@ export class HandoffRuntime {
       if (!this.ownsThread(thread, a, run)) throw new EvidenceError('BB вернул исполнителя в другой среде.');
       a.threadId = thread.id;
     }
-    this.db.prepare("UPDATE handoff_attempts SET state='sent', threadId=?, environmentId=?, reason=NULL WHERE id=? AND state='uncertain'").run(target?.id ?? a.threadId,a.environmentId,a.id);
+    const finalThreadId = target?.id ?? a.threadId;
+    this.db.prepare("UPDATE handoff_attempts SET state='sent', threadId=?, environmentId=?, reason=NULL WHERE id=? AND state='uncertain'").run(finalThreadId,a.environmentId,a.id);
+    if (finalThreadId && this.store.get(run.id).stopping) {
+      await this.threads.stop({ threadId: finalThreadId }).catch(() => {});
+    }
   }
 
   private async locate(a: Attempt, run: HandoffRun) {
     if (a.threadId) {
-      const t = await this.threads.get({ threadId: a.threadId });
+      let t: Thread;
+      try {
+        t = await this.threads.get({ threadId: a.threadId });
+      } catch (error) {
+        if (isMissingThreadError(error)) throw new ThreadDeletedError('Тред исполнителя был удалён или недоступен в BB.');
+        throw error;
+      }
+      if ((t as { deletedAt?: unknown }).deletedAt) throw new ThreadDeletedError('Тред исполнителя был удалён.');
       if (!this.ownsThread(t, a, run)) throw new EvidenceError('Родитель или среда треда изменились.');
       return t;
     }
@@ -402,7 +432,24 @@ export class HandoffRuntime {
       }
       return;
     }
-    const t = await this.locate(a, run);
+    let t: Thread | null;
+    try {
+      t = await this.locate(a, run);
+    } catch (error) {
+      if (!(error instanceof ThreadDeletedError)) throw error;
+      this.uncertainSince.delete(a.id);
+      this.retryDueAt.delete(a.id);
+      const latestRun = this.store.get(run.id);
+      if (latestRun.stopping) {
+        this.db.prepare("UPDATE handoff_attempts SET state='cancelled', reason=NULL WHERE id=?").run(a.id);
+        return;
+      }
+      this.db.transaction(() => {
+        this.db.prepare("UPDATE handoff_attempts SET state='failed', reason=? WHERE id=? AND state IN ('sent','uncertain')").run(error.message, a.id);
+        if (a.role !== 'verify') this.store.pause(this.store.get(run.id), new HandoffAttemptError(a.id, error.message));
+      }).immediate();
+      return;
+    }
     if (!t) {
       if (this.store.get(run.id).stopping && a.state === 'uncertain' && !a.threadId) {
         const since = this.uncertainSince.get(a.id) ?? Date.now();
@@ -423,11 +470,23 @@ export class HandoffRuntime {
     const queue = await this.threads.queuedMessages.list({ threadId: t.id });
     const owned = queue.filter(entry => textMatches(entry.content, a.message));
     if (this.store.get(run.id).stopping) {
-      if (!trace && !owned.length && a.state !== 'sent') throw new EvidenceError('Остановка ждёт подтверждения отправки.');
+      if (!trace && !owned.length && a.state !== 'sent') {
+        const since = this.uncertainSince.get(a.id) ?? Date.now();
+        this.uncertainSince.set(a.id, since);
+        if (Date.now() - since >= this.uncertainStopTimeoutMs) {
+          this.uncertainSince.delete(a.id);
+          this.db.prepare("UPDATE handoff_attempts SET state='cancelled', threadId=?, reason=NULL WHERE id=?").run(t.id, a.id);
+          return;
+        }
+        throw new EvidenceError('Остановка ждёт подтверждения отправки.');
+      }
       for (const item of owned) await this.threads.queuedMessages.delete({ threadId: t.id, queuedMessageId: item.id });
-      await this.threads.stop({ threadId: t.id });
-      const stopped = await this.threads.get({ threadId: t.id });
-      if (stopped.runtime.displayStatus !== 'idle' || stopped.status !== 'idle') throw new EvidenceError('BB ещё не подтвердил остановку.');
+      const foreignTurnActive = !!trace && (!!trace.status || !trace.latest);
+      if (!foreignTurnActive) {
+        await this.threads.stop({ threadId: t.id });
+        const stopped = await this.threads.get({ threadId: t.id });
+        if (stopped.runtime.displayStatus !== 'idle' || stopped.status !== 'idle') throw new EvidenceError('BB ещё не подтвердил остановку.');
+      }
       if ((await this.threads.queuedMessages.list({ threadId: t.id })).some(item => textMatches(item.content, a.message))) throw new EvidenceError('Задание остаётся в очереди.');
       this.db.prepare("UPDATE handoff_attempts SET state='cancelled',threadId=?,reason=NULL WHERE id=?").run(t.id, a.id);
       return;
@@ -491,3 +550,4 @@ export class HandoffRuntime {
   }
 }
 class EvidenceError extends Error {}
+class ThreadDeletedError extends Error {}

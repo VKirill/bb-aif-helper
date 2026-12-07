@@ -84,8 +84,6 @@ export const hostContract = defineRpcContract({
   handoffEntryFacts: { input: z.object({ root: z.string().min(1), gitEnabled: z.boolean(), baseBranch: z.string().optional(), inspectExplore: z.boolean().optional() }), output: z.object({ explore: z.boolean().optional(), grilling: z.boolean(), branch: z.string().nullable(), gitError: z.string().nullable().optional() }) },
   handoffConfig: { input: z.object({ root: z.string().min(1) }), output: z.enum(['normal','strict','lenient']), experimental_retryable: true },
   handoffGitConfig: { input: z.object({ root: z.string().min(1) }), output: projectGitSchema.partial(), experimental_retryable: true },
-  handoffWorkspace: { input: z.object({ root: z.string().min(1), artifact: z.string().min(1) }).strict(),
-    output: z.object({ checkout: z.string(), artifact: z.string(), exists: z.boolean() }), experimental_retryable: true },
   resolveSkillFile: { input: z.object({ root: z.string().min(1).max(4096), skill: z.string().regex(/^aif(?:-[a-z0-9]+)*$/) }).strict(),
     output: z.object({ path: z.string().nullable() }), experimental_retryable: true },
   collect: { input: hostInputSchema, output: snapshotSchema, experimental_retryable: true },
@@ -105,7 +103,7 @@ export const hostContract = defineRpcContract({
   headCommit: { input: rootInput, output: z.object({ sha: z.string() }), experimental_retryable: true },
   bringBack: { input: z.object({ root: z.string().min(1).max(4096), copy: z.string().min(1).max(4096) }).strict(),
     output: z.object({ applied: z.boolean(), empty: z.boolean().optional(), partial: z.boolean().optional(), files: z.array(z.string()), error: z.string().optional() }), experimental_retryable: false },
-  readBrief: { input: z.object({ path: z.string().min(1).max(4096) }).strict(), output: z.object({ text: z.string() }), experimental_retryable: true },
+  readBrief: { input: z.object({ path: z.string().min(1).max(4096), root: z.string().min(1).max(4096).optional() }).strict(), output: z.object({ text: z.string() }), experimental_retryable: true },
 });
 const dispatchResult = z.object({ sent: z.boolean(), message: z.string(), stale: z.literal(true).optional() });
 
@@ -139,7 +137,6 @@ export const systemInstructionsPreviewSchema = z.object({
     handoff: systemInstructionModePreviewSchema,
   }),
 });
-export type SystemInstructionsPreview = z.infer<typeof systemInstructionsPreviewSchema>;
 
 export const rpcContract = defineRpcContract({
   handoffOutcome:{input:suggestionRequestSchema,output:z.object({manual:z.boolean(),manualReview:z.boolean().optional(),recovery:z.boolean().optional(),summary:z.string().nullable(),coordinatorTask:z.object({id:z.number().int().positive(),title:z.string(),canWaive:z.boolean()}).optional(),recoveryFix:z.object({threadId:z.string(),label:z.string(),state:z.enum(['running','failed']),error:z.string().nullable()}).optional(),sources:z.array(z.object({role:z.string(),threadId:z.string(),taskId:z.string().nullable().optional(),taskTitle:z.string().nullable().optional(),round:z.number().int().nullable().optional()}))}),tags:input=>[threadTag(input.threadId)]},

@@ -15,7 +15,8 @@ import { HandoffRuntime } from './handoff-runtime.ts';
 import { HandoffStore, handoffMigration } from './handoff-store.ts';
 import { z } from 'zod';
 import { hostContract, hostSignals, rpcContract, type HandoffDraft, type ChipScoringInput, type ChipScoringView, type DelegationView, type WorkflowModeView } from './contract.ts';
-import { CHECKER_ROLES, DELEGATION_ROLES, checkerToggleSchema, delegationDefaultsSchema, modelSpec } from './delegation.ts';
+import { CHECKER_ROLES, DELEGATION_ROLES, checkerToggleSchema, delegationDefaultsSchema, modelSpec } from './model.ts';
+import { sameWorkspaceDir } from './handoff-commands.ts';
 import { childModel, type ChildModel } from './child-model.ts';
 import type { CheckerRole, CheckerToggle, DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from './delegation.ts';
 import { PLUGIN_SKILLS, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, delegationStateSchema, type CardRequest, type ChipScoringState, type Snapshot, type Phase, type Suggestions } from './model.ts';
@@ -681,6 +682,12 @@ export default async function plugin(bb: BbPluginApi) {
         hostId = hostId ?? source.hostId;
         path = path ?? source.path;
       }
+    } else if (!scopeInput.environmentId && !scopeInput.folderId) {
+      const project = await bb.sdk.projects.get({ projectId }).catch(() => null);
+      const sources = (project?.sources ?? []).filter(s => s.hostId && s.path);
+      if (sources.length > 0 && !sources.some(s => s.hostId === hostId && sameWorkspaceDir(s.path, path))) {
+        throw new Error('Выбранная машина или папка не принадлежат проекту.');
+      }
     }
     if (!hostId || !path) throw new Error('У проекта не найдена локальная рабочая папка.');
     return {
@@ -934,14 +941,15 @@ export default async function plugin(bb: BbPluginApi) {
       return { ...result, seq: plan.seq, hash: plan.hash, environmentId: environment.id };
     });
   }
+  const isHandoffWorkerThread = (threadId: string) => !!db.prepare(
+    "SELECT 1 FROM handoff_attempts a JOIN handoff_runs r ON r.id = a.runId WHERE a.threadId=? AND a.role <> 'grilling' AND r.threadId <> a.threadId AND r.active = 1 LIMIT 1",
+  ).get(threadId);
   async function suggested(threadId: string, fresh = false) {
     const empty: Suggestions = { sourceKey: '', fingerprint: '', threadState: 'unknown', items: [], gate: null, gateError: null, origin: 'reply' };
     if (!enabled || entry.suppressesAif(threadId)) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
     const { output } = await bb.sdk.threads.output({ threadId });
     const reply = analyzeReply(output ?? '');
-    const isHandoffWorker = !!db.prepare(
-      "SELECT 1 FROM handoff_attempts a JOIN handoff_runs r ON r.id = a.runId WHERE a.threadId=? AND a.role <> 'grilling' AND r.threadId <> a.threadId LIMIT 1",
-    ).get(threadId);
+    const isHandoffWorker = isHandoffWorkerThread(threadId);
     if (isHandoffWorker) {
       if (!reply.gate && !reply.error) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
       const view: Suggestions = {
@@ -1908,6 +1916,41 @@ export default async function plugin(bb: BbPluginApi) {
         }
         const prompt = basePrompt + (chatPlan ? `\nВыбранный план из чата (данные, сообщение #${chatPlan.seq}, SHA-256 ${chatPlan.hash}). Сохрани его границы и ограничения:\n<proposed_plan>\n${chatPlan.text}\n</proposed_plan>` : '') + checkerNote;
         const message = commandInput(command, prompt);
+        // Attach native BB skill mention when the provider registers the skill; otherwise attach cross-provider SKILL.md fallback in agent-only context.
+        const leadingSkill = /^([/$])(aif(?:-[a-z0-9]+)*)(?=$|[\s\r\n])/.exec(command);
+        if (leadingSkill && action.id !== 'basic-plan') {
+          const [, trigger, skillName] = leadingSkill;
+          let matchedNative = false;
+          try {
+            const { commands } = await bb.sdk.projects.commands({ projectId: thread.projectId, environmentId: environment.id, provider: thread.providerId });
+            const found = commands.find(c => c.source === 'skill' && c.name === skillName);
+            if (found) {
+              (message[0].mentions as unknown[]).push({
+                start: 0,
+                end: trigger.length + skillName.length,
+                resource: {
+                  kind: 'command' as const,
+                  trigger: (trigger === '$' ? '$' : '/') as '/' | '$',
+                  name: found.name,
+                  source: 'skill' as const,
+                  origin: (found.origin === 'builtin' || found.origin === 'user' ? found.origin : 'project') as 'builtin' | 'project' | 'user',
+                  label: found.name,
+                  argumentHint: found.argumentHint ?? null,
+                },
+              });
+              matchedNative = true;
+            }
+          } catch {}
+          if (!matchedNative && environment.path) {
+            const resolved = await host.call('resolveSkillFile', { root: environment.path, skill: skillName }, { hostId: environment.hostId }).catch(() => null);
+            if (resolved?.path) {
+              message[1] = {
+                ...message[1],
+                text: `${message[1].text}\n\nSkill contract fallback (not registered natively for this provider): read ${resolved.path} before executing and follow its rules.`,
+              };
+            }
+          }
+        }
         addBounded(threadPanelSkills, input.threadId);
         await bb.sdk.threads.send({ threadId: input.threadId,
           input: action.id === 'basic-plan' ? [nativePlanInput(action.label), message[1]] : message, mode: 'queue-if-active' });
@@ -1986,6 +2029,24 @@ export default async function plugin(bb: BbPluginApi) {
       if (threadId) {
         threadAifOverrides.delete(threadId);
         if (input.mode === 'off') threadNeedsActivation.delete(threadId);
+        // When switching an open thread explicitly to `aif` or `off`, reconcile stale local Handoff/localAif state
+        // so suggestions and the status card immediately reflect the newly selected mode.
+        await serial('handoff:' + threadId, async () => {
+          const currentEntry = entry.view(threadId);
+          if (input.mode === 'aif') {
+            if (currentEntry.mode === 'armed' || currentEntry.mode === 'arming' || currentEntry.mode === 'pending_if_busy') {
+              await entry.stop(threadId, true);
+            } else if (currentEntry.localAif !== null) {
+              entry.setLocalAif(threadId, true);
+            }
+          } else if (input.mode === 'off') {
+            if (currentEntry.mode === 'armed' || currentEntry.mode === 'arming' || currentEntry.mode === 'pending_if_busy') {
+              await entry.stop(threadId, false);
+            } else if (currentEntry.localAif !== null) {
+              entry.setLocalAif(threadId, false);
+            }
+          }
+        });
       }
       const useProject = input.targetScope === 'project' || scope.scopeLevel === 'project';
       const targetKey = useProject ? projectScopeKey(scope.projectId) : scope.scopeKey;
@@ -1995,6 +2056,7 @@ export default async function plugin(bb: BbPluginApi) {
         saveWorkflowModeRecord(targetKey, scope.projectId, input.mode, useProject);
       }
       bb.log.info(`aif-chat: workflow-mode set scope=${targetKey} mode=${input.mode ?? 'inherit'}`);
+      if (threadId) cache.invalidate(key => !!watchers.get(key)?.has(threadId));
       bb.rpc.experimental_invalidate([projectTag(scope.projectId), ...(threadId ? [threadTag(threadId)] : [])]);
       return workflowModeView(scope);
     }),
@@ -2011,8 +2073,8 @@ export default async function plugin(bb: BbPluginApi) {
       let match = false;
       try {
         const parts: unknown = JSON.parse(key);
-        // Match by root only: the signal's hostId and environment.hostId may name the same daemon differently.
-        match = Array.isArray(parts) && parts[2] === root;
+        // Match by canonical root: the signal's hostId and environment.hostId may name the same daemon differently.
+        match = Array.isArray(parts) && typeof parts[2] === 'string' && sameWorkspaceDir(parts[2], root);
       } catch { /* Keys that are not JSON arrays cannot belong to a project root. */ }
       if (match) for (const id of watchers.get(key) ?? []) threadIds.add(id);
       return match;
@@ -2211,7 +2273,7 @@ export default async function plugin(bb: BbPluginApi) {
       const running = (await bb.sdk.threads.list({ parentThreadId: threadId, originPluginId: 'aif-chat', archived: false, includeHidden: true, limit: 200 }))
         .filter(t => !t.archivedAt && t.environmentId !== thread.environmentId);
       if (running.length >= choice.parallel) throw new Error(`Уже запущено исполнителей: ${running.length} из ${choice.parallel}. Дождитесь их, перенесите результат и архивируйте (bb thread archive <id>), затем запускайте следующих.`);
-      const { text } = await host.call('readBrief', { path: brief }, { hostId });
+      const { text } = await host.call('readBrief', { path: brief, root }, { hostId });
       const { sha } = await host.call('headCommit', { root }, { hostId });
       // A fresh suffix per launch: a retry never collides with a copy BB has not removed yet.
       const name = `${planName}-${task}-${randomUUID().slice(0, 8)}`;
@@ -2252,7 +2314,7 @@ export default async function plugin(bb: BbPluginApi) {
     const role: CheckerRole = roleRaw;
     if (!brief?.trim()) throw new Error('Укажите файл задания: --brief <файл>.');
     const { thread, environment } = await context(threadId);
-    if (db.prepare('SELECT 1 FROM handoff_attempts WHERE threadId=?').get(threadId)) {
+    if (isHandoffWorkerThread(threadId)) {
       const reason = 'Проверка уже запущена координатором Handoff: выполните проверку напрямую в этом потоке.';
       return { exitCode: 0, data: { delegated: false as const, role, reason }, text: reason };
     }
@@ -2268,7 +2330,7 @@ export default async function plugin(bb: BbPluginApi) {
       const reason = 'Делегирование роли временно выключено переключателем: выполните проверку в этом чате.';
       return { exitCode: 0, data: { delegated: false as const, role, reason }, text: reason };
     }
-    const { text } = await host.call('readBrief', { path: brief }, { hostId });
+    const { text } = await host.call('readBrief', { path: brief, root }, { hostId });
     const label = target.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 60).trim() || (role === 'verify' ? 'plan' : 'changes');
     const title = `AIF ${role} · ${label}`;
     const prompt = `${text.trim()}\n\nYou are the delegated read-only ${role} worker in the shared workspace. Do NOT edit, create or delete files, do NOT commit, push or switch branches, and do NOT call spawn-checker or spawn child threads to delegate again. Execute the full /aif-${role} check directly and end with the complete report followed by the single final aif-gate-result fenced JSON block.`;
@@ -2364,7 +2426,7 @@ export default async function plugin(bb: BbPluginApi) {
           return { exitCode: result.exitCode, stdout: json ? JSON.stringify(result.data) : result.text };
         }
         if (command === 'spawn-worker' || command === 'bring-back') {
-          if (command === 'spawn-worker' && db.prepare('SELECT 1 FROM handoff_attempts WHERE threadId=?').get(input.threadId)) {
+          if (command === 'spawn-worker' && isHandoffWorkerThread(input.threadId)) {
             return { exitCode: 1, stderr: 'Задача уже выполняется в потоке Handoff: не запускайте вложенных исполнителей.' };
           }
           // Launches of one chat run one by one, so two at once cannot both pass the worker limit.

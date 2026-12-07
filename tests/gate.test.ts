@@ -118,11 +118,18 @@ test('nested or quoted examples are not authoritative gate results', () => {
 });
 test('contradictory states, arbitrary commands and gate-incompatible routing are diagnosed', () => {
   for (const patch of [
-    { blocking: true }, { status: 'fail', blocking: true }, { status: 'pass' },
+    { blocking: true }, { status: 'fail', blocking: true },
+    { status: 'pass', suggested_next: { command: '/aif-fix', reason: 'not allowed on pass' } },
     { suggested_next: { command: '/aif-commit && shell', reason: 'bad' } },
     { gate: 'security' }, { schema_version: 2 },
     { blockers: [{ id: 'x', severity: 'critical', summary: 'bad severity' }] },
   ]) assert(analyzeReply(gateBlock({ ...warnGate, ...patch })).error);
+  // AI Factory 2.23.0 verify/review PASS allows /aif-commit and $aif-commit suggestions.
+  for (const gate of ['verify', 'review'] as const) for (const command of ['/aif-commit', '$aif-commit']) {
+    const passCommit = analyzeReply(gateBlock({ ...warnGate, gate, status: 'pass', suggested_next: { command, reason: 'Ready to commit.' } }));
+    assert.equal(passCommit.error, null);
+    assert.equal(passCommit.gate?.status, 'pass');
+  }
 });
 test('PASS or FAIL with no next command still produces gate information, not invented suggestions', () => {
   const pass = analyzeReply(gateBlock({ ...warnGate, status: 'pass', suggested_next: null }));

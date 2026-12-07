@@ -74,7 +74,6 @@ export type Action = z.infer<typeof actionSchema>;
 export type ReadinessStep = z.infer<typeof readinessStepSchema>;
 export type Phase = z.infer<typeof phaseSchema>;
 export type CardRequest = z.infer<typeof requestSchema>;
-export const selectionSchema = z.object({ target: z.string().max(1000), phase: phaseSchema }).strict();
 export const RESEARCH_TASK_MAX_LENGTH = 4000;
 export const runSchema = requestSchema.extend({ fingerprint: z.string().length(64), actionId: z.string().min(1).max(100), requestId: z.string().uuid(),
   researchTask: z.string().trim().min(1).max(RESEARCH_TASK_MAX_LENGTH).optional(),
@@ -173,6 +172,10 @@ export const delegationStateSchema = z.object({
   removedLegacy: z.boolean().optional(),
 });
 export type DelegationState = z.infer<typeof delegationStateSchema>;
+export function modelSpec(c: Extract<DelegationChoice, { mode: 'bb' }>) {
+  const query = [c.reasoning && `reasoning=${c.reasoning}`, c.tier && `tier=${c.tier}`, c.parallel && `parallel=${c.parallel}`].filter(Boolean).join('&');
+  return `${c.providerId}/${c.model}${query ? `?${query}` : ''}`;
+}
 
 // Skills this plugin ships to agents (package.json bb.skills); their chips need no AI Factory install.
 export const PLUGIN_SKILLS = ['aif-chat', 'aif-scout'] as const;

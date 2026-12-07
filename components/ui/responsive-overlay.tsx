@@ -22,12 +22,6 @@ export interface ResponsiveOverlayContextValue {
 
 const RESPONSIVE_DRAWER_REALIZE_FALLBACK_MS = 120;
 
-export const COMPACT_SHEET_CONTENT_STYLE: React.CSSProperties = {
-  width: "auto",
-  minWidth: "auto",
-  maxWidth: "none",
-};
-
 const DRAWER_KEYBOARD_INSET_PROPERTY = "--bb-drawer-keyboard-inset";
 const DRAWER_KEYBOARD_MIN_OVERLAP_PX = 80;
 

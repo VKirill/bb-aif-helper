@@ -1,4 +1,6 @@
 import { Parser, type Node } from 'commonmark';
+import type { Manifest } from './handoff-plan-model.ts';
+import { parsePlanTasksWithDetails } from './parallel-plan.ts';
 
 const shellFence = /^([ \t]*)((`|~)\3{2,})[ \t]*([^ \t\r\n]*)[^\r\n]*\r?\n([\s\S]*?)^[ \t]*\2\3*[ \t]*\r?$/gm;
 const standaloneCheck = /^(?:true|false|test|\[|pytest|(?:npx[ \t]+)?(?:tsc|eslint|jest|vitest)|node[ \t]+(?:--check|--test|-e|--eval)|(?:npm|pnpm|yarn|bun)(?:[ \t]+run)?[ \t]+(?:test|lint|typecheck|build)(?::[\w-]+)?|(?:go|cargo)[ \t]+test|make[ \t]+(?:check|test)|bb[ \t]+plugin[ \t]+build)(?=[ \t]|$)/;
@@ -177,6 +179,25 @@ export function checkCommandsInMarkdown(markdown: string, includeInline = false)
 export const isPostPushCheck = (command: string) =>
   /(?:^|[\s;&|])(?:test-bench\b|git\s+push\b|npm\s+publish\b|gh\s+(?:pr|release)\s+create\b)/i.test(command.trim());
 
+/** Split chained commands (`a && b`) so local checks stay runnable while only post-push checks defer. */
+export function splitPostPushChecks(commands: readonly string[]): { local: string[]; deferred: string[] } {
+  const local = new Set<string>();
+  const deferred = new Set<string>();
+  for (const command of commands) {
+    const parts = splitChainedCheckCommands(command);
+    if (parts && parts.length > 1 && parts.some(isPostPushCheck) && parts.some(p => !isPostPushCheck(p))) {
+      for (const part of parts) {
+        if (isPostPushCheck(part)) deferred.add(part);
+        else local.add(part);
+      }
+      continue;
+    }
+    if (isPostPushCheck(command)) deferred.add(command);
+    else local.add(command);
+  }
+  return { local: [...local], deferred: [...deferred] };
+}
+
 // Keep a release check assigned to Review with its Markdown list item, including nested commands.
 export function checksByPhase(markdown: string) {
   const lines=markdown.split(/\r?\n/);
@@ -190,10 +211,9 @@ export function checksByPhase(markdown: string) {
     if(!/^(?:(?:Give Review\b[^.]*\.\s*)?During Review,?\s+(?:run|execute)\b|(?:На этапе|Во время) Review[, ]+выполн|Review\s*[:—])/i.test(intro))continue;
     const commands=checkCommandsInMarkdown(lines.slice(first,end).join('\n'),true);
     if(!commands.length)continue;
-    for(const command of commands){
-      if(isPostPushCheck(command))deferred.add(command);
-      else review.add(command);
-    }
+    const split = splitPostPushChecks(commands);
+    for (const command of split.deferred) deferred.add(command);
+    for (const command of split.local) review.add(command);
     verify.fill('',first,end);
   }
   return {verify:verify.join('\n'),review:[...review],deferred:[...deferred]};
@@ -353,8 +373,23 @@ export function matchCommandEvidence<T extends { seq: number; command: string; e
   return candidates.sort((a, b) => b.seq - a.seq)[0];
 }
 
-/** Compare workspace paths across macOS /private symlinks, trailing slashes and Windows separators/casing. */
-export function sameWorkspaceDir(a: string | null | undefined, b: string | null | undefined): boolean {
+export function taskCheckCommands(manifest: Manifest, tasks = manifest.tasks) {
+  const entry = tasks.some(task => task.source === manifest.entry)
+    ? manifest.documents.find(document => document.path === manifest.entry)
+    : undefined;
+  const checklist = new Map((entry ? parsePlanTasksWithDetails(entry.text) : []).map(task => [task.id, task.markdown]));
+  return tasks.map(task => {
+    const markdown = task.source === manifest.entry ? checklist.get(task.id) : undefined;
+    return { task, commands: checkCommandsInMarkdown(markdown ?? task.detail) };
+  });
+}
+
+/** Compare workspace paths across macOS /private symlinks, trailing slashes and macOS/Windows casing. */
+export function sameWorkspaceDir(
+  a: string | null | undefined,
+  b: string | null | undefined,
+  caseInsensitive = typeof process !== 'undefined' && (process.platform === 'win32' || process.platform === 'darwin'),
+): boolean {
   if (!a || !b) return false;
   const norm = (value: string) => {
     let p = value.replaceAll('\\', '/').replace(/\/+$/, '');
@@ -362,7 +397,7 @@ export function sameWorkspaceDir(a: string | null | undefined, b: string | null 
     else if (p.startsWith('/private/tmp/')) p = p.slice('/private'.length);
     else if (p === '/private/tmp') p = '/tmp';
     else if (p === '/private/var') p = '/var';
-    return /^[A-Za-z]:/.test(p) ? p.toLowerCase() : p;
+    return (caseInsensitive || /^[A-Za-z]:/.test(p)) ? p.toLowerCase() : p;
   };
   return norm(a) === norm(b);
 }

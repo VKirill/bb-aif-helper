@@ -540,3 +540,24 @@ test('collect maps BB claude-code provider to the claude AI Factory installation
     await f.cleanup();
   }
 });
+
+test('collect falls back to installed project skills for acp-antigravity when BB providerSkills is empty', async () => {
+  const f = await fixture();
+  try {
+    await f.write('.ai-factory.json', JSON.stringify({
+      version: '2.23.0',
+      agents: [{ id: 'claude', skillsDir: '.claude/skills', installedSkills: ['aif-commit', 'aif-implement', 'aif-plan'] }],
+    }));
+    await f.write('.claude/skills/aif-commit/SKILL.md', '# Commit\n');
+    await f.write('.claude/skills/aif-implement/SKILL.md', '# Implement\n');
+    await f.write('.claude/skills/aif-plan/SKILL.md', '# Plan\n');
+    const s = await collectSnapshot({
+      root: f.root, target: '', phase: 'unknown', runtime: 'acp-antigravity', providerSkills: [],
+      sourceRepo: '', checkUpdates: false, upstreamRepo: '', upstreamRef: 'main',
+    });
+    assert.ok(s.skills.includes('aif-commit'), 'acp-antigravity must resolve installed project aif-commit');
+    assert.ok(s.skills.includes('aif-implement'), 'acp-antigravity must resolve installed project aif-implement');
+  } finally {
+    await f.cleanup();
+  }
+});

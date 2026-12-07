@@ -7,6 +7,7 @@ export type RecoveryOption = {
   mode: RecoveryOptionMode;
   instruction?: string;
   recommended?: boolean;
+  destructive?: boolean;
 };
 
 export type RecoveryGuidance = {
@@ -46,6 +47,7 @@ export function handoffRecoveryGuidance(
           comment: `Агент убрал незакоммиченные правки (${dirtyFile}) в git stash, папка чистая.`,
           mode: 'agent_fix',
           instruction: `Сохрани незакоммиченные правки файла «${dirtyFile}» в git stash (git stash push -u -m "handoff: save ${dirtyFile}" -- "${dirtyFile}") и убедись, что «${dirtyFile}» больше не отображается в git status --short.`,
+          destructive: true,
         },
         {
           id: 'revert-dirty',
@@ -53,6 +55,7 @@ export function handoffRecoveryGuidance(
           comment: `Агент откатил лишние изменения в ${dirtyFile}, папка чистая.`,
           mode: 'agent_fix',
           instruction: `Если файл «${dirtyFile}» отслеживается в Git, откати изменения командой git checkout -- "${dirtyFile}"; если это неотслеживаемый временный файл, аккуратно убери его в корзину / удали. Убедись, что «${dirtyFile}» исчез из git status --short.`,
+          destructive: true,
         },
       ],
     };
@@ -77,12 +80,16 @@ export function handoffRecoveryGuidance(
           comment: 'Агент убрал лишние правки в git stash, рабочая папка чистая.',
           mode: 'agent_fix',
           instruction: 'Сохрани все незакоммиченные изменения в git stash (git stash push -u -m "handoff: save working tree") и убедись, что git status --short пуст.',
+          destructive: true,
         },
       ],
     };
   }
 
-  if (/отклонил запуск|модел|reasoning|провайдер/i.test(text)) {
+  const isGateFindingPause = !options?.isRecovery && (phase === 'verify' || phase === 'review')
+    && (/Укажите Task N|несоответств|замечани|блокер|review\.|verify\.|Task \d+/i.test(text));
+
+  if (!isGateFindingPause && /отклонил запуск|выбор модели|расходится со снимком роли|не выбрана модель|не настроена модель|неверный провайдер|провайдер.*недоступ/i.test(text)) {
     return {
       hint: 'BB отклонил запуск фонового воркера. Проверьте выбранную модель и провайдера роли в настройках «Исполнители», затем возобновите:',
       placeholder: 'Комментарий к возобновлению (или выберите вариант выше)',
@@ -130,7 +137,7 @@ export function handoffRecoveryGuidance(
     };
   }
 
-  if (/Command failed:\s*git|Git \(HEAD\)|git rev-parse|ветк/i.test(text)) {
+  if (!isGateFindingPause && /Command failed:\s*git|Git \(HEAD\)|git rev-parse|ветк[аиу]\s+(?:репозитория|не определена|изменил)/i.test(text)) {
     return {
       hint: 'Ошибка Git в репозитории. Агент может сам диагностировать и починить состояние Git, либо вы можете отключить Git в настройках «Цикл Handoff»:',
       placeholder: 'Или введите свой комментарий, если починили вручную',
@@ -194,7 +201,7 @@ export function handoffRecoveryGuidance(
     };
   }
 
-  if (/429|rate[ -]?limit|quota|overloaded|capacity|timed?\s*out/i.test(text)) {
+  if (!isGateFindingPause && /(?:HTTP\s*429|\b429\b\s*(?:Too Many|rate|error)|rate[ -]?limit|quota|overloaded|capacity|request\s+timed?\s*out|timed?\s*out\s+waiting)/i.test(text)) {
     return {
       hint: 'Провайдер модели временно ограничил запросы (лимит, квота или таймаут). Можно повторить шаг сейчас или сменить модель роли в настройках «Исполнители»:',
       placeholder: 'Комментарий к повтору (или выберите вариант выше)',
@@ -232,7 +239,8 @@ export function handoffRecoveryGuidance(
     };
   }
 
-  const isTechnicalFailure = !!options?.isRecovery || /Попытка прервана|не содержит отчёта|не подтверждены журналом|не проявляет активности|Сбой|Проверяющий не завершил работу|Перепроверка прервана|В журнале Review отсутствует команда|context overflow|Превышен лимит контекста|Не хватает материалов по блокеру|Нет действительного .* gate|Ответ относится к другой версии/i.test(text);
+  const deterministicFailure = /конфликт|патч не ложится|отсутствует\s+aif-|изменился после|чужой план|заняты другим Run|git add/i.test(text);
+  const isTechnicalFailure = !deterministicFailure && (!!options?.isRecovery || /Попытка прервана|не содержит отчёта|не подтверждены журналом|не проявляет активности|Сбой|Проверяющий не завершил работу|Перепроверка прервана|В журнале Review отсутствует команда|context overflow|Превышен лимит контекста|Не хватает материалов по блокеру|Нет действительного .* gate|Ответ относится к другой версии/i.test(text));
   if (isTechnicalFailure && !/Укажите Task N/i.test(text)) {
     return {
       hint: 'Фоновая попытка прервалась или завершилась технической ошибкой. Можно сразу повторить шаг в один клик:',

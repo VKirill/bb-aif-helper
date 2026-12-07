@@ -887,7 +887,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
 
       {(!delegation || view === 'nav') && snapshot.checks.length > 0 &&
         <CheckPanel checks={snapshot.checks} actions={snapshot.actions} renderAction={renderAction}
-          openReport={openFile ? path => { if (!openFile(path)) setError('???????? ????? ?????????? ? ???? ???????????.'); } : undefined} />}
+          openReport={openFile ? path => { if (!openFile(path)) setError('Просмотр файла недоступен в этой поверхности.'); } : undefined} />}
 
       {(() => {
         const versionsDetailsBody = <>
@@ -3143,11 +3143,22 @@ function HandoffRunCard() {
   const [repeating,setRepeating] = useState(false);
   const [fixingRecovery,setFixingRecovery] = useState(false);
   const [ids,setIds] = useState('');
-  const [comment,setComment] = useState('');
+  const [outcomeComment,setOutcomeComment] = useState('');
+  const [coordinatorComment,setCoordinatorComment] = useState('');
+  const [readyComment,setReadyComment] = useState('');
+  const [confirmDestructiveId,setConfirmDestructiveId] = useState<string | null>(null);
   const [error,setError] = useState('');
   const composer = useComposer();
   const threadId = composer.scope.kind === 'thread' ? composer.scope.threadId : '';
-  useEffect(() => { setExpandedOverride(null); }, [threadId]);
+  useEffect(() => {
+    setExpandedOverride(null);
+    setOutcomeComment('');
+    setCoordinatorComment('');
+    setReadyComment('');
+    setIds('');
+    setConfirmDestructiveId(null);
+    setError('');
+  }, [threadId]);
   const input = { threadId };
   const modeQuery = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input, enabled: !!threadId });
   const mode = modeQuery.data;
@@ -3390,7 +3401,8 @@ function HandoffRunCard() {
               <p className="m-0 text-xs leading-snug text-muted-foreground">{guidance.hint}</p>
               <div role="group" aria-label="Варианты продолжения" className="flex flex-wrap items-center gap-1.5">
                 {guidance.options.map(opt => {
-                  const selected = opt.mode === 'fill_comment' && comment.trim() === opt.comment.trim();
+                  const selected = opt.mode === 'fill_comment' && outcomeComment.trim() === opt.comment.trim();
+                  const awaitingConfirm = !!opt.destructive && confirmDestructiveId === opt.id;
                   return (
                     <button
                       key={opt.id}
@@ -3400,10 +3412,17 @@ function HandoffRunCard() {
                       onClick={async () => {
                         if (fixingRecovery) return;
                         if (opt.mode === 'fill_comment') {
-                          setComment(opt.comment);
+                          setConfirmDestructiveId(null);
+                          setOutcomeComment(opt.comment);
                           setError('');
                           return;
                         }
+                        if (opt.destructive && confirmDestructiveId !== opt.id) {
+                          setConfirmDestructiveId(opt.id);
+                          setError('');
+                          return;
+                        }
+                        setConfirmDestructiveId(null);
                         setFixingRecovery(true);
                         setError('');
                         try {
@@ -3425,7 +3444,7 @@ function HandoffRunCard() {
                               comment: opt.comment,
                             });
                           }
-                          setComment('');
+                          setOutcomeComment('');
                         } catch (e) {
                           setError(e instanceof Error ? e.message : String(e));
                         } finally {
@@ -3434,15 +3453,17 @@ function HandoffRunCard() {
                       }}
                       className={cn(
                         'inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-left text-xs transition-colors disabled:pointer-events-none disabled:opacity-50',
-                        selected
-                          ? 'border-primary bg-primary/12 font-medium text-foreground'
-                          : opt.recommended
-                            ? 'border-primary/45 bg-card font-medium text-foreground hover:bg-primary/10'
-                            : 'border-border/80 bg-card text-foreground hover:bg-muted',
+                        awaitingConfirm
+                          ? 'border-destructive bg-destructive/15 font-medium text-destructive hover:bg-destructive/20'
+                          : selected
+                            ? 'border-primary bg-primary/12 font-medium text-foreground'
+                            : opt.recommended
+                              ? 'border-primary/45 bg-card font-medium text-foreground hover:bg-primary/10'
+                              : 'border-border/80 bg-card text-foreground hover:bg-muted',
                       )}
                     >
-                      <span className="truncate">{opt.label}</span>
-                      {opt.recommended && (
+                      <span className="truncate">{awaitingConfirm ? `Подтвердить: ${opt.label}` : opt.label}</span>
+                      {opt.recommended && !awaitingConfirm && (
                         <span className="shrink-0 rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
                           Рекомендуемый
                         </span>
@@ -3450,6 +3471,15 @@ function HandoffRunCard() {
                     </button>
                   );
                 })}
+                {confirmDestructiveId && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDestructiveId(null)}
+                    className="inline-flex cursor-pointer items-center rounded-md border border-border/70 px-2 py-1 text-xs text-muted-foreground hover:bg-muted"
+                  >
+                    Отмена
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -3457,13 +3487,13 @@ function HandoffRunCard() {
           <Input
             aria-label="Описание исправления"
             placeholder={guidance ? guidance.placeholder : 'Task N и описание исправления'}
-            value={comment}
-            onChange={event=>setComment(event.target.value)}
+            value={outcomeComment}
+            onChange={event=>setOutcomeComment(event.target.value)}
           />
           <div className="flex flex-wrap items-center gap-1.5">
             {(current.phase==='done'?['approve_done','request_changes'] as const:outcome?.manualReview?['restart','approve_done'] as const:['restart'] as const).map(action=>
-              <Button key={action} size="sm" variant={(action==='approve_done' && current.phase==='done') || (action==='restart' && !!comment.trim()) ? 'default' : 'outline'} disabled={fixingRecovery || (action!=='approve_done'&&!comment.trim())} onClick={async()=>{
-                try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment});setComment('');setError('');}
+              <Button key={action} size="sm" variant={(action==='approve_done' && current.phase==='done') || (action==='restart' && !!outcomeComment.trim()) ? 'default' : 'outline'} disabled={fixingRecovery || (action!=='approve_done'&&!outcomeComment.trim())} onClick={async()=>{
+                try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment:outcomeComment});setOutcomeComment('');setConfirmDestructiveId(null);setError('');}
                 catch(e){setError(e instanceof Error?e.message:String(e));}
               }}>{{approve_done:current.phase==='review'?'Принять без доработки':'Подтвердить результат',request_changes:'Запросить изменения',restart:'Возобновить после разбора'}[action]}</Button>)}
             {current.phase === 'done' && (
@@ -3497,7 +3527,7 @@ function HandoffRunCard() {
                       const msg = e instanceof Error ? e.message : String(e);
                       toast.error(`Результат подтверждён, но не удалось запустить новый цикл Handoff: ${msg}`);
                     }
-                    setComment('');
+                    setOutcomeComment('');
                     await modeQuery.refetch();
                   } catch (e) {
                     setError(e instanceof Error ? e.message : String(e));
@@ -3516,24 +3546,24 @@ function HandoffRunCard() {
       })()}
       {current.phase==='implementing' && outcome?.coordinatorTask && <div className="flex flex-col gap-1.5">
         <p className="m-0 text-xs">Task {outcome.coordinatorTask.id} · {outcome.coordinatorTask.title}</p>
-        <Input aria-label="Результат действия владельца" value={comment} onChange={event=>setComment(event.target.value)} />
+        <Input aria-label="Результат действия владельца" value={coordinatorComment} onChange={event=>setCoordinatorComment(event.target.value)} />
         <div className="flex flex-wrap items-center gap-1.5">
         {(outcome.coordinatorTask.canWaive?[false,true]:[false]).map(waived=>
-          <Button key={String(waived)} size="sm" variant="outline" disabled={!comment.trim()} onClick={async()=>{
+          <Button key={String(waived)} size="sm" variant="outline" disabled={!coordinatorComment.trim()} onClick={async()=>{
             try{
-              await rpc.call('coordinatorAction',{threadId,runId:current.id,revision:current.revision,taskId:outcome.coordinatorTask!.id,result:comment,waived});
-              setComment('');setError('');
+              await rpc.call('coordinatorAction',{threadId,runId:current.id,revision:current.revision,taskId:outcome.coordinatorTask!.id,result:coordinatorComment,waived});
+              setCoordinatorComment('');setError('');
             }catch(e){setError(e instanceof Error?e.message:String(e));}
           }}>{waived?'Продолжить без коммита':'Подтвердить выполненное действие'}</Button>)}
         </div>
         {error && <span role="alert">{error}</span>}
       </div>}
       {current.phase==='plan_ready' && settings?.effective.control==='manual' && <div className="flex flex-col gap-1.5">
-        <Input aria-label="Комментарий к плану" value={comment} onChange={event=>setComment(event.target.value)} />
+        <Input aria-label="Комментарий к плану" value={readyComment} onChange={event=>setReadyComment(event.target.value)} />
         <div className="flex flex-wrap items-center gap-1.5">
         {([['start_implementation','Начать реализацию'],['request_replanning','Вернуть на планирование'],['fast_fix','Исправить план']] as const).map(([action,label])=>
-          <Button key={action} size="sm" variant="outline" disabled={action!=='start_implementation' && !comment.trim()} onClick={async()=>{
-            try { await rpc.call('readyAction',{threadId,runId:current.id,revision:current.revision,action,comment}); setComment('');setError(''); }
+          <Button key={action} size="sm" variant="outline" disabled={action!=='start_implementation' && !readyComment.trim()} onClick={async()=>{
+            try { await rpc.call('readyAction',{threadId,runId:current.id,revision:current.revision,action,comment:readyComment}); setReadyComment('');setError(''); }
             catch(e){setError(e instanceof Error?e.message:String(e));}
           }}>{label}</Button>)}
         </div>
@@ -3626,7 +3656,22 @@ function AifModeAction() {
   const fresh = useNewHandoff(composer);
   const localFactory = !!projectId && composer.draft.mentions.some(isLocalFactoryPill);
   const mode = handoff.data;
-  const [confirm, setConfirm] = useState(false);
+  const [confirmTarget, setConfirmTarget] = useState<'off' | 'aif' | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (event: PointerEvent) => {
+      if (menuWrapRef.current && !menuWrapRef.current.contains(event.target as Node)) setMenuOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setMenuOpen(false); };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [menuOpen]);
   const hasProvider = !!composer.selection?.providerId;
   useEffect(() => {
     if (!projectId || threadId || !workflowView || workflowQuery.isFetching || workflowView.projectId !== projectId) return;
@@ -3692,7 +3737,7 @@ function AifModeAction() {
     if (!threadId) {
       markManualDraftScope();
       if (fresh.on && await fresh.change(false, undefined, toAif)) {
-        setConfirm(false);
+        setConfirmTarget(null);
         if (toAif) void rememberMode('aif');
       }
       return;
@@ -3701,7 +3746,7 @@ function AifModeAction() {
     try {
       await rpc.call('stopHandoff', { threadId, toAif, remember: toAif });
       if (toAif) await rememberMode('aif');
-      setConfirm(false);
+      setConfirmTarget(null);
       await handoff.refetch();
       await query.refetch();
       await workflowQuery.refetch();
@@ -3740,10 +3785,26 @@ function AifModeAction() {
   const isOn = currentMode !== 'off';
   const preferredActiveMode: 'aif' | 'handoff' = workflowView?.mode === 'handoff' ? 'handoff' : 'aif';
 
+  async function switchToMode(targetMode: WorkflowMode) {
+    setMenuOpen(false);
+    if (pending || fresh.busy || targetMode === currentMode) return;
+    if (targetMode === 'handoff') {
+      await enableHandoffNow();
+      return;
+    }
+    if (handoffOn) {
+      if (threadId && mode?.mode === 'active') { setConfirmTarget(targetMode); return; }
+      await stopHandoff(targetMode === 'aif');
+      return;
+    }
+    await setAifEnabled(targetMode === 'aif');
+  }
+
   async function toggleMode() {
     if (pending || fresh.busy) return;
+    setMenuOpen(false);
     if (handoffOn) {
-      if (threadId && mode?.mode === 'active') { setConfirm(true); return; }
+      if (threadId && mode?.mode === 'active') { setConfirmTarget('off'); return; }
       await stopHandoff(false);
       return;
     }
@@ -3785,7 +3846,7 @@ function AifModeAction() {
           ? `Включить Handoff для этого треда (по умолчанию для ${scopeNoun}) · сейчас 0 токенов инструкции`
           : `Включить AI Factory (${scopeNoun}) · сейчас 0 токенов инструкции`);
 
-  return <>
+  return <div ref={menuWrapRef} className="relative inline-flex items-center">
     <button
       type="button"
       aria-label="Режим работы AI Factory"
@@ -3797,21 +3858,72 @@ function AifModeAction() {
       onClick={() => void toggleMode()}
       style={buttonStyle}
       className={cn(
-        'aif-mode-button grid size-7 cursor-pointer place-items-center rounded-md outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
+        'aif-mode-button grid size-7 cursor-pointer place-items-center rounded-l-md rounded-r-none outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
         isOn ? 'hover:brightness-110' : 'text-muted-foreground hover:bg-state-hover hover:text-foreground',
       )}
     >
       {showHandoffIcon ? <HandoffIcon className="size-4" /> : <FactoryIcon className="size-4" />}
     </button>
+    <button
+      type="button"
+      aria-label="Выбрать режим работы"
+      aria-haspopup="menu"
+      aria-expanded={menuOpen}
+      title="Выбрать режим: Выкл · AI Factory · Handoff"
+      disabled={triggerDisabled}
+      onPointerDown={keepComposerFocus}
+      onClick={() => setMenuOpen(v => !v)}
+      style={buttonStyle}
+      className={cn(
+        'grid h-7 w-4 cursor-pointer place-items-center rounded-r-md border-l border-current/15 outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
+        isOn ? 'hover:brightness-110' : 'text-muted-foreground hover:bg-state-hover hover:text-foreground',
+      )}
+    >
+      <Icon name="ChevronDown" className="size-3" aria-hidden="true" />
+    </button>
+    {menuOpen && (
+      <div
+        role="menu"
+        aria-label="Режим работы в этом чате"
+        className="absolute right-0 bottom-full z-50 mb-1.5 min-w-[176px] rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+      >
+        {([
+          { value: 'off', label: 'Выкл', note: 'обычный чат' },
+          { value: 'aif', label: 'AI Factory', note: 'ручной + кнопки' },
+          { value: 'handoff', label: 'Handoff', note: 'автономный цикл' },
+        ] as const).map(opt => {
+          const active = currentMode === opt.value;
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              role="menuitemradio"
+              aria-checked={active}
+              onPointerDown={keepComposerFocus}
+              onClick={() => void switchToMode(opt.value)}
+              className={cn(
+                'flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-muted',
+                active && 'bg-primary/10 font-medium text-foreground',
+              )}
+            >
+              <span className="truncate">{opt.label}</span>
+              <span className="shrink-0 text-[10px] text-muted-foreground">{opt.note}</span>
+            </button>
+          );
+        })}
+      </div>
+    )}
     {(actionError || fresh.error) && <span role="alert" className="text-xs">{actionError || fresh.error}</span>}
-    {confirm && <Dialog open={confirm} onOpenChange={setConfirm}><DialogContent>
-      <DialogTitle>Остановить активный Handoff?</DialogTitle>
+    {confirmTarget !== null && <Dialog open={confirmTarget !== null} onOpenChange={open => { if (!open) setConfirmTarget(null); }}><DialogContent>
+      <DialogTitle>{confirmTarget === 'aif' ? 'Остановить Handoff и перейти в AI Factory?' : 'Остановить активный Handoff?'}</DialogTitle>
       <DialogFooter>
-        <Button variant="outline" onClick={() => setConfirm(false)}>Продолжить Handoff</Button>
-        <Button disabled={pending || fresh.busy} onClick={() => void stopHandoff(false)}>Остановить Handoff</Button>
+        <Button variant="outline" onClick={() => setConfirmTarget(null)}>Продолжить Handoff</Button>
+        <Button disabled={pending || fresh.busy} onClick={() => void stopHandoff(confirmTarget === 'aif')}>
+          {confirmTarget === 'aif' ? 'Перейти в AI Factory' : 'Остановить Handoff'}
+        </Button>
       </DialogFooter>
     </DialogContent></Dialog>}
-  </>;
+  </div>;
 }
 
 /** Composer banner (invisible): a typed `@AI Factory` never stays in a `/aif-…` command, where its text would become arguments. */

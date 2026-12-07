@@ -1262,3 +1262,40 @@ test('HandoffRunCard renders worker reports with Russian labels, sequence arrows
     assert.equal(Array.from(arrows).filter(el => el.textContent === '→').length, 4);
   } finally { slot.lifecycle.unmount(); }
 });
+
+test('composer mode menu natively switches an open thread between Handoff and manual AI Factory', async () => {
+  const stopCalls: unknown[] = [];
+  const workflowCalls: unknown[] = [];
+  let hMode: { mode: string; activation: string | null; reason: null; planner: null; previous: null; localAif: boolean | null } = { mode: 'armed', activation: 'act_menu', reason: null, planner: null, previous: null, localAif: null };
+  let aifOn = false;
+  const slot = renderSlot(modeAction, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_switch' }, selection: priorHandoffSelection },
+    rpc: {
+      aifMode: () => modeView(aifOn),
+      workflowMode: () => workflowView(hMode.mode === 'armed' ? 'handoff' : aifOn ? 'aif' : 'off'),
+      handoffMode: () => hMode,
+      stopHandoff: (input: any) => {
+        stopCalls.push(input);
+        hMode = { ...hMode, mode: 'off', activation: null, localAif: input.toAif };
+        aifOn = !!input.toAif;
+        return hMode;
+      },
+      setWorkflowMode: (input: any) => {
+        workflowCalls.push(input);
+        return workflowView(input.mode);
+      },
+    },
+  });
+  try {
+    const trigger = await slot.findByRole('button', { name: 'Режим работы AI Factory' });
+    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'handoff'));
+    fireEvent.click(await slot.findByRole('button', { name: 'Выбрать режим работы' }));
+    const menu = await slot.findByRole('menu', { name: 'Режим работы в этом чате' });
+    fireEvent.click(within(menu).getByRole('menuitemradio', { name: /AI Factory/ }));
+    await waitFor(() => assert.equal(stopCalls.length, 1));
+    assert.deepEqual(stopCalls[0], { threadId: 'thr_switch', toAif: true, remember: true });
+    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'aif'));
+    assert.ok(workflowCalls.some((c: any) => c.mode === 'aif'));
+  } finally { slot.lifecycle.unmount(); }
+});

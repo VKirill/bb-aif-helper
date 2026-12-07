@@ -115,8 +115,6 @@
   border-top: 1px solid var(--border);
 }
 .aif-disclosure-body > .aif-actions:first-child { margin-top: 0; }
-.aif-card .aif-diagnostics ul { margin: 0; padding-inline-start: 16px; list-style: disc; }
-.aif-diagnostics li + li { margin-top: 6px; }
 .aif-footer {
   margin-top: 12px;
   gap: 4px 16px;
@@ -325,14 +323,6 @@
   }
   .aif-preparation {
     padding: 10px;
-  }
-  .aif-stage, .aif-progress > div {
-    justify-content: flex-start;
-    flex-wrap: wrap;
-    gap: 4px 8px;
-  }
-  .aif-current .aif-action {
-    min-height: 36px;
   }
 }
 

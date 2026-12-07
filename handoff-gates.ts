@@ -4,11 +4,10 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { parseReplyGate } from './gate.ts';
 import { planningInputSchema,reportBlock,type Manifest } from './handoff-plan-model.ts';
-import { taskCheckCommands } from './handoff-plan.ts';
 import type { ResultContext,Rework } from './handoff-results.ts';
 import type { ReviewPacket,SavedReview } from './handoff-review.ts';
 import { filesOverlap } from './parallel-plan.ts';
-import { checkCommandsInMarkdown, checksByPhase, isPostPushCheck, matchCommandEvidence, matchesCheckCommand, sameWorkspaceDir, shellArg } from './handoff-commands.ts';
+import { checkCommandsInMarkdown, checksByPhase, matchCommandEvidence, matchesCheckCommand, sameWorkspaceDir, shellArg, splitPostPushChecks, taskCheckCommands } from './handoff-commands.ts';
 import { checkCommands, compactBrief, handoffWorkerHeader, skillPrefix } from './handoff-settings.ts';
 import type { HandoffRun } from './model.ts';
 import type { AttemptSpec,HandoffStore } from './handoff-store.ts';
@@ -38,9 +37,9 @@ function documentNodeCommand(m:Manifest){
 }
 export function verifyCriteria(m:Manifest,brief:unknown){
   const checkout=checksByPhase(m.verification).verify;
-  const checks=checkCommandsInMarkdown(checkout,true).filter(cmd => !isPostPushCheck(cmd));
+  const checks=splitPostPushChecks(checkCommandsInMarkdown(checkout,true)).local;
   const tasks=taskCheckCommands(m).map(({task,commands})=>({
-    id:'T'+task.id,description:task.detail,kind:task.kind,required:commands,
+    id:'T'+task.id,description:task.detail,kind:task.kind,required:splitPostPushChecks(commands).local,
   })).filter(task=>task.kind==='code'||task.required.length);
   const declared=[...new Set([...checks,...tasks.flatMap(task=>task.required)])];
   return [...planningInputSchema.parse(brief).criteria.map((description,i)=>({id:'B'+(i+1),description,command:null,commands:declared,required:[]})),

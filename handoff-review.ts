@@ -50,6 +50,12 @@ export function reviewSource(role:Role,a:GateAttempt,run:HandoffRun,files:string
   if(parsed.gate?.blockers.some(b=>!result.items.some(f=>prefixedId(role,f.id)===prefixedId(role,b.id)))){
     throw new Error('Не хватает материалов по блокеру '+role+'.');
   }
+  const blockerIds = new Set((parsed.gate?.blockers ?? []).map(b => prefixedId(role, b.id)));
+  if (blockerIds.size > 0) {
+    result.items = result.items.map(f => blockerIds.has(prefixedId(role, f.id))
+      ? { ...f, section: 'critical' as const, mandatory: true }
+      : f);
+  }
   if(role==='review'&&result.changes.some(v=>!tasks.includes(v.taskId)))throw new Error('Не все изменения сопоставлены с задачей.');
   return {role,attempt:a.id,thread:a.threadId,gate:parsed.gate,draft:result};
 }
@@ -138,8 +144,6 @@ export function validatorText(items:Finding[],values:unknown){
   return {decisions,text:lines.join('\n\n')};
 }
 const REVIEW_DIFF_BUDGET = 60_000;
-const REVIEW_PREVIOUS_DIFF_BUDGET = 20_000;
-const REVIEW_REPORTS_BUDGET = 20_000;
 const CHECK_OBSERVATIONS_BUDGET = 12_000;
 const CHECK_ITEMS_BUDGET = 24_000;
 const LOCKFILE_RE = /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|composer\.lock|Gemfile\.lock|poetry\.lock|uv\.lock)$/i;
@@ -481,6 +485,15 @@ export class HandoffReview extends GateLedger{
         if(old.candidate===packet.candidate)continue;
         const closed=packet.sources.flatMap(s=>s.draft.resolved.map(v=>({...v,id:prefixedId(s.role,v.id)}))).find(v=>v.id===old.finding.id);
         if(closed){
+          const requiresIndependentCheck = c.settings.check && (old.finding.section === 'critical' || old.finding.mandatory) && old.decision?.assessment !== 'NOT_REAL';
+          if (requiresIndependentCheck) {
+            items.push({
+              ...old.finding,
+              text: `${old.finding.text} [claimed resolved: ${closed.evidence}] (confidence: low)`,
+              basisFiles: [...new Set([...old.finding.basisFiles, ...closed.basisFiles])],
+            });
+            continue;
+          }
           this.save(run,'finding',key+'/'+old.finding.id,{finding:old.finding,candidate:packet.candidate,round:packet.round,resolved:true,decision:{
             id:closed.id,assessment:'NOT_REAL',verdict:'drop',severity:'unchanged',reason:'Устранено в текущем кандидате.',evidence:closed.evidence,basisFiles:closed.basisFiles}});
           continue;

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, readlink, stat, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, stat, symlink, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { BROUGHT_BACK, copyIndex, removePath, worktreesRoot } from './worktree.ts';
 
@@ -18,9 +18,6 @@ function git(cwd: string, args: string[], input?: string, env?: Record<string, s
     if (input !== undefined) child.stdin?.end(input);
   });
 }
-const nul = (list: string[]) => list.map(p => `${p}\0`).join('');
-const FROM_STDIN = ['--pathspec-from-file=-', '--pathspec-file-nul'];
-
 // git ends its answer with a newline; a path may itself start or end with a space, so nothing else is trimmed.
 const line = (text: string) => text.replace(/\r?\n$/, '');
 
@@ -245,10 +242,30 @@ export async function bringBack(input: { root: string; copy: string }) {
  * PowerShell 5.1 writes UTF-16 with a BOM by default (`Out-File`, `>`), so that is read too; anything else that is
  * not UTF-8 is refused rather than sent to the worker as garbage.
  */
-export async function readBrief(input: { path: string }) {
+function isWithinDir(filePath: string, baseDir: string): boolean {
+  const norm = (p: string) => {
+    const r = path.resolve(p);
+    return process.platform === 'win32' || process.platform === 'darwin' ? r.toLowerCase() : r;
+  };
+  const rel = path.relative(norm(baseDir), norm(filePath));
+  return !!rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+export async function readBrief(input: { path: string; root?: string }) {
   if (!path.isAbsolute(input.path)) throw new Error(`Нужен абсолютный путь к файлу задания: ${input.path}`);
   const info = await stat(input.path).catch(() => null);
   if (!info?.isFile()) throw new Error(`Файла задания нет: ${input.path}`);
+  if (input.root) {
+    const resolvedFile = await realpath(input.path);
+    const allowedBases = (await Promise.all([
+      realpath(input.root).catch(() => path.resolve(input.root!)),
+      realpath(tmpdir()).catch(() => path.resolve(tmpdir())),
+      realpath(path.join(homedir(), '.bb-machines')).catch(() => path.join(homedir(), '.bb-machines')),
+    ])).filter(Boolean);
+    if (!allowedBases.some(base => isWithinDir(resolvedFile, base))) {
+      throw new Error(`Файл задания должен находиться внутри проекта, временной папки или хранилища треда: ${input.path}`);
+    }
+  }
   if (info.size > 200_000) throw new Error('Файл задания больше 200 КБ.');
   const bytes = await readFile(input.path);
   let text: string | null = null;

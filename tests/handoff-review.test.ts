@@ -113,7 +113,7 @@ test('fresh per-model read-only attempts share the verified candidate and aggreg
     const result=await reviewer.validate(get(),{...explicit,settings:{...settings,check:false,coupling:true}},fixture);
     if(!expected){
       const raw=parseReplyGate(result!.finished.output);
-      assert.equal(raw.gate?.suggested_next?.command,'/aif-commit');assert.ok(raw.error);
+      assert.equal(raw.gate?.suggested_next?.command,'/aif-commit');assert.equal(raw.error,null);
       assert.deepEqual(result!.bbReply.gate,{...raw.gate,suggested_next:{...raw.gate!.suggested_next,command:null}});
       assert.equal(result!.bbReply.error,null);assert.equal(result!.bbReply.warning,null);
       const stored=reviewer.read<typeof result>(get(),'review_finish',fixture.sources[0].attempt)!;
