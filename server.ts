@@ -1292,6 +1292,17 @@ export default async function plugin(bb: BbPluginApi) {
       return `Применены модели по умолчанию: ${parts.join(', ')}`;
     });
   }
+  async function syncThreadNeedsActivation(threadId: string, on: boolean) {
+    if (!on) {
+      threadNeedsActivation.delete(threadId);
+      return;
+    }
+    if (threadHasAifContext.has(threadId)) return;
+    try {
+      const prior = await bb.sdk.threads.events.list({ threadId, types: ['client/turn/requested'], order: 'asc', limit: '1' });
+      if (prior.length > 0) addBounded(threadNeedsActivation, threadId);
+    } catch {}
+  }
   async function aifModeView(threadId: string | undefined, projectId: string, on: boolean) {
     const configured = threadId ? await status({ threadId, target: '', phase: 'unknown' }).then(s => s.configured).catch(() => null) : null;
     const needsActivation = Boolean(threadId && on && threadNeedsActivation.has(threadId));
@@ -1991,14 +2002,7 @@ export default async function plugin(bb: BbPluginApi) {
       const changeMode = async () => {
         if (threadId) {
           if (entry.suppressesAif(threadId)) throw new Error('Сначала подтвердите остановку Handoff.');
-          if (!input.on) {
-            threadNeedsActivation.delete(threadId);
-          } else if (!threadHasAifContext.has(threadId)) {
-            try {
-              const prior = await bb.sdk.threads.events.list({ threadId, types: ['client/turn/requested'], order: 'asc', limit: '1' });
-              if (prior.length > 0) addBounded(threadNeedsActivation, threadId);
-            } catch {}
-          }
+          await syncThreadNeedsActivation(threadId, input.on);
           const failed = draftByThread.get(threadId) as DraftBinding | undefined;
           if (input.remember === false) {
             setBounded(threadAifOverrides, threadId, input.on);
@@ -2026,28 +2030,6 @@ export default async function plugin(bb: BbPluginApi) {
     },
     setWorkflowMode: input => serial(`aif-mode:${input.projectId ?? input.threadId}`, async () => {
       const { threadId, scope } = await resolveWorkflowScope(input);
-      if (threadId) {
-        threadAifOverrides.delete(threadId);
-        if (input.mode === 'off') threadNeedsActivation.delete(threadId);
-        // When switching an open thread explicitly to `aif` or `off`, reconcile stale local Handoff/localAif state
-        // so suggestions and the status card immediately reflect the newly selected mode.
-        await serial('handoff:' + threadId, async () => {
-          const currentEntry = entry.view(threadId);
-          if (input.mode === 'aif') {
-            if (currentEntry.mode === 'armed' || currentEntry.mode === 'arming' || currentEntry.mode === 'pending_if_busy') {
-              await entry.stop(threadId, true);
-            } else if (currentEntry.localAif !== null) {
-              entry.setLocalAif(threadId, true);
-            }
-          } else if (input.mode === 'off') {
-            if (currentEntry.mode === 'armed' || currentEntry.mode === 'arming' || currentEntry.mode === 'pending_if_busy') {
-              await entry.stop(threadId, false);
-            } else if (currentEntry.localAif !== null) {
-              entry.setLocalAif(threadId, false);
-            }
-          }
-        });
-      }
       const useProject = input.targetScope === 'project' || scope.scopeLevel === 'project';
       const targetKey = useProject ? projectScopeKey(scope.projectId) : scope.scopeKey;
       if (input.mode === null) {
@@ -2055,7 +2037,44 @@ export default async function plugin(bb: BbPluginApi) {
       } else {
         saveWorkflowModeRecord(targetKey, scope.projectId, input.mode, useProject);
       }
-      bb.log.info(`aif-chat: workflow-mode set scope=${targetKey} mode=${input.mode ?? 'inherit'}`);
+      const effectiveMode = readEffectiveMode(scope).mode;
+      if (threadId) {
+        threadAifOverrides.delete(threadId);
+        // Reconcile open-thread Handoff / localAif / activation card state immediately with the new mode.
+        await serial('handoff:' + threadId, async () => {
+          const currentEntry = entry.view(threadId);
+          if (effectiveMode === 'aif') {
+            if (currentEntry.mode === 'armed' || currentEntry.mode === 'arming' || currentEntry.mode === 'pending_if_busy') {
+              await entry.stop(threadId, true);
+            }
+            if (entry.view(threadId).mode === 'off' && entry.view(threadId).localAif !== null) {
+              entry.setLocalAif(threadId, null);
+            }
+            if (!entry.suppressesAif(threadId)) await syncThreadNeedsActivation(threadId, true);
+          } else if (effectiveMode === 'off') {
+            threadNeedsActivation.delete(threadId);
+            if (currentEntry.mode === 'armed' || currentEntry.mode === 'arming' || currentEntry.mode === 'pending_if_busy') {
+              await entry.stop(threadId, false);
+            }
+            if (entry.view(threadId).mode === 'off' && entry.view(threadId).localAif !== null) {
+              entry.setLocalAif(threadId, null);
+            }
+          } else if (effectiveMode === 'handoff') {
+            threadNeedsActivation.delete(threadId);
+            if (currentEntry.mode === 'off' && currentEntry.localAif !== null) {
+              entry.setLocalAif(threadId, null);
+            }
+            if (entry.view(threadId).mode === 'off') {
+              try {
+                await entry.enable(threadId, null);
+              } catch (error) {
+                bb.log.warn(`aif-chat: setWorkflowMode handoff arm skipped thread=${threadId}: ${errMessage(error)}`);
+              }
+            }
+          }
+        });
+      }
+      bb.log.info(`aif-chat: workflow-mode set scope=${targetKey} mode=${input.mode ?? 'inherit'} effective=${effectiveMode}`);
       if (threadId) cache.invalidate(key => !!watchers.get(key)?.has(threadId));
       bb.rpc.experimental_invalidate([projectTag(scope.projectId), ...(threadId ? [threadTag(threadId)] : [])]);
       return workflowModeView(scope);

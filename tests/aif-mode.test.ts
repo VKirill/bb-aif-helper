@@ -449,3 +449,60 @@ test('section-level AI Factory mode applies on the very first turn via message.d
     assert.deepEqual(manualCfg.skills, ['aif-chat', 'aif-scout']);
   } finally { await h.harness.lifecycle.dispose(); }
 });
+
+test('setWorkflowMode in an open thread arms Handoff immediately and flags mid-thread AI Factory activation after Off -> AI Factory', async () => {
+  const planner = { providerId: 'codex', model: 'plan', reasoningLevel: 'high' };
+  const thread = makeThreadResponse({ id: 'thr_sync', projectId: 'proj_sync', environmentId: 'env_sync', providerId: 'codex', status: 'idle', runtime: { displayStatus: 'idle' } });
+  const h = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
+    experimental_callHostRpc: async ({ method }) => {
+      if (method === 'handoffEntryFacts') return { explore: true, grilling: true, branch: 'main' };
+      if (method === 'status') return structuredClone(snapshot);
+      return 'normal';
+    },
+  });
+  h.harness.sdk.stub('threads.get', () => thread);
+  h.harness.sdk.stub('threads.list', () => [thread]);
+  h.harness.sdk.stub('threads.interactions.list', () => []);
+  h.harness.sdk.stub('threads.defaultExecutionOptions', () => planner);
+  h.harness.sdk.stub('threads.events.list', ({ types }: { types?: string[] }) =>
+    types?.includes('client/turn/requested') ? [{ seq: 1, type: 'client/turn/requested', data: { initiator: 'user', input: [] } }] : []);
+  h.harness.sdk.stub('threads.stop', () => ({ ok: true }));
+  h.harness.sdk.stub('threads.update', () => thread);
+  h.harness.sdk.stub('environments.get', () => ({ id: 'env_sync', projectId: 'proj_sync', hostId: 'h1', path: '/workspace/proj', status: 'ready', lifecycle: { phase: 'active' } }));
+  h.harness.sdk.stub('projects.get', () => ({ id: 'proj_sync', kind: 'standard', name: 'Proj Sync', gitRemoteUrl: null, createdAt: 1, updatedAt: 1,
+    sources: [{ id: 's1', projectId: 'proj_sync', hostId: 'h1', path: '/workspace/proj', type: 'local_path', isDefault: true, createdAt: 1, updatedAt: 1 }] }));
+  h.harness.sdk.stub('providers.models', async () => ({ providers: [{ id: 'codex', available: true }], models: [{ model: 'plan', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] }));
+  await plugin(h.bb);
+  try {
+    const rpc = h.harness.behavior.callRpc.bind(h.harness.behavior);
+
+    // Off -> AI Factory in Settings flags needsActivation so the orange activation card appears.
+    await rpc('setWorkflowMode', { threadId: 'thr_sync', mode: 'off' });
+    let aif = await rpc('aifMode', { threadId: 'thr_sync' }) as any;
+    assert.equal(aif.on, false);
+    assert.equal(aif.needsActivation, undefined);
+
+    await rpc('setWorkflowMode', { threadId: 'thr_sync', mode: 'aif' });
+    aif = await rpc('aifMode', { threadId: 'thr_sync' }) as any;
+    assert.equal(aif.on, true);
+    assert.equal(aif.needsActivation, true);
+
+    // Switching Settings to Handoff immediately arms Handoff and clears AI Factory activation card.
+    await rpc('setWorkflowMode', { threadId: 'thr_sync', mode: 'handoff' });
+    let hm = await rpc('handoffMode', { threadId: 'thr_sync' }) as any;
+    assert.equal(hm.mode, 'armed');
+    aif = await rpc('aifMode', { threadId: 'thr_sync' }) as any;
+    assert.equal(aif.on, false);
+    assert.equal(aif.needsActivation, undefined);
+
+    // Switching Settings back to AI Factory disarms Handoff and re-flags needsActivation.
+    await rpc('setWorkflowMode', { threadId: 'thr_sync', mode: 'aif' });
+    hm = await rpc('handoffMode', { threadId: 'thr_sync' }) as any;
+    assert.equal(hm.mode, 'off');
+    assert.equal(hm.localAif, null);
+    aif = await rpc('aifMode', { threadId: 'thr_sync' }) as any;
+    assert.equal(aif.on, true);
+    assert.equal(aif.needsActivation, true);
+  } finally { await h.harness.lifecycle.dispose(); }
+});

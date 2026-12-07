@@ -3649,7 +3649,7 @@ function AifModeAction() {
   const [actionError, setError] = useState('');
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  useEffect(() => { setView(null); }, [query.data]);
+  useEffect(() => { setView(null); }, [query.data, workflowView?.mode]);
   const view = threadId || projectId ? written ?? query.data ?? null : null;
   const error = actionError || (query.error ? query.error.message : '');
   const handoff = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input: { threadId: threadId ?? '' }, enabled: !!threadId });

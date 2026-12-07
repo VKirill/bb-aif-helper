@@ -56,7 +56,7 @@ export class HandoffInput {
     this.bb.rpc.experimental_invalidate([threadTag(id)]);
     this.bb.log.debug(`handoff mode thread=${id} state=${value.mode}`);
   }
-  setLocalAif(threadId: string, on: boolean, activation?: string) {
+  setLocalAif(threadId: string, on: boolean | null, activation?: string) {
     const mode = this.view(threadId);
     this.save(threadId,{...mode,localAif:on,activation:mode.activation ?? activation ?? null});
   }
