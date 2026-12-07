@@ -69,4 +69,13 @@ test('binary patch, replay, independent working copies and atomic collision pres
   assert.equal((await readFile(join(root,'moved'),'utf8')).replace(/\r\n/g,'\n'),'old\n');
   await assert.rejects(prepare(empty),/Пустой/);assert.equal(git(root,'write-tree'),index);
   assert.equal(await readFile(join(root,'owner'),'utf8'),'unstaged');assert.equal(git(root,'rev-parse','HEAD'),sha);
+
+  // Branch drift detection when expected branch is supplied.
+  assert.ok((await captureCandidate({ ...scope, git: true, branch: 'main', exclude: ['plan.md'] }, storage)).id);
+  git(root, 'checkout', '-qb', 'other-branch');
+  await assert.rejects(
+    captureCandidate({ ...scope, git: true, branch: 'main', exclude: ['plan.md'] }, storage),
+    /Ветка репозитория изменилась: ожидалась «main», текущая «other-branch»/,
+  );
+  git(root, 'checkout', '-q', 'main');
 });

@@ -597,4 +597,61 @@ test('handoffOutcome distinguishes technical review recovery from manual review 
   const workerSuggestions = await h.harness.behavior.callRpc('suggestions', { threadId: 'thr_worker_review' }) as { items: unknown[]; gate: { status: string } | null };
   assert.equal(workerSuggestions.items.length, 0);
   assert.equal(workerSuggestions.gate?.status, 'fail');
+
+  // Dedicated recovery UX for branch drift, closure-first review pause, and provider quota/rate-limit.
+  const driftG = handoffRecoveryGuidance('Ветка репозитория изменилась: ожидалась «feature/cabinet», текущая «main».', 'review', '17');
+  assert.equal(driftG.options[0].mode, 'agent_fix');
+  assert.match(driftG.options[0].label, /feature\/cabinet/);
+  const closureG = handoffRecoveryGuidance('Все прежние блокеры Review закрыты, но найдены новые (review.R55) — требуется решение владельца. review.R55 Bug', 'review', '17', { isRecovery: false });
+  assert.equal(closureG.options[0].mode, 'fill_comment');
+  assert.match(closureG.hint, /Принять без доработки/);
+  const quotaG = handoffRecoveryGuidance('HTTP 429 rate limit exceeded', 'review', '17', { isRecovery: true });
+  assert.equal(quotaG.options[0].mode, 'instant_resume');
+  assert.match(quotaG.hint, /лимит/i);
+});
+
+test('HandoffRuntime auto-retries transient read-only failures up to limit before pausing', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb, 60_000, 30_000, 2, 0);
+  const run = store.start(origin);
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(run.id);
+  store.transition({ runId: run.id, eventId: 'rev-start', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'review' },
+    { phase: 'review', reviewRound: 1 }, { ...effect, role: 'review', taskId: '1', round: 1 });
+  let spawnIdx = 0;
+  const msgs = new Map<string, string>();
+  h.harness.sdk.stub('threads.spawn', ({ prompt, input }: { prompt?: string; input?: { text: string }[] }) => {
+    const id = `thr-rev-${++spawnIdx}`;
+    msgs.set(id, prompt ?? input?.[0]?.text ?? '');
+    return makeThreadResponse({ id, providerId: effect.selection.providerId, projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'idle' });
+  });
+  h.harness.sdk.stub('threads.get', ({ threadId }: { threadId: string }) =>
+    makeThreadResponse({ id: threadId, providerId: effect.selection.providerId, projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'idle' }));
+  h.harness.sdk.stub('environments.get', () => ({ id: origin.environmentId, hostId: origin.hostId, projectId: origin.projectId, path: '/proj', status: 'ready', lifecycle: { phase: 'active' } }));
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  h.harness.sdk.stub('threads.events.list', ({ threadId }: { threadId: string }) => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: `req-${threadId}`, input: [{ type: 'text', text: msgs.get(threadId) ?? '' }], execution: { model: effect.selection.model, reasoningLevel: effect.selection.reasoningLevel } } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: `turn-${threadId}` }, data: { clientRequestId: `req-${threadId}`, providerThreadId: `sess-${threadId}` } },
+    { seq: 3, type: 'turn/completed', scope: { kind: 'turn', turnId: `turn-${threadId}` }, data: { status: 'failed' } },
+  ]);
+
+  // Attempt 1 fails -> auto-retry #1 queued, run NOT paused.
+  await runtime.sweep(); await runtime.sweep();
+  assert.equal(store.recovery(store.get(run.id)), null);
+  assert.equal(runtime.attempts(run.id).length, 2);
+  assert.equal(runtime.attempts(run.id)[1].state, 'reserved');
+
+  // Attempt 2 fails -> auto-retry #2 queued, run NOT paused.
+  await runtime.sweep(); await runtime.sweep();
+  assert.equal(store.recovery(store.get(run.id)), null);
+  assert.equal(runtime.attempts(run.id).length, 3);
+  assert.equal(runtime.attempts(run.id)[2].state, 'reserved');
+
+  // Attempt 3 fails -> limit (2 retries) reached, run pauses for manual recovery.
+  await runtime.sweep(); await runtime.sweep();
+  assert.ok(store.recovery(store.get(run.id)));
+  assert.equal(runtime.attempts(run.id).length, 3);
+  assert.equal(runtime.attempts(run.id)[2].state, 'failed');
 });

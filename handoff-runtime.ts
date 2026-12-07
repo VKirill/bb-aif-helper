@@ -58,9 +58,18 @@ function evidence(rows: Events, message: string) {
 }
 
 export class HandoffRuntime {
+  private static readonly AUTO_RETRY_ROLES = new Set<AttemptSpec['role']>(['review', 'tests', 'security', 'check', 'task_check', 'improve', 'peer']);
   private running: Promise<void> | null = null;
   private uncertainSince = new Map<string, number>();
-  constructor(private store: HandoffStore, private bb: BbPluginApi, private stallTimeoutMs = 15 * 60_000, private uncertainStopTimeoutMs = 30_000) {}
+  private retryDueAt = new Map<string, number>();
+  constructor(
+    private store: HandoffStore,
+    private bb: BbPluginApi,
+    private stallTimeoutMs = 15 * 60_000,
+    private uncertainStopTimeoutMs = 30_000,
+    private autoRetryLimit = 2,
+    private autoRetryBackoffMs = 15_000,
+  ) {}
   private get db() { return this.store.db; }
   private get threads() { return this.bb.sdk.threads; }
 
@@ -288,8 +297,15 @@ export class HandoffRuntime {
   private async reconcile(a: Attempt) {
     const run = this.store.get(a.runId);
     if (a.state === 'reserved') {
-      if (run.stopping) this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE id=? AND state='reserved'").run(a.id);
-      else if (!this.store.recovery(run) && a.reason !== spawnRejected) await this.dispatch(a, run);
+      if (run.stopping) {
+        this.retryDueAt.delete(a.id);
+        this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE id=? AND state='reserved'").run(a.id);
+      } else if (!this.store.recovery(run) && a.reason !== spawnRejected) {
+        const dueAt = this.retryDueAt.get(a.id);
+        if (dueAt && Date.now() < dueAt) return;
+        if (dueAt) this.retryDueAt.delete(a.id);
+        await this.dispatch(a, run);
+      }
       return;
     }
     const t = await this.locate(a, run);
@@ -337,10 +353,39 @@ export class HandoffRuntime {
       .run(t.id,a.environmentId, trace.turnId, trace.requestId, trace.sessionId, trace.execution ? JSON.stringify({ ...trace.execution, providerId: t.providerId }) : null,
         trace.fallback?.to ?? null, trace.fallback ? JSON.stringify(trace.fallback) : null, reason, a.id);
     if(reason && trace.turnId && trace.status){
+      let scheduledRetry: { id: string; attemptNo: number } | null = null;
       this.db.transaction(()=>{
         this.db.prepare("UPDATE handoff_attempts SET state='failed' WHERE id=? AND state='sent'").run(a.id);
-        if(a.role!=='verify')this.store.pause(this.store.get(run.id),new HandoffAttemptError(a.id,reason));
+        const latestRun = this.store.get(run.id);
+        const canAutoRetry = !mismatch
+          && !latestRun.stopping
+          && !this.store.recovery(latestRun)
+          && HandoffRuntime.AUTO_RETRY_ROLES.has(a.role)
+          && this.autoRetryLimit > 0;
+        if (canAutoRetry) {
+          const failedCount = (this.db.prepare(
+            "SELECT COUNT(*) AS n FROM handoff_attempts WHERE runId=? AND role=? AND round=? AND COALESCE(taskId,'')=COALESCE(?,'') AND state='failed'",
+          ).get(a.runId, a.role, a.round, a.taskId) as { n: number }).n;
+          if (failedCount <= this.autoRetryLimit) {
+            const cleanMessage = a.message.replace(/^\/plan /, '').replace(/\n<!-- handoff-attempt:[\w-]+ -->$/, '');
+            this.store.transition(
+              { runId: latestRun.id, phase: latestRun.phase, revision: latestRun.revision, eventId: 'auto-retry-' + latestRun.revision, decision: 'auto_retry', basis: `${a.role} ${a.id} (${failedCount}/${this.autoRetryLimit}): ${reason}` },
+              { reason: null },
+              { role: a.role, round: a.round, taskId: a.taskId, selection: JSON.parse(a.requested), resume: 'never', environmentId: a.environmentId, message: cleanMessage },
+            );
+            const created = this.db.prepare('SELECT id FROM handoff_attempts WHERE runId=? ORDER BY rowid DESC LIMIT 1').get(latestRun.id) as { id: string } | undefined;
+            if (created) scheduledRetry = { id: created.id, attemptNo: failedCount };
+            return;
+          }
+        }
+        if(a.role!=='verify')this.store.pause(latestRun,new HandoffAttemptError(a.id,reason));
       }).immediate();
+      if (scheduledRetry) {
+        const retry = scheduledRetry as { id: string; attemptNo: number };
+        const delayMs = this.autoRetryBackoffMs * retry.attemptNo;
+        if (delayMs > 0) this.retryDueAt.set(retry.id, Date.now() + delayMs);
+        this.bb.log.warn(`handoff auto-retry role=${a.role} attempt=${a.id} -> ${retry.id} (${retry.attemptNo}/${this.autoRetryLimit}) delayMs=${delayMs}`);
+      }
       return;
     }
     if (reason) {

@@ -205,7 +205,7 @@ export default async function plugin(bb: BbPluginApi) {
       },
       helper:async(operation:'prepare'|'finish',payload:unknown)=>JSON.parse(await host.call('reviewHelper',{root:context.root,operation,payload:JSON.stringify(payload)},{hostId:run.hostId})) as unknown,
       report:(file:string)=>host.call('saveTaskReport',{...scope,file},{hostId:run.hostId}),
-      capture:async(m:Manifest)=>(await host.call('captureCandidate',{...scope,git:context.settings.git,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId})).id,
+      capture:async(m:Manifest)=>(await host.call('captureCandidate',{...scope,git:context.settings.git,branch:context.branch,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId})).id,
       diff:(base:string,candidate:string)=>host.call('candidateDiff',{...scope,base,candidate},{hostId:run.hostId}),
       patch:(worker:string,attempt:string,sha:string,m:Manifest)=>host.call('preparePatch',{...scope,worker,attempt,sha,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId}),
       apply:(id:string,recover:boolean)=>host.call('applyPatch',{...scope,id,recover},{hostId:run.hostId}),

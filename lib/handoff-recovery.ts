@@ -104,6 +104,32 @@ export function handoffRecoveryGuidance(
     };
   }
 
+  const branchDrift = /Ветка репозитория изменилась: ожидалась «([^»]+)»(?:, текущая «([^»]+)»)?/i.exec(text);
+  if (branchDrift) {
+    const expected = branchDrift[1]!;
+    const actual = branchDrift[2];
+    return {
+      hint: `Воркер переключил ветку репозитория${actual ? ` (сейчас «${actual}» вместо «${expected}»)` : ` (ожидалась «${expected}»)`}. Агент может безопасно вернуть нужную ветку и продолжить Handoff:`,
+      placeholder: 'Или введите свой комментарий, если вернули ветку вручную',
+      options: [
+        {
+          id: 'restore-branch',
+          label: `Вернуть ветку ${expected}`,
+          comment: `Агент вернул рабочую ветку «${expected}», можно продолжать.`,
+          mode: 'agent_fix',
+          instruction: `Проверь git status --short и текущую ветку (git rev-parse --abbrev-ref HEAD). Не теряя локальные изменения, верни репозиторий на ветку «${expected}» (git checkout "${expected}") и убедись, что git rev-parse --abbrev-ref HEAD возвращает «${expected}».`,
+          recommended: true,
+        },
+        {
+          id: 'branch-restored-manual',
+          label: 'Вернул ветку вручную — продолжить',
+          comment: `Вернул ветку «${expected}» вручную, продолжай.`,
+          mode: 'instant_resume',
+        },
+      ],
+    };
+  }
+
   if (/Command failed:\s*git|Git \(HEAD\)|git rev-parse|ветк/i.test(text)) {
     return {
       hint: 'Ошибка Git в репозитории. Агент может сам диагностировать и починить состояние Git, либо вы можете отключить Git в настройках «Цикл Handoff»:',
@@ -143,6 +169,47 @@ export function handoffRecoveryGuidance(
           id: 'verify-fix-tasks',
           label: 'Отправить Task N на доработку',
           comment: `Task ${taskId?.trim() || '1'}: исправь замечания Verify и прогони тесты.`,
+          mode: 'fill_comment',
+        },
+      ],
+    };
+  }
+
+  const closureFirst = /Все прежние блокеры Review закрыты, но найдены новые \(([^)]+)\)/i.exec(text);
+  if (closureFirst && phase === 'review' && !options?.isRecovery) {
+    const newIds = closureFirst[1]!;
+    const target = `Task ${taskId?.trim() || '1'}`;
+    return {
+      hint: `Все прошлые блокеры Review закрыты, но найдены новые (${newIds}). Вы можете принять результат кнопкой «Принять без доработки» выше или отправить новые замечания в доработку:`,
+      placeholder: 'Комментарий к доработке (или примите результат кнопкой выше)',
+      options: [
+        {
+          id: 'fix-new-blockers',
+          label: 'Доработать новые замечания',
+          comment: `${target}: исправь новые замечания Review (${newIds}) и заново прогони проверки.`,
+          mode: 'fill_comment',
+          recommended: true,
+        },
+      ],
+    };
+  }
+
+  if (/429|rate[ -]?limit|quota|overloaded|capacity|timed?\s*out/i.test(text)) {
+    return {
+      hint: 'Провайдер модели временно ограничил запросы (лимит, квота или таймаут). Можно повторить шаг сейчас или сменить модель роли в настройках «Исполнители»:',
+      placeholder: 'Комментарий к повтору (или выберите вариант выше)',
+      options: [
+        {
+          id: 'retry-after-quota',
+          label: 'Повторить шаг сейчас',
+          comment: 'Лимит провайдера прошёл, повтори шаг.',
+          mode: 'instant_resume',
+          recommended: true,
+        },
+        {
+          id: 'switched-model-quota',
+          label: 'Поменял модель роли — повторить',
+          comment: 'Переключил модель роли в настройках, повтори шаг.',
           mode: 'fill_comment',
         },
       ],

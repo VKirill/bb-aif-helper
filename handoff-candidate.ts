@@ -14,7 +14,7 @@ type Image={kind:'file'|'link';mode:number;hash:string};
 type Entry={file:string;image:Image};
 type Staged={file:string;head:Image|null;index:Image|null;blob:string|null};
 type Snapshot={entries:Entry[];staged?:Staged[];head:string|null;index:string|null;excluded:string[]};
-export type SnapshotInput={root:string;runId:string;git:boolean;exclude:string[]};
+export type SnapshotInput={root:string;runId:string;git:boolean;exclude:string[];branch?:string|null};
 type Patch={hash:string;ownerHead?:string;paths:{file:string;before:Image|null;after:Image|null}[]};
 async function git(root:string,args:string[],index?:string){
   return (await exec('git',['--no-optional-locks','--literal-pathspecs','-C',root,...args],{encoding:'buffer',timeout:120000,maxBuffer:64<<20,env:index?{...process.env,GIT_INDEX_FILE:index}:process.env})).stdout;
@@ -92,6 +92,12 @@ async function stagedFiles(root:string,folder:string,exclude:string[]){
 }
 export async function captureCandidate(input:SnapshotInput,storage=storageRoot()){
   const root=await realpath(input.root),folder=await vault(root,input.runId,storage);
+  if(input.git && input.branch){
+    const current=scalar(await git(root,['symbolic-ref','--quiet','--short','HEAD']).catch(()=>Buffer.from('')));
+    if(current!==input.branch){
+      throw new Error(`Ветка репозитория изменилась: ожидалась «${input.branch}», текущая «${current||'detached HEAD'}».`);
+    }
+  }
   const files=input.git?(await git(root,['ls-files','-z','--cached','--others','--exclude-standard','--','.'])).toString().split('\0').filter(Boolean):await listFiles(root,input.exclude);
   const entries:Entry[]=[];
   for(const file of [...new Set(files)].sort()){

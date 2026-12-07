@@ -308,10 +308,14 @@ export class HandoffVerify extends GateLedger {
         ...(run.verifyRound>1&&run.reason?[`Reason for repeating the previous Verify attempt: ${run.reason}. Fix this exact issue in the new run.`]:[]),
         'Run the Verify commands only. Checks assigned specifically to Review will run in their own Review thread and log.',
         c.settings.git?'Include staged, unstaged, and untracked files in your verification.':'Git is disabled. Verify file contents directly from the current workspace snapshot without Git commands.',
-        'Criteria (read full task specs from plan documents on disk): '+JSON.stringify(criteria.map(cr => ({
-          ...cr,
-          description: cr.description.length > 240 ? cr.description.slice(0, 240) + '…' : cr.description,
-        }))),
+        'Declared verification commands (valid `action` values for `B*` and `plan` criteria): ' + JSON.stringify([...new Set(criteria.flatMap(cr => cr.commands))]),
+        'Criteria (read full task specs from the plan documents on disk): ' + JSON.stringify(criteria.map(cr => {
+          const entry: Record<string, unknown> = { id: cr.id };
+          if (cr.id.startsWith('B')) entry.description = cr.description.length > 160 ? cr.description.slice(0, 160) + '…' : cr.description;
+          if (cr.required.length) entry.required = cr.required;
+          if (cr.commands.length && cr.required.length === 0 && !cr.id.startsWith('B') && cr.id !== 'plan') entry.commands = cr.commands;
+          return entry;
+        })),
         'CRITICAL: Run the SHA-256 command and every `required` command as its EXACT verbatim string in a separate shell call — WITHOUT pipes (| tail, | grep), WITHOUT redirects (> /tmp/...), and WITHOUT chaining extra commands via ; or &&, otherwise the BB command log cannot verify exit codes.',
         'Record an observation for every criterion ID. Do not commit, publish, or execute actions assigned to the owner. For each criterion, cite a matching command from its `commands` list in `action` (exact command executed in this turn) and set `outcome` to `pass`, `defect`, or `missing`. For every `defect`, list the responsible plan task IDs in `taskIds`. If a gate blocker mirrors a criterion defect, reuse the same ID; for an independent blocker, give it its own ID and `file`.',
         'Before the terminal `aif-gate-result` fence, output a fenced `handoff-verify` JSON block with `{candidate, plan, criteria: [{id, action, observation, outcome, taskIds?}]}`.',

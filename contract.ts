@@ -72,7 +72,7 @@ export const hostContract = defineRpcContract({
   saveTaskReport:{input:runFolder.extend({file:z.string()}),output:z.object({file:z.string(),hash:z.string()})},
   commitCandidate:{input:runFolder.extend({base:z.string(),candidate:z.string(),branch:z.string().min(1),proof:proofSchema}),output:z.object({status:z.enum(['committed','no_changes']),sha:z.string().nullable()})},
   releaseCandidateFiles:{input:runFolder,output:z.object({released:z.literal(true)})},
-  captureCandidate:{input:runFolder.extend({git:z.boolean(),exclude:z.array(z.string())}),output:z.object({id:z.string(),head:z.string().nullable()})},
+  captureCandidate:{input:runFolder.extend({git:z.boolean(),exclude:z.array(z.string()),branch:z.string().nullable().optional()}),output:z.object({id:z.string(),head:z.string().nullable()})},
   candidateDiff:{input:runFolder.extend({base:z.string(),candidate:z.string()}),output:z.object({files:z.array(z.string()),deleted:z.array(z.string()),diff:z.string(),base:z.string(),candidate:z.string()})},
   preparePatch:{input:runFolder.extend({worker:z.string(),attempt:z.string(),sha:z.string(),exclude:z.array(z.string())}),output:z.object({id:z.string(),files:z.array(z.string())})},
   applyPatch:{input:runFolder.extend({id:z.string(),recover:z.boolean()}),output:z.object({applied:z.literal(true)})},
