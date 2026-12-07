@@ -359,3 +359,12 @@ test('suggestionTooltip explains AI Factory commands, flags, full paths, busy/dr
     'Ответить агенту и применить поправки',
   );
 });
+
+test('chipDraft keeps standalone maintenance chips (/aif-commit, /aif-archive, /aif-done) free of user draft text', () => {
+  for (const id of ['aif-commit', 'aif-archive', 'aif-done']) {
+    assert.deepEqual(
+      chipDraft({ text: 'Сделай полный архитектурный рефакторинг', mentions: [{ from: 0, to: 5, id: 'x' }] }, `/${id}`, id),
+      { text: `/${id}`, mentions: [], submit: true },
+    );
+  }
+});

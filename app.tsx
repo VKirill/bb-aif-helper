@@ -12,7 +12,7 @@ import { handoffRecoveryGuidance } from './lib/handoff-recovery.ts';
 import { checkHelp, rowActions, supplementaryChecks, toolHelp } from './check-actions.ts';
 import { updateInVersionDetails, VERSION_TTL } from './versions.ts';
 import { contextSetupInDetails } from './workflow.ts';
-import { chipDraft, compactSuggestionLabel, isCommandDraft, suggestionTooltip } from './suggestions.ts';
+import { STANDALONE_CHIP_COMMANDS, chipDraft, compactSuggestionLabel, isCommandDraft, suggestionTooltip } from './suggestions.ts';
 import { AIF_MENTION, type WorkflowMode } from './aif-mode.ts';
 import { isBasicPlanPath, usesBasicWorkflow, isCompletedPlan, preThreadInstallPrompt, preThreadBootstrapPlanPrompt } from './basic-workflow.ts';
 import { mountPlanPresentation } from './plan-presentation.ts';
@@ -2482,12 +2482,20 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
       else {
         const result = await rpc.call('runSuggestion', { ...input, fingerprint: data.fingerprint, requestId: crypto.randomUUID() });
         if (result.stale || !result.command) { if (mounted.current) setNotice(result.message); return; }
+        const standalone = STANDALONE_CHIP_COMMANDS.has(id);
+        const savedDraft = standalone && (composer.draft.text || composer.draft.mentions.length)
+          ? { text: composer.draft.text, mentions: [...composer.draft.mentions] }
+          : null;
         const next = chipDraft(composer.draft, result.command, id);
         const draft = { text: next.text, mentions: next.mentions };
         if (next.submit) {
           // BB's submit guard reads the rendered composer state as well as the current draft.
           flushSync(() => composer.replace(draft));
-          await composer.submit({ experimental_mode: 'queue-if-active', experimental_data: result.data ?? null });
+          try {
+            await composer.submit({ experimental_mode: 'queue-if-active', experimental_data: result.data ?? null });
+          } finally {
+            if (savedDraft) composer.replace(savedDraft);
+          }
         } else {
           composer.replace(draft);
           composer.focus();
@@ -2555,8 +2563,9 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
         // "Применить всё" answers the agent's own question: it may run while the thread waits for input, and the server sends it.
         const approval = item.kind === 'improve-approval';
         const enabled = !working && item.available && (approval ? !composerBusy && data.threadState === 'awaiting_input' : !busy);
-        // Only a chip that can run takes the draft along; the server-sent approval never touches it.
-        const takesDraft = enabled && !approval && !composer.isEmpty;
+        // Only a chip that can run takes the draft along; standalone chips (/aif-commit, /aif-archive, /aif-done)
+        // and server-sent approvals never absorb the user's draft text.
+        const takesDraft = enabled && !approval && !STANDALONE_CHIP_COMMANDS.has(item.id) && !composer.isEmpty;
         const tooltipText = suggestionTooltip(item, { busy, takesDraft });
         return <div className="aif-suggestion-entry" key={item.id}><div className={cn('aif-suggestion', item.id === topId && 'aif-suggestion-top')}>
           <Hint text={tooltipText} side="top" align="start" className="min-w-0">

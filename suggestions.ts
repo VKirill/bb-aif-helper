@@ -124,6 +124,8 @@ export function analyzeReply(text: string) {
 // topic wait for text; a command that already carries arguments submits an
 // empty draft right away and only edits a non-empty one.
 export const TOPIC_COMMANDS = new Set(['aif-explore', 'aif-plan', 'aif-fix', 'aif-scout']);
+// Standalone maintenance/finalization chips never absorb unrelated user draft text from the composer.
+export const STANDALONE_CHIP_COMMANDS = new Set(['aif-commit', 'aif-archive', 'aif-done']);
 
 /** A bare topic command takes the gate's reason as its topic, so its chip can send at once. */
 export function withTopic(command: string, id: string, topic: string | null | undefined): string {
@@ -153,6 +155,9 @@ export function chipDraft<M extends { from: number; to: number; kind?: string; p
   command: string,
   id: string,
 ): { text: string; mentions: M[]; submit: boolean } {
+  if (STANDALONE_CHIP_COMMANDS.has(id)) {
+    return { text: command, mentions: [] as M[], submit: true };
+  }
   // The AI Factory mode pill never enters a command draft: BB would pass its
   // text to the skill as arguments, while commands read the mode from
   // skill-context. A draft holding only the pill counts as empty.

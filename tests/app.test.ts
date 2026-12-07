@@ -1074,6 +1074,32 @@ test('composer with text plus a chip submits the command with the draft as the t
     assert.equal(slot.inspection.composer.text, '');
   } finally { slot.lifecycle.unmount(); }
 });
+test('standalone /aif-commit chip submits without composer draft text and preserves the user draft', async () => {
+  const { createElement, useLayoutEffect } = await import('react');
+  const { useComposer } = await import('@get-bb/plugin-sdk/app');
+  let submittedText = '';
+  function Wrapper() {
+    const c = useComposer();
+    useLayoutEffect(() => { if (c.text === '/aif-commit') submittedText = c.text; }, [c.text]);
+    return createElement(banner.component, {});
+  }
+  const slot = renderSlot({ component: Wrapper }, {}, {
+    composer: { scope: { kind: 'thread', threadId: 'thr_test' }, text: 'Сделай архитектурный рефакторинг' },
+    rpc: {
+      suggestions: () => ({ ...suggestedData(), items: [{ id: 'aif-commit', command: '/aif-commit', available: true, reason: 'Следующий шаг' }] }),
+      runSuggestion: () => ({ sent: false, message: 'Отправлено', command: '/aif-commit',
+        data: { source: 'aif-chat', sourceKey: 'c'.repeat(64), commandId: 'aif-commit', fingerprint: 'a'.repeat(64), gate: null } }),
+      dismissSuggestion: () => ({ dismissed: true }),
+    },
+  });
+  try {
+    const button = await slot.findByRole('button', { name: '/aif-commit' });
+    fireEvent.click(button);
+    await waitFor(() => assert.equal(slot.inspection.composer.submits.length, 1));
+    assert.equal(submittedText, '/aif-commit');
+    await waitFor(() => assert.equal(slot.inspection.composer.text, 'Сделай архитектурный рефакторинг'));
+  } finally { slot.lifecycle.unmount(); }
+});
 test('stale chip result shows a notice without touching the composer or dismissing', async () => {
   let dismissals = 0;
   const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' }, text: 'Keep draft' }, rpc: {
