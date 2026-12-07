@@ -33,7 +33,15 @@ const prefixedId=(role:Role,id:string)=>id.startsWith(role+'.')?id:role+'.'+id;
 export type Source={role:Role;attempt:string;thread:string;draft:z.infer<typeof draft>;gate:GateResult|null;checks?:{command:string;seq:number;exit:number;output?:string}[]};
 export type ReviewPacket={sources:Source[];items:Finding[];candidate:string;round:number;previous:string|null;files:string[];diff:string;base:string};
 export function reviewSource(role:Role,a:GateAttempt,run:HandoffRun,files:string[],tasks:string[]):Source{
-  const parsed=parseReplyGate(a.value??'');
+  let parsed=parseReplyGate(a.value??'');
+  // In Handoff drafts, reviewers occasionally place a shell hint (e.g. `test-bench .`)
+  // in `suggested_next.command` instead of `/aif-fix` or `null`. Handoff orchestrates the
+  // next step itself, so normalize non-skill hints to `null` while still rejecting skill bypasses.
+  if(role!=='tests' && parsed.gate?.gate===role && parsed.gate.status!=='pass'
+      && parsed.error?.includes('suggested_next.command')
+      && parsed.gate.suggested_next?.command && !/^[/\$]/.test(parsed.gate.suggested_next.command.trim())){
+    parsed={...parsed,error:null,gate:{...parsed.gate,suggested_next:{...parsed.gate.suggested_next,command:null}}};
+  }
   if(role!=='tests' && (parsed.error||parsed.warning||parsed.gate?.gate!==role))throw new Error('Нет действительного '+role+' gate: '+(parsed.error??parsed.warning??a.id));
   if(parsed.gate?.blockers.some(b=>b.id==='review-validation-failed'))throw new Error('Review ожидает технического результата валидации.');
   const result=draft.parse(reportBlock('handoff-review',role==='tests'?a.value??'':parsed.prose));
@@ -424,7 +432,7 @@ export class HandoffReview extends GateLedger{
           format,
           ...(role==='review'&&reviewChecks.length?[`Commands explicitly assigned to Review by the plan. Run each VERBATIM as its own shell call in ${c.root} (WITHOUT pipes | tail / | grep or redirects > /tmp/...) and include the outcome in your report:`,...reviewChecks]:[]),
           'Types: `observations` and `changes[].taskId` are strings, `changes[].behavior` and `items[].mandatory` are booleans, `items[].taskIds` is a number array.',
-          ...(role==='tests'?[]:[`Immediately after the \`handoff-review\` fence, end your draft with a separate Markdown \`aif-gate-result\` block with \`schema_version=1\`, \`gate="${role}"\`, \`status\`, \`blocking\`, \`blockers\` (array of objects \`[{id, severity:"error", file?, summary}]\` where each \`id\` matches \`items[].id\`, not bare strings), and \`affected_files\` based on your actual findings. For WARN, explain the remaining risk in \`observations\`. The coordinator handles validation and final decision.`]),
+          ...(role==='tests'?[]:[`Immediately after the \`handoff-review\` fence, end your draft with a separate Markdown \`aif-gate-result\` block with \`schema_version=1\`, \`gate="${role}"\`, \`status\`, \`blocking\`, \`blockers\` (array of objects \`[{id, severity:"error", file?, summary}]\` where each \`id\` matches \`items[].id\`, not bare strings), and \`affected_files\` based on your actual findings. Set \`suggested_next.command\` to \`"/aif-fix"\` on FAIL or \`null\` on PASS/WARN (never a shell command). For WARN, explain the remaining risk in \`observations\`. The coordinator handles validation and final decision.`]),
         ].join('\n');
         this.move(run,'start_'+role,String(run.reviewRound),{reason:null},{role,taskId:run.taskId,round:run.reviewRound,selection,message,resume:'never'});return null;
       }

@@ -401,4 +401,22 @@ test('canonical core: git=true Review sends stat-only summary without inline dif
   });
   const parsedMulti = reviewSource('review', { ...rev, value: multiTaskReply }, store.get(run.id), ['src/shared.ts'], ['1', '2']);
   assert.deepEqual(parsedMulti.draft.changes.map(ch => ch.taskId), ['1', '2']);
+
+  // Non-skill shell hints in suggested_next.command (e.g. "test-bench .") on FAIL are normalized to null,
+  // while actual skill bypass attempts (e.g. "/aif-commit") are still rejected.
+  const shellHintReply = fence('handoff-review', {
+    candidate: 'new', round: 1, observations: 'Bench pending',
+    changes: [],
+    items: [{ id: 'review.R19', section: 'critical', text: 'Bench not run', files: ['src/shared.ts'], input: 'bench', expected: 'pass', actual: 'exit 2', impact: 'untested', evidence: 'log', mandatory: true, basisFiles: ['src/shared.ts'], taskIds: [1] }],
+  }) + '\n' + fence('aif-gate-result', {
+    schema_version: 1, gate: 'review', status: 'fail', blocking: true, affected_files: ['src/shared.ts'],
+    blockers: [{ id: 'review.R19', severity: 'error', file: 'src/shared.ts', summary: 'Bench not run' }],
+    suggested_next: { command: 'test-bench .', reason: 'Run after push.' },
+  });
+  const parsedShellHint = reviewSource('review', { ...rev, value: shellHintReply }, store.get(run.id), ['src/shared.ts'], ['1', '2']);
+  assert.equal(parsedShellHint.gate?.suggested_next?.command, null);
+  assert.equal(parsedShellHint.gate?.suggested_next?.reason, 'Run after push.');
+
+  const bypassReply = shellHintReply.replace('"test-bench ."', '"/aif-commit"');
+  assert.throws(() => reviewSource('review', { ...rev, value: bypassReply }, store.get(run.id), ['src/shared.ts'], ['1', '2']), /suggested_next\.command/);
 });
