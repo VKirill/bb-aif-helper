@@ -395,3 +395,19 @@ test('HTTP 400 non-worktree spawn refusal pauses the Run for owner recovery and 
     assert.equal(runtime.attempts(run.id)[0].state, 'sent');
   }
 });
+
+test('handoffOutcome excludes owner grilling turns and deduplicates completed worker threads', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const run = store.start(origin);
+  store.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,message)
+    VALUES ('g1',?,'grilling',NULL,1,'completed','{}','env','never',?,'q1'),
+           ('g2',?,'grilling',NULL,2,'completed','{}','env','never',?,'q2'),
+           ('p1',?,'planner',NULL,1,'completed','{}','env','never','thr_plan','plan1'),
+           ('p2',?,'planner',NULL,2,'completed','{}','env','never','thr_plan','plan2')`)
+    .run(run.id, origin.threadId, run.id, origin.threadId, run.id, run.id);
+  const outcome = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as { sources: { role: string; threadId: string }[] };
+  assert.deepEqual(outcome.sources, [{ role: 'planner', threadId: 'thr_plan' }]);
+});

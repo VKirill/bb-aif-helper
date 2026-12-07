@@ -1413,9 +1413,17 @@ export default async function plugin(bb: BbPluginApi) {
       const out=run?.candidate?reviewer.read<{reason:string;commit:{status:string;sha:string|null};warnings:string[]}>(run,'terminal',run.candidate):null;
       const task=run?results.pendingCoordinatorTask(run):undefined;
       const settings=task&&run?improveContext(run).settings:null;
+      const seenSources=new Set<string>();
+      const sources=run?runtime.attempts(run.id).flatMap(a=>{
+        if(!a.threadId||a.state!=='completed'||a.role==='grilling'||a.threadId===threadId)return [];
+        const key=`${a.role}:${a.threadId}`;
+        if(seenSources.has(key))return [];
+        seenSources.add(key);
+        return [{role:a.role,threadId:a.threadId}];
+      }):[];
       return {manual:!!(run && (handoff.recovery(run) || reviewer.read(run,'manual',String(run.revision)))),
         ...(task?{coordinatorTask:{id:task.id,title:task.title,canWaive:task.kind==='commit'&&settings?.git===false}}:{}),summary:out?[out.reason,'Коммит '+out.commit.status+(out.commit.sha?' '+out.commit.sha:''),...out.warnings,...results.coordinatorNotes(run!)].join(' · '):null,
-        sources:run?runtime.attempts(run.id).flatMap(a=>a.threadId&&a.state==='completed'?[{role:a.role,threadId:a.threadId}]:[]):[]};
+        sources};
     },
     coordinatorAction:input=>serial('handoff:'+input.threadId,async()=>{
       const run=handoff.latest(input.threadId);

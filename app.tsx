@@ -3356,11 +3356,14 @@ function HandoffRunCard() {
         {error && <span role="alert">{error}</span>}
       </div>}
       <div className="flex flex-wrap items-start gap-x-4 gap-y-1 text-xs text-muted-foreground">
-        {outcome && outcome.sources.length>0 && <details><summary className="cursor-pointer">Отчёты исполнителей ({outcome.sources.length})</summary>
-          <div className="flex flex-wrap gap-1 pt-1">
-            {outcome.sources.map((s,i)=><Button key={i} size="sm" variant="ghost" onClick={()=>navigate.toThread(s.threadId,{split:true})}>{s.role} · {s.threadId}</Button>)}
-          </div>
-        </details>}
+        {(() => {
+          const workerSources = (outcome?.sources ?? []).filter(s => s.threadId !== threadId && s.role !== 'grilling');
+          return workerSources.length > 0 && <details><summary className="cursor-pointer">Отчёты исполнителей ({workerSources.length})</summary>
+            <div className="flex flex-wrap gap-1 pt-1">
+              {workerSources.map((s,i)=><Button key={`${s.role}:${s.threadId}:${i}`} size="sm" variant="ghost" onClick={()=>navigate.toThread(s.threadId,{split:true})}>{s.role} · {s.threadId}</Button>)}
+            </div>
+          </details>;
+        })()}
         <details><summary className="cursor-pointer">Данные запуска</summary>
           <div className="grid gap-1 break-all py-1"><span>ID запуска · {current.id}</span>
             {current.planVersion && <span>Версия плана · {current.planVersion}</span>}
