@@ -156,7 +156,7 @@ export class HandoffReview extends GateLedger{
           'Полная разница:',delta.diff,'Прежние замечания: '+JSON.stringify(history),
           ...(previous?['После Review '+previous.round+':',(await c.diff(previous.candidate,run.candidate!)).diff]:[]),
           ...sources.map(s=>s.role+': '+JSON.stringify(s.draft)),format,
-          ...(role==='review'&&reviewChecks.length?['Команды, назначенные планом на Review. Выполни каждую отдельно в '+c.root+' и включи результат в заключение:',...reviewChecks]:[]),
+          ...(role==='review'&&reviewChecks.length?['Команды, назначенные планом на Review. Выполни каждую ТОЧНОЙ строкой отдельным вызовом в '+c.root+' (без пайпов | tail / | grep и редиректов > /tmp/...) и включи результат в заключение:',...reviewChecks]:[]),
           'observations и changes[].taskId — строки, changes[].behavior и items[].mandatory — boolean, items[].taskIds — массив чисел.',
           ...(role==='tests'?[]:['Сразу после handoff-review заверши черновик отдельным блоком Markdown aif-gate-result. Укажи schema_version=1, gate='+role+', status, blocking, blockers и affected_files по своим фактическим результатам. Для WARN объясни оставшийся риск в observations. Статус отражает результат твоей проверки текущего кандидата. Проверку замечаний и итоговое решение выполнит координатор.'])].join('\n');
         this.move(run,'start_'+role,String(run.reviewRound),{reason:null},{role,taskId:run.taskId,round:run.reviewRound,selection,message,resume:'never'});return null;
@@ -267,11 +267,21 @@ export class HandoffReview extends GateLedger{
     }).immediate();
     return {finished,decisions,items,bbReply};
   }
-  async owner(run:HandoffRun,c:ReviewContext,action:'approve_done'|'request_changes'|'restart',comment:string,reactivate?:()=>void){
+  async owner(run:HandoffRun,c:ReviewContext,action:'approve_done'|'request_changes'|'restart'|'reverify',comment:string,reactivate?:()=>void){
     if(action==='approve_done' && run.phase==='done'){
       this.move(run,'approve_done','Подтверждение владельца.',{phase:'verified'});return;
     }
     const manual=this.read<ManualRework>(run,'manual',String(run.revision));
+    if(action==='reverify'){
+      if(run.phase!=='verify'||!manual)throw new Error('Повторный запуск Verify доступен только на паузе этапа Verify.');
+      const m=await c.read();
+      const current=await c.capture(m);
+      if(m.version!==run.planVersion||current!==run.candidate)throw new Error('Кандидат изменился после проверки.');
+      const nextRound=run.verifyRound+1;
+      const nextLimit=Math.max(run.verifyLimit,nextRound+1);
+      this.move(run,'reverify',comment.trim()||'Повторный запуск Verify владельцем.',{phase:'verify',verifyRound:nextRound,verifyLimit:nextLimit,reason:null});
+      return;
+    }
     if(!comment.trim() || !(action==='request_changes'&&run.phase==='done'||action==='restart'&&manual))throw new Error('Для возврата нужно актуальное состояние и описание исправления.');
     const m=await c.read();
     const current=await c.capture(m);

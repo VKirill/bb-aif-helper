@@ -1,4 +1,4 @@
-export type RecoveryOptionMode = 'agent_fix' | 'instant_resume' | 'fill_comment';
+export type RecoveryOptionMode = 'agent_fix' | 'instant_resume' | 'reverify' | 'fill_comment';
 
 export type RecoveryOption = {
   id: string;
@@ -120,6 +120,28 @@ export function handoffRecoveryGuidance(
           id: 'disabled-git',
           label: 'Отключил Git в настройках',
           comment: 'Отключил Git в настройках Handoff, продолжай без Git.',
+          mode: 'fill_comment',
+        },
+      ],
+    };
+  }
+
+  if (phase === 'verify' && /Нет подтверждения чтения всех документов|Нет результата обязательных критериев|Отсутствуют свидетельства Verify|Нет итогового Verify gate|Verify проверял другую редакцию/i.test(text)) {
+    return {
+      hint: 'Предыдущий прогон Verify не прошёл проверку формата или журнала команд BB. Можно сразу перезапустить Verify с новыми правилами или отправить конкретные задачи (Task N) в доработку:',
+      placeholder: 'Task N и описание исправления (если хотите сразу отправить в доработку)',
+      options: [
+        {
+          id: 'reverify-now',
+          label: 'Перезапустить Verify',
+          comment: 'Повторный запуск Verify с актуальными правилами проверки.',
+          mode: 'reverify',
+          recommended: true,
+        },
+        {
+          id: 'verify-fix-tasks',
+          label: 'Отправить Task N на доработку',
+          comment: `Task ${taskId?.trim() || '1'}: исправь замечания Verify и прогони тесты.`,
           mode: 'fill_comment',
         },
       ],

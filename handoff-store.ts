@@ -17,7 +17,7 @@ type Start = Pick<HandoffRun, 'projectId' | 'threadId' | 'environmentId' | 'host
 };
 export type RunEvent = { runId: string; eventId: string; revision: number; phase: Phase; decision: string; basis: string };
 type RunChanges = Partial<Pick<HandoffRun, 'phase' | 'base' | 'planVersion' | 'candidate' | 'acceptedVersion' | 'taskId' |
-  'improveRound' | 'reviewRound' | 'verifyRound' | 'question' | 'reason' | 'stopping'>>;
+  'improveRound' | 'reviewRound' | 'verifyRound' | 'verifyLimit' | 'question' | 'reason' | 'stopping'>>;
 
 export const handoffMigration = `
 CREATE TABLE handoff_modes (threadId TEXT PRIMARY KEY, mode TEXT NOT NULL);

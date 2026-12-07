@@ -3346,7 +3346,7 @@ function HandoffRunCard() {
                               threadId,
                               runId: current.id,
                               revision: current.revision,
-                              action: 'restart',
+                              action: opt.mode === 'reverify' ? 'reverify' : 'restart',
                               comment: opt.comment,
                             });
                           }

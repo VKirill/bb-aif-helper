@@ -1172,4 +1172,41 @@ test('paused HandoffRunCard triggers agent auto-fix on Recommended dirty-file cl
     assert.ok(runningSlot.getByRole('button', { name: /Открыть тред/ }));
     assert.equal(runningSlot.queryByRole('textbox', { name: 'Описание исправления' }), null);
   } finally { runningSlot.lifecycle.unmount(); }
+
+  // When paused in Verify due to format/evidence journal error, HandoffRunCard offers 1-click "Перезапустить Verify" (Рекомендуемый) -> outcomeAction('reverify').
+  const outcomeCalls: unknown[] = [];
+  const verifySlot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_verify_pause' } },
+    rpc: {
+      aifMode: () => modeView(false),
+      handoffMode: () => ({
+        mode: 'active', activation: 'act_v', reason: null, planner: null, previous: null, localAif: null,
+        research: { explore: true, grilling: true, exploreModel: null, offered: false, environmentId: 'env_1' },
+      }),
+      handoffStatus: () => ({
+        id: 'run_v', threadId: 'thr_verify_pause', projectId: 'proj_test', environmentId: 'env_1', hostId: 'h1',
+        phase: 'verify', revision: 12, active: true, stopping: false, request: 'фича',
+        question: null, reason: 'Нет подтверждения чтения всех документов Run.', taskId: '21', planVersion: 'v1', candidate: 'c1',
+        verifyRound: 3, verifyLimit: 3, reviewRound: 0, reviewLimit: 3,
+      }),
+      handoffOutcome: () => ({ manual: true, summary: null, sources: [] }),
+      handoffAttempts: () => [],
+      outcomeAction: (input: unknown) => { outcomeCalls.push(input); return { id: 'run_v', phase: 'verify', revision: 13 }; },
+    },
+  });
+  try {
+    await verifySlot.findByText(/не прошёл проверку формата или журнала команд BB/);
+    const group = verifySlot.getByRole('group', { name: 'Варианты продолжения' });
+    const reverifyBtn = within(group).getByRole('button', { name: /Перезапустить Verify.*Рекомендуемый/ });
+    fireEvent.click(reverifyBtn);
+    await waitFor(() => assert.equal(outcomeCalls.length, 1));
+    assert.deepEqual(outcomeCalls[0], {
+      threadId: 'thr_verify_pause',
+      runId: 'run_v',
+      revision: 12,
+      action: 'reverify',
+      comment: 'Повторный запуск Verify с актуальными правилами проверки.',
+    });
+  } finally { verifySlot.lifecycle.unmount(); }
 });

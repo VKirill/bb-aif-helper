@@ -182,7 +182,7 @@ export class HandoffResults {
         if(!c.settings.coder)throw new Error('Не выбрана модель кодера.');
         this.store.transition(this.event(run,'local_check',coder.id),{reason:null},{role:'task_check',taskId:String(t.id),round:1,
           selection:c.settings.coder,resume:'resume_if_available',message:['Проверь результат Task '+t.id+' в исходной папке '+c.root+'. Сохрани код и план.',
-          'Осмотри изменения. Выполни каждую команду плана отдельным вызовом, точно в указанной папке со штатными правами BB.',
+          'Осмотри изменения. Выполни каждую команду плана ТОЧНОЙ строкой отдельным вызовом (без пайпов | tail / | grep и редиректов > /tmp/...), точно в указанной папке со штатными правами BB.',
           ...commands,...criteria.map(({task})=>'Критерий Task '+task.id+': '+task.detail),'Изменённые файлы: '+delta.files.join(', '),delta.diff,'Если создан штатный отчёт, закончи ответ строкой HANDOFF_REPORT и относительным путём через пробел.'].join('\n')});
         return;
       }

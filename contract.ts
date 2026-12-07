@@ -144,7 +144,7 @@ export const rpcContract = defineRpcContract({
   handoffRecoveryFix:{input:z.object({threadId:z.string().min(1),runId:z.string().min(1),revision:z.number().int(),label:z.string().trim().min(1).max(200),instruction:z.string().trim().min(1).max(2000),resumeComment:z.string().trim().min(1).max(1000)}),output:z.object({threadId:z.string()})},
   coordinatorAction:{input:z.object({threadId:z.string(),runId:z.string(),revision:z.number().int(),taskId:z.number().int().positive(),
     result:z.string().trim().min(1).max(4000),waived:z.boolean()}),output:handoffRunSchema},
-  outcomeAction:{input:z.object({threadId:z.string(),runId:z.string(),revision:z.number().int(),action:z.enum(['approve_done','request_changes','restart']),comment:z.string()}),output:handoffRunSchema},
+  outcomeAction:{input:z.object({threadId:z.string(),runId:z.string(),revision:z.number().int(),action:z.enum(['approve_done','request_changes','restart','reverify']),comment:z.string()}),output:handoffRunSchema},
   readyAction: { input:z.object({ threadId:z.string(),runId:z.string(),revision:z.number().int(),action:z.enum(['start_implementation','request_replanning','fast_fix']),comment:z.string() }),output:handoffRunSchema },
   chooseImprovements: { input:z.object({ threadId:z.string(),runId:z.string(),revision:z.number().int(),ids:z.union([z.literal('all'),z.array(z.string())]) }),output:handoffRunSchema },
   prepareHandoffDraft: {input:z.object({projectId:z.string().min(1),hostId:z.string().optional(),environmentId:z.string().optional(),
