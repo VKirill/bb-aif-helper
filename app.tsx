@@ -3013,6 +3013,56 @@ const handoffRoleLabels: Record<string, string> = {
   check: 'Проверка',
 };
 
+const handoffSourceRoleLabels: Record<string, string> = {
+  planner: 'Планировщик',
+  coder: 'Код',
+  task_check: 'Проверка задачи',
+  improve: 'Улучшение плана',
+  peer: 'Второе мнение',
+  verify: 'Проверка',
+  review: 'Ревью',
+  tests: 'Тесты',
+  security: 'Безопасность',
+  fast_fix: 'Правка плана',
+  formatter: 'Форматирование плана',
+  check: 'Сверка',
+};
+
+type HandoffSourceItem = {
+  role: string;
+  threadId: string;
+  taskId?: string | null;
+  taskTitle?: string | null;
+  round?: number | null;
+};
+
+function handoffSourcePresentation(
+  source: HandoffSourceItem,
+  index: number,
+  all: HandoffSourceItem[],
+): { label: string; title: string } {
+  const roleCount = all.filter(item => item.role === source.role && (item.taskId ?? null) === (source.taskId ?? null)).length;
+  const roleOccurrence = all.slice(0, index + 1).filter(item => item.role === source.role && (item.taskId ?? null) === (source.taskId ?? null)).length;
+  let label: string;
+  if (source.role === 'coder' && source.taskId) {
+    label = `Задача ${source.taskId} · Код`;
+    if (roleCount > 1) label += ` #${roleOccurrence}`;
+  } else if (source.role === 'task_check' && source.taskId) {
+    label = `Задача ${source.taskId} · Проверка`;
+    if (roleCount > 1) label += ` #${roleOccurrence}`;
+  } else {
+    const base = handoffSourceRoleLabels[source.role] ?? handoffRoleLabels[source.role] ?? source.role;
+    const roundNum = typeof source.round === 'number' && source.round > 0 ? source.round : roleOccurrence;
+    const showNumber = roleCount > 1 || (typeof source.round === 'number' && source.round > 1);
+    label = showNumber ? `${base} #${roundNum}` : base;
+  }
+  const titleParts = [
+    source.taskId && source.taskTitle ? `Задача ${source.taskId}: ${source.taskTitle}` : label,
+    `Открыть тред (${source.threadId})`,
+  ];
+  return { label, title: titleParts.join(' · ') };
+}
+
 function handoffAttemptModel(attempt: { reportedModel?: string | null; effective?: string | null; requested?: string | null }): string | null {
   if (attempt.reportedModel) return attempt.reportedModel;
   for (const raw of [attempt.effective, attempt.requested]) {
@@ -3474,19 +3524,44 @@ function HandoffRunCard() {
         </div>
         {error && <span role="alert">{error}</span>}
       </div>}
-      <div className="flex flex-wrap items-start gap-x-4 gap-y-1 text-xs text-muted-foreground">
+      <div className="flex flex-col gap-1 border-t border-border/60 pt-1.5 text-xs text-muted-foreground">
         {(() => {
           const workerSources = (outcome?.sources ?? []).filter(s => s.threadId !== threadId && s.role !== 'grilling');
-          return workerSources.length > 0 && <details><summary className="cursor-pointer">Отчёты исполнителей ({workerSources.length})</summary>
-            <div className="flex flex-wrap gap-1 pt-1">
-              {workerSources.map((s,i)=><Button key={`${s.role}:${s.threadId}:${i}`} size="sm" variant="ghost" onClick={()=>navigate.toThread(s.threadId,{split:true})}>{s.role} · {s.threadId}</Button>)}
-            </div>
+          return workerSources.length > 0 && <details className="group min-w-0">
+            <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-md py-0.5 text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+              <Icon name="ChevronRight" className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-open:rotate-90" aria-hidden="true" />
+              <span>Отчёты исполнителей · {workerSources.length}</span>
+            </summary>
+            <ol aria-label="Хронология исполнителей" className="m-0 flex list-none flex-wrap items-center gap-1 pt-1.5 pl-5">
+              {workerSources.map((s, i) => {
+                const { label, title } = handoffSourcePresentation(s, i, workerSources);
+                return <Fragment key={`${s.role}:${s.taskId ?? ''}:${s.threadId}:${i}`}>
+                  {i > 0 && <span className="text-[11px] text-muted-foreground/45 select-none" aria-hidden="true">→</span>}
+                  <li className="min-w-0 max-w-full">
+                    <button
+                      type="button"
+                      title={title}
+                      onClick={() => navigate.toThread(s.threadId, { split: true })}
+                      className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-left text-[11px] font-medium text-foreground transition-colors hover:border-border hover:bg-muted"
+                    >
+                      <span className="truncate">{label}</span>
+                      <Icon name="ExternalLink" className="size-2.5 shrink-0 text-muted-foreground/70" aria-hidden="true" />
+                    </button>
+                  </li>
+                </Fragment>;
+              })}
+            </ol>
           </details>;
         })()}
-        <details><summary className="cursor-pointer">Данные запуска</summary>
-          <div className="grid gap-1 break-all py-1"><span>ID запуска · {current.id}</span>
-            {current.planVersion && <span>Версия плана · {current.planVersion}</span>}
-            {current.candidate && <span>Кандидат · {current.candidate}</span>}
+        <details className="group min-w-0">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-md py-0.5 text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+            <Icon name="ChevronRight" className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-open:rotate-90" aria-hidden="true" />
+            <span>Данные запуска</span>
+          </summary>
+          <div className="grid gap-1 break-all pt-1 pl-5 text-[11px] text-muted-foreground">
+            <span>ID запуска · <code className="text-foreground/80">{current.id}</code></span>
+            {current.planVersion && <span>Версия плана · <code className="text-foreground/80">{current.planVersion}</code></span>}
+            {current.candidate && <span>Кандидат · <code className="text-foreground/80">{current.candidate}</code></span>}
           </div>
         </details>
       </div>

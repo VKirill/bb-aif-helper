@@ -1462,13 +1462,25 @@ export default async function plugin(bb: BbPluginApi) {
       const out=run?.candidate?reviewer.read<{reason:string;commit:{status:string;sha:string|null};warnings:string[]}>(run,'terminal',run.candidate):null;
       const task=run?results.pendingCoordinatorTask(run):undefined;
       const settings=task&&run?improveContext(run).settings:null;
+      const plan=run?.planVersion?reviewer.read<Manifest>(run,'plan',run.planVersion):null;
+      const taskTitles=new Map((plan?.tasks??[]).map(t=>[String(t.id),t.title]));
+      const taskRoles=new Set(['coder','task_check']);
+      const roundRoles=new Set(['verify','review','improve','peer','tests','security','check']);
       const seenSources=new Set<string>();
       const sources=run?runtime.attempts(run.id).flatMap(a=>{
         if(!a.threadId||a.state!=='completed'||a.role==='grilling'||a.threadId===threadId)return [];
-        const key=`${a.role}:${a.threadId}`;
+        const taskId=taskRoles.has(a.role)?a.taskId:null;
+        const key=`${a.role}:${taskId??''}:${a.threadId}`;
         if(seenSources.has(key))return [];
         seenSources.add(key);
-        return [{role:a.role,threadId:a.threadId}];
+        const taskTitle=taskId?taskTitles.get(taskId)??null:null;
+        return [{
+          role:a.role,
+          threadId:a.threadId,
+          ...(taskId?{taskId}:{}),
+          ...(taskTitle?{taskTitle}:{}),
+          ...(roundRoles.has(a.role)&&typeof a.round==='number'&&a.round>0?{round:a.round}:{}),
+        }];
       }):[];
       const fix=run && handoff.recovery(run) ? readRecoveryFix(run) : null;
       return {manual:!!(run && (handoff.recovery(run) || reviewer.read(run,'manual',String(run.revision)))),

@@ -408,8 +408,29 @@ test('handoffOutcome excludes owner grilling turns and deduplicates completed wo
            ('p1',?,'planner',NULL,1,'completed','{}','env','never','thr_plan','plan1'),
            ('p2',?,'planner',NULL,2,'completed','{}','env','never','thr_plan','plan2')`)
     .run(run.id, origin.threadId, run.id, origin.threadId, run.id, run.id);
-  const outcome = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as { sources: { role: string; threadId: string }[] };
+  const outcome = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as { sources: { role: string; threadId: string; taskId?: string; taskTitle?: string; round?: number }[] };
   assert.deepEqual(outcome.sources, [{ role: 'planner', threadId: 'thr_plan' }]);
+
+  // Enrich taskId, taskTitle (from saved plan), and round (for gate/review roles).
+  store.transition({ runId: run.id, revision: run.revision, phase: 'grilling', eventId: 'plan_v1', decision: 'plan', basis: 'test' }, { planVersion: 'v1' });
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,?,?,?)").run(
+    run.id, 'plan', 'v1', JSON.stringify({ entry: 'PLAN.md', version: 'v1', format: 'x', documents: [], verification: '', tasks: [{ id: 4, title: 'Миграции SQLite' }] }),
+  );
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'4','{}')").run(run.id);
+  store.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,message)
+    VALUES ('c4',?,'coder','4',1,'completed','{}','env','never','thr_c4','code'),
+           ('tc4',?,'task_check','4',1,'completed','{}','env','never','thr_c4','check'),
+           ('v1',?,'verify','4',1,'completed','{}','env','never','thr_v1','verify1'),
+           ('v2',?,'verify','4',2,'completed','{}','env','never','thr_v2','verify2')`)
+    .run(run.id, run.id, run.id, run.id);
+  const enriched = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as { sources: unknown[] };
+  assert.deepEqual(enriched.sources, [
+    { role: 'planner', threadId: 'thr_plan' },
+    { role: 'coder', threadId: 'thr_c4', taskId: '4', taskTitle: 'Миграции SQLite' },
+    { role: 'task_check', threadId: 'thr_c4', taskId: '4', taskTitle: 'Миграции SQLite' },
+    { role: 'verify', threadId: 'thr_v1', round: 1 },
+    { role: 'verify', threadId: 'thr_v2', round: 2 },
+  ]);
 });
 
 test('handoffRecoveryFix spawns a scoped repair thread and auto-resumes the paused Run when the repair thread completes', async t => {

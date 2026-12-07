@@ -369,8 +369,10 @@ test('completed Handoff card shows local result, sessions and explicit owner act
     outcomeAction:input=>{calls.push(input);return {};},
   }});
   try{
-    await slot.findByText(/Коммит not_required/);await slot.findByText('review · review-2');
-    const metadata=slot.getByText('ID запуска · run').closest('details')!;
+    await slot.findByText(/Коммит not_required/);
+    const reviewBtn = await slot.findByRole('button', { name: 'Ревью' });
+    assert.match(reviewBtn.getAttribute('title') ?? '', /review-2/);
+    const metadata=slot.getByText(/ID запуска/).closest('details')!;
     assert.equal(metadata.open,false);
     const changes=await slot.findByRole('button',{name:'Запросить изменения'}) as HTMLButtonElement;
     assert.equal(changes.disabled,true);
@@ -1209,4 +1211,53 @@ test('paused HandoffRunCard triggers agent auto-fix on Recommended dirty-file cl
       comment: 'Повторный запуск Verify с актуальными правилами проверки.',
     });
   } finally { verifySlot.lifecycle.unmount(); }
+});
+
+test('HandoffRunCard renders worker reports with Russian labels, sequence arrows, task tooltips, and unified disclosure style', async () => {
+  const banner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
+  const slot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_owner_reports' } },
+    rpc: {
+      aifMode: () => modeView(false),
+      handoffMode: () => ({
+        mode: 'active', activation: 'act_r', reason: null, planner: null, previous: null, localAif: null,
+        research: { explore: true, grilling: true, exploreModel: null, offered: false, environmentId: 'env_1' },
+      }),
+      handoffStatus: () => ({
+        id: 'run_r', threadId: 'thr_owner_reports', projectId: 'proj_test', environmentId: 'env_1', hostId: 'h1',
+        phase: 'verify', revision: 10, active: true, stopping: false, request: 'фича',
+        question: null, reason: null, taskId: '2', planVersion: 'v1', candidate: 'c1',
+        verifyRound: 2, verifyLimit: 3, reviewRound: 0, reviewLimit: 3,
+      }),
+      handoffOutcome: () => ({
+        manual: false,
+        summary: null,
+        sources: [
+          { role: 'planner', threadId: 'thr_plan_abc' },
+          { role: 'coder', threadId: 'thr_code_1', taskId: '1', taskTitle: 'Схема базы' },
+          { role: 'task_check', threadId: 'thr_code_1', taskId: '1', taskTitle: 'Схема базы' },
+          { role: 'verify', threadId: 'thr_ver_1', round: 1 },
+          { role: 'verify', threadId: 'thr_ver_2', round: 2 },
+        ],
+      }),
+      handoffAttempts: () => [],
+    },
+  });
+  try {
+    await slot.findByText('Отчёты исполнителей · 5');
+    const list = slot.getByRole('list', { name: 'Хронология исполнителей' });
+    const buttons = within(list).getAllByRole('button');
+    assert.deepEqual(
+      buttons.map(btn => btn.textContent?.trim()),
+      ['Планировщик', 'Задача 1 · Код', 'Задача 1 · Проверка', 'Проверка #1', 'Проверка #2'],
+    );
+    // No raw thread IDs leak into visible button labels; full task title and threadId live in tooltip.
+    for (const btn of buttons) {
+      assert.doesNotMatch(btn.textContent ?? '', /thr_/);
+    }
+    assert.match(buttons[1].getAttribute('title') ?? '', /Задача 1: Схема базы.*thr_code_1/);
+    const arrows = list.querySelectorAll('span[aria-hidden="true"]');
+    assert.equal(Array.from(arrows).filter(el => el.textContent === '→').length, 4);
+  } finally { slot.lifecycle.unmount(); }
 });
