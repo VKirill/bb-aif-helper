@@ -522,7 +522,8 @@ test('question, verified quote and planner packet survive reload without restart
   engine.ownerAnswer(store.get(run.id),'Старый ответ',1);
   assert.ok(store.get(run.id).question);
   engine.ownerAnswer(store.get(run.id),'Зелёный',10); await engine.advance('owner');
-  assert.match(attempt().message,/Владелец ответил.*Зелёный/);
+  assert.match(attempt().message,/Owner answered.*Зелёный/);
+  assert.match(attempt().message,/HANDOFF_MODE: 1/);
   const o = {...initial(),runId:run.id};
   const dest = await planDestination({root,options:o}); await write(root,dest.entry,body(o));
   result({kind:'written',entry:dest.entry}); await engine.advance('owner');

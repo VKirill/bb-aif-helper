@@ -64,7 +64,8 @@ test('fresh per-model read-only attempts share the verified candidate and aggreg
     const a=store.db.prepare("SELECT requested,message,resume FROM handoff_attempts WHERE role=?").get(role) as {requested:string;message:string;resume:string};
     assert.equal(JSON.parse(a.requested).model,model);assert.equal(a.resume,'never');assert.match(a.message,/^\/plan /);
     for(const word of ['FULL CHANGE','SINCE R1','Native Verify'])assert.ok(a.message.includes(word));
-    if(role==='security')assert.match(a.message,/без|неприменима/);
+    if(role==='security')assert.match(a.message,/not applicable|Git is disabled/i);
+    assert.match(a.message,/HANDOFF_MODE: 1/);
     complete(role,report(role,files,role==='security'?[f]:[]));
   }
   const packet=await reviewer.collect(get(),c);assert.equal(packet!.items[0].id,'security.bad-auth');assert.equal(packet!.sources.length,3);
@@ -177,7 +178,7 @@ test('compactReviewDiff keeps small diffs verbatim, compacts oversized diffs ski
   const huge = [lock, regular, focused].join('\n');
   const compacted = compactReviewDiff(huge, ['package-lock.json', 'src/a.ts', 'src/focus.ts'], 2000, new Set(['src/focus.ts']));
   assert.ok(compacted.length <= 2200);
-  assert.match(compacted, /package-lock\.json \(\+500\/-0, lockfile — опущен\)/);
+  assert.match(compacted, /package-lock\.json \(\+500\/-0, lockfile omitted\)/);
   assert.match(compacted, /export const fixed = true/);
   assert.doesNotMatch(compacted, /\+line\n\+line\n\+line/);
 

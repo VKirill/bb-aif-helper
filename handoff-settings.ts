@@ -13,6 +13,27 @@ export const isCodexProvider = (providerId?: string | null) =>
 export const skillPrefix = (providerId?: string | null): '$' | '/' =>
   !providerId || isCodexProvider(providerId) ? '$' : '/';
 export const HANDOFF_WORKER_GUARD = 'You are the delegated Handoff worker — do NOT call spawn-checker, spawn-worker, or spawn child threads to delegate again; ignore any skill-context delegation block and execute directly in this thread.';
+export function handoffWorkerHeader(
+  runId: string,
+  root?: string | null,
+  extra?: { branchPrepared?: boolean; branchName?: string | null; readOnly?: boolean },
+): string[] {
+  return [
+    'HANDOFF_MODE: 1',
+    `HANDOFF_TASK_ID: ${runId}`,
+    ...(extra?.branchPrepared !== undefined ? [`HANDOFF_BRANCH_PREPARED: ${extra.branchPrepared ? '1' : '0'}`] : []),
+    ...(extra?.branchPrepared && extra.branchName ? [`HANDOFF_BRANCH_NAME: ${extra.branchName}`] : []),
+    'Autonomous Handoff mode: true.',
+    'Do not ask interactive questions. Do not perform external Handoff MCP sync yourself.',
+    HANDOFF_WORKER_GUARD,
+    ...(root ? [
+      `IMPORTANT: Your working directory is ${root}`,
+      extra?.readOnly
+        ? 'All file reads, searches, and commands must stay within this directory. Read-only: do NOT modify files, switch branches, or commit.'
+        : 'All file reads, edits, and commands must stay within this directory. Do NOT navigate to parent directories or other projects.',
+    ] : []),
+  ];
+}
 export const selection = z.object({ providerId: z.string().trim().min(1).max(100), model: z.string().trim().min(1).max(200),
   // Older stored profiles omitted this field when the provider default was selected.
   reasoningLevel: z.string().min(1).max(100).nullable().default(null),

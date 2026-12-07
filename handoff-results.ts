@@ -7,7 +7,8 @@ import type { Manifest } from './handoff-plan-model.ts';
 import { matchCommandEvidence, sameWorkspaceDir } from './handoff-commands.ts';
 import { taskCheckCommands } from './handoff-plan.ts';
 import {gateFacts,verifyCriteria,verifyOutcome,type GateAttempt} from './handoff-gates.ts';
-import {reviewVerdict,type ReviewPacket,type SavedReview} from './handoff-review.ts';
+import { handoffWorkerHeader } from './handoff-settings.ts';
+import { compactReviewDiff, reviewVerdict, type ReviewPacket, type SavedReview } from './handoff-review.ts';
 
 type Attempt={rowid:number;id:string;state:string;threadId:string;turnId:string;environmentId:string;taskId:string;role:string};
 type Evidence={seq:number;command:string;cwd:string;exitCode:number;outputRef:string;report:{file:string;hash:string}|null};
@@ -181,9 +182,16 @@ export class HandoffResults {
       if(!check){
         if(!c.settings.coder)throw new Error('Не выбрана модель кодера.');
         this.store.transition(this.event(run,'local_check',coder.id),{reason:null},{role:'task_check',taskId:String(t.id),round:1,
-          selection:c.settings.coder,resume:'resume_if_available',message:['Проверь результат Task '+t.id+' в исходной папке '+c.root+'. Сохрани код и план.',
-          'Осмотри изменения. Выполни каждую команду плана ТОЧНОЙ строкой отдельным вызовом (без пайпов | tail / | grep и редиректов > /tmp/...), точно в указанной папке со штатными правами BB.',
-          ...commands,...criteria.map(({task})=>'Критерий Task '+task.id+': '+task.detail),'Изменённые файлы: '+delta.files.join(', '),delta.diff,'Если создан штатный отчёт, закончи ответ строкой HANDOFF_REPORT и относительным путём через пробел.'].join('\n')});
+          selection:c.settings.coder,resume:'resume_if_available',message:[
+            `Verify the result of Task ${t.id} in ${c.root}. Read-only check: preserve code and plan files.`,
+            ...handoffWorkerHeader(run.id, c.root, { readOnly: true }),
+            'Inspect the changes and run each required plan command VERBATIM as its own shell call — WITHOUT pipes (| tail, | grep), WITHOUT redirects (> /tmp/...), and WITHOUT chaining commands via ; or &&, so the BB command log can verify every exit code.',
+            ...commands,
+            ...criteria.map(({task}) => `Task ${task.id} criteria: ${task.detail}`),
+            'Changed files: ' + delta.files.join(', '),
+            compactReviewDiff(delta.diff, delta.files, 40_000),
+            'If a standard report file was written, end your reply with `HANDOFF_REPORT <relative-path>`.',
+          ].join('\n')});
         return;
       }
       if(check.state==='failed')throw new HandoffAttemptError(check.id,'Проверка задачи прервана.');

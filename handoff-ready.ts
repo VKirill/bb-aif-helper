@@ -52,10 +52,17 @@ export class HandoffReady {
   }
   private launch(run:HandoffRun,c:Context,m:Manifest,role:Pending['role'],comment:string){
     if (!c.settings.planner) throw new Error('Не настроена модель планировщика.');
-    const spec=role==='formatter'?'Оформи пункты задач чекбоксами, верни полный исходный Markdown с сохранением заголовков, завершённых пунктов и остального текста.':
-      'Предложи точечную правку Markdown согласно комментарию. Верни полный комплект в блоке handoff-documents с JSON-массивом [{path,text}].';
-    const message=['Только анализ переданного документа, без инструментов и записи файлов.',spec,comment,
-      role==='formatter'?m.documents[0].text:JSON.stringify(m.documents)].join('\n');
+    const spec = role === 'formatter'
+      ? 'Ensure the plan is a markdown checklist where actionable task items use "- [ ] Item" format. Keep headings, completed "- [x]" items, and non-actionable context intact. Return ONLY the full updated plan markdown, no explanations.'
+      : 'Apply a targeted Markdown edit matching the owner comment. Return the full document set in a fenced `handoff-documents` JSON array `[{path, text}]`.';
+    const message = [
+      'HANDOFF_MODE: 1',
+      `HANDOFF_TASK_ID: ${run.id}`,
+      'Autonomous Handoff mode: true. Do not use tools, subagents, or modify files on disk.',
+      spec,
+      comment,
+      role === 'formatter' ? m.documents[0].text : JSON.stringify(m.documents),
+    ].filter(Boolean).join('\n');
     this.db.transaction(()=>{
       this.store.transition(this.event(run,role),{reason:null},{role,taskId:null,round:1,selection:c.settings.planner!,message});
       const a=this.db.prepare('SELECT id FROM handoff_attempts WHERE runId=? AND role=? ORDER BY rowid DESC LIMIT 1').get(run.id,role) as {id:string};

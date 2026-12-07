@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { reportBlock, type Manifest } from './handoff-plan-model.ts';
 import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
-import { HANDOFF_WORKER_GUARD, skillPrefix, type Settings } from './handoff-settings.ts';
+import { handoffWorkerHeader, skillPrefix, type Settings } from './handoff-settings.ts';
 
 const nonempty = z.string().trim().min(1);
 const patch = z.object({ path: nonempty, before: z.string().min(1), after: z.string() });
@@ -77,16 +77,26 @@ export class HandoffImprove {
     const history = past.map(row => JSON.parse(row.value) as Round).filter(v => v.status === 'closed')
       .map(v => ({round:v.round,selected:v.selected,opinions:v.opinions.map(i => ({id:i.id,verdict:i.verdict,reason:i.reason}))}));
     r.status = peer ? 'peer' : 'improve';
-    const command = peer ? 'Независимая проверка плана, только чтение.' :
+    const command = peer ? 'Independent read-only plan review.' :
       `${skillPrefix(model.providerId)}aif-improve ` + improveArguments('@' + m.entry + (s.peer ? ' +peer' : '')).args;
-    const spec = 'Поправка = {id,requirement,place,consequence,inScope,needs:[id],edits:[{path,before,after}]}. before — уникальная точная исходная строка или фрагмент.';
-    const task = peer ? 'Сначала независимо сверь весь план с требованиями, затем оцени каждую поправку. Свои новые находки помести в additions. Для каждой поправки, включая свои, дай мнение. Уточнение требует revised с тем же ID. Верни итоговый блок handoff-peer с JSON {version,opinions:[{id,verdict:"approve"|"reject"|"refine",reason,revised?}],additions:[поправка]}.' :
-      'Перечитай комплект с диска. Предложи отдельные поправки, сохрани файлы плана в исходном виде. В конце верни блок handoff-improve с JSON {version,proposals:[поправка]}.';
-    const message = [command, HANDOFF_WORKER_GUARD, 'Run '+run.id+' · '+s.control+' · круг '+r.round+'. Только анализ, запись выполняет координатор.',
-      'Исходный запрос: '+run.request,'Сводка и ограничения: '+JSON.stringify(c.brief),'Версия: '+m.version,
-      JSON.stringify(m.documents),spec,task,JSON.stringify({proposals:r.proposals,previousOpinions:r.opinions,selected:r.selected,history}),
-      ...(r.subsetChecked ? ['Проверь совместимость выбранного подмножества. Сохрани доводы по отклонённым поправкам.'] : []),
-      ...(s.git ? [] : ['Git отключён. Читай файлы в рабочей папке.'])].join('\n');
+    const spec = 'Proposal schema: `{id, requirement, place, consequence, inScope, needs:[id], edits:[{path, before, after}]}`. `before` must be an exact unique substring in `path`.';
+    const task = peer
+      ? 'First independently verify the full plan against the requirements, then review every proposal. Put any new findings in `additions`. Give an opinion on every proposal (including your own). `refine` requires `revised` with the same `id`. End with a fenced Markdown `handoff-peer` JSON block: `{version, opinions:[{id, verdict:"approve"|"reject"|"refine", reason, revised?}], additions:[proposal]}`.'
+      : 'Read the plan documents from disk. Propose discrete refinements without modifying plan files on disk (the coordinator applies accepted edits). End with a fenced Markdown `handoff-improve` JSON block: `{version, proposals:[proposal]}`.';
+    const message = [
+      command,
+      ...handoffWorkerHeader(run.id, null, { readOnly: true }),
+      `Control: ${s.control} · Improve round ${r.round}. Read-only analysis — do NOT edit files on disk.`,
+      'Original request: ' + run.request,
+      'Brief and constraints: ' + JSON.stringify(c.brief),
+      'Plan version: ' + m.version,
+      JSON.stringify(m.documents),
+      spec,
+      task,
+      JSON.stringify({proposals:r.proposals,previousOpinions:r.opinions,selected:r.selected,history}),
+      ...(r.subsetChecked ? ['Verify compatibility of the selected subset and preserve rationale for rejected proposals.'] : []),
+      ...(s.git ? [] : ['Git is disabled. Read files directly in the workspace directory.']),
+    ].join('\n');
     this.edit(run,r,{question:null,reason:null},m.version,{role:peer?'peer':'improve',taskId:null,round:r.round,selection:model,message,resume:peer?'never':'resume_if_available'});
   }
 

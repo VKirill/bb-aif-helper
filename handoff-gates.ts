@@ -9,7 +9,7 @@ import type { ResultContext,Rework } from './handoff-results.ts';
 import type { ReviewPacket,SavedReview } from './handoff-review.ts';
 import { filesOverlap } from './parallel-plan.ts';
 import { checkCommandsInMarkdown, checksByPhase, matchCommandEvidence, matchesCheckCommand, sameWorkspaceDir, shellArg } from './handoff-commands.ts';
-import { checkCommands, HANDOFF_WORKER_GUARD, skillPrefix } from './handoff-settings.ts';
+import { checkCommands, handoffWorkerHeader, skillPrefix } from './handoff-settings.ts';
 import type { HandoffRun } from './model.ts';
 import type { AttemptSpec,HandoffStore } from './handoff-store.ts';
 
@@ -224,11 +224,28 @@ export class GateLedger {
       this.save(run,'execution','rework',rework);
       const history=this.db.prepare('SELECT id,role,round,threadId FROM handoff_attempts WHERE runId=?').all(run.id);
       this.move(run,'request_rework',reason,{phase:'implementing',taskId,reason:null,...(source==='owner'?{candidate:run.candidate,reviewRound:0,verifyRound:0}:{})},{role:'coder',taskId,round:run.revision,selection:coder,resume:source==='verify'?'resume_if_available':'never',
-        message:[`Исправь только ${scope} по правилам ${skillPrefix(c.settings.coder?.providerId)}aif-implement. Последнее поручение действует при закрытом checklist. Без FIX_PLAN, смены ветки, коммита, изменения плана или выдачи другим агентам.`,
-          HANDOFF_WORKER_GUARD,
-          'Запрос: '+run.request,'Ссылки на вложения: '+JSON.stringify(run.contextRefs),'Бриф: '+JSON.stringify(c.brief),'План: '+m.entry+' '+run.acceptedVersion,
-          ...tasks.map(task=>'Task '+task.id+': '+task.detail),'Кандидат: '+run.candidate,
-          'Предыдущие попытки: '+JSON.stringify(history),'Замечания и наблюдаемое поведение:',reason,'Исправь и проверь. Перечисли исправленные и оставшиеся ID с причинами.'].join('\n')});
+        message:[
+          '================================================',
+          '  REWORK REQUEST — THIS IS THE PRIMARY TASK',
+          '================================================',
+          `Fix ONLY ${scope} following ${skillPrefix(c.settings.coder?.providerId)}aif-implement rules. This rework request supersedes the checklist state of the plan — do NOT treat checked [x] items as "already done". Do NOT create FIX_PLAN, switch branches, commit, edit plan files, or delegate to other agents.`,
+          ...handoffWorkerHeader(run.id, c.root),
+          `Rework source: ${source}. Candidate: ${run.candidate}`,
+          `Original request: ${run.request}`,
+          `Context refs: ${JSON.stringify(run.contextRefs)}`,
+          `Brief: ${JSON.stringify(c.brief)}`,
+          `Plan: @${m.entry} (${run.acceptedVersion})`,
+          ...tasks.map(task => `Task ${task.id}: ${task.detail}`),
+          `Previous attempts: ${JSON.stringify(history)}`,
+          '<<<FINDINGS_AND_OBSERVED_BEHAVIOR',
+          reason,
+          'FINDINGS_AND_OBSERVED_BEHAVIOR',
+          'Rework protocol:',
+          '1) Identify which files and code paths need to change to resolve the findings above.',
+          '2) Make the minimal set of changes required; do NOT refactor unrelated code.',
+          '3) Run the relevant tests/build checks and verify the fix.',
+          '4) In your final report, explicitly list which finding IDs were resolved and which remain unresolved (with reasons).',
+        ].join('\n')});
     }).immediate();
   }
 }
@@ -267,24 +284,37 @@ export class HandoffVerify extends GateLedger {
     const a=this.attempt(run,'verify',run.verifyRound);
     if(a&&!['completed','failed'].includes(a.state))return;
     const prior=(!a||manual)&&run.reviewRound>1?this.priorReview(run):null;
-    const heading=prior?'Основание исправления по предыдущему Review '+prior.attempt:'';
+    const heading=prior?'Prior Review findings '+prior.attempt:'';
     // Recheck a persisted manual verdict once if its Verify request omitted the preceding Review.
     if(manual&&(!prior||a?.state!=='completed'||a.message.includes(heading)))return;
     const {m,delta}=await this.material(run,c);
     const criteria=verifyCriteria(m,c.brief);
     if(!a||manual){
       if(!c.settings.verifier)throw new Error('Не выбрана модель Verify.');
-      const message=[checkCommands(c.settings).verify,HANDOFF_WORKER_GUARD,'Независимо проверь сохранённый план до штатного выбора по ветке. Рабочая папка '+c.root,
-        'План '+m.entry+' · принят '+run.acceptedVersion+' · прогресс '+m.version,'Документы: '+m.documents.map(d=>d.path).join(', '),
-        'В поле plan укажи версию комплекта документов с пометкой «прогресс». Прочитай документы и проверь SHA-256 каждого файла отдельным вызовом:',documentCommand(m),
-        'Если sha256sum недоступен (например, на Windows), выполни:',documentNodeCommand(m),
-        'Ожидаемый вывод команды:',...m.documents.map(d=>hash(d.text)+'  '+d.path),
-        'Кандидат '+run.candidate,'CHANGED_FILES='+JSON.stringify(delta.files),'Существующие пути для lint: '+JSON.stringify(delta.files.filter(f=>!delta.deleted?.includes(f))),
-        ...(prior?[heading,JSON.stringify(prior),'Это факты предыдущего кандидата. Учитывай их при оценке оснований исправления. Текущий кандидат проверь заново.']:[]),
-        ...(run.verifyRound>1&&run.reason?[`Причина повтора предыдущего Verify: ${run.reason}. Исправь именно это в новом прогоне.`]:[]),
-        'Выполни команды Verify. У отдельно назначенных в плане проверок Review будет свой тред и свой журнал результатов.',
-        c.settings.git?'Учитывай также staged, unstaged и новые файлы.':'Git выключен. Проверяй содержимое по указанному снимку без команд Git.',
-        'Критерии: '+JSON.stringify(criteria),'Выполни команду SHA-256 и каждую команду из required ТОЧНОЙ строкой отдельным вызовом — БЕЗ пайпов (| tail, | grep), БЕЗ редиректов (> /tmp/...) и БЕЗ дописывания других команд через ; или &&, иначе журнал BB не сможет подтвердить код выхода. Зафиксируй наблюдение по каждому ID. Проверяй результат действий владельца без публикации, коммита или других действий, порученных владельцу. Контрольная сумма плана подтверждает его редакцию. Для каждого критерия укажи подходящую команду из его списка commands и наблюдение по содержанию проверки. Перед terminal aif-gate-result помести JSON в блок handoff-verify с полями candidate, plan и criteria. Элемент criteria: {id,action,observation,outcome,taskIds?}. Для дефекта укажи ID исходных задач в taskIds. Если блокер gate повторяет дефект критерия, используй тот же ID. У самостоятельного блокера укажи его собственный ID и файл. action — точная исполненная команда в журнале этого turn, outcome — pass, defect или missing.'].join('\n');
+      const message=[
+        checkCommands(c.settings).verify,
+        ...handoffWorkerHeader(run.id, c.root, { readOnly: true }),
+        'Independently verify the saved implementation plan against the current workspace. If verification finds issues, report them in the final `aif-gate-result` block and stop.',
+        `Plan: @${m.entry} · accepted ${run.acceptedVersion} · progress ${m.version}`,
+        `Documents: ${m.documents.map(d=>d.path).join(', ')}`,
+        'Use the `progress` document-set version in the `plan` field. Read the documents and verify the SHA-256 checksum of every plan file in its own verbatim command:',
+        documentCommand(m),
+        'If sha256sum is unavailable (e.g. on Windows), run:',
+        documentNodeCommand(m),
+        'Expected checksum output:',
+        ...m.documents.map(d=>hash(d.text)+'  '+d.path),
+        `Candidate: ${run.candidate}`,
+        'CHANGED_FILES='+JSON.stringify(delta.files),
+        'Existing paths for lint: '+JSON.stringify(delta.files.filter(f=>!delta.deleted?.includes(f))),
+        ...(prior?[heading,JSON.stringify(prior),'These are facts from the previous candidate. Consider them when checking whether prior findings were fixed, and re-verify the current candidate in full.']:[]),
+        ...(run.verifyRound>1&&run.reason?[`Reason for repeating the previous Verify attempt: ${run.reason}. Fix this exact issue in the new run.`]:[]),
+        'Run the Verify commands only. Checks assigned specifically to Review will run in their own Review thread and log.',
+        c.settings.git?'Include staged, unstaged, and untracked files in your verification.':'Git is disabled. Verify file contents directly from the current workspace snapshot without Git commands.',
+        'Criteria: '+JSON.stringify(criteria),
+        'CRITICAL: Run the SHA-256 command and every `required` command as its EXACT verbatim string in a separate shell call — WITHOUT pipes (| tail, | grep), WITHOUT redirects (> /tmp/...), and WITHOUT chaining extra commands via ; or &&, otherwise the BB command log cannot verify exit codes.',
+        'Record an observation for every criterion ID. Do not commit, publish, or execute actions assigned to the owner. For each criterion, cite a matching command from its `commands` list in `action` (exact command executed in this turn) and set `outcome` to `pass`, `defect`, or `missing`. For every `defect`, list the responsible plan task IDs in `taskIds`. If a gate blocker mirrors a criterion defect, reuse the same ID; for an independent blocker, give it its own ID and `file`.',
+        'Before the terminal `aif-gate-result` fence, output a fenced `handoff-verify` JSON block with `{candidate, plan, criteria: [{id, action, observation, outcome, taskIds?}]}`.',
+      ].join('\n');
       this.move(run,'start_verify',String(run.verifyRound),{reason:null},{role:'verify',round:run.verifyRound,taskId:run.taskId,selection:c.settings.verifier,message});return;
     }
     const facts=a.state==='completed'?await gateFacts(this.bb,a,c.root):[];

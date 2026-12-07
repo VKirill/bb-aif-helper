@@ -152,7 +152,7 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
         asked=true;
         continue;
       }
-      assert.match(prompt,/Владелец ответил.*Рядом/);
+      assert.match(prompt,/Owner answered.*Рядом/);
       await mkdir(dirname(join(root,entry)),{recursive:true});
       await writeFile(join(root,entry),['<!-- handoff:task:'+r.id+' -->','# План','Branch: none','Created: 2026-12-04','## Original Request',request.trim(),
         '## Settings','- Testing: yes','- Logging: standard','- Docs: no','- Commit strategy: single-commit','- Development methodology: implementation-first',
@@ -199,7 +199,7 @@ for (const explore of [true,false]) test(`one Enter through Improve, peer, two i
         id,action:id==='T2'?'node verify-other.cjs':id==='T1'?"node 'verify.cjs'":'node verify.cjs',observation:id==='T2'?'Значение равно 7.':'При открытии две карточки.',outcome:'pass'}))})+'\n'+block('aif-gate-result',gate));
     }else if(role==='review'){
       reviewed.push(r.candidate!);assert.equal(r.reviewRound,explore?reviewed.length:1);
-      assert.match(prompt,/Команды, назначенные планом на Review/);
+      assert.match(prompt,/Commands explicitly assigned to Review/);
       assert.equal(r.taskId,reviewed.length===1?'2':'1');
       const exit=native(id,turn,'node refresh.cjs',process.execPath,['refresh.cjs']);refreshed.push(exit);
       const items=exit&&explore?[{id:'refresh',section:'critical',text:'После refresh пропадает вторая карточка',files:['app.cjs'],input:'обновление',expected:'2',actual:'1',impact:'потеря карточки',evidence:'node refresh.cjs',mandatory:true,basisFiles:['app.cjs']}]:[];
