@@ -122,6 +122,75 @@ export function validatorText(items:Finding[],values:unknown){
   });
   return {decisions,text:lines.join('\n\n')};
 }
+const REVIEW_DIFF_BUDGET = 60_000;
+const REVIEW_PREVIOUS_DIFF_BUDGET = 20_000;
+const REVIEW_REPORTS_BUDGET = 20_000;
+const LOCKFILE_RE = /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|composer\.lock|Gemfile\.lock|poetry\.lock|uv\.lock)$/i;
+
+function diffChunkFile(chunk: string): string {
+  const plus = /^\+\+\+\s+(?:b\/)?([^\t\r\n]+)/m.exec(chunk)?.[1]?.trim();
+  if (plus && plus !== '/dev/null') return plus;
+  const minus = /^---\s+(?:a\/)?([^\t\r\n]+)/m.exec(chunk)?.[1]?.trim();
+  if (minus && minus !== '/dev/null') return minus;
+  const git = /^diff --git a\/.+? b\/([^\r\n]+)/m.exec(chunk)?.[1]?.trim();
+  return git ?? 'unknown';
+}
+
+export function compactReviewDiff(diff: string, files: string[], maxChars = REVIEW_DIFF_BUDGET, focusFiles?: Set<string>): string {
+  if (diff.length <= maxChars) return diff;
+  const rawChunks = diff.split(/\n(?=diff --git |--- (?:a\/|\/dev\/null))/g).filter(Boolean);
+  const parsed = rawChunks.map(chunk => {
+    const file = diffChunkFile(chunk);
+    let added = 0, removed = 0;
+    for (const line of chunk.split('\n')) {
+      if (line.startsWith('+') && !line.startsWith('+++')) added++;
+      else if (line.startsWith('-') && !line.startsWith('---')) removed++;
+    }
+    return { file, chunk, added, removed, lock: LOCKFILE_RE.test(file), focus: !!focusFiles?.has(file) };
+  });
+  const totalKb = Math.round(diff.length / 1024);
+  const summaryLines = [
+    `[Компактная сводка diff: полный diff (${totalKb} KB, ${files.length || parsed.length} файлов) превышает бюджет промпта. Для чтения полных файлов и деталей используй read-only инструменты (Read, Grep, git diff) в рабочей папке.]`,
+    ...parsed.map(p => `- ${p.file} (+${p.added}/-${p.removed}${p.lock ? ', lockfile — опущен' : ''})`),
+  ];
+  const header = summaryLines.join('\n');
+  let budget = maxChars - header.length - 200;
+  if (budget <= 1000) return header.slice(0, maxChars);
+  const ordered = [
+    ...parsed.filter(p => p.focus && !p.lock),
+    ...parsed.filter(p => !p.focus && !p.lock),
+  ];
+  const included: string[] = [];
+  let omitted = parsed.filter(p => p.lock).length;
+  for (const item of ordered) {
+    if (budget <= 0) { omitted++; continue; }
+    if (item.chunk.length <= budget) {
+      included.push(item.chunk);
+      budget -= item.chunk.length + 2;
+    } else if (item.focus && budget > 1200) {
+      included.push(item.chunk.slice(0, budget - 80) + `\n... [усечено для ${item.file}; прочитай файл в рабочей папке]`);
+      budget = 0;
+    } else {
+      omitted++;
+    }
+  }
+  const footer = omitted > 0 ? `\n[Опущено diff-секций: ${omitted}. Читай соответствующие файлы напрямую в рабочей папке.]` : '';
+  return [header, ...included].join('\n\n') + footer;
+}
+
+function compactReports(reports: unknown[]): string {
+  const full = JSON.stringify(reports);
+  if (full.length <= REVIEW_REPORTS_BUDGET) return full;
+  return JSON.stringify(reports.map(r => {
+    if (!r || typeof r !== 'object') return r;
+    const rec = r as { taskId?: unknown; threadId?: unknown; value?: unknown };
+    const value = typeof rec.value === 'string' && rec.value.length > 800
+      ? rec.value.slice(0, 800) + '…'
+      : rec.value;
+    return { ...rec, value };
+  }));
+}
+
 export class HandoffReview extends GateLedger{
   constructor(store:HandoffStore,private bb:BbPluginApi){super(store);}
   async collect(run:HandoffRun,c:ResultContext):Promise<ReviewPacket|null>{
@@ -143,6 +212,7 @@ export class HandoffReview extends GateLedger{
       if(!reviewRoles(delta.files,behavior,c.settings.tests,c.settings.security).includes(role))continue;
       const attempt=this.attempt(run,role,run.reviewRound);
       if(!attempt){
+        const previousDiff=previous?await c.diff(previous.candidate,run.candidate!):null;
         const selection=role==='review'?c.settings.reviewer:role==='tests'?c.settings.testsModel:c.settings.securityModel;
         if(!selection)throw new Error('Не выбрана модель '+role+'.');
         const instructions={review:checkCommands(c.settings).review+' в режиме подготовки черновика. Передай черновик координатору до prepare/dispatch/finish; все дополнительные роли координирует Handoff. Обоснуй связь каждого изменения с Task.',
@@ -151,10 +221,10 @@ export class HandoffReview extends GateLedger{
         const message=[instructions[role],HANDOFF_WORKER_GUARD,'Работай только на чтение. Не запускай дочерние роли.',
           'Запрос: '+run.request,'Ссылки на контекст: '+JSON.stringify(run.contextRefs),'Бриф: '+JSON.stringify(c.brief),'План: '+m.entry+' · версия комплекта документов '+m.version,
           'SHA-256 отдельных файлов плана: '+JSON.stringify(m.documents.map(d=>({file:d.path,sha256:createHash('sha256').update(d.text).digest('hex')}))),
-          'Задачи: '+JSON.stringify(m.tasks),'Критерии: '+m.verification,'Авторские отчёты: '+JSON.stringify(reports),
+          'Задачи: '+JSON.stringify(m.tasks),'Критерии: '+m.verification,'Авторские отчёты: '+compactReports(reports),
           'Verify '+verifier.threadId+': '+verifier.value,'Снимки: '+base+' → '+run.candidate+' · Review '+run.reviewRound,
-          'Полная разница:',delta.diff,'Прежние замечания: '+JSON.stringify(history),
-          ...(previous?['После Review '+previous.round+':',(await c.diff(previous.candidate,run.candidate!)).diff]:[]),
+          'Полная разница:',compactReviewDiff(delta.diff,delta.files,REVIEW_DIFF_BUDGET),'Прежние замечания: '+JSON.stringify(history),
+          ...(previous?['После Review '+previous.round+':',(()=>{const prev=previousDiff!;return compactReviewDiff(prev.diff,prev.files,REVIEW_PREVIOUS_DIFF_BUDGET);})()]:[]),
           ...sources.map(s=>s.role+': '+JSON.stringify(s.draft)),format,
           ...(role==='review'&&reviewChecks.length?['Команды, назначенные планом на Review. Выполни каждую ТОЧНОЙ строкой отдельным вызовом в '+c.root+' (без пайпов | tail / | grep и редиректов > /tmp/...) и включи результат в заключение:',...reviewChecks]:[]),
           'observations и changes[].taskId — строки, changes[].behavior и items[].mandatory — boolean, items[].taskIds — массив чисел.',
@@ -217,10 +287,12 @@ export class HandoffReview extends GateLedger{
         if(old.decision?.assessment==='NOT_REAL' && old.decision.basisFiles.some(f=>changed.includes(f)))
           items.push({...old.finding,text:old.finding.text+' (confidence: low)'});
       }
-      const sha=createHash('sha256').update(packet.diff).digest('hex');
+      const focusFiles=new Set(items.flatMap(item=>[...item.files,...item.basisFiles]));
+      const validationDiff=compactReviewDiff(packet.diff,packet.files,REVIEW_DIFF_BUDGET,focusFiles);
+      const sha=createHash('sha256').update(validationDiff).digest('hex');
       prepared=preparedSchema.parse(await c.helper('prepare',{review:{items,reviewed_files:packet.files,
-        uncertainty:packet.sources.some(s=>s.gate?.status==='warn'&&!s.draft.items.length)},diff:packet.diff,
-        source:{mode:'snapshot',base:packet.base,candidate:packet.candidate,files:packet.files,diff:{sha256:sha,bytes:Buffer.byteLength(packet.diff)}},
+        uncertainty:packet.sources.some(s=>s.gate?.status==='warn'&&!s.draft.items.length)},diff:validationDiff,
+        source:{mode:'snapshot',base:packet.base,candidate:packet.candidate,files:packet.files,diff:{sha256:sha,bytes:Buffer.byteLength(validationDiff)}},
         project_context:run.request+'\n'+JSON.stringify(c.brief),validator:{available:false,read_only_enforced:false},lenses:c.settings.coupling?['coupling']:[]}));
       this.save(run,'review_prepared',key,prepared);
     }

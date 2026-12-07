@@ -85,8 +85,14 @@ export class HandoffStore {
     if(!recovery || !comment.trim() || run.stopping)throw new Error('Для возобновления нужен актуальный остановленный этап и комментарий.');
     this.db.transaction(()=>{
       const previous=recovery.attemptId && this.db.prepare("SELECT * FROM handoff_attempts WHERE runId=? AND id=? AND state IN ('failed','completed')").get(run.id,recovery.attemptId) as
-        {id:string;role:AttemptSpec['role'];round:number;taskId:string|null;requested:string;environmentId:string;message:string}|undefined;
+        {id:string;role:AttemptSpec['role'];round:number;state:string;taskId:string|null;requested:string;environmentId:string;message:string}|undefined;
       if(recovery.attemptId && !previous)throw new Error('Попытка уже изменилась.');
+      const rebuildOversized=!!(previous && previous.state==='failed' && ['review','tests','security','check'].includes(previous.role) && previous.message.length>120_000);
+      if(rebuildOversized){
+        this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE id=?").run(previous.id);
+        this.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'resume-'+run.revision,decision:'resume_phase',basis:comment},{reason:null});
+        return;
+      }
       const next=this.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'resume-'+run.revision,decision:'resume_phase',basis:comment},{reason:null},previous?{
         role:previous.role,round:previous.round,taskId:previous.taskId,selection:JSON.parse(previous.requested),resume:'never',
         environmentId:recovery.inCheckout?run.environmentId:previous.environmentId,

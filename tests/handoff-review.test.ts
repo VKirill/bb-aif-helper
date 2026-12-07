@@ -9,7 +9,7 @@ import { candidateDiff,captureCandidate } from '../handoff-candidate.ts';
 import assert from 'node:assert/strict';
 import { reviewHelper } from '../handoff-review-helper.ts';
 import { parseReplyGate } from '../gate.ts';
-import { handoffReviewReply,HandoffReview,readValidation,reviewRoles,reviewSource,validatorText,type Finding } from '../handoff-review.ts';
+import { compactReviewDiff,handoffReviewReply,HandoffReview,readValidation,reviewRoles,reviewSource,validatorText,type Finding } from '../handoff-review.ts';
 import { HandoffRuntime } from '../handoff-runtime.ts';
 import { createFakePluginHost,makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
@@ -165,4 +165,39 @@ test('installed prepare receives exact snapshot diff including index-only bytes 
     }finally{process.env.PATH=originalPath;}
   }
   await assert.rejects(readFile(log),{code:'ENOENT'});
+});
+
+test('compactReviewDiff keeps small diffs verbatim, compacts oversized diffs skipping lockfiles and prioritizing focus files, and resume cancels oversized failed review attempts', async t => {
+  const small = '--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-old\n+new\n';
+  assert.equal(compactReviewDiff(small, ['app.ts'], 1000), small);
+
+  const lock = '--- a/package-lock.json\n+++ b/package-lock.json\n' + '+line\n'.repeat(500);
+  const regular = '--- a/src/a.ts\n+++ b/src/a.ts\n' + '+const a = 1;\n'.repeat(300);
+  const focused = '--- a/src/focus.ts\n+++ b/src/focus.ts\n+export const fixed = true;\n';
+  const huge = [lock, regular, focused].join('\n');
+  const compacted = compactReviewDiff(huge, ['package-lock.json', 'src/a.ts', 'src/focus.ts'], 2000, new Set(['src/focus.ts']));
+  assert.ok(compacted.length <= 2200);
+  assert.match(compacted, /package-lock\.json \(\+500\/-0, lockfile — опущен\)/);
+  assert.match(compacted, /export const fixed = true/);
+  assert.doesNotMatch(compacted, /\+line\n\+line\n\+line/);
+
+  const h = createFakePluginHost({ pluginId: 'aif-chat', experimental_hostEntry: true, agentSkillIds: ['aif-chat'] });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const reviewer = new HandoffReview(store, h.bb);
+  const settings = resolveSettings({ providerId: 'codex', model: 'm', reasoningLevel: null }, { git: false });
+  const run = store.start({ threadId: 'owner', projectId: 'p', environmentId: 'e', hostId: 'h', branch: null, settings, request: 'req', messageId: 'm1', contextRefs: [], constraints: [] });
+  const moved = store.transition({ runId: run.id, phase: run.phase, revision: run.revision, eventId: 'rev', decision: 'rev', basis: 'rev' }, { phase: 'review', candidate: 'c1', planVersion: 'p1', reviewRound: 1 }, {
+    role: 'review', round: 1, taskId: null, selection: settings.reviewer!, message: 'X'.repeat(130_000), resume: 'never',
+  });
+  const bad = store.db.prepare("SELECT id FROM handoff_attempts WHERE runId=? AND role='review'").get(run.id) as { id: string };
+  store.db.prepare("UPDATE handoff_attempts SET state='failed' WHERE id=?").run(bad.id);
+  const { HandoffAttemptError } = await import('../handoff-store.ts');
+  store.pause(moved, new HandoffAttemptError(bad.id, 'Context overflow'));
+  const paused = store.get(run.id);
+  store.resume(paused, 'Повторить с компактным diff');
+  const resumed = store.get(run.id);
+  assert.equal((store.db.prepare('SELECT state FROM handoff_attempts WHERE id=?').get(bad.id) as { state: string }).state, 'cancelled');
+  assert.equal(reviewer.attempt(resumed, 'review', 1), undefined);
 });

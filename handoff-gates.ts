@@ -172,7 +172,7 @@ export class GateLedger {
     return this.store.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:decision+'-'+run.revision,decision,basis},changes,effect);
   }
   attempt(run:HandoffRun,role:string,round:number){
-    return this.db.prepare(`SELECT a.*,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.candidate=? AND a.planVersion=? AND a.role=? AND a.round=? AND a.rowid>COALESCE((SELECT MAX(c.rowid) FROM handoff_attempts c WHERE c.runId=a.runId AND c.role='coder'),0) ORDER BY a.rowid DESC LIMIT 1`)
+    return this.db.prepare(`SELECT a.*,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.candidate=? AND a.planVersion=? AND a.role=? AND a.round=? AND a.state<>'cancelled' AND a.rowid>COALESCE((SELECT MAX(c.rowid) FROM handoff_attempts c WHERE c.runId=a.runId AND c.role='coder'),0) ORDER BY a.rowid DESC LIMIT 1`)
       .get(run.id,run.candidate,run.planVersion,role,round) as GateAttempt|undefined;
   }
   async commitProof(run:HandoffRun,bb:BbPluginApi){
