@@ -543,3 +543,30 @@ test('attributeRework treats a shared-file blocker as resolved when all owning t
   assert.deepEqual(ambiguous.taskIds, [12]);
   assert.deepEqual(ambiguous.unresolved, ['ARCH-1']);
 });
+
+test('verifyOutcome proceeds to Review on nonblocking WARN with 0 defects/blockers when affected_files include non-task docs or plan files', () => {
+  const twoTaskPlan: Manifest = {
+    ...m,
+    tasks: [
+      { id: 1, title: 'One', detail: 'Проверка: `node --check a.js`', done: true, files: ['a.js'], dependsOn: [], phase: 1, kind: 'code', source: 'PLAN.md' },
+      { id: 2, title: 'Two', detail: 'Проверка: `node --check b.js`', done: true, files: ['b.js'], dependsOn: [], phase: 1, kind: 'code', source: 'PLAN.md' },
+    ],
+  };
+  const crit = verifyCriteria(twoTaskPlan, brief);
+  const run = { candidate: 'snapshot', verifyLimit: 5, verifyRound: 1 } as HandoffRun;
+  const warnBody = fence('handoff-verify', {
+    candidate: run.candidate, plan: twoTaskPlan.version,
+    criteria: crit.map(c => ({ id: c.id, action: c.commands[0], observation: 'ok', outcome: 'pass' })),
+  }) + '\n' + fence('aif-gate-result', {
+    schema_version: 1, gate: 'verify', status: 'warn', blocking: false, blockers: [],
+    affected_files: ['a.js', 'docs/deployment.md', 'PLAN.md'],
+  });
+  const warnFacts = [
+    facts[0],
+    { seq: 6, command: 'node --check extra.js', output: '', exit: 0 },
+    { seq: 7, command: 'node --check a.js', output: '', exit: 0 },
+    { seq: 8, command: 'node --check b.js', output: '', exit: 0 },
+  ];
+  const res = verifyOutcome(warnBody, { id: 'v-warn' }, run, twoTaskPlan, crit, warnFacts);
+  assert.equal(res.decision, 'review');
+});

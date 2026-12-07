@@ -136,6 +136,7 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {mess
   const incomplete=criteria.filter((_,i)=>!observed[i]).map(c=>c.id);
   if(incomplete.length&&!defects.length)return retry('Нет результата обязательных критериев: '+incomplete.join(', '));
   const last=run.verifyRound>=run.verifyLimit;
+  const warningOnly=!defects.length&&!incomplete.length&&!parsed.gate.blocking&&parsed.gate.status==='warn';
   if(defects.length||parsed.gate.blocking||(parsed.gate.status==='warn'&&!last)){
     const reason=defects.length||parsed.gate.blocking?JSON.stringify([...defects,...parsed.gate.blockers]):parsed.prose;
     const {blockers,affected_files}=parsed.gate;
@@ -148,10 +149,12 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {mess
     }
     if(!scopes.length)scopes.push({files:affected_files});
     const scope=attributeRework(m,scopes);
-    if(scope.unresolved.length||!scope.taskIds.length)
+    if(scope.unresolved.length||!scope.taskIds.length){
+      if(warningOnly)return {decision:'review',reason:parsed.prose,evidence:observed} as const;
       return {decision:'manual',reason:'Укажите Task N для исправления Verify. '+reason,scope} as const;
+    }
     if(last)return {decision:'manual',reason,scope} as const;
-    return {decision:'fix',reason,taskIds:scope.taskIds,warningOnly:!defects.length&&!incomplete.length&&!parsed.gate.blocking&&parsed.gate.status==='warn'} as const;
+    return {decision:'fix',reason,taskIds:scope.taskIds,warningOnly} as const;
   }
   return {decision:'review',reason:parsed.gate.status==='warn'?parsed.prose:null,evidence:observed} as const;
 }

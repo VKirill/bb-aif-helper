@@ -2507,12 +2507,21 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
         <span>{!data.gateError && data.gate.blocking ? 'Блокирует следующий этап' : data.gateError || data.gateWarning ? 'Переход не подтверждён' : 'Не блокирует'}</span>
       </div>
         <p className="aif-muted aif-small">Заявленный результат из чата. Актуальность отчёта для текущих файлов проверяет владелец workflow.</p>
-        {data.gate.blockers.length ? <details open>
-          <summary>{data.gate.blocking ? 'Блокирующие проблемы' : 'Замечания из блока blockers'} · {data.gate.blockers.length}</summary>
+        {data.gate.blockers.length ? <details className="group min-w-0" open>
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-md py-0.5 text-xs font-medium text-foreground outline-none hover:text-foreground/80 focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+            <Icon name="ChevronRight" className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-open:rotate-90" aria-hidden="true" />
+            <span>{data.gate.blocking ? 'Блокирующие проблемы' : 'Замечания из блока blockers'} · {data.gate.blockers.length}</span>
+          </summary>
           <ul>{data.gate.blockers.map((b, i) => <li key={`${b.id}-${i}`}><strong>{b.id}</strong> <span className="aif-muted">· {b.severity}</span><p>{b.summary}</p>{b.file && <code>{b.file}</code>}</li>)}</ul>
         </details> : !data.gateError && <p className="aif-small">Блокирующих проблем нет.</p>}
         {data.gate.suggested_next?.reason && <p className="aif-small"><strong>{data.gate.suggested_next.command ? 'Следующий шаг: ' : 'Пояснение: '}</strong>{data.gate.suggested_next.reason}</p>}
-        {!!data.gate.affected_files.length && <details><summary>Затронутые файлы · {data.gate.affected_files.length}</summary><ul>{data.gate.affected_files.map((file, i) => <li key={i}><code>{file}</code></li>)}</ul></details>}
+        {!!data.gate.affected_files.length && <details className="group min-w-0">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-md py-0.5 text-xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+            <Icon name="ChevronRight" className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-open:rotate-90" aria-hidden="true" />
+            <span>Затронутые файлы · {data.gate.affected_files.length}</span>
+          </summary>
+          <ul>{data.gate.affected_files.map((file, i) => <li key={i}><code>{file}</code></li>)}</ul>
+        </details>}
       </>}
       {data.gateError && <p className="aif-error" role="alert">Некорректный gate: {data.gateError}</p>}
       {data.gateWarning && <p className="aif-muted aif-small" role="note">Формат ответа: {data.gateWarning}</p>}
