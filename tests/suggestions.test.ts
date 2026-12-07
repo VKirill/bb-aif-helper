@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractAifCommands, extractAifInvocations, analyzeReply, chipDraft, compactSuggestionLabel, isCommandDraft, nextStepItems, withTopic, rulesSyncCommand } from '../suggestions.ts';
+import { extractAifCommands, extractAifInvocations, analyzeReply, chipDraft, compactSuggestionLabel, isCommandDraft, nextStepItems, withTopic, rulesSyncCommand, suggestionTooltip } from '../suggestions.ts';
 
 test('stale generated rules use only an exact, scoped sync invocation in completed code', () => {
   const command = 'ai-factory aifhub-mode sync --change "268-demo" --json';
@@ -329,4 +329,33 @@ test('compactSuggestionLabel shortens AI Factory and BB plan paths while keeping
   assert.equal(compactSuggestionLabel('/aif-implement .ai-factory\\plans\\foo.md'), '/aif-implement foo.md');
   assert.equal(compactSuggestionLabel('/aif-implement .ai-factory\\\\plans\\\\foo.md'), '/aif-implement foo.md');
   assert.equal(compactSuggestionLabel('/aif-implement .bb-aif-helper/plans/bar.md'), '/aif-implement bar.md');
+});
+
+test('suggestionTooltip explains AI Factory commands, flags, full paths, busy/draft states, and hides generic boilerplate', () => {
+  const ciTip = suggestionTooltip({ id: 'aif-ci', command: '/aif-ci', reason: 'Команда из последнего ответа агента', available: true });
+  assert.match(ciTip, /\/aif-ci — Настроить CI\/CD/);
+  assert.match(ciTip, /GitHub Actions/);
+  assert.doesNotMatch(ciTip, /Команда из последнего ответа агента/);
+
+  const peerTip = suggestionTooltip(
+    { id: 'aif-improve', command: '/aif-improve +peer "@.ai-factory/plans/demo.md"', reason: 'Следующий шаг', available: true },
+    { takesDraft: true },
+  );
+  assert.match(peerTip, /Улучшить план/);
+  assert.match(peerTip, /\+peer:/);
+  assert.match(peerTip, /Команда: \/aif-improve \+peer "@\.ai-factory\/plans\/demo\.md"/);
+  assert.match(peerTip, /Отправится вместе с вашим текстом/);
+
+  const blockedTip = suggestionTooltip(
+    { id: 'aif-commit', command: '/aif-commit', reason: 'Сначала пройдите verify', available: false },
+    { busy: true },
+  );
+  assert.match(blockedTip, /Подготовить коммит/);
+  assert.match(blockedTip, /Недоступно: Сначала пройдите verify/);
+  assert.match(blockedTip, /Дождитесь завершения текущей работы/);
+
+  assert.equal(
+    suggestionTooltip({ id: 'improve-approval', command: 'Применить всё', reason: 'Ответить агенту и применить поправки', available: true, kind: 'improve-approval' }),
+    'Ответить агенту и применить поправки',
+  );
 });

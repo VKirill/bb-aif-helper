@@ -299,3 +299,106 @@ export function compactSuggestionLabel(command: string): string {
   }
   return out;
 }
+
+const COMMAND_HELP: Record<string, { title: string; description: string }> = {
+  'aif': { title: 'Настроить контекст проекта', description: 'Анализирует репозиторий и создаёт или обновляет DESCRIPTION.md и ARCHITECTURE.md.' },
+  'aif-analyze': { title: 'Анализ проекта (AIFHub)', description: 'Сканирует кодовую базу и обновляет описание, архитектуру и правила проекта.' },
+  'aif-explore': { title: 'Исследовать задачу', description: 'Изучает код и требования без правок файлов — помогает выбрать подход до планирования.' },
+  'aif-plan': { title: 'Составить план', description: 'Разбивает задачу на пошаговый план с проверками. Файлы проекта пока не меняет.' },
+  'aif-improve': { title: 'Улучшить план', description: 'Проверяет готовый план на пробелы, риски и неточности до начала написания кода.' },
+  'aif-implement': { title: 'Реализовать план', description: 'Пошагово пишет код по утверждённому плану и отмечает выполненные задачи.' },
+  'aif-verify': { title: 'Проверить реализацию', description: 'Сверяет код с планом и запускает тесты/сборку. Код не правит и не коммитит.' },
+  'aif-review': { title: 'Ревью кода', description: 'Ищет баги, регрессии и нарушения архитектуры в изменениях без правки файлов.' },
+  'aif-fix': { title: 'Исправить проблему', description: 'Чинит баг или замечания проверки/ревью и при необходимости записывает урок в патч.' },
+  'aif-commit': { title: 'Подготовить коммит', description: 'Проверяет diff и оформляет аккуратный коммит без случайных лишних файлов.' },
+  'aif-done': { title: 'Завершить задачу', description: 'Проверяет готовность артефактов и подводит итог выполненного плана.' },
+  'aif-archive': { title: 'Архивировать планы', description: 'Переносит завершённые планы из .ai-factory/plans/ в архив, чтобы не загромождать список.' },
+  'aif-ci': { title: 'Настроить CI/CD', description: 'Создаёт или обновляет автопроверки и пайплайны сборки (GitHub Actions, GitLab CI и др.).' },
+  'aif-docker': { title: 'Настроить Docker', description: 'Создаёт или проверяет Dockerfile и docker-compose под стек проекта.' },
+  'aif-build-automation': { title: 'Автоматизация сборки', description: 'Настраивает Makefile, Taskfile или скрипты сборки и запуска проекта.' },
+  'aif-docs': { title: 'Обновить документацию', description: 'Пишет и синхронизирует README и docs/ с текущим состоянием кода.' },
+  'aif-rules': { title: 'Правила проекта', description: 'Создаёт или обновляет соглашения и правила разработки в .ai-factory/rules/.' },
+  'aif-rules-check': { title: 'Проверить правила', description: 'Сверяет код с правилами проекта из .ai-factory/rules/ (только чтение).' },
+  'aif-architecture': { title: 'Архитектура проекта', description: 'Помогает выбрать или обновить архитектуру и границы слоёв в ARCHITECTURE.md.' },
+  'aif-roadmap': { title: 'Дорожная карта', description: 'Создаёт или обновляет этапы развития проекта в ROADMAP.md.' },
+  'aif-roadmap-next': { title: 'Следующий этап Roadmap', description: 'Берёт ближайшую задачу из ROADMAP.md и готовит по ней план.' },
+  'aif-security-checklist': { title: 'Проверка безопасности', description: 'Аудит изменений на уязвимости, утечки секретов и проблемы доступа (только чтение).' },
+  'aif-best-practices': { title: 'Лучшие практики', description: 'Проверяет код и подсказывает инженерные практики под стек проекта.' },
+  'aif-evolve': { title: 'Самообучение (Evolve)', description: 'Переносит накопленные уроки из прошлых исправлений в постоянные правила навыков.' },
+  'aif-loop': { title: 'Автономный цикл', description: 'Запускает итеративное выполнение задачи с самопроверкой до готовности.' },
+  'aif-skill-generator': { title: 'Создать навык', description: 'Генерирует новый SKILL.md для повторяющихся задач в этом проекте.' },
+  'aif-scout': { title: 'Разведка (Scout)', description: 'Делает глубокий read-only анализ темы или кода и сохраняет структурированный отчёт.' },
+  'aif-qa': { title: 'Тест-план (QA)', description: 'Составляет сценарии и тест-кейсы для проверки изменений.' },
+  'aif-qa-check': { title: 'Прогон QA-проверки', description: 'Выполняет тест-кейсы из QA-плана и фиксирует результаты.' },
+  'aif-warmup': { title: 'Прогрев контекста', description: 'Загружает в чат ключевые документы проекта перед началом работы.' },
+  'aif-ground': { title: 'Проверка фактов', description: 'Проверяет гипотезы и утверждения по реальным файлам репозитория.' },
+  'aif-reference': { title: 'Справочники проекта', description: 'Создаёт или обновляет локальные шпаргалки и справочники в .ai-factory/references/.' },
+  'aif-mode': { title: 'Режим AI Factory', description: 'Подключает контекст и рабочий процесс AI Factory к текущему чату.' },
+  'aif-doctor': { title: 'Диагностика проекта', description: 'Проверяет целостность конфигурации и артефактов без внесения правок.' },
+  'aif-opsx-explore': { title: 'Исследовать (OpenSpec)', description: 'Исследует задачу и ограничения перед оформлением OpenSpec-изменения.' },
+  'aif-opsx-propose': { title: 'Оформить OpenSpec', description: 'Создаёт спецификацию, дизайн и список задач для нового OpenSpec-изменения.' },
+  'aif-opsx-apply': { title: 'Выполнить OpenSpec', description: 'Реализует задачи выбранного OpenSpec-изменения.' },
+  'aif-opsx-verify': { title: 'Проверить OpenSpec', description: 'Сверяет реализацию со спецификацией и задачами OpenSpec.' },
+  'aif-opsx-archive': { title: 'Архивировать OpenSpec', description: 'Переносит завершённое OpenSpec-изменение в архив спецификаций.' },
+  'aif-opsx-sync': { title: 'Синхронизировать OpenSpec', description: 'Обновляет основные спецификации из завершённого изменения.' },
+};
+
+const GENERIC_REASONS = new Set([
+  'Команда из последнего ответа агента',
+  'Следующий шаг',
+  'Из контекста · установленный навык',
+]);
+
+const FLAG_NOTES: readonly [RegExp, string][] = [
+  [/(?:^|\s)--grilling(?:\s|$)/, '--grilling: сначала задаст уточняющие вопросы по требованиям.'],
+  [/(?:^|\s)--strict(?:\s|$)/, '--strict: строгий режим — любое замечание блокирует прохождение.'],
+  [/(?:^|\s)\+peer(?:\s|$)/, '+peer: добавляет независимое второе мнение другой модели.'],
+  [/(?:^|\s)\+check(?:\s|$)/, '+check: перепроверяет найденные замечания в свежем контексте.'],
+  [/(?:^|\s)\+coupling(?:\s|$)/, '+coupling: проверяет архитектурную связность модулей.'],
+  [/(?:^|\s)--list(?:\s|$)/, '--list: только покажет список доступных планов без изменений.'],
+  [/(?:^|\s)ultra(?:\s|$)/, 'ultra: подробный многофазный план для крупной задачи.'],
+  [/(?:^|\s)fast(?:\s|$)/, 'fast: быстрый компактный план без лишних шагов.'],
+];
+
+/** Human-friendly Russian hover tooltip explaining what a suggested AI Factory command does. */
+export function suggestionTooltip(
+  item: { id: string; command: string; reason: string; available: boolean; kind?: string },
+  options: { busy?: boolean; takesDraft?: boolean } = {},
+): string {
+  if (item.kind === 'improve-approval') return item.reason;
+  const cmdName = (/^[ \t]*[/$]([a-z0-9-]+)/i.exec(item.command)?.[1] ?? item.id).toLowerCase();
+  const help = COMMAND_HELP[cmdName];
+  const shortCmd = compactSuggestionLabel(item.command);
+  const lines: string[] = [];
+
+  if (help) {
+    lines.push(`${item.command.split(/\s/, 1)[0]} — ${help.title}`);
+    lines.push(help.description);
+  } else {
+    lines.push(item.command);
+  }
+
+  for (const [pattern, note] of FLAG_NOTES) {
+    if (pattern.test(item.command)) lines.push(note);
+  }
+
+  const trimmedReason = item.reason.trim();
+  const cleanContextReason = trimmedReason.startsWith('Из контекста · ')
+    ? trimmedReason.slice('Из контекста · '.length).trim()
+    : trimmedReason;
+  if (!item.available && trimmedReason) {
+    lines.push(`Недоступно: ${trimmedReason}`);
+  } else if (trimmedReason && !GENERIC_REASONS.has(trimmedReason)) {
+    if (!help || cleanContextReason.toLowerCase() !== help.title.toLowerCase()) {
+      lines.push(cleanContextReason);
+    }
+  }
+
+  if (shortCmd !== item.command && help) {
+    lines.push(`Команда: ${item.command}`);
+  }
+  if (options.busy) lines.push('Дождитесь завершения текущей работы.');
+  else if (options.takesDraft) lines.push('Отправится вместе с вашим текстом из поля ввода.');
+
+  return lines.join('\n');
+}

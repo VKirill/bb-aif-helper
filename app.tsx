@@ -12,7 +12,7 @@ import { handoffRecoveryGuidance } from './lib/handoff-recovery.ts';
 import { checkHelp, rowActions, supplementaryChecks, toolHelp } from './check-actions.ts';
 import { updateInVersionDetails, VERSION_TTL } from './versions.ts';
 import { contextSetupInDetails } from './workflow.ts';
-import { chipDraft, compactSuggestionLabel, isCommandDraft } from './suggestions.ts';
+import { chipDraft, compactSuggestionLabel, isCommandDraft, suggestionTooltip } from './suggestions.ts';
 import { AIF_MENTION, type WorkflowMode } from './aif-mode.ts';
 import { isBasicPlanPath, usesBasicWorkflow, isCompletedPlan, preThreadInstallPrompt, preThreadBootstrapPlanPrompt } from './basic-workflow.ts';
 import { mountPlanPresentation } from './plan-presentation.ts';
@@ -2557,12 +2557,16 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
         const enabled = !working && item.available && (approval ? !composerBusy && data.threadState === 'awaiting_input' : !busy);
         // Only a chip that can run takes the draft along; the server-sent approval never touches it.
         const takesDraft = enabled && !approval && !composer.isEmpty;
+        const tooltipText = suggestionTooltip(item, { busy, takesDraft });
         return <div className="aif-suggestion-entry" key={item.id}><div className={cn('aif-suggestion', item.id === topId && 'aif-suggestion-top')}>
-          <button type="button" className="aif-suggestion-run" disabled={!enabled}
-            title={approval ? item.reason : busy ? 'Дождитесь завершения текущей работы' : takesDraft ? `${item.command} + ваш текст из поля` : `${item.command}\n${item.reason}`}
-            aria-label={takesDraft ? `${label} + ваш текст из поля` : pct ? label : undefined}
-            onClick={() => void act(item.id, false)}><ActionIcon id={approval ? 'apply-improvements' : item.id} command={item.command} />{pct && <span className="aif-suggestion-score">{pct}</span>}<span className="aif-suggestion-command">{text}</span></button>
-          <button type="button" className="aif-suggestion-dismiss" disabled={working} aria-label={`Удалить предложение ${text}`} title="Убрать из предложений этого ответа" onClick={() => void act(item.id, true)}>×</button>
+          <Hint text={tooltipText} side="top" align="start" className="min-w-0">
+            <button type="button" className="aif-suggestion-run" disabled={!enabled}
+              aria-label={takesDraft ? `${label} + ваш текст из поля` : pct ? label : undefined}
+              onClick={() => void act(item.id, false)}><ActionIcon id={approval ? 'apply-improvements' : item.id} command={item.command} />{pct && <span className="aif-suggestion-score">{pct}</span>}<span className="aif-suggestion-command">{text}</span></button>
+          </Hint>
+          <Hint text="Убрать из предложений этого ответа" side="top">
+            <button type="button" className="aif-suggestion-dismiss" disabled={working} aria-label={`Удалить предложение ${text}`} onClick={() => void act(item.id, true)}>×</button>
+          </Hint>
         </div>{!item.available && <p className="aif-suggestion-reason" role="note">{item.reason}</p>}</div>;
       })}</div></>;
     })()}
