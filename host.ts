@@ -3,12 +3,12 @@ import { releaseCandidateFiles,commitCandidate,saveTaskReport,captureCandidate,c
 import { checkpointGroup } from './handoff-checkpoint.ts';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { handoffWorkspace } from './handoff-workspace.ts';
+import { handoffWorkspace, resolveSkillFile } from './handoff-workspace.ts';
 import { planDestination, preparePlanBranch, loadManifest, updatePlanBundle } from './handoff-plan.ts';
 import { experimental_defineHostEntry } from '@get-bb/plugin-sdk';
 import type { ExperimentalHostRpcContext, ExperimentalHostWatchEvent } from '@get-bb/plugin-sdk';
 import { hostContract, hostSignals } from './contract.ts';
-import { collectSnapshot, inheritedVerifyMode, handoffEntryFacts } from './reader.ts';
+import { collectSnapshot, inheritedVerifyMode, inheritedGitOverrides, handoffEntryFacts } from './reader.ts';
 import { readDelegation, writeDelegation } from './delegation.ts';
 import { savePlanDocument, markPlanVerified } from './plan-document.ts';
 import { WATCH_IGNORED, relevantChange } from './live-updates.ts';
@@ -100,7 +100,9 @@ export default experimental_defineHostEntry({
     preparePatch:input=>preparePatch(input),applyPatch:input=>applyPatch(input),
     checkpointGroup:input=>checkpointGroup(input), handoffEntryFacts,
     handoffConfig: ({ root }) => inheritedVerifyMode(root),
+    handoffGitConfig: ({ root }) => inheritedGitOverrides(root),
     handoffWorkspace,
+    resolveSkillFile,
     removeWorktree: input => removeWorktree(input),
     headCommit: input => headCommit(input),
     bringBack: input => bringBack(input),

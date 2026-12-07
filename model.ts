@@ -98,7 +98,7 @@ export const gateResultSchema = z.object({
   blockers: z.array(z.object({ id: z.string().min(1).max(200), severity: z.enum(['error', 'warning']),
     file: z.string().max(1000).nullable().optional(), summary: z.string().min(1).max(2000) })).max(100),
   affected_files: z.array(z.string().max(1000)).max(200),
-  suggested_next: z.object({ command: z.string().max(150).nullable(), reason: z.string().max(2000).nullable() }).nullable().default(null),
+  suggested_next: z.object({ command: z.string().max(150).nullable(), reason: z.string().max(2000).nullable().default(null) }).nullable().default(null),
 });
 export type GateResult = z.infer<typeof gateResultSchema>;
 export const suggestionsSchema = z.object({
@@ -133,9 +133,13 @@ export const chipScoringStateSchema = z.object({
 export type ChipScoringState = z.infer<typeof chipScoringStateSchema>;
 export const RESEARCH_ROLES = ['research', 'research2', 'research3'] as const;
 export type ResearchRole = typeof RESEARCH_ROLES[number];
-export const delegationRoleSchema = z.enum(['implement', ...RESEARCH_ROLES]);
+export const CHECKER_ROLES = ['verify', 'review'] as const;
+export type CheckerRole = typeof CHECKER_ROLES[number];
+export const DELEGATION_ROLES = ['implement', ...RESEARCH_ROLES, ...CHECKER_ROLES] as const;
+export const delegationRoleSchema = z.enum(DELEGATION_ROLES);
 export type DelegationRole = z.infer<typeof delegationRoleSchema>;
-export const DELEGATION_ROLES = ['implement', ...RESEARCH_ROLES] as const;
+export const checkerToggleSchema = z.object({ verify: z.boolean(), review: z.boolean() }).strict();
+export type CheckerToggle = z.infer<typeof checkerToggleSchema>;
 
 const id = z.string().regex(/^[\w.-]{1,100}$/);
 export const delegationChoiceSchema = z.discriminatedUnion('mode', [
@@ -143,7 +147,14 @@ export const delegationChoiceSchema = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('bb'), providerId: id, model: z.string().regex(/^[^\s?&#]{1,200}$/), reasoning: id.optional(), tier: id.optional(), parallel: z.number().int().min(2).max(4).optional() }).strict(),
 ]);
 export type DelegationChoice = z.infer<typeof delegationChoiceSchema>;
-export const delegationDefaultsSchema = z.object({ implement: delegationChoiceSchema, research: delegationChoiceSchema, research2: delegationChoiceSchema, research3: delegationChoiceSchema }).strict();
+export const delegationDefaultsSchema = z.object({
+  implement: delegationChoiceSchema,
+  research: delegationChoiceSchema,
+  research2: delegationChoiceSchema,
+  research3: delegationChoiceSchema,
+  verify: delegationChoiceSchema.default({ mode: 'self' }),
+  review: delegationChoiceSchema.default({ mode: 'self' }),
+}).strict();
 export type DelegationDefaults = z.infer<typeof delegationDefaultsSchema>;
 export const delegationStateSchema = z.object({
   choice: delegationChoiceSchema,
@@ -152,6 +163,8 @@ export const delegationStateSchema = z.object({
   /** Research workers 2 and 3; self = same as worker 1. */
   research2: delegationChoiceSchema,
   research3: delegationChoiceSchema,
+  verify: delegationChoiceSchema.default({ mode: 'self' }),
+  review: delegationChoiceSchema.default({ mode: 'self' }),
   configured: z.boolean(),
   // phases.implement points at an agent this plugin does not manage.
   foreign: z.string().nullable(),

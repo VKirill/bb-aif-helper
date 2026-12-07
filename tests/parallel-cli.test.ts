@@ -1,16 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
 import { contextBlock, researchBlock } from '../delegation.ts';
+import { snapshot } from './fixtures.ts';
+import { workflowActions } from '../workflow.ts';
 
 // The coordinator works on Windows here: every value reaches BB and the folder's machine as data, never through a shell.
 const ROOT = 'C:\\Users\\Dev User\\репо';
 async function setup() {
   let choice: any = { mode: 'bb', providerId: 'codex', model: 'gpt-6.2-sol', reasoning: 'high', tier: 'fast', parallel: 2 };  // guardian: allow — loose mock of the BB SDK and host RPC in this test
+  let verify: any = { mode: 'self' };  // guardian: allow — loose mock of the BB SDK and host RPC in this test
+  let review: any = { mode: 'self' };  // guardian: allow — loose mock of the BB SDK and host RPC in this test
+  let briefText = 'Do task 2.';
   const calls: { method: string; input: any; hostId: string }[] = [];  // guardian: allow — loose mock of the BB SDK and host RPC in this test
   const spawns: any[] = [];  // guardian: allow — loose mock of the BB SDK and host RPC in this test
+  const sends: any[] = [];  // guardian: allow — loose mock of the BB SDK and host RPC in this test
   let keepRunning = false;
+  const value = snapshot({ root: ROOT });
+  value.actions = workflowActions(value);
   const threads: Record<string, any> = {
     thr_test: makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: { displayStatus: 'idle' } }),
     thr_worker: { ...makeThreadResponse({ id: 'thr_worker', projectId: 'proj_test', environmentId: 'env_worker', status: 'idle', runtime: { displayStatus: 'idle' } }), parentThreadId: 'thr_test' },
@@ -25,25 +34,49 @@ async function setup() {
       // Each spawn gets its own id, readable afterwards, as BB answers; most tests archive it at once, so the limit never bites.
       threads: { get: async ({ threadId }: any) => { if (!threads[threadId]) throw new Error('not found'); return threads[threadId]; }, // list filters as BB does: children of a parent, spawned by a plugin, archived ones left out on request.
         list: async (a: any = {}) => Object.values(threads).filter(t => (!a.parentThreadId || t.parentThreadId === a.parentThreadId) && (!a.originPluginId || t.originPluginId === a.originPluginId) && (a.archived !== false || !t.archivedAt)),
-        spawn: async (args: any) => { spawns.push(args); const id = spawns.length === 1 ? 'thr_new' : `thr_new${spawns.length}`; threads[id] = { ...threads.thr_test, id, title: args.title, parentThreadId: 'thr_test', originPluginId: 'aif-chat', environmentId: `env_copy${spawns.length}`, archivedAt: keepRunning ? null : 'archived' }; return threads[id]; },
+        spawn: async (args: any) => {
+          spawns.push(args);
+          const id = spawns.length === 1 ? 'thr_new' : `thr_new${spawns.length}`;
+          const environmentId = args.environment?.type === 'reuse' ? args.environment.environmentId : `env_copy${spawns.length}`;
+          threads[id] = { ...threads.thr_test, id, title: args.title, parentThreadId: 'thr_test', originPluginId: 'aif-chat', environmentId, archivedAt: keepRunning ? null : 'archived' };
+          return threads[id];
+        },
         // thr_worker finished one turn: started at seq 1, completed at seq 2.
         events: { list: async ({ afterSeq = '0', types, order, limit }: any) => { let rows = [{ seq: 1, type: 'turn/started', createdAt: 0 }, { seq: 2, type: 'turn/completed', createdAt: 0, data: { status: 'completed' } }].filter(e => e.seq > Number(afterSeq) && (!types || types.includes(e.type))); if (order === 'desc') rows = rows.reverse(); return limit ? rows.slice(0, Number(limit)) : rows; },
           wait: async () => null },
-        wait: async () => ({}), output: async () => ({ output: 'Done: src/b.ts' }), queuedMessages: { list: async () => [] } } as any,  // guardian: allow — loose mock of the BB SDK and host RPC in this test
+        wait: async () => ({}), output: async () => ({ output: 'Done: src/b.ts' }),
+        send: async (args: any) => { sends.push(args); return {} as any; },
+        interactions: { list: async () => [] as any },
+        queuedMessages: { list: async () => [] } } as any,  // guardian: allow — loose mock of the BB SDK and host RPC in this test
       environments: { get: async ({ environmentId }: any) => envs[environmentId] } as any,  // guardian: allow — loose mock of the BB SDK and host RPC in this test
+      providers: { list: async () => [] },
     },
     experimental_callHostRpc: async call => {
       calls.push({ method: call.method, input: call.input, hostId: call.hostId });
-      if (call.method === 'collect') throw new Error('not needed');
-      if (call.method === 'delegation') return { choice, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' }, configured: true, foreign: null, error: null } as any;  // guardian: allow — loose mock of the BB SDK and host RPC in this test
-      if (call.method === 'readBrief') return { text: 'Do task 2.' };
+      if (call.method === 'collect') return structuredClone(value);
+      if (call.method === 'delegation') return { choice, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' }, verify, review, configured: true, foreign: null, error: null } as any;  // guardian: allow — loose mock of the BB SDK and host RPC in this test
+      if (call.method === 'setDelegation') {
+        const input = call.input as { choice: any; role?: string };
+        if (input.role === 'verify') verify = input.choice;
+        else if (input.role === 'review') review = input.choice;
+        else if (!input.role || input.role === 'implement') choice = input.choice;
+        return { choice, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' }, verify, review, configured: true, foreign: null, error: null } as any;
+      }
+      if (call.method === 'readBrief') return { text: briefText };
       if (call.method === 'headCommit') return { sha: 'c'.repeat(40) };
       if (call.method === 'bringBack') return { applied: true, files: ['src/b.ts'] };
       throw new Error(`unexpected host rpc ${call.method}`);
     },
   });
   await plugin(h.bb);
-  return { h, calls, spawns, threads, setChoice: (c: any) => { choice = c; }, keepWorkers: () => { keepRunning = true; } };
+  return {
+    h, calls, spawns, sends, threads,
+    setChoice: (c: any) => { choice = c; },
+    setVerify: (c: any) => { verify = c; },
+    setReview: (c: any) => { review = c; },
+    setBriefText: (t: string) => { briefText = t; },
+    keepWorkers: () => { keepRunning = true; },
+  };
 }
 
 test('spawn-worker starts the owner model on a fresh copy seeded with the coordinator\'s work, as a child of the chat', async () => {
@@ -168,7 +201,7 @@ test('spawn-worker reads the setting at each launch: parallel off or the limit r
     assert.match((await spawn('5')).stderr ?? '', /Уже запущено исполнителей: 3 из 2/);
     // A worker an older plugin version started, with nothing recorded about it here, counts too.
     for (const id of ['thr_new', 'thr_new3', 'thr_new4']) delete threads[id];
-    threads.thr_old = { ...threads.thr_test, id: 'thr_old', parentThreadId: 'thr_test', originPluginId: 'aif-chat', archivedAt: null };
+    threads.thr_old = { ...threads.thr_test, id: 'thr_old', parentThreadId: 'thr_test', originPluginId: 'aif-chat', environmentId: 'env_old', archivedAt: null };
     assert.equal((await spawn('5')).exitCode, 0);
     assert.equal((await spawn('6')).exitCode, 1, 'the old worker and the new one fill the two slots');
   } finally { await h.harness.lifecycle.dispose(); }
@@ -197,4 +230,160 @@ test('spawn-worker and the commands in the blocks start a worker with the same p
       for (const f of [...oneWorker, ...research]) assert.deepEqual(f, server, `${choice.providerId}/${choice.model} tier=${choice.tier ?? '—'}`);
     } finally { await h.harness.lifecycle.dispose(); }
   }
+});
+
+test('spawn-checker spawns verify and review subthreads reusing the workspace with explicit model settings', async () => {
+  const { h, spawns, setVerify, setReview, setBriefText } = await setup();
+  try {
+    setVerify({ mode: 'bb', providerId: 'anthropic', model: 'claude-opus-4-5', reasoning: 'medium', tier: 'fast' });
+    setReview({ mode: 'bb', providerId: 'openai', model: 'gpt-6.2-pro' });
+    setBriefText('Verify plan demo.md carefully.');
+
+    const vRes = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--role', 'verify', '--target', 'demo\n\tplan', '--brief', 'C:\\Temp\\verify.md', '--json']);
+    assert.equal(vRes.exitCode, 0, vRes.stderr);
+    const vData = JSON.parse(vRes.stdout!);
+    assert.deepEqual(vData, { delegated: true, id: 'thr_new', role: 'verify', title: 'AIF verify · demo plan' });
+
+    const [vSpawn] = spawns;
+    assert.deepEqual(vSpawn.environment, { type: 'reuse', environmentId: 'env_test' });
+    assert.deepEqual([vSpawn.providerId, vSpawn.model, vSpawn.reasoningLevel, vSpawn.serviceTier], ['anthropic', 'claude-opus-4-5', 'medium', 'fast']);
+    assert.deepEqual(vSpawn.executionInputSources, { providerId: 'explicit', model: 'explicit', reasoningLevel: 'explicit', serviceTier: 'explicit' });
+    assert.deepEqual([vSpawn.parentThreadId, vSpawn.lifecycleOwnerThreadId, vSpawn.parentNotifications], ['thr_test', 'thr_test', 'off']);
+    assert.ok(vSpawn.prompt.startsWith('Verify plan demo.md carefully.'));
+    assert.match(vSpawn.prompt, /delegated read-only verify worker in the shared workspace/);
+    assert.match(vSpawn.prompt, /do NOT call spawn-checker or spawn child threads to delegate again/);
+    assert.match(vSpawn.prompt, /Execute the full \/aif-verify check directly/);
+
+    setBriefText('Review commit 3554a6451.');
+    const rRes = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--role', 'review', '--target', '3554a6451', '--brief', 'C:\\Temp\\review.md', '--json']);
+    assert.equal(rRes.exitCode, 0, rRes.stderr);
+    const rData = JSON.parse(rRes.stdout!);
+    assert.deepEqual(rData, { delegated: true, id: 'thr_new2', role: 'review', title: 'AIF review · 3554a6451' });
+
+    const rSpawn = spawns[1];
+    assert.deepEqual(rSpawn.environment, { type: 'reuse', environmentId: 'env_test' });
+    assert.deepEqual([rSpawn.providerId, rSpawn.model, rSpawn.serviceTier], ['openai', 'gpt-6.2-pro', 'default']);
+    assert.equal('reasoningLevel' in rSpawn, false);
+    assert.deepEqual(rSpawn.executionInputSources, { providerId: 'explicit', model: 'explicit', serviceTier: 'explicit' });
+    assert.match(rSpawn.prompt, /delegated read-only review worker in the shared workspace/);
+    assert.match(rSpawn.prompt, /Execute the full \/aif-review check directly/);
+
+    // Default target labels when --target is omitted.
+    const defVerify = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--role', 'verify', '--brief', 'C:\\Temp\\v2.md', '--json']);
+    assert.equal(JSON.parse(defVerify.stdout!).title, 'AIF verify · plan');
+    const defReview = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--role', 'review', '--brief', 'C:\\Temp\\r2.md', '--json']);
+    assert.equal(JSON.parse(defReview.stdout!).title, 'AIF review · changes');
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('spawn-checker returns delegated: false for mode self and validates --role and --brief', async () => {
+  const { h, spawns } = await setup();
+  try {
+    const selfRes = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--role', 'verify', '--brief', 'C:\\Temp\\v.md', '--json']);
+    assert.equal(selfRes.exitCode, 0, selfRes.stderr);
+    assert.deepEqual(JSON.parse(selfRes.stdout!), {
+      delegated: false,
+      role: 'verify',
+      reason: 'Делегирование роли не настроено: выполните проверку в этом чате.',
+    });
+    assert.equal(spawns.length, 0);
+
+    const badRole = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--role', 'implement', '--brief', 'C:\\Temp\\v.md']);
+    assert.equal(badRole.exitCode, 1);
+    assert.match(badRole.stderr ?? '', /Укажите роль проверки: --role verify или --role review/);
+
+    const missingRole = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--brief', 'C:\\Temp\\v.md']);
+    assert.equal(missingRole.exitCode, 1);
+    assert.match(missingRole.stderr ?? '', /Укажите роль проверки: --role verify или --role review/);
+
+    const missingBrief = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--role', 'review']);
+    assert.equal(missingBrief.exitCode, 1);
+    assert.match(missingBrief.stderr ?? '', /Укажите файл задания: --brief <файл>/);
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('setCheckerEnabled pauses and resumes checker delegation without erasing saved BB model; setDelegation re-enables', async () => {
+  const { h, spawns, setReview } = await setup();
+  try {
+    const reviewModel = { mode: 'bb', providerId: 'openai', model: 'gpt-6.2-pro', reasoning: 'high' };
+    setReview(reviewModel);
+
+    const paused = await h.harness.behavior.callRpc('setCheckerEnabled', { threadId: 'thr_test', role: 'review', enabled: false }) as any;
+    assert.deepEqual(paused.checkersEnabled, { verify: true, review: false });
+    assert.deepEqual(paused.review, reviewModel);
+
+    const skipped = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--role', 'review', '--brief', 'C:\\Temp\\r.md', '--json']);
+    assert.equal(skipped.exitCode, 0, skipped.stderr);
+    assert.deepEqual(JSON.parse(skipped.stdout!), {
+      delegated: false,
+      role: 'review',
+      reason: 'Делегирование роли временно выключено переключателем: выполните проверку в этом чате.',
+    });
+    assert.equal(spawns.length, 0);
+
+    const resumed = await h.harness.behavior.callRpc('setCheckerEnabled', { threadId: 'thr_test', role: 'review', enabled: true }) as any;
+    assert.deepEqual(resumed.checkersEnabled, { verify: true, review: true });
+
+    const ok = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--role', 'review', '--brief', 'C:\\Temp\\r.md', '--json']);
+    assert.equal(ok.exitCode, 0, ok.stderr);
+    assert.equal(JSON.parse(ok.stdout!).delegated, true);
+    assert.equal(spawns.length, 1);
+
+    // Pausing again, then saving a BB model via setDelegation auto-enables that role while preserving the other toggle.
+    await h.harness.behavior.callRpc('setCheckerEnabled', { threadId: 'thr_test', role: 'verify', enabled: false });
+    await h.harness.behavior.callRpc('setCheckerEnabled', { threadId: 'thr_test', role: 'review', enabled: false });
+    const saved = await h.harness.behavior.callRpc('setDelegation', {
+      threadId: 'thr_test',
+      role: 'review',
+      choice: { mode: 'bb', providerId: 'anthropic', model: 'claude-sonnet-4-5' },
+    }) as any;
+    assert.deepEqual(saved.checkersEnabled, { verify: false, review: true });
+
+    const afterSave = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--role', 'review', '--brief', 'C:\\Temp\\r.md', '--json']);
+    assert.equal(afterSave.exitCode, 0, afterSave.stderr);
+    assert.equal(JSON.parse(afterSave.stdout!).delegated, true);
+    assert.equal(spawns.length, 2);
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('unarchived checker subthreads reusing environmentId do not consume spawn-worker parallel slots', async () => {
+  const { h, spawns, setVerify, setReview, keepWorkers } = await setup();
+  keepWorkers();
+  try {
+    setVerify({ mode: 'bb', providerId: 'anthropic', model: 'claude-opus-4-5' });
+    setReview({ mode: 'bb', providerId: 'openai', model: 'gpt-6.2-pro' });
+
+    // Spawn two unarchived checker subthreads in thr_test's own environment.
+    assert.equal((await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--role', 'verify', '--brief', 'C:\\Temp\\v.md'])).exitCode, 0);
+    assert.equal((await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--role', 'review', '--brief', 'C:\\Temp\\r.md'])).exitCode, 0);
+
+    // Both parallel worker slots (parallel: 2) must still be available.
+    const w1 = await h.harness.behavior.runCli(['spawn-worker', '--thread', 'thr_test', '--target', 'demo', '--task', '1', '--brief', 'C:\\Temp\\w1.md', '--json']);
+    const w2 = await h.harness.behavior.runCli(['spawn-worker', '--thread', 'thr_test', '--target', 'demo', '--task', '2', '--brief', 'C:\\Temp\\w2.md', '--json']);
+    const w3 = await h.harness.behavior.runCli(['spawn-worker', '--thread', 'thr_test', '--target', 'demo', '--task', '3', '--brief', 'C:\\Temp\\w3.md', '--json']);
+    assert.deepEqual([w1.exitCode, w2.exitCode, w3.exitCode], [0, 0, 1]);
+    assert.match(w3.stderr ?? '', /Уже запущено исполнителей: 2 из 2/);
+    assert.equal(spawns.length, 4);
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('panel run for check-review appends direct-execution note in agent-only context when review toggle is OFF', async () => {
+  const { h, sends, setReview } = await setup();
+  try {
+    setReview({ mode: 'bb', providerId: 'openai', model: 'gpt-6.2-pro' });
+    const snap = await h.harness.behavior.callRpc('status', { threadId: 'thr_test', target: '', phase: 'unknown' }) as any;
+
+    await h.harness.behavior.callRpc('setCheckerEnabled', { threadId: 'thr_test', role: 'review', enabled: false });
+    await h.harness.behavior.callRpc('run', {
+      threadId: 'thr_test',
+      target: '',
+      phase: 'unknown',
+      fingerprint: snap.fingerprint,
+      actionId: 'check-review',
+      requestId: randomUUID(),
+    });
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].input[1].visibility, 'agent-only');
+    assert.match(sends[0].input[1].text, /Делегирование этой проверки временно выключено переключателем в панели — выполни команду напрямую в текущем чате без вызова spawn-checker\./);
+  } finally { await h.harness.lifecycle.dispose(); }
 });

@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { chmod, cp, lstat, mkdir, readFile, realpath, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { RESEARCH_ROLES } from './model.ts';
+import { CHECKER_ROLES, RESEARCH_ROLES } from './model.ts';
 import { insideWorktrees } from './worktree.ts';
-import type { DelegationChoice, DelegationRole, DelegationState, ResearchRole } from './model.ts';
-export { DELEGATION_ROLES, RESEARCH_ROLES, delegationChoiceSchema, delegationDefaultsSchema, delegationRoleSchema, delegationStateSchema } from './model.ts';
-export type { DelegationChoice, DelegationDefaults, DelegationRole, DelegationState, ResearchRole } from './model.ts';
+import type { CheckerRole, DelegationChoice, DelegationRole, DelegationState, ResearchRole } from './model.ts';
+export { CHECKER_ROLES, DELEGATION_ROLES, RESEARCH_ROLES, checkerToggleSchema, delegationChoiceSchema, delegationDefaultsSchema, delegationRoleSchema, delegationStateSchema } from './model.ts';
+export type { CheckerRole, CheckerToggle, DelegationChoice, DelegationDefaults, DelegationRole, DelegationState, ResearchRole } from './model.ts';
 
 // Code delegation: /aif-implement hands each plan task to a BB thread on the
 // model the owner picked in the panel. `.ai-factory.json` → phases.implement is
@@ -26,7 +26,19 @@ const PLAN_END = '<!-- bb-aif-helper:plan:end -->';
 export const RESEARCH_PATH = '.ai-factory/skill-context/global-skill-context.md';
 const RESEARCH_START = '<!-- bb-aif-helper:research:start -->';
 const RESEARCH_END = '<!-- bb-aif-helper:research:end -->';
-const MARKERS: [string, string][] = [[START, END], [PLAN_START, PLAN_END], [RESEARCH_START, RESEARCH_END]];
+export const VERIFY_CONTEXT_PATH = '.ai-factory/skill-context/aif-verify/SKILL.md';
+const VERIFY_START = '<!-- bb-aif-helper:verify:start -->';
+const VERIFY_END = '<!-- bb-aif-helper:verify:end -->';
+export const REVIEW_CONTEXT_PATH = '.ai-factory/skill-context/aif-review/SKILL.md';
+const REVIEW_START = '<!-- bb-aif-helper:review:start -->';
+const REVIEW_END = '<!-- bb-aif-helper:review:end -->';
+const MARKERS: [string, string][] = [
+  [START, END],
+  [PLAN_START, PLAN_END],
+  [RESEARCH_START, RESEARCH_END],
+  [VERIFY_START, VERIFY_END],
+  [REVIEW_START, REVIEW_END],
+];
 /** The text with every managed block emptied: two versions that differ only inside the plugin's blocks become equal. */
 export function withoutManagedBlocks(text: string): string {
   let out = text.replace(/\r\n/g, '\n');
@@ -83,6 +95,45 @@ async function readText(path: string): Promise<string> {
 
 export type ResearchSlots = Record<ResearchRole, DelegationChoice>;
 const selfSlots = (): ResearchSlots => ({ research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' } });
+export type CheckerSlots = Record<CheckerRole, DelegationChoice>;
+const selfCheckers = (): CheckerSlots => ({ verify: { mode: 'self' }, review: { mode: 'self' } });
+type BbChoice = Extract<DelegationChoice, { mode: 'bb' }>;
+
+const CHECKER_META: Record<CheckerRole, {
+  path: string;
+  start: string;
+  end: string;
+  mark: string;
+  skill: string;
+  heading: string;
+  purpose: string;
+  argsNote: string;
+  defaultTarget: string;
+}> = {
+  verify: {
+    path: VERIFY_CONTEXT_PATH,
+    start: VERIFY_START,
+    end: VERIFY_END,
+    mark: 'verify-model',
+    skill: 'aif-verify',
+    heading: 'Verification delegation (managed by BB AIF Helper)',
+    purpose: 'independent verification of implementation completeness against the plan',
+    argsNote: '`--strict`, plan path or target name, or any user flags',
+    defaultTarget: 'plan',
+  },
+  review: {
+    path: REVIEW_CONTEXT_PATH,
+    start: REVIEW_START,
+    end: REVIEW_END,
+    mark: 'review-model',
+    skill: 'aif-review',
+    heading: 'Review delegation (managed by BB AIF Helper)',
+    purpose: 'independent code review for risks, correctness and code quality',
+    argsNote: 'commit SHA such as `3554a6451`, branch/tag ref, PR number/URL, staged/unstaged mode, `+check`, `+coupling`, or any user flags',
+    defaultTarget: 'changes',
+  },
+};
+const isCheckerRole = (role: DelegationRole): role is CheckerRole => role === 'verify' || role === 'review';
 
 /** The research choices recorded in the managed block of the global skill-context; self when absent or malformed. */
 export function parseResearch(text: string): ResearchSlots {
@@ -96,6 +147,17 @@ export function parseResearch(text: string): ResearchSlots {
     slots[role] = c?.mode === 'bb' ? stripParallel(c) : c ?? { mode: 'self' };
   }
   return slots;
+}
+
+/** The checker choice recorded in the managed block of aif-verify or aif-review skill-context; self when absent or malformed. */
+export function parseChecker(text: string, role: CheckerRole): DelegationChoice {
+  const { start: startMarker, end: endMarker, mark } = CHECKER_META[role];
+  const start = text.indexOf(startMarker), end = text.indexOf(endMarker, start);
+  if (start < 0 || end < start) return { mode: 'self' };
+  const block = text.slice(start, end);
+  const spec = new RegExp(`<!-- ${mark}: (\\S{1,400}) -->`).exec(block)?.[1];
+  const c = parseSpec(spec);
+  return c?.mode === 'bb' ? stripParallel(c) : c ?? { mode: 'self' };
 }
 
 // Panel reads, status refreshes and saves of one project write the same files; one at a time per folder,
@@ -117,11 +179,15 @@ export function readDelegation(root: string): Promise<DelegationState> {
 async function readDelegationNow(root: string): Promise<DelegationState> {
   let research = selfSlots();
   try { research = parseResearch(await readText(join(root, RESEARCH_PATH))); } catch { /* unreadable context: research stays self */ }
+  const checkers = selfCheckers();
+  for (const role of CHECKER_ROLES) {
+    try { checkers[role] = parseChecker(await readText(join(root, CHECKER_META[role].path)), role); } catch { /* unreadable context: checker stays self */ }
+  }
   const base = await readImplement(root);
   // Best effort: a folder that cannot be written (read-only checkout, permissions) still answers the read.
   // A parallel worker's copy is left alone: its patch must carry the worker's edits, not a refreshed block.
-  const linkedError = !insideWorktrees(root) ? await refreshBlocks(root, base.choice, research).catch(() => null) : null;
-  return { ...base, ...(base.error ? {} : { error: linkedError }), ...research };
+  const linkedError = !insideWorktrees(root) ? await refreshBlocks(root, base.choice, research, checkers).catch(() => null) : null;
+  return { ...base, ...(base.error ? {} : { error: linkedError }), ...research, ...checkers };
 }
 
 /**
@@ -129,7 +195,7 @@ async function readDelegationNow(root: string): Promise<DelegationState> {
  * they would keep the old commands (for example `git apply --3way`) until the next save, so every read rewrites a
  * block that differs from what this version generates. Text outside the markers is never touched.
  */
-async function refreshBlocks(root: string, choice: DelegationChoice, research: ResearchSlots): Promise<string | null> {
+async function refreshBlocks(root: string, choice: DelegationChoice, research: ResearchSlots, checkers: CheckerSlots): Promise<string | null> {
   const errors: (string | null)[] = [];
   if (choice.mode === 'bb') {
     errors.push(await replaceBetweenMarkers(root, join(root, CONTEXT_PATH), contextBlock(choice), START, END));
@@ -137,12 +203,19 @@ async function refreshBlocks(root: string, choice: DelegationChoice, research: R
   }
   const researchText = researchBlock(research);
   if (researchText) errors.push(await replaceBetweenMarkers(root, join(root, RESEARCH_PATH), researchText, RESEARCH_START, RESEARCH_END));
+  for (const role of CHECKER_ROLES) {
+    const checkerChoice = checkers[role];
+    if (checkerChoice.mode === 'bb') {
+      const { path, start, end } = CHECKER_META[role];
+      errors.push(await replaceBetweenMarkers(root, join(root, path), checkerBlock(role, checkerChoice), start, end));
+    }
+  }
   return errors.find((e): e is string => !!e) ?? null;
 }
 
 const CURRENT_PLUGIN_COMMANDS = new Set([
   'status', 'show', 'save-plan', 'mark-verified', 'check-updates',
-  'reset', 'reset-dispatch', 'spawn-worker', 'bring-back', 'wait-worker',
+  'reset', 'reset-dispatch', 'spawn-worker', 'spawn-checker', 'bring-back', 'wait-worker',
 ]);
 
 function findRemovedCommand(blockText: string): string | null {
@@ -220,7 +293,7 @@ async function replaceBetweenMarkers(root: string, file: string, block: string, 
   return null;
 }
 
-async function readImplement(root: string): Promise<Omit<DelegationState, ResearchRole>> {
+async function readImplement(root: string): Promise<Omit<DelegationState, ResearchRole | CheckerRole>> {
   let config: Json | null;
   try { config = await readConfig(root); } catch (e) {
     return { choice: { mode: 'self' }, configured: false, foreign: null, error: `Не читается .ai-factory.json: ${(e as Error).message.slice(0, 200)}` };
@@ -269,7 +342,6 @@ const spawnFlags = (c: Extract<DelegationChoice, { mode: 'bb' }>) => [
   `--service-tier ${shellQuote(c.tier || 'default')}`,
 ].join(' ');
 
-type BbChoice = Extract<DelegationChoice, { mode: 'bb' }>;
 const workerText: Record<ResearchRole, string> = {
   research: 'Research worker 1 — the first or only research subagent (in /aif-plan: architecture & affected modules)',
   research2: 'Research worker 2 — the second subagent (in /aif-plan: existing patterns & conventions)',
@@ -414,6 +486,53 @@ If \`bb thread spawn\` returns an error, report it and implement that task yours
   return base.replace('One worker at a time: workers share this workspace.', 'Outside parallel groups (below), run one worker at a time: workers in this workspace share it.') + '\n\n' + parallelSection(c.parallel);
 }
 
+export function verifyBlock(choice: BbChoice): string {
+  return checkerBlock('verify', choice);
+}
+
+export function reviewBlock(choice: BbChoice): string {
+  return checkerBlock('review', choice);
+}
+
+function checkerBlock(role: CheckerRole, choice: BbChoice): string {
+  const c = stripParallel(choice);
+  const meta = CHECKER_META[role];
+  const workerNoun = role === 'verify' ? 'verifier' : 'reviewer';
+  return `<!-- ${meta.mark}: ${modelSpec(c)} -->
+## ${meta.heading}
+
+The project owner chose \`${modelSpec(c)}\` (BB provider/model?reasoning&tier) to run \`/${meta.skill}\` (${meta.purpose}) in an isolated read-only BB worker thread in this same workspace.
+
+If your own prompt already says you are the delegated ${workerNoun} worker (or forbids calling \`spawn-checker\`), ignore this block and run \`/${meta.skill}\` directly in this thread.
+
+Otherwise, whenever \`/${meta.skill}\` is invoked, do NOT use your own native subagents or run the check yourself unless \`spawn-checker\` answers \`delegated: false\` or fails:
+
+1. Write the brief to a temporary UTF-8 file whose name has only \`[A-Za-z0-9._-]\` characters, in a folder whose path has no \`'\` (the path goes inside single quotes, which keep \`$\`, spaces and \`\\\` as they are in bash and PowerShell alike; in Windows PowerShell 5.1 \`Out-File\` and \`>\` write UTF-16: use \`Set-Content -Encoding utf8\` there). It starts with the mandatory worker rules below (replace \`<thread-id>\` with your own \`BB_THREAD_ID\`), followed by the exact user request, ALL user arguments and flags verbatim (${meta.argsNote}), and any active plan/target context:
+
+\`\`\`
+You are a read-only ${role} worker for an AI Factory /${meta.skill} run by BB thread <thread-id>.
+You ARE the delegated ${workerNoun} worker — do NOT call spawn-checker and do NOT spawn child threads or delegate again; execute the full skill directly in this thread.
+Do not edit, create or delete project files, and do not commit, push or switch branches.
+Follow the installed skill contract (.claude/skills/${meta.skill}/SKILL.md, .ai-factory/config.yaml, rules and architecture) and preserve ALL user arguments/flags verbatim (${meta.argsNote}).
+If the skill hits a non-interactive question (for example an invalid ref or more than 20 commits), stop and return the question and its options to the coordinator.
+Finish with the complete report in the project's language.ui, followed by the single final aif-gate-result fenced JSON block ("gate": "${role}") as the very last block with nothing after it.
+\`\`\`
+
+2. Call \`spawn-checker\` (pass a safe label for \`--target\`, such as the plan name, commit SHA, PR number, or \`${meta.defaultTarget}\`):
+
+\`\`\`bash
+bb plugin run aif-chat spawn-checker --role ${role} --target '<label>' --brief '<brief>' --json
+\`\`\`
+
+3. Check the JSON response:
+   - If \`delegated\` is \`false\` (the quick toggle is OFF or the role switched to \`self\`), do NOT treat it as an error — execute \`/${meta.skill}\` directly in this thread as usual.
+   - If \`delegated\` is \`true\`, take \`id\` and wait: Wait with \`bb plugin run aif-chat wait-worker --worker <id> --json\`, then call it again with \`--after <seq>\` from its previous answer: it answers within two minutes with \`state\`, \`seq\`, \`quietForMs\` (time since the worker's last event) and \`output\` (the worker's latest report) and sees everything that happened between two calls. \`working\`: call again. \`idle\`: a complete final report in the form its brief asks for means done; an empty or interim one ("waiting for the tests") means it still works in the background (some agents pause while a command runs and resume by themselves), so call again. Whatever the state, once \`quietForMs\` passes 480000 and the worker is not done (\`working\`, or \`idle\` with such a report), send it nothing and ask the owner whether to keep waiting, restart the task or do it yourself; a worker waiting for an approval shows up this way too. \`stopped\`: someone stopped it; ask the owner. \`failed\`: its run failed; handle it as a BB failure. Before you restart a task or do it yourself, run \`bb thread stop <id>\` and archive the old worker, so it never writes into the files later.
+
+4. When the worker finishes, archive it FIRST with \`bb thread archive <id>\` (do NOT run any command or tool call after publishing the gate). Then publish in this parent chat: a short header naming the model (\`${modelSpec(c)}\`) and thread id (\`<id>\`), the worker's complete report, and its exact final \`aif-gate-result\` fenced JSON block as the very last text in your reply (no prose, no archive note, and no commands after the closing fence!).
+
+5. If \`spawn-checker\` fails (non-zero exit) or \`wait-worker\` returns \`failed\`, report the error and run \`/${meta.skill}\` yourself; do not repeat the same error. Use no \`node\` commands in this flow. In PowerShell the BB variables are \`$env:BB_PROJECT_ID\`, \`$env:BB_THREAD_ID\` and \`$env:BB_ENVIRONMENT_ID\`, not \`$BB_PROJECT_ID\`.`;
+}
+
 export function writeDelegation(root: string, choice: DelegationChoice, role: DelegationRole = 'implement'): Promise<DelegationState> {
   return serialByRoot(root, () => writeDelegationNow(root, choice, role));
 }
@@ -431,6 +550,14 @@ async function saveContextFile(root: string, file: string, current: string, next
 async function writeDelegationNow(root: string, choice: DelegationChoice, role: DelegationRole): Promise<DelegationState> {
   const config = await readConfig(root);
   if (!config) throw new Error('В проекте нет .ai-factory.json: сначала установите AI Factory.');
+  if (isCheckerRole(role)) {
+    const { path, start, end } = CHECKER_META[role];
+    const file = join(root, path);
+    const text = await readText(file);
+    const next = mergeContextBlock(text, choice.mode === 'bb' ? checkerBlock(role, stripParallel(choice)) : null, start, end);
+    await saveContextFile(root, file, text, next);
+    return readDelegationNow(root);
+  }
   if (role !== 'implement') {
     const file = join(root, RESEARCH_PATH);
     const text = await readText(file);

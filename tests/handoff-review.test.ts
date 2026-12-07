@@ -9,7 +9,7 @@ import { candidateDiff,captureCandidate } from '../handoff-candidate.ts';
 import assert from 'node:assert/strict';
 import { reviewHelper } from '../handoff-review-helper.ts';
 import { parseReplyGate } from '../gate.ts';
-import { handoffReviewReply,HandoffReview,readValidation,reviewRoles,reviewSource,validatorText,type Finding } from '../handoff-review.ts';
+import { compactFindingHistory,compactReviewDiff,diffStatSummary,focusReviewDiff,handoffReviewReply,HandoffReview,readValidation,reviewRoles,reviewSource,validatorText,type Finding } from '../handoff-review.ts';
 import { HandoffRuntime } from '../handoff-runtime.ts';
 import { createFakePluginHost,makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
@@ -64,7 +64,8 @@ test('fresh per-model read-only attempts share the verified candidate and aggreg
     const a=store.db.prepare("SELECT requested,message,resume FROM handoff_attempts WHERE role=?").get(role) as {requested:string;message:string;resume:string};
     assert.equal(JSON.parse(a.requested).model,model);assert.equal(a.resume,'never');assert.match(a.message,/^\/plan /);
     for(const word of ['FULL CHANGE','SINCE R1','Native Verify'])assert.ok(a.message.includes(word));
-    if(role==='security')assert.match(a.message,/без|неприменима/);
+    if(role==='security')assert.match(a.message,/^\/plan \$aif-security-checklist\b[\s\S]*(?:not applicable|Git is disabled)/i);
+    assert.match(a.message,/HANDOFF_MODE: 1/);
     complete(role,report(role,files,role==='security'?[f]:[]));
   }
   const packet=await reviewer.collect(get(),c);assert.equal(packet!.items[0].id,'security.bad-auth');assert.equal(packet!.sources.length,3);
@@ -165,4 +166,308 @@ test('installed prepare receives exact snapshot diff including index-only bytes 
     }finally{process.env.PATH=originalPath;}
   }
   await assert.rejects(readFile(log),{code:'ENOENT'});
+});
+
+test('compactReviewDiff keeps small diffs verbatim, compacts oversized diffs skipping lockfiles and prioritizing focus files, and resume cancels oversized failed review attempts', async t => {
+  const small = '--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-old\n+new\n';
+  assert.equal(compactReviewDiff(small, ['app.ts'], 1000), small);
+
+  const lock = '--- a/package-lock.json\n+++ b/package-lock.json\n' + '+line\n'.repeat(500);
+  const regular = '--- a/src/a.ts\n+++ b/src/a.ts\n' + '+const a = 1;\n'.repeat(300);
+  const focused = '--- a/src/focus.ts\n+++ b/src/focus.ts\n+export const fixed = true;\n';
+  const huge = [lock, regular, focused].join('\n');
+  const compacted = compactReviewDiff(huge, ['package-lock.json', 'src/a.ts', 'src/focus.ts'], 2000, new Set(['src/focus.ts']));
+  assert.ok(compacted.length <= 2200);
+  assert.match(compacted, /package-lock\.json \(\+500\/-0, lockfile omitted\)/);
+  assert.match(compacted, /export const fixed = true/);
+  assert.doesNotMatch(compacted, /\+line\n\+line\n\+line/);
+
+  const h = createFakePluginHost({ pluginId: 'aif-chat', experimental_hostEntry: true, agentSkillIds: ['aif-chat'] });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const reviewer = new HandoffReview(store, h.bb);
+  const settings = resolveSettings({ providerId: 'codex', model: 'm', reasoningLevel: null }, { git: false });
+  const run = store.start({ threadId: 'owner', projectId: 'p', environmentId: 'e', hostId: 'h', branch: null, settings, request: 'req', messageId: 'm1', contextRefs: [], constraints: [] });
+  const moved = store.transition({ runId: run.id, phase: run.phase, revision: run.revision, eventId: 'rev', decision: 'rev', basis: 'rev' }, { phase: 'review', candidate: 'c1', planVersion: 'p1', reviewRound: 1 }, {
+    role: 'review', round: 1, taskId: null, selection: settings.reviewer!, message: 'X'.repeat(130_000), resume: 'never',
+  });
+  const bad = store.db.prepare("SELECT id FROM handoff_attempts WHERE runId=? AND role='review'").get(run.id) as { id: string };
+  store.db.prepare("UPDATE handoff_attempts SET state='failed' WHERE id=?").run(bad.id);
+  const { HandoffAttemptError } = await import('../handoff-store.ts');
+  store.pause(moved, new HandoffAttemptError(bad.id, 'Context overflow'));
+  const paused = store.get(run.id);
+  store.resume(paused, 'Повторить с компактным diff');
+  const resumed = store.get(run.id);
+  assert.equal((store.db.prepare('SELECT state FROM handoff_attempts WHERE id=?').get(bad.id) as { state: string }).state, 'cancelled');
+  assert.equal(reviewer.attempt(resumed, 'review', 1), undefined);
+});
+
+test('reviewSource and collect accept bare string blocker IDs and pre-prefixed item IDs without double prefixing', async t => {
+  const h = createFakePluginHost({ pluginId: 'aif-chat', experimental_hostEntry: true, agentSkillIds: ['aif-chat'] });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const reviewer = new HandoffReview(store, h.bb);
+  const model = { model: 'm', providerId: 'codex' as const, reasoningLevel: null };
+  const settings = resolveSettings(model, { git: false, tests: false, security: false });
+  const run = store.start({ threadId: 'owner', hostId: 'h', environmentId: 'e', projectId: 'p', branch: null, settings, request: 'app', contextRefs: [], constraints: [], messageId: 'm1' });
+  const m: Manifest = { version: 'v', entry: 'PLAN.md', format: 'x', documents: [{ path: 'PLAN.md', text: '[x]' }], tasks: [{ id: 1, title: 'app', phase: 1, source: 'plan', detail: 'app', dependsOn: [], kind: 'code', files: ['app.ts'], done: true }], verification: 'ok' };
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(run.id);
+  reviewer.save(run, 'execution', 'base', 'base');
+  reviewer.move(run, 'v', 'v', { phase: 'verify', taskId: '1', planVersion: 'v', candidate: 'new', verifyRound: 1 }, { role: 'verify', taskId: '1', round: 1, selection: model, message: 'verify' });
+  const v = reviewer.attempt(store.get(run.id), 'verify', 1)!;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent',threadId='v' WHERE id=?").run(v.id);
+  store.recordResult({ attemptId: v.id, runId: run.id, candidate: 'new', planVersion: 'v', taskId: '1' }, 'ok');
+  reviewer.save(store.get(run.id), 'verify', v.id, { decision: 'review' });
+  reviewer.move(store.get(run.id), 'r', 'r', { phase: 'review', reviewRound: 1 });
+  const c = { root: '/checkout', settings, brief: {}, read: async () => m, write: async () => m, capture: async () => 'new', diff: async () => ({ files: ['app.ts'], diff: 'diff' }), patch: async () => ({ id: '' }), apply: async () => {} };
+  assert.equal(await reviewer.collect(store.get(run.id), c), null);
+  const a = reviewer.attempt(store.get(run.id), 'review', 1)!;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent',threadId='r' WHERE id=?").run(a.id);
+  const reply = fence('handoff-review', {
+    candidate: 'new', round: 1, observations: 'Audit',
+    changes: [{ file: 'app.ts', taskId: '1', reason: 'fix', behavior: true }],
+    items: [{ ...f, id: 'review.R22' }, { ...f, id: 'R11' }],
+  }) + '\n' + fence('aif-gate-result', {
+    schema_version: 1, gate: 'review', status: 'fail', blocking: true,
+    affected_files: ['app.ts'],
+    blockers: ['review.R22', 'R11'],
+  });
+  store.recordResult({ attemptId: a.id, runId: run.id, candidate: 'new', planVersion: 'v', taskId: '1' }, reply);
+  const packet = await reviewer.collect(store.get(run.id), c);
+  assert.ok(packet);
+  assert.deepEqual(packet.items.map(i => i.id), ['review.R22', 'review.R11']);
+
+  const paused = reviewer.move(store.get(run.id), 'manual_review_required', a.id, { reason: 'External post-push check' });
+  reviewer.save(paused, 'manual', String(paused.revision), { reason: 'External post-push check', attempt: a.id });
+  await reviewer.owner(paused, { ...c, terminalCommit: async () => ({ status: 'not_required', sha: null }) }, 'approve_done', 'Accepted after manual review');
+  assert.equal(store.get(run.id).phase, 'done');
+  assert.equal(store.get(run.id).reason, 'Accepted after manual review');
+});
+
+test('compactReviewDiff handles candidateDiff worktree/index headers, binary blobs, and git diff cleanly, and oversized check resume clears review_prepared cache', async t => {
+  const candidateStyle = [
+    'diff worktree "src/a.ts" file 100644 h1 → file 100644 h2',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,1 +1,300 @@',
+    ...Array(200).fill('+const a = 1;'),
+    'diff index "src/a.ts" file 100644 h1 → file 100644 h3',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,1 +1,1 @@',
+    '+export const staged = true;',
+    'diff worktree "assets/logo.png" absent - - → file 100644 h4',
+    'Binary blobs - h4',
+    'before-base64 ',
+    'after-base64 ' + 'QUFB'.repeat(400),
+    'diff worktree "bun.lockb" file 100644 h5 → file 100644 h6',
+    'Binary blobs h5 h6',
+    'before-base64 ' + 'QkJC'.repeat(200),
+    'after-base64 ' + 'Q0ND'.repeat(200),
+    'diff worktree "src/focus.ts" file 100644 h7 → file 100644 h8',
+    '--- a/src/focus.ts',
+    '+++ b/src/focus.ts',
+    '@@ -1,1 +1,1 @@',
+    '+export const ok = true;',
+  ].join('\n');
+  const compactCandidate = compactReviewDiff(
+    candidateStyle,
+    ['src/a.ts', 'assets/logo.png', 'bun.lockb', 'src/focus.ts'],
+    2000,
+    new Set(['src/focus.ts']),
+  );
+  assert.doesNotMatch(compactCandidate, /unknown \(\+0\/-0\)/);
+  assert.match(compactCandidate, /- assets\/logo\.png \(binary omitted\)/);
+  assert.match(compactCandidate, /- bun\.lockb \(binary, lockfile omitted\)/);
+  assert.doesNotMatch(compactCandidate, /after-base64 QUFB/);
+  assert.match(compactCandidate, /diff worktree "src\/focus\.ts"/);
+  assert.match(compactCandidate, /export const ok = true/);
+
+  const gitDiff = [
+    'diff --git a/src/one.ts b/src/one.ts',
+    'index 111..222 100644',
+    '--- a/src/one.ts',
+    '+++ b/src/one.ts',
+    '@@ -1 +1,120 @@',
+    ...Array(120).fill('+const one = 1;'),
+    'diff --git a/src/two.ts b/src/two.ts',
+    'index 333..444 100644',
+    '--- a/src/two.ts',
+    '+++ b/src/two.ts',
+    '@@ -1 +1 @@',
+    '+const two = 2;',
+  ].join('\n');
+  const compactGit = compactReviewDiff(gitDiff, ['src/one.ts', 'src/two.ts'], 1800, new Set(['src/two.ts']));
+  assert.equal((compactGit.match(/^- src\/one\.ts /gm) ?? []).length, 1);
+  assert.equal((compactGit.match(/^- src\/two\.ts /gm) ?? []).length, 1);
+  assert.match(compactGit, /diff --git a\/src\/two\.ts b\/src\/two\.ts[\s\S]*const two = 2/);
+
+  const h = createFakePluginHost({ pluginId: 'aif-chat', experimental_hostEntry: true, agentSkillIds: ['aif-chat'] });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const settings = resolveSettings({ providerId: 'codex', model: 'm', reasoningLevel: null }, { git: false });
+  const run = store.start({ threadId: 'owner', projectId: 'p', environmentId: 'e', hostId: 'h', branch: null, settings, request: 'req', messageId: 'm2', contextRefs: [], constraints: [] });
+  const moved = store.transition({ runId: run.id, phase: run.phase, revision: run.revision, eventId: 'chk', decision: 'chk', basis: 'chk' }, { phase: 'review', candidate: 'c1', planVersion: 'p1', reviewRound: 1 }, {
+    role: 'check', round: 1, taskId: null, selection: settings.reviewer!, message: 'Y'.repeat(130_000), resume: 'never',
+  });
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'review_prepared','rev-attempt-1',?)").run(run.id, JSON.stringify({ huge: true }));
+  const bad = store.db.prepare("SELECT id FROM handoff_attempts WHERE runId=? AND role='check'").get(run.id) as { id: string };
+  store.db.prepare("UPDATE handoff_attempts SET state='failed' WHERE id=?").run(bad.id);
+  const { HandoffAttemptError } = await import('../handoff-store.ts');
+  store.pause(moved, new HandoffAttemptError(bad.id, 'Context overflow'));
+  store.resume(store.get(run.id), 'Повторить check');
+  assert.equal((store.db.prepare('SELECT state FROM handoff_attempts WHERE id=?').get(bad.id) as { state: string }).state, 'cancelled');
+  assert.equal(store.db.prepare("SELECT 1 FROM handoff_versions WHERE runId=? AND kind='review_prepared'").get(run.id), undefined);
+});
+
+test('canonical core: git=true Review sends stat-only summary without inline diff, deduplicates finding history, and focuses validator diff to finding files', async t => {
+  const historyRows = [
+    { version: 'r1/review.R1', value: JSON.stringify({ finding: { ...f, id: 'review.R1', text: 'First bug' }, decision: null }) },
+    { version: 'r1/review.R2', value: JSON.stringify({ finding: { ...f, id: 'review.R2', text: 'Second bug' }, decision: { id: 'review.R2', assessment: 'REAL', verdict: 'keep' } }) },
+    { version: 'r2/review.R1', value: JSON.stringify({ finding: { ...f, id: 'review.R1', text: 'First bug' }, decision: { id: 'review.R1', assessment: 'NOT_REAL', verdict: 'drop' } }) },
+    { version: 'r2/review.R2', value: JSON.stringify({ finding: { ...f, id: 'review.R2', text: 'Second bug updated' }, decision: { id: 'review.R2', assessment: 'REAL', verdict: 'keep' } }) },
+  ];
+  const deduped = JSON.parse(compactFindingHistory(historyRows));
+  assert.deepEqual(deduped.resolvedIds, ['review.R1']);
+  assert.equal(deduped.open.length, 1);
+  assert.equal(deduped.open[0].id, 'review.R2');
+  assert.equal(deduped.open[0].text, 'Second bug updated');
+
+  const multiDiff = [
+    'diff worktree "src/a.ts" file 100644 h1 → file 100644 h2',
+    '--- a/src/a.ts', '+++ b/src/a.ts', '@@ -1 +1 @@', '+SECRET_INLINE_BODY_A',
+    'diff worktree "src/b.ts" file 100644 h3 → file 100644 h4',
+    '--- a/src/b.ts', '+++ b/src/b.ts', '@@ -1 +1 @@', '+FOCUS_BODY_B',
+  ].join('\n');
+  const focused = focusReviewDiff(multiDiff, ['src/a.ts', 'src/b.ts'], new Set(['src/b.ts']), 10_000);
+  assert.match(focused, /FOCUS_BODY_B/);
+  assert.doesNotMatch(focused, /SECRET_INLINE_BODY_A/);
+  assert.match(diffStatSummary(multiDiff, ['src/a.ts', 'src/b.ts']), /- src\/a\.ts \(\+1\/-0\)/);
+
+  const h = createFakePluginHost({ pluginId: 'aif-chat', experimental_hostEntry: true, agentSkillIds: ['aif-chat'] });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const reviewer = new HandoffReview(store, h.bb);
+  const model = { model: 'm', providerId: 'codex' as const, reasoningLevel: null };
+  const settings = resolveSettings(model, { git: true, tests: false, security: false });
+  const run = store.start({ threadId: 'owner', hostId: 'h', environmentId: 'e', projectId: 'p', branch: 'main', settings, request: 'req', contextRefs: [], constraints: [], messageId: 'm-git' });
+  const m: Manifest = { version: 'v', entry: 'PLAN.md', format: 'x', documents: [{ path: 'PLAN.md', text: '[x]' }], tasks: [{ id: 1, title: 'app', phase: 1, source: 'plan', detail: 'app', dependsOn: [], kind: 'code', files: ['src/a.ts', 'src/b.ts'], done: true }], verification: 'ok' };
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(run.id);
+  reviewer.save(run, 'execution', 'base', 'base');
+  reviewer.move(run, 'v', 'v', { phase: 'verify', taskId: '1', planVersion: 'v', candidate: 'new', verifyRound: 1 }, { role: 'verify', taskId: '1', round: 1, selection: model, message: 'verify' });
+  const v = reviewer.attempt(store.get(run.id), 'verify', 1)!;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent',threadId='v' WHERE id=?").run(v.id);
+  store.recordResult({ attemptId: v.id, runId: run.id, candidate: 'new', planVersion: 'v', taskId: '1' }, 'ok');
+  reviewer.save(store.get(run.id), 'verify', v.id, { decision: 'review' });
+  reviewer.move(store.get(run.id), 'r', 'r', { phase: 'review', reviewRound: 1 });
+  const c = { root: '/checkout', settings, brief: {}, read: async () => m, write: async () => m, capture: async () => 'new', diff: async () => ({ files: ['src/a.ts', 'src/b.ts'], diff: multiDiff }), patch: async () => ({ id: '' }), apply: async () => {} };
+  assert.equal(await reviewer.collect(store.get(run.id), c), null);
+  const rev = reviewer.attempt(store.get(run.id), 'review', 1)!;
+  assert.match(rev.message, /Review scope rule:/);
+  assert.match(rev.message, /- src\/a\.ts \(\+1\/-0\)/);
+  assert.doesNotMatch(rev.message, /SECRET_INLINE_BODY_A/, 'git=true Review must not inline raw diff into initial prompt');
+  assert.doesNotMatch(rev.message, /FOCUS_BODY_B/, 'git=true Review must not inline raw diff into initial prompt');
+
+  // Previously resolved findings must NOT be resurrected as (confidence: low) when their basisFiles change later.
+  const reviewRoot = await reviewProject(t);
+  const helper = async (operation: 'prepare' | 'finish', payload: unknown) =>
+    JSON.parse(await reviewHelper({ root: reviewRoot, operation, payload: JSON.stringify(payload) }));
+  reviewer.save(store.get(run.id), 'finding', 'old-key/review.R01', {
+    finding: { ...f, id: 'review.R01', files: ['src/b.ts'], basisFiles: ['src/b.ts'] },
+    candidate: 'old-cand',
+    round: 1,
+    decision: { id: 'review.R01', assessment: 'NOT_REAL', verdict: 'drop', severity: 'unchanged', reason: 'Устранено в текущем кандидате.', evidence: 'fixed', basisFiles: ['src/b.ts'] },
+  });
+  const emptyPacket = {
+    sources: [{ role: 'review' as const, attempt: 'fresh-review-key', thread: 'r', draft: { candidate: 'new', round: 1, observations: 'Clean', changes: [], items: [], resolved: [] }, gate: null }],
+    items: [], base: 'base', candidate: 'new', round: 1, previous: null, files: ['src/a.ts', 'src/b.ts'], diff: multiDiff,
+  };
+  const validated = await reviewer.validate(store.get(run.id), { ...c, settings: { ...settings, check: false }, helper }, emptyPacket);
+  assert.ok(validated);
+  assert.equal(validated.items.length, 0, 'resolved finding must not be resurrected as (confidence: low)');
+  assert.equal(validated.finished.output.includes('review-validation-failed'), false);
+
+  // Comma-separated multi-task changes[].taskId (e.g. "1,2") expands cleanly and validates against tasks.
+  const multiTaskReply = fence('handoff-review', {
+    candidate: 'new', round: 1, observations: 'Shared helper',
+    changes: [{ file: 'src/shared.ts', taskId: '1,2', reason: 'Shared helper', behavior: true }],
+    items: [],
+  }) + '\n' + fence('aif-gate-result', {
+    schema_version: 1, gate: 'review', status: 'pass', blocking: false, affected_files: ['src/shared.ts'], blockers: [],
+  });
+  const parsedMulti = reviewSource('review', { ...rev, value: multiTaskReply }, store.get(run.id), ['src/shared.ts'], ['1', '2']);
+  assert.deepEqual(parsedMulti.draft.changes.map(ch => ch.taskId), ['1', '2']);
+
+  // Non-skill shell hints in suggested_next.command (e.g. "test-bench .") on FAIL are normalized to null,
+  // while actual skill bypass attempts (e.g. "/aif-commit") are still rejected.
+  const shellHintReply = fence('handoff-review', {
+    candidate: 'new', round: 1, observations: 'Bench pending',
+    changes: [],
+    items: [{ id: 'review.R19', section: 'critical', text: 'Bench not run', files: ['src/shared.ts'], input: 'bench', expected: 'pass', actual: 'exit 2', impact: 'untested', evidence: 'log', mandatory: true, basisFiles: ['src/shared.ts'], taskIds: [1] }],
+  }) + '\n' + fence('aif-gate-result', {
+    schema_version: 1, gate: 'review', status: 'fail', blocking: true, affected_files: ['src/shared.ts'],
+    blockers: [{ id: 'review.R19', severity: 'error', file: 'src/shared.ts', summary: 'Bench not run' }],
+    suggested_next: { command: 'test-bench .', reason: 'Run after push.' },
+  });
+  const parsedShellHint = reviewSource('review', { ...rev, value: shellHintReply }, store.get(run.id), ['src/shared.ts'], ['1', '2']);
+  assert.equal(parsedShellHint.gate?.suggested_next?.command, null);
+  assert.equal(parsedShellHint.gate?.suggested_next?.reason, 'Run after push.');
+
+  const bypassReply = shellHintReply.replace('"test-bench ."', '"/aif-commit"');
+  assert.throws(() => reviewSource('review', { ...rev, value: bypassReply }, store.get(run.id), ['src/shared.ts'], ['1', '2']), /suggested_next\.command/);
+
+  // Canonical closure-first convergence guard: if round 1 had blocker review.R1, and round 2 closes R1
+  // but introduces a brand-new blocker review.R2, Handoff stops rework ping-pong and escalates to manual review.
+  const cfRun = store.start({ threadId: 'cf-owner', hostId: 'h', environmentId: 'e', projectId: 'p', branch: null,
+    settings: resolveSettings(model, { git: true, check: false, tests: false, security: false, reviewLimit: 3 }),
+    request: 'cf', contextRefs: [], constraints: [], messageId: 'cf-start' });
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(cfRun.id);
+  const cfManifest: Manifest = { version: 'v1', entry: 'PLAN.md', format: 'x',
+    documents: [{ path: 'PLAN.md', text: '- [x] Task 1: app' }],
+    tasks: [{ id: 1, title: 'app', phase: 1, source: 'plan', detail: 'app', dependsOn: [], kind: 'code', files: ['src/a.ts'], done: true }],
+    verification: 'ok' };
+  reviewer.save(cfRun, 'execution', 'base', 'base');
+  reviewer.save(cfRun, 'review', 'previous', { round: 1, candidate: 'cand-r1' });
+  reviewer.save(cfRun, 'review_packet', 'att-r1', { candidate: 'cand-r1', round: 1, sources: [] });
+  reviewer.save(cfRun, 'review_finish', 'att-r1', {
+    candidate: 'cand-r1', items: [], decisions: [],
+    finished: { output: '', warnings: [], counters: {}, review: { items: [] } },
+    bbReply: { output: '', error: null, warning: null, gate: { schema_version: 1, gate: 'review', status: 'fail', blocking: true,
+      blockers: [{ id: 'review.R1', severity: 'error', file: 'src/a.ts', summary: 'Old bug' }], affected_files: ['src/a.ts'], suggested_next: null } },
+  });
+  reviewer.move(cfRun, 'fixture-v', 'ok', { phase: 'verify', taskId: '1', planVersion: 'v1', candidate: 'cand-r2', verifyRound: 1 },
+    { role: 'verify', taskId: '1', round: 1, selection: model, message: 'verify' });
+  const cfVer = reviewer.attempt(store.get(cfRun.id), 'verify', 1)!;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent',threadId='v' WHERE id=?").run(cfVer.id);
+  store.recordResult({ attemptId: cfVer.id, runId: cfRun.id, candidate: 'cand-r2', planVersion: 'v1', taskId: '1' }, 'Verify pass');
+  reviewer.save(store.get(cfRun.id), 'verify', cfVer.id, { decision: 'review' });
+  reviewer.move(store.get(cfRun.id), 'fixture-r2', cfVer.id, { phase: 'review', reviewRound: 2 });
+  const cfCtx = { root: '/checkout', settings: resolveSettings(model, { git: true, check: false, tests: false, security: false, reviewLimit: 3 }),
+    brief: {}, read: async () => cfManifest, write: async () => cfManifest, capture: async () => 'cand-r2',
+    diff: async () => ({ files: ['src/a.ts'], diff: 'diff --git a/src/a.ts b/src/a.ts\n+const x = 1;\n' }),
+    patch: async () => ({ id: '' }), apply: async () => {}, helper };
+  await reviewer.advance(store.get(cfRun.id), cfCtx);
+  const cfRev = reviewer.attempt(store.get(cfRun.id), 'review', 2)!;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent',threadId='r2' WHERE id=?").run(cfRev.id);
+  const cfReply = fence('handoff-review', {
+    candidate: 'cand-r2', round: 2, observations: 'R1 fixed, found new R2',
+    changes: [{ file: 'src/a.ts', taskId: '1', reason: 'fix', behavior: true }],
+    resolved: [{ id: 'review.R1', evidence: 'Fixed in src/a.ts', basisFiles: ['src/a.ts'] }],
+    items: [{ id: 'review.R2', section: 'critical', text: 'Brand new blocker', files: ['src/a.ts'],
+      input: 'in', expected: 'exp', actual: 'act', impact: 'imp', evidence: 'ev', mandatory: true, basisFiles: ['src/a.ts'], taskIds: [1] }],
+  }) + '\n' + fence('aif-gate-result', {
+    schema_version: 1, gate: 'review', status: 'fail', blocking: true, affected_files: ['src/a.ts'],
+    blockers: [{ id: 'review.R2', severity: 'error', file: 'src/a.ts', summary: 'Brand new blocker' }],
+    suggested_next: { command: '/aif-fix', reason: 'Fix R2' },
+  });
+  store.recordResult({ attemptId: cfRev.id, runId: cfRun.id, candidate: 'cand-r2', planVersion: 'v1', taskId: '1' }, cfReply);
+  await reviewer.advance(store.get(cfRun.id), cfCtx);
+  const afterCf = store.get(cfRun.id);
+  assert.equal(afterCf.phase, 'review', 'closure-first must stop rework ping-pong in review phase');
+  assert.match(afterCf.reason ?? '', /Все прежние блокеры Review закрыты.*review\.R2/);
+  assert.ok(reviewer.read(afterCf, 'manual', String(afterCf.revision)), 'closure-first must save manual review pause');
 });

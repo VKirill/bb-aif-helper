@@ -160,6 +160,31 @@ test('owner can route an ambiguous Verify finding to a specific task from the ma
   assert.equal(attempt.taskId,'1');assert.match(attempt.message,/app1\.js/);assert.doesNotMatch(attempt.message,/app2\.js/);
 });
 
+test('owner can trigger reverify from a manual Verify pause to run a fresh Verify attempt with room for fix',async t=>{
+  const h=createFakePluginHost({pluginId:'aif-chat',experimental_hostEntry:true,agentSkillIds:['aif-chat']});
+  t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
+  const store=new HandoffStore(h.bb.storage.database(),h.bb.log),review=new HandoffReview(store,h.bb);
+  const settings=resolveSettings({providerId:'codex',model:'test',reasoningLevel:null},{git:false});
+  const m:Manifest={entry:'PLAN.md',version:'progress',format:'x',documents:[{path:'PLAN.md',text:'[x]'}],verification:'check',
+    tasks:[{id:1,title:'output',source:'PLAN.md',detail:'Проверка: `node --check app1.js`',done:true,dependsOn:[],phase:1,files:['app1.js'],kind:'code'}]};
+  const r=store.start({threadId:'owner',projectId:'p',environmentId:'e',hostId:'h',branch:null,settings,request:'app',messageId:'r',contextRefs:[],constraints:[]});
+  const run=store.transition({runId:r.id,revision:1,phase:'grilling',eventId:'case',decision:'fixture',basis:'Verify'},
+    {phase:'verify',taskId:'1',candidate:'cand1',planVersion:m.version,verifyRound:3,verifyLimit:3,reason:'Нет подтверждения чтения всех документов Run.'},
+    undefined,{checkout:'/p',artifact:'/p/plan',exists:false});
+  const c={root:'/p',settings,brief:{},read:async()=>m,capture:async()=>'cand1',write:async()=>m,diff:async()=>({diff:'',files:[]}),patch:async()=>({id:''}),apply:async()=>{}};
+  await assert.rejects(review.owner(run,c,'reverify',''),/только на паузе этапа Verify/);
+  review.save(run,'manual',String(run.revision),{reason:'Нет подтверждения чтения всех документов Run.'});
+  await assert.rejects(review.owner(run,{...c,capture:async()=>'cand2'},'reverify',''),/Кандидат изменился/);
+  await review.owner(run,c,'reverify','Повторный Verify');
+  const next=store.get(r.id);
+  assert.equal(next.phase,'verify');
+  assert.equal(next.verifyRound,4);
+  assert.equal(next.verifyLimit,5);
+  assert.equal(next.reason,null);
+  assert.equal(review.read(next,'manual',String(next.revision)),null);
+  assert.equal((store.db.prepare("SELECT COUNT(*) as n FROM handoff_attempts WHERE runId=? AND role='coder'").get(r.id) as {n:number}).n,0);
+});
+
 test('terminal cleanup releases only the specified Run and can be replayed',async t=>{
   const root=await mkdtemp(join(tmpdir(),'cleanup-project-')),storage=await mkdtemp(join(tmpdir(),'cleanup-store-'));
   t.after(async()=>{for(const p of [root,storage])await rm(p,{recursive:true,force:true});});

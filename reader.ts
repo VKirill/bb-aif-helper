@@ -10,6 +10,7 @@ import { BUILD_FILES, DOCKER_FILES, readinessSteps, type ReadinessFacts } from '
 import { BASIC_PLAN_ROOTS, usesBasicWorkflow, isCompletedPlan } from './basic-workflow.ts';
 import { planVerification } from './plan-verification.ts';
 import { planSettings, supportsAif222 } from './aif222.ts';
+import { DEFAULT_PROJECT_GIT, projectGitSchema, type ProjectGit } from './handoff-settings.ts';
 
 const exec = promisify(execFile);
 const MAX_FILE = 1024 * 1024;
@@ -225,27 +226,50 @@ async function upstream(repo: string, ref: string, signal?: AbortSignal): Promis
   return result;
 }
 
-export async function installedHandoffSkill(read: Reader, name: string) {
-  const meta = await read.json('.ai-factory.json') ?? {};
-  const installs = Array.isArray(meta.agents) ? meta.agents : [meta];
-  for (const id of ['codex','codex-app','universal']) {
-    const install = installs.find((item: any) => (item?.id ?? item?.agent) === id);
-    if (!install?.skillsDir) continue;
-    const rel = safeRelative(install.skillsDir + '/' + name);
-    const text = await read.skill(rel + '/SKILL.md', meta);
-    if (text) return { text, rel };
+export async function findSkillInstall(read: Reader, meta: Record<string, any> | null, skillName: string, preferredIds: readonly string[] = ['codex', 'codex-app', 'universal']) {
+  const installs = Array.isArray(meta?.agents) ? meta.agents : meta ? [meta] : [];
+  const ordered = [
+    ...preferredIds.map(id => installs.find((item: any) => (item?.id ?? item?.agent) === id)).filter(Boolean),
+    ...installs.filter((item: any) => !preferredIds.includes(item?.id ?? item?.agent)),
+  ];
+  const seen = new Set<string>();
+  for (const install of ordered) {
+    if (!install?.skillsDir || typeof install.skillsDir !== 'string') continue;
+    const dir = safeRelative(`${install.skillsDir}/${skillName}`);
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    const skill = await read.skill(`${dir}/SKILL.md`, meta ?? {});
+    if (skill) return { install, dir, skill };
   }
   return null;
 }
 
-export async function handoffEntryFacts({ root, gitEnabled, inspectExplore = true }: { root: string; gitEnabled: boolean; inspectExplore?: boolean }) {
+export async function installedHandoffSkill(read: Reader, name: string) {
+  const meta = await read.json('.ai-factory.json') ?? {};
+  const found = await findSkillInstall(read, meta, name);
+  return found ? { text: found.skill, rel: found.dir } : null;
+}
+
+export async function handoffEntryFacts({ root, gitEnabled, baseBranch, inspectExplore = true }: { root: string; gitEnabled: boolean; baseBranch?: string; inspectExplore?: boolean }) {
   const branch = gitEnabled ? (await git(root, ['branch','--show-current'])) || null : null;
+  let gitError: string | null = null;
+  if (gitEnabled) {
+    const headCommit = await git(root, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}']);
+    if (!headCommit) {
+      gitError = 'Текущий коммит Git (HEAD) отсутствует или повреждён в этом репозитории. Почините Git или отключите Git в настройках «Цикл Handoff».';
+    } else if (baseBranch) {
+      const baseCommit = await git(root, ['rev-parse', '--verify', '--end-of-options', `${baseBranch}^{commit}`]);
+      if (!baseCommit) {
+        gitError = `Базовая ветка Git «${baseBranch}» не найдена или повреждена в этом репозитории. Почините Git, укажите другую базовую ветку или отключите Git в настройках «Цикл Handoff».`;
+      }
+    }
+  }
   let skill: string | null = null;
   if (inspectExplore) {
     const read = new Reader(await fs.realpath(root));
-    skill = (await installedHandoffSkill(read,'aif-explore'))?.text ?? null;
+    skill = (await installedHandoffSkill(read, 'aif-explore'))?.text ?? null;
   }
-  return { explore: !!skill, grilling: !!skill?.includes('<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->'), branch };
+  return { explore: !!skill, grilling: !!skill?.includes('<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->'), branch, ...(gitError ? { gitError } : {}) };
 }
 
 export async function inheritedVerifyMode(root: string) {
@@ -254,6 +278,34 @@ export async function inheritedVerifyMode(root: string) {
   return mode === 'strict' || mode === 'lenient' ? mode as 'strict' | 'lenient' : 'normal';
 }
 
+export async function inheritedGitOverrides(root: string): Promise<Partial<ProjectGit>> {
+  const text = await new Reader(await fs.realpath(root)).read('.ai-factory/config.yaml');
+  if (!text) return {};
+  let parsed: Record<string, any>;
+  try {
+    parsed = parseYaml(text);
+  } catch {
+    return {};
+  }
+  const raw = parsed.git;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const overrides: Partial<ProjectGit> = {};
+  if (typeof raw.enabled === 'boolean') overrides.git = raw.enabled;
+  const baseRaw = typeof raw.base_branch === 'string' ? raw.base_branch.trim() : '';
+  const baseParsed = baseRaw ? projectGitSchema.shape.baseBranch.safeParse(baseRaw) : null;
+  if (baseParsed?.success) overrides.baseBranch = baseParsed.data;
+  if (typeof raw.create_branches === 'boolean') overrides.createPlanBranch = raw.create_branches;
+  const prefixParsed = typeof raw.branch_prefix === 'string'
+    ? projectGitSchema.shape.branchPrefix.safeParse(raw.branch_prefix)
+    : null;
+  if (prefixParsed?.success) overrides.branchPrefix = prefixParsed.data;
+  if (typeof raw.skip_push_after_commit === 'boolean') overrides.skipPushPrompt = raw.skip_push_after_commit;
+  return overrides;
+}
+
+export async function inheritedGitConfig(root: string): Promise<ProjectGit> {
+  return projectGitSchema.parse({ ...DEFAULT_PROJECT_GIT, ...(await inheritedGitOverrides(root)) });
+}
 export async function collectSnapshot(input: HostInput, signal?: AbortSignal): Promise<Snapshot> {
   const root = await fs.realpath(input.root);
   if (!(await fs.stat(root)).isDirectory()) throw new Error('Рабочая папка недоступна.');
@@ -298,7 +350,9 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     if ('fix_mode' in workflow && mode !== workflow.fix_mode) s.diagnostics.push('workflow.fix_mode некорректен; AI Factory использует ask.');
     if ('fix_patch' in workflow && typeof workflow.fix_patch !== 'boolean') s.diagnostics.push('workflow.fix_patch должен быть boolean; AI Factory использует true.');
   }
-  let agent = installs.find((v: any) => v.id === input.runtime);
+  const normalizedRuntime = input.runtime === 'claude-code' ? 'claude' : input.runtime;
+  let agent = installs.find((v: any) => v.id === normalizedRuntime);
+  if (agent && input.runtime !== normalizedRuntime) s.runtime = normalizedRuntime;
   // AI Factory can register the shared .agents/skills target as codex or universal,
   // while BB exposes the same Codex installation as codex-app. Prefer exact IDs;
   // never borrow another runtime's private skill directory.
@@ -497,8 +551,17 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
       if (!selected) {
         let archived = false;
         let missingPlan = false;
+        let researchArtifact = false;
+        if (s.profile !== 'invalid') {
+          const researchFile = safeRelative(str(paths.research) ?? '.ai-factory/RESEARCH.md');
+          const researchParent = path.posix.dirname(researchFile);
+          const researchBundleRoot = researchParent === '.' ? 'research' : `${researchParent}/research`;
+          const scoutRoot = '.ai-factory/scout';
+          researchArtifact = rel === researchFile || rel === researchBundleRoot || rel.startsWith(`${researchBundleRoot}/`)
+            || rel === scoutRoot || rel.startsWith(`${scoutRoot}/`);
+        }
         const changeRoot = native ? `${safeRelative(openRoot)}/changes/` : '';
-        if (native && s.profile !== 'invalid' && rel.startsWith(changeRoot)) {
+        if (!researchArtifact && native && s.profile !== 'invalid' && rel.startsWith(changeRoot)) {
           const entry = rel.slice(changeRoot.length);
           const direct = entry.match(/^archive\/(\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9._-]{0,199})(?:\/tasks\.md)?$/);
           if (direct) archived = await readPlan(`${changeRoot}archive/${direct[1]}/tasks.md`) !== null;
@@ -511,7 +574,7 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
               if (matches.length === 1) archived = await readPlan(`${changeRoot}archive/${matches[0].name}/tasks.md`) !== null;
             }
           }
-        } else if (!native && !usesBasicWorkflow(s) && s.profile !== 'invalid') {
+        } else if (!researchArtifact && !native && !usesBasicWorkflow(s) && s.profile !== 'invalid') {
           const fastPlan = safeRelative(str(paths.plan) ?? '.ai-factory/PLAN.md');
           const fixPlan = safeRelative(str(paths.fix_plan) ?? '.ai-factory/FIX_PLAN.md');
           const activePlanRoot = safeRelative(planRoot);
@@ -551,11 +614,13 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
             }
           }
         }
-        if (!archived && !missingPlan && !usesBasicWorkflow(s)) throw new Error('Выбранный план/change не найден в допустимых артефактах.');
+        if (!archived && !missingPlan && !researchArtifact && !usesBasicWorkflow(s)) throw new Error('Выбранный план/change не найден в допустимых артефактах.');
         s.selectionReset = true;
         s.diagnostics.push(archived
           ? 'Выбранный план/change найден в архиве; выбор сброшен. Архив не подтверждает актуальный PASS.'
-          : 'Ранее выбранный план не найден; выбор сброшен. Доступно исследование и составление нового плана.');
+          : researchArtifact
+            ? 'Передан файл исследования/разведки, а не план; выбор плана сброшен.'
+            : 'Ранее выбранный план не найден; выбор сброшен. Доступно исследование и составление нового плана.');
       }
     }
     if (!selected && !input.target && branch && !usesBasicWorkflow(s)) {

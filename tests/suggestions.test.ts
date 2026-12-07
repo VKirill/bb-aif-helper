@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractAifCommands, extractAifInvocations, analyzeReply, chipDraft, isCommandDraft, nextStepItems, withTopic, rulesSyncCommand } from '../suggestions.ts';
+import { extractAifCommands, extractAifInvocations, analyzeReply, chipDraft, compactSuggestionLabel, isCommandDraft, nextStepItems, withTopic, rulesSyncCommand } from '../suggestions.ts';
 
 test('stale generated rules use only an exact, scoped sync invocation in completed code', () => {
   const command = 'ai-factory aifhub-mode sync --change "268-demo" --json';
@@ -317,4 +317,16 @@ test('commas inside code spans and fenced code blocks stay in the command argume
   assert.deepEqual(extractAifInvocations('Далее /aif-mode sync, затем /aif-commit.'), [
     { id: 'aif-mode', command: 'aif-mode sync' }, { id: 'aif-commit', command: 'aif-commit' },
   ]);
+});
+
+test('compactSuggestionLabel shortens AI Factory and BB plan paths while keeping normal commands unchanged', () => {
+  for (const unchanged of ['/aif-fix', '/aif-improve', '/aif-scout "topic"', '/aif-review 3554a6451']) {
+    assert.equal(compactSuggestionLabel(unchanged), unchanged);
+  }
+  assert.equal(compactSuggestionLabel('/aif-verify "@.ai-factory/FIX_PLAN.md"'), '/aif-verify FIX_PLAN.md');
+  assert.equal(compactSuggestionLabel('$aif-implement "@.ai-factory/plans/my-plan.md" --strict'), '$aif-implement my-plan.md --strict');
+  assert.equal(compactSuggestionLabel('/aif-verify "@.ai-factory/plans/my-feature/index.md"'), '/aif-verify my-feature/index.md');
+  assert.equal(compactSuggestionLabel('/aif-implement .ai-factory\\plans\\foo.md'), '/aif-implement foo.md');
+  assert.equal(compactSuggestionLabel('/aif-implement .ai-factory\\\\plans\\\\foo.md'), '/aif-implement foo.md');
+  assert.equal(compactSuggestionLabel('/aif-implement .bb-aif-helper/plans/bar.md'), '/aif-implement bar.md');
 });

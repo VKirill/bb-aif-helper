@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, rm, readFile, lstat, open, rename, unlink, copyFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, realpath, lstat, open, rename, unlink, copyFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Reader, safeRelative } from './reader.ts';
@@ -14,13 +14,13 @@ const exec = promisify(execFile);
 export async function checkpointGroup({root,docs,branch,accepted}: {root:string;docs:Manifest['documents'];branch:string;accepted?:{runId:string;base:string;candidate:string;proof:Proof}},storage?:string) {
   const cmd = async (cwd:string,args:string[],index?:string) => (await exec('git',['--no-optional-locks','--literal-pathspecs','-C',cwd,...args],
     { timeout:30000,maxBuffer:16<<20,env:index ? {...process.env,GIT_INDEX_FILE:index}:process.env })).stdout;
-  const top=(await cmd(root,['rev-parse','--show-toplevel'])).trim();
+  const top=await realpath((await cmd(root,['rev-parse','--show-toplevel'])).trim());
   const head=async()=> (await cmd(top,['rev-parse','HEAD'])).trim();
   const branchName=async()=> (await cmd(top,['branch','--show-current'])).trim();
   if (await branchName()!==branch) throw new Error('Ветка изменилась перед запуском группы.');
   const base=await head();
   const owned=new Map<string,string>();
-  const read=new Reader(root);
+  const read=new Reader(await realpath(root));
   for(const d of docs) {
     const file=await read.resolve(safeRelative(d.path));
     if (!(await lstat(file)).isFile() || !(await readFile(file)).equals(Buffer.from(d.text))) throw new Error('Изменилась редакция плана: '+d.path);

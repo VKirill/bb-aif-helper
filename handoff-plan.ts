@@ -83,14 +83,16 @@ function section(doc: string, heading: RegExp, preserveIndent = false) {
 }
 
 async function installedFormat(read: Reader) {
-  const skill = await installedHandoffSkill(read,'aif-plan');
+  const skill = await installedHandoffSkill(read, 'aif-plan');
   if (!skill) throw new Error('В проекте отсутствует aif-plan.');
-  const dir = await realpath(path.join(read.root,skill.rel,'references'));
-  const formats = await Promise.all(['TASK-FORMAT','ULTRA-FORMAT'].map(async name =>
-    (await read.read(path.relative(read.root,path.join(dir,name + '.md')).split(path.sep).join('/')) ?? '').replace(/\r\n/g,'\n')));
-  if (!/^version: 1\.\d+\.\d+\s*$/m.test(skill.text) || !formats[0].includes('## Settings') || !formats[1].includes('## Phase Index'))
+  const dir = await realpath(path.join(read.root, skill.rel, 'references'));
+  const [taskFormat, ultraFormat] = await Promise.all(['TASK-FORMAT', 'ULTRA-FORMAT'].map(async name =>
+    (await read.read(path.relative(read.root, path.join(dir, name + '.md')).split(path.sep).join('/')) ?? '').replace(/\r\n/g, '\n')));
+  const validTask = !!taskFormat && (/##\s+Settings/i.test(taskFormat) || (/##\s+Tasks/i.test(taskFormat) && /Files:|Depends on/i.test(taskFormat)));
+  const validUltra = !!ultraFormat && (/##\s+Phase Index/i.test(ultraFormat) || (/index\.md/i.test(ultraFormat) && /aif:plan-mode:ultra/i.test(ultraFormat)));
+  if (!/^version:\s*1\.\d+\.\d+\s*$/m.test(skill.text) || !validTask || !validUltra)
     throw new Error('Установленная версия шаблона aif-plan не поддерживается.');
-  return 'aif-plan/1.0.0:' + formats.map(digest).join(':');
+  return 'aif-plan/1.0.0:' + digest(taskFormat) + ':' + digest(ultraFormat);
 }
 
 export function taskCheckCommands(manifest: Manifest, tasks = manifest.tasks) {

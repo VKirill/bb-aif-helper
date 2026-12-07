@@ -27,6 +27,19 @@ test('direct planning ignores Explore files; research uses the Codex installatio
   await assert.rejects(handoffEntryFacts({root,gitEnabled:false}),/1 MiB/);
 });
 
+test('handoffEntryFacts discovers Claude-only AI Factory installations without requiring Codex', async t => {
+  const {mkdtemp,mkdir,writeFile,rm} = await import('node:fs/promises');
+  const {tmpdir} = await import('node:os');
+  const {join} = await import('node:path');
+  const root = await mkdtemp(join(tmpdir(),'handoff-entry-claude-'));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  await writeFile(join(root,'.ai-factory.json'),JSON.stringify({agents:[{id:'claude',skillsDir:'.claude/skills'}]}));
+  const folder = join(root,'.claude/skills/aif-explore');
+  await mkdir(folder,{recursive:true});
+  await writeFile(join(folder,'SKILL.md'),'# Explore\n<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->');
+  assert.deepEqual(await handoffEntryFacts({root,gitEnabled:false}),{explore:true,grilling:true,branch:null});
+});
+
 for (const nativeGrilling of [true,false]) test(`one accepted Enter and interview continuation after reload, native Grilling=${nativeGrilling}`, async t => {
   const parent = 'thr_entry', neighbor = 'thr_neighbor';
   let live = createFakePluginHost({ pluginId: 'aif-chat', experimental_hostEntry: true, agentSkillIds: [...PLUGIN_SKILLS],
@@ -87,17 +100,17 @@ for (const nativeGrilling of [true,false]) test(`one accepted Enter and intervie
   pending = false;
   await tick();
   assert.equal((await rpc('handoffMode')).mode,'armed');
-  assert.deepEqual(updates,[{ threadId: parent, ...planner }]);
+  assert.deepEqual(updates,[],'arming Handoff must preserve the user thread model');
   assert.doesNotMatch(await instructions(neighbor) ?? '', /--grilling/);
-  // A resumed Codex session can keep its original developer instructions.
   const activation = (await rpc('handoffMode')).activation;
   const itemId = parent + '/' + activation;
   const mention = live.harness.inspection.registrations.mentionProviders.find(p => p.id === 'handoff')!;
   assert.ok(mention);
   const context = (await mention.resolve(itemId)).context;
   function checkSources(configuration: string, markedInput: string) {
-    assert.match(configuration, /@Handoff/);
-    assert.ok(!configuration.includes(grillingText),'agent configuration must not repeat the embedded skill');
+    assert.match(configuration, /\$aif-explore --grilling/);
+    assert.match(configuration, /handoff-brief/);
+    assert.equal(configuration.split(grillingText).length - 1,nativeGrilling ? 0 : 1);
     assert.match(markedInput, /\$aif-explore --grilling/);
     assert.match(markedInput, /handoff-brief/);
     assert.equal(markedInput.split(grillingText).length - 1,nativeGrilling ? 0 : 1);
@@ -159,9 +172,9 @@ for (const nativeGrilling of [true,false]) test(`one accepted Enter and intervie
   }
   stopped.length = 0;
   assert.equal((await rpc('stopHandoff',{ toAif:true })).mode,'off');
-  assert.deepEqual(stopped.sort(),[...children,parent].sort());
+  assert.deepEqual(stopped.sort(),[...children].sort());
   assert.equal(store.get(run.id).phase,'stopped');
-  assert.deepEqual(updates.at(-1),{ threadId: parent, model:'old', reasoningLevel:'low' });
+  assert.deepEqual(updates,[],'stopping Handoff must preserve the user thread model');
   assert.match(await instructions(parent) ?? '', /AI Factory mode/);
   assert.doesNotMatch(await instructions(neighbor) ?? '', /AI Factory mode/);
   assert.equal((await rpc('enableHandoff',{ previous })).mode,'armed');
@@ -373,4 +386,246 @@ test('research choices survive reload only in their thread; direct Enter reserve
   assert.equal(m.research.offered,false);
   assert.equal(m.planner.model,'planner');
   assert.doesNotMatch(await prompt('research',m.activation),/--grilling/);
+});
+
+test('per-composer Handoff drafts isolate sibling composers (B→A order), accept bottom-picker execution, keep sibling drafts independent on cancel, and never hijack manual @AI Factory', async t => {
+  const planner = { providerId: 'codex', model: 'planner', reasoningLevel: 'high' };
+  const thread = (id: string) => makeThreadResponse({ id, projectId: 'project', environmentId: 'env', providerId: 'codex', status: 'idle', runtime: { displayStatus: 'idle' } });
+  const draftRows = new Map<string, any[]>();
+  const live = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
+    experimental_callHostRpc: async ({ method }) => {
+      if (method === 'handoffConfig') return 'normal';
+      if (method === 'handoffEntryFacts') return { explore: true, grilling: true, branch: 'main' };
+      if (method === 'planDestination') return { checkout: '/project', artifact: '/project/PLAN.md', entry: 'PLAN.md', exists: false, layout: 'classic', base: null, branch: null, prepared: false, plan: 'PLAN.md', plans: 'plans' };
+      if (method === 'preparePlanBranch') return { ok: true };
+      throw new Error(method);
+    },
+  });
+  t.after(() => live.harness.lifecycle.dispose());
+  live.harness.sdk.stub('threads.get', ({ threadId }: { threadId: string }) => thread(threadId));
+  live.harness.sdk.stub('threads.list', () => []);
+  live.harness.sdk.stub('threads.interactions.list', () => []);
+  live.harness.sdk.stub('threads.defaultExecutionOptions', () => planner);
+  live.harness.sdk.stub('threads.update', ({ threadId }: { threadId: string }) => thread(threadId));
+  live.harness.sdk.stub('threads.stop', () => ({ ok: true }));
+  live.harness.sdk.stub('threads.events.list', (q: { threadId: string; afterSeq?: string; order: string; limit: string; types?: string[] }) => {
+    const events = (draftRows.get(q.threadId) ?? [])
+      .filter(e => e.seq > Number(q.afterSeq ?? 0) && (!q.types || q.types.includes(e.type)));
+    return (q.order === 'desc' ? events.reverse() : events).slice(0, Number(q.limit));
+  });
+  live.harness.sdk.stub('environments.get', () => ({ id: 'env', projectId: 'project', hostId: 'host', path: '/project', status: 'ready', lifecycle: { phase: 'active' } }));
+  live.harness.sdk.stub('providers.models', async ({ providerId }: { providerId?: string } = {}) => ({
+    providers: [{ id: 'codex', available: true }, { id: 'antigravity', available: true }],
+    models: providerId === 'antigravity'
+      ? [{ model: 'gemini-4-neon', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }]
+      : [{ model: planner.model, isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+  }));
+  await plugin(live.bb);
+
+  const hook = live.harness.inspection.registrations.hooks['message.dispatch']!;
+  const configure = (id: string) => live.harness.behavior.resolveAgentConfiguration(
+    makePluginAgentConfigurationContext({ thread: { id }, project: { id: 'project' } }),
+  );
+  const plainDispatch = (id: string, text: string) => makeMessageDispatchHookContext({
+    thread: { id, status: 'pending' }, project: { id: 'project' }, initiator: 'user',
+    senderThreadId: null, parentThreadId: null, requestedExecution: planner,
+    input: { text, blocks: [{ type: 'text', text, mentions: [] }] },
+  });
+  const draftDispatch = (id: string, draftId: string, body: string, execution = planner) => {
+    const text = '@Handoff' + body;
+    const resource = { kind: 'plugin' as const, pluginId: 'aif-chat', itemId: 'handoff:draft/' + draftId, label: 'Handoff' };
+    return makeMessageDispatchHookContext({
+      thread: { id, status: 'pending' }, project: { id: 'project' }, initiator: 'user',
+      senderThreadId: null, parentThreadId: null, requestedExecution: execution,
+      input: { text, blocks: [{ type: 'text', text, mentions: [{ start: 0, end: 8, resource }] }] },
+    });
+  };
+
+  // 1. Arm draft A in composer A, then send an ordinary message from sibling composer B FIRST (B→A order).
+  const draftA = await live.harness.behavior.callRpc('prepareHandoffDraft', {
+    projectId: 'project', previous: planner, research: { explore: true, grilling: true },
+  }) as { id: string };
+  assert.equal((await hook(plainDispatch('composer-b', 'Обычный вопрос в Б'))).action, 'proceed');
+  const cfgB = await configure('composer-b');
+  assert.deepEqual(cfgB.tools, [], 'ordinary composer B must NOT be hijacked by armed composer A');
+  assert.deepEqual(cfgB.skills, []);
+  assert.equal(cfgB.instructions ?? '', '');
+
+  // 2. Manual @AI Factory in composer C while draft A is armed must NOT be hijacked by draft A.
+  const aifResource = { kind: 'plugin' as const, pluginId: 'aif-chat', itemId: 'aif-mode:aif-mode', label: 'AI Factory' };
+  const aifText = '@AI Factory проверь статус';
+  assert.equal((await hook(makeMessageDispatchHookContext({
+    thread: { id: 'composer-c', status: 'pending' }, project: { id: 'project' }, initiator: 'user',
+    senderThreadId: null, parentThreadId: null, requestedExecution: planner,
+    input: { text: aifText, blocks: [{ type: 'text', text: aifText, mentions: [{ start: 0, end: 11, resource: aifResource }] }] },
+  }))).action, 'proceed');
+  const cfgC = await configure('composer-c');
+  assert.deepEqual(cfgC.tools.map((tool: any) => tool.name), ['aif_chat_status']);
+  assert.deepEqual(cfgC.skills, [...PLUGIN_SKILLS]);
+
+  // 3. Preparing and cancelling a sibling draft A2 must NOT cancel or suppress draft A.
+  const draftA2 = await live.harness.behavior.callRpc('prepareHandoffDraft', {
+    projectId: 'project', previous: planner, research: { explore: false },
+  }) as { id: string };
+  assert.deepEqual(await live.harness.behavior.callRpc('cancelHandoffDraft', { projectId: 'project', id: draftA2.id }), { ok: true });
+  assert.equal((await hook(draftDispatch('composer-a2-after-cancel', draftA2.id, 'отменённый черновик'))).action, 'reject');
+
+  // 4. Now composer A submits with draftA.id AND an alternate bottom-picker provider/model — accepted cleanly without HTTP 409.
+  const altExec = { providerId: 'antigravity', model: 'gemini-4-neon', reasoningLevel: 'high' };
+  const dispatchA = draftDispatch('composer-a', draftA.id, 'Ускорить кластеризацию', altExec);
+  assert.equal((await hook(dispatchA)).action, 'proceed');
+  const cfgA = await configure('composer-a');
+  assert.deepEqual(cfgA.tools.map((tool: any) => tool.name), ['handoff_start']);
+  assert.match(cfgA.instructions ?? '', /handoff_start/);
+
+  draftRows.set('composer-a', [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'r-a', target: { kind: 'thread-start' }, initiator: 'user', input: dispatchA.input.blocks, execution: altExec } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'r-a' }, data: { clientRequestId: 'r-a', providerThreadId: 's-a' } },
+  ]);
+  const altInstructions = await live.harness.behavior.callAgentTool('handoff_start', {}, { threadId: 'composer-a', projectId: 'project' });
+  assert.match(String(altInstructions), /\/aif-explore --grilling/);
+  await live.harness.behavior.emitThreadEvent('experimental_thread.events', {
+    thread: makeThreadResponse({ ...thread('composer-a'), status: 'idle' }), sequence: 2,
+  });
+  const altRun = await live.harness.behavior.callRpc('handoffStatus', { threadId: 'composer-a' }) as { request: string; phase: string };
+  assert.equal(altRun.request, 'Ускорить кластеризацию');
+  assert.equal(altRun.phase, 'grilling');
+});
+
+test('stopping Handoff on a thread in error status completes immediately without deadlocking and arming never overwrites thread model', async t => {
+  const planner = { providerId: 'acp-antigravity', model: 'claude-opus-5.5', reasoningLevel: 'medium' };
+  let threadStatus: 'idle' | 'error' = 'idle';
+  const updateCalls: unknown[] = [];
+  const makeErrThread = () => makeThreadResponse({
+    id: 'thr-err', projectId: 'project', environmentId: 'env', providerId: 'acp-antigravity',
+    status: threadStatus, runtime: { displayStatus: threadStatus },
+  });
+  const live = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
+    experimental_callHostRpc: async ({ method }) => {
+      if (method === 'handoffConfig') return 'normal';
+      if (method === 'handoffEntryFacts') return { explore: true, grilling: true, branch: 'main' };
+      throw new Error(method);
+    },
+  });
+  t.after(() => live.harness.lifecycle.dispose());
+  live.harness.sdk.stub('threads.get', () => makeErrThread());
+  live.harness.sdk.stub('threads.list', () => [makeErrThread()]);
+  live.harness.sdk.stub('threads.interactions.list', () => []);
+  live.harness.sdk.stub('threads.defaultExecutionOptions', () => ({ model: 'gemini-4-neon', reasoningLevel: 'high' }));
+  live.harness.sdk.stub('threads.update', (arg: unknown) => { updateCalls.push(arg); return makeErrThread(); });
+  live.harness.sdk.stub('threads.stop', () => ({ ok: true }));
+  live.harness.sdk.stub('threads.events.list', () => []);
+  live.harness.sdk.stub('environments.get', () => ({ id: 'env', projectId: 'project', hostId: 'host', path: '/project', status: 'ready', lifecycle: { phase: 'active' } }));
+  live.harness.sdk.stub('providers.models', async () => ({
+    providers: [{ id: 'acp-antigravity', available: true }],
+    models: [{ model: 'claude-opus-5.5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+  }));
+  await plugin(live.bb);
+
+  // 1. Arming Handoff on an open acp-antigravity thread must NOT overwrite the user's thread model.
+  const armed = await live.harness.behavior.callRpc('enableHandoff', { threadId: 'thr-err', previous: { providerId: 'acp-antigravity', model: 'gemini-4-neon', reasoningLevel: 'high' } }) as any;
+  assert.equal(armed.mode, 'armed');
+  assert.equal(updateCalls.length, 0, 'arming Handoff must never overwrite the open thread model');
+
+  // 2. Open-thread Handoff injects instructions via bb.agents.configure and requires one-time @Handoff context on the launching armed turn.
+  const cfg = await live.harness.behavior.resolveAgentConfiguration(
+    makePluginAgentConfigurationContext({ thread: { id: 'thr-err' }, project: { id: 'project' } }),
+  );
+  assert.match(cfg.instructions ?? '', /Координатор ведёт Run/);
+  const hook = live.harness.inspection.registrations.hooks['message.dispatch']!;
+  assert.equal((await hook(makeMessageDispatchHookContext({
+    thread: { id: 'thr-err', status: 'idle' }, project: { id: 'project' }, initiator: 'user',
+    input: { text: 'пиши план', blocks: [{ type: 'text', text: 'пиши план', mentions: [] }] },
+  }))).action, 'reject');
+  const armResource = { kind: 'plugin' as const, pluginId: 'aif-chat', itemId: 'handoff:thr-err/' + armed.activation, label: 'Handoff' };
+  assert.equal((await hook(makeMessageDispatchHookContext({
+    thread: { id: 'thr-err', status: 'idle' }, project: { id: 'project' }, initiator: 'user',
+    input: { text: '@Handoffпиши план', blocks: [{ type: 'text', text: '@Handoffпиши план', mentions: [{ start: 0, end: 8, resource: armResource }] }] },
+  }))).action, 'proceed');
+
+  // 3. Simulate turn failure putting the thread into status='error', then stop Handoff — must NOT deadlock in 'stopping'.
+  threadStatus = 'error';
+  const stopped = await live.harness.behavior.callRpc('stopHandoff', { threadId: 'thr-err', toAif: false }) as any;
+  assert.equal(stopped.mode, 'off');
+  assert.equal(stopped.reason, null);
+  assert.equal(updateCalls.length, 0, 'stopping Handoff must never overwrite the thread model');
+  assert.equal((await hook(makeMessageDispatchHookContext({
+    thread: { id: 'thr-err', status: 'error' }, project: { id: 'project' }, initiator: 'user',
+    input: { text: 'продолжаем', blocks: [{ type: 'text', text: 'продолжаем', mentions: [] }] },
+  }))).action, 'proceed');
+
+  // 4. Even if a thread was already stuck in mode='stopping' on status='error' (e.g. before upgrade), refresh() clears it immediately.
+  live.bb.storage.database().prepare("UPDATE handoff_modes SET mode=json_set(mode,'$.mode','stopping','$.reason','Ожидается остановка исполнителей.') WHERE threadId=?").run('thr-err');
+  await live.harness.behavior.emitThreadEvent('experimental_thread.events', { thread: makeErrThread(), sequence: 0 });
+  const recovered = await live.harness.behavior.callRpc('handoffMode', { threadId: 'thr-err' }) as any;
+  assert.equal(recovered.mode, 'off');
+  assert.equal(recovered.reason, null);
+});
+
+test('enableHandoff fails pre-flight with a clear Russian message when Git HEAD/baseBranch is broken', async t => {
+  const errThread = makeThreadResponse({ id: 'thr-bad-git', projectId: 'project', environmentId: 'env', providerId: 'codex', status: 'idle', runtime: { displayStatus: 'idle' } });
+  const live = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
+    experimental_callHostRpc: async ({ method }) => {
+      if (method === 'handoffConfig') return 'normal';
+      if (method === 'handoffEntryFacts') return {
+        explore: true, grilling: true, branch: 'main',
+        gitError: 'Текущий коммит Git (HEAD) отсутствует или повреждён в этом репозитории. Почините Git или отключите Git в настройках «Цикл Handoff».',
+      };
+      throw new Error(method);
+    },
+  });
+  t.after(() => live.harness.lifecycle.dispose());
+  live.harness.sdk.stub('threads.get', () => errThread);
+  live.harness.sdk.stub('threads.list', () => [errThread]);
+  live.harness.sdk.stub('threads.interactions.list', () => []);
+  live.harness.sdk.stub('threads.defaultExecutionOptions', () => ({ model: 'planner', reasoningLevel: 'high' }));
+  live.harness.sdk.stub('threads.events.list', () => []);
+  live.harness.sdk.stub('environments.get', () => ({ id: 'env', projectId: 'project', hostId: 'host', path: '/project', status: 'ready', lifecycle: { phase: 'active' } }));
+  live.harness.sdk.stub('providers.models', async () => ({
+    providers: [{ id: 'codex', available: true }],
+    models: [{ model: 'planner', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+  }));
+  await plugin(live.bb);
+
+  await assert.rejects(
+    live.harness.behavior.callRpc('enableHandoff', { threadId: 'thr-bad-git', previous: null }),
+    /Текущий коммит Git \(HEAD\) отсутствует или повреждён/,
+  );
+  assert.equal((await live.harness.behavior.callRpc('handoffMode', { threadId: 'thr-bad-git' }) as any).mode, 'off');
+});
+
+test('handoffEntryFacts checks both HEAD and baseBranch commits so unborn HEAD never slips past pre-flight', async t => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const exec = promisify(execFile);
+  const root = await mkdtemp(join(tmpdir(), 'handoff-git-preflight-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const runGit = (...args: string[]) => exec('git', ['-C', root, ...args]);
+
+  await runGit('init', '-b', 'main');
+  await runGit('config', 'user.email', 'test@example.com');
+  await runGit('config', 'user.name', 'Test User');
+  await writeFile(join(root, 'README.md'), '# test\n');
+  await runGit('add', 'README.md');
+  await runGit('commit', '-m', 'init');
+
+  const ok = await handoffEntryFacts({ root, gitEnabled: true, baseBranch: 'main', inspectExplore: false });
+  assert.equal(ok.gitError, undefined);
+  assert.equal(ok.branch, 'main');
+
+  // Unborn HEAD even though baseBranch "main" exists must be caught pre-flight.
+  await runGit('symbolic-ref', 'HEAD', 'refs/heads/unborn-branch');
+  const unborn = await handoffEntryFacts({ root, gitEnabled: true, baseBranch: 'main', inspectExplore: false });
+  assert.match(unborn.gitError ?? '', /Текущий коммит Git \(HEAD\) отсутствует или повреждён/);
+
+  // Valid HEAD with missing baseBranch must report the missing baseBranch.
+  await runGit('symbolic-ref', 'HEAD', 'refs/heads/main');
+  const missingBase = await handoffEntryFacts({ root, gitEnabled: true, baseBranch: 'release/missing', inspectExplore: false });
+  assert.match(missingBase.gitError ?? '', /Базовая ветка Git «release\/missing» не найдена или повреждена/);
 });

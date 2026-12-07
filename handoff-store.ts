@@ -5,7 +5,7 @@ import { handoffRunSchema, type HandoffRun } from './model.ts';
 
 type Database = ReturnType<BbPluginApi['storage']['database']>;
 type Phase = HandoffRun['phase'];
-export type Selection = { providerId: string; model: string; reasoningLevel: string | null };
+export type Selection = { providerId: string; model: string; reasoningLevel: string | null; serviceTier?: string | null };
 export type AttemptSpec = {
   role: 'coder' | 'planner' | 'grilling' | 'improve' | 'peer' | 'task_check' | 'formatter' | 'fast_fix' | 'verify' | 'review' | 'check' | 'tests' | 'security';
   resume?: 'resume_if_available' | 'never'; environmentId?: string; copy?: WorkerCopy;
@@ -17,7 +17,7 @@ type Start = Pick<HandoffRun, 'projectId' | 'threadId' | 'environmentId' | 'host
 };
 export type RunEvent = { runId: string; eventId: string; revision: number; phase: Phase; decision: string; basis: string };
 type RunChanges = Partial<Pick<HandoffRun, 'phase' | 'base' | 'planVersion' | 'candidate' | 'acceptedVersion' | 'taskId' |
-  'improveRound' | 'reviewRound' | 'verifyRound' | 'question' | 'reason' | 'stopping'>>;
+  'improveRound' | 'reviewRound' | 'verifyRound' | 'verifyLimit' | 'question' | 'reason' | 'stopping'>>;
 
 export const handoffMigration = `
 CREATE TABLE handoff_modes (threadId TEXT PRIMARY KEY, mode TEXT NOT NULL);
@@ -85,8 +85,17 @@ export class HandoffStore {
     if(!recovery || !comment.trim() || run.stopping)throw new Error('Для возобновления нужен актуальный остановленный этап и комментарий.');
     this.db.transaction(()=>{
       const previous=recovery.attemptId && this.db.prepare("SELECT * FROM handoff_attempts WHERE runId=? AND id=? AND state IN ('failed','completed')").get(run.id,recovery.attemptId) as
-        {id:string;role:AttemptSpec['role'];round:number;taskId:string|null;requested:string;environmentId:string;message:string}|undefined;
+        {id:string;role:AttemptSpec['role'];round:number;state:string;taskId:string|null;requested:string;environmentId:string;message:string}|undefined;
       if(recovery.attemptId && !previous)throw new Error('Попытка уже изменилась.');
+      const rebuildOversized=!!(previous && previous.state==='failed' && ['review','tests','security','check'].includes(previous.role) && previous.message.length>120_000);
+      if(rebuildOversized){
+        this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE id=?").run(previous.id);
+        if(previous.role==='check'){
+          this.db.prepare("DELETE FROM handoff_versions WHERE runId=? AND kind='review_prepared'").run(run.id);
+        }
+        this.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'resume-'+run.revision,decision:'resume_phase',basis:comment},{reason:null});
+        return;
+      }
       const next=this.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'resume-'+run.revision,decision:'resume_phase',basis:comment},{reason:null},previous?{
         role:previous.role,round:previous.round,taskId:previous.taskId,selection:JSON.parse(previous.requested),resume:'never',
         environmentId:recovery.inCheckout?run.environmentId:previous.environmentId,
@@ -94,7 +103,10 @@ export class HandoffStore {
           '\nПредыдущая попытка: '+recovery.reason+'\nКомментарий владельца: '+comment+
           (recovery.inCheckout?'\nИсправь результат в текущей основной рабочей папке Run. Перенос в неё уже завершён.':'')
       }:undefined);
-      if(!previous)return;
+      if(!previous){
+        this.db.prepare("UPDATE handoff_attempts SET reason=NULL WHERE runId=? AND state='reserved' AND reason IS NOT NULL").run(run.id);
+        return;
+      }
       const {id}=this.db.prepare("SELECT id FROM handoff_attempts WHERE runId=? ORDER BY rowid DESC LIMIT 1").get(run.id) as {id:string};
       this.db.prepare("UPDATE handoff_versions SET value=json_set(value,'$.attemptId',?) WHERE runId=? AND kind='ready' AND version='pending' AND json_extract(value,'$.attemptId')=?")
         .run(id,next.id,previous.id);

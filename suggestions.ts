@@ -245,3 +245,57 @@ export function contextCandidates(snapshot: Snapshot, offered: readonly string[]
   }
   return candidates;
 }
+
+const COMPACT_PLAN_PATH_RE = /(?:^|\/)(?:\.ai-factory|\.bb-aif-helper|\.bb\/aif-helper|openspec\/changes)\/([^/]+(?:\/[^/]+)*)$/;
+
+function shortenPlanPathToken(token: string): string {
+  let inner = token;
+  if (inner.startsWith('@')) inner = inner.slice(1);
+  if (inner.length >= 2 && (inner.startsWith('"') && inner.endsWith('"') || inner.startsWith("'") && inner.endsWith("'"))) {
+    inner = inner.slice(1, -1);
+  }
+  if (inner.startsWith('@')) inner = inner.slice(1);
+  const normalized = inner.replace(/[\\/]+/g, '/').replace(/^\.\//, '');
+  if (!COMPACT_PLAN_PATH_RE.test(normalized)) return token;
+  const parts = normalized.split('/').filter(Boolean);
+  const base = parts.at(-1);
+  if (!base) return token;
+  if (base === 'index.md' && parts.length >= 2) return `${parts.at(-2)}/${base}`;
+  return base;
+}
+
+/**
+ * Formats a command string for compact chip display by shortening AI Factory / BB plan
+ * or change file path arguments to their basename (or `<dir>/index.md`) without mutating
+ * the underlying command.
+ */
+export function compactSuggestionLabel(command: string): string {
+  const head = /^[ \t]*[^\s]+/.exec(command);
+  if (!head) return command;
+  let out = head[0];
+  let i = head[0].length;
+  while (i < command.length) {
+    const ws = /^\s+/.exec(command.slice(i));
+    if (ws) {
+      out += ws[0];
+      i += ws[0].length;
+      continue;
+    }
+    const start = i;
+    if (command[i] === '@' && (command[i + 1] === '"' || command[i + 1] === "'")) i++;
+    const quote = command[i] === '"' || command[i] === "'" ? command[i] : '';
+    if (quote) {
+      i++;
+      while (i < command.length && command[i] !== quote) {
+        if (command[i] === '\\' && command[i + 1] === quote) i += 2;
+        else i++;
+      }
+      if (i < command.length && command[i] === quote) i++;
+      else return command;
+    } else {
+      while (i < command.length && !/\s/.test(command[i])) i++;
+    }
+    out += shortenPlanPathToken(command.slice(start, i));
+  }
+  return out;
+}

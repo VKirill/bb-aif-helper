@@ -8,15 +8,20 @@ import { taskCheckCommands } from './handoff-plan.ts';
 import type { ResultContext,Rework } from './handoff-results.ts';
 import type { ReviewPacket,SavedReview } from './handoff-review.ts';
 import { filesOverlap } from './parallel-plan.ts';
-import { checkCommandsInMarkdown, checksByPhase, matchesCheckCommand, shellArg } from './handoff-commands.ts';
-import { checkCommands } from './handoff-settings.ts';
+import { checkCommandsInMarkdown, checksByPhase, isPostPushCheck, matchCommandEvidence, matchesCheckCommand, sameWorkspaceDir, shellArg } from './handoff-commands.ts';
+import { checkCommands, compactBrief, handoffWorkerHeader, skillPrefix } from './handoff-settings.ts';
 import type { HandoffRun } from './model.ts';
 import type { AttemptSpec,HandoffStore } from './handoff-store.ts';
 
 export type GateAttempt = {id:string;state:string;threadId:string;turnId:string;value:string|null;requested:string;reportedModel:string|null;role:string;message:string};
-type Fact={seq:number;command:string;output:string;exit:number};
+type Fact={seq:number;command:string;output:string;exit:number;cwd?:string};
 const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
-const criterion=z.object({id:z.string(),action:z.string().min(1),observation:z.string().trim().min(1),outcome:z.enum(['pass','defect','missing']),taskIds:z.array(z.number().int().positive()).optional()});
+export const normalizeSha=(value:string)=>{
+  const matches=value.trim().match(/\b[a-f0-9]{64}\b/gi);
+  return matches?.length===1?matches[0].toLowerCase():value.trim();
+};
+export const taskIdNum=z.preprocess(v=>typeof v==='string'&&/^T?\d+$/i.test(v.trim())?Number(v.trim().replace(/^T/i,'')):v,z.number().int().positive());
+const criterion=z.object({id:z.string(),action:z.string().min(1),observation:z.string().trim().min(1),outcome:z.enum(['pass','defect','missing']),taskIds:z.array(taskIdNum).optional()});
 const evidence=z.object({candidate:z.string(),plan:z.string(),criteria:z.array(criterion)});
 export function documentChecksum(paths: string[]) {
   // Paths travel as data so the same command works in sh, cmd and PowerShell.
@@ -27,9 +32,13 @@ export function documentChecksum(paths: string[]) {
 function documentCommand(m:Manifest) {
   return documentChecksum(m.documents.map(d=>d.path)).command;
 }
+function documentNodeCommand(m:Manifest){
+  const files=JSON.stringify(m.documents.map(d=>d.path));
+  return `node -e ${shellArg(`const fs=require('fs'),c=require('crypto');for(const p of ${files})console.log(c.createHash('sha256').update(fs.readFileSync(p)).digest('hex')+'  '+p)`)}`;
+}
 export function verifyCriteria(m:Manifest,brief:unknown){
   const checkout=checksByPhase(m.verification).verify;
-  const checks=checkCommandsInMarkdown(checkout,true);
+  const checks=checkCommandsInMarkdown(checkout,true).filter(cmd => !isPostPushCheck(cmd));
   const tasks=taskCheckCommands(m).map(({task,commands})=>({
     id:'T'+task.id,description:task.detail,kind:task.kind,required:commands,
   })).filter(task=>task.kind==='code'||task.required.length);
@@ -46,6 +55,7 @@ export function attributeRework(m:Manifest,scopes:FixScope[],changes:{file:strin
   const tasks=m.tasks.filter(task=>task.kind==='code');
   const matches=new Set<number>();
   const unresolved=new Set<string>();
+  const deferred:{id:string;owners:number[]}[]=[];
   for(const scope of scopes){
     const id=scope.id??'замечание';
     if(scope.taskIds?.length){
@@ -62,8 +72,12 @@ export function attributeRework(m:Manifest,scopes:FixScope[],changes:{file:strin
       const owners=tasks.filter(task=>recorded.length
         ?recorded.some(change=>change.taskId===String(task.id)):filesOverlap(task.files,[file]));
       if(owners.length===1)matches.add(owners[0].id);
+      else if(owners.length>1)deferred.push({id,owners:owners.map(task=>task.id)});
       else unresolved.add(id);
     }
+  }
+  for(const item of deferred){
+    if(!item.owners.every(taskId=>matches.has(taskId)))unresolved.add(item.id);
   }
   if(!scopes.length&&tasks.length===1)matches.add(tasks[0].id);
   return {taskIds:[...matches],unresolved:[...unresolved]};
@@ -79,21 +93,28 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {mess
   if(parsed.error||parsed.warning||parsed.gate?.gate!=='verify')return retry(parsed.error??parsed.warning??'Нет итогового Verify gate.');
   let report:z.infer<typeof evidence>;
   try{report=evidence.parse(reportBlock('handoff-verify',parsed.prose));}catch{return retry('Отсутствуют свидетельства Verify '+attempt.id);}
-  if(report.plan!==m.version||report.candidate!==run.candidate)return retry('Verify проверял другую редакцию.');
+  if(normalizeSha(report.plan)!==m.version||normalizeSha(report.candidate)!==run.candidate)return retry('Verify проверял другую редакцию.');
   const checksum=documentCommand(m);
-  const latest=(command:string)=>facts.reduce<Fact|undefined>((last,fact)=>
-    matchesCheckCommand(fact.command,command)&&(!last||fact.seq>last.seq)?fact:last,undefined);
+  const nodeChecksum=documentNodeCommand(m);
+  const latest=(command:string)=>matchCommandEvidence(facts,command);
   const legacy='sha256sum -- '+m.documents.map(d=>shellArg(d.path)).join(' ');
-  const docs=latest(checksum) ?? (attempt.message?.split('\n').includes(legacy)?latest(legacy):undefined);
-  if(!docs||docs.exit!==0||!m.documents.every(d=>docs.output.split(/\r?\n/).some(line=>line===hash(d.text)+'  '+d.path || line===hash(d.text)+' *'+d.path)))return retry('Нет подтверждения чтения всех документов Run.');
-  const commands=[...new Set(criteria.flatMap(c=>c.commands))].filter(command=>!matchesCheckCommand(command,checksum));
+  const docs=[latest(checksum),latest(nodeChecksum),attempt.message?.split('\n').includes(legacy)?latest(legacy):undefined]
+    .filter((f):f is Fact=>!!f).sort((a,b)=>b.seq-a.seq)[0];
+  const checksumLines=docs?new Set(docs.output.split(/\r?\n/)):new Set<string>();
+  const matchedDoc=(d:Manifest['documents'][number])=>{
+    const sum=hash(d.text);
+    return checksumLines.has(sum+'  '+d.path)||checksumLines.has(sum+' *'+d.path);
+  };
+  if(!docs||docs.exit!==0||!m.documents.every(matchedDoc))return retry('Нет подтверждения чтения всех документов Run.');
+  const commands=[...new Set(criteria.flatMap(c=>c.commands))].filter(command=>!matchesCheckCommand(command,checksum)&&!matchesCheckCommand(command,nodeChecksum));
   if(!commands.length)return retry('План не задаёт команд для независимой проверки обязательных критериев.');
   const recorded=new Map(commands.map(command=>[command,latest(command)]));
+  const root = facts.find(f => f.cwd)?.cwd;
   const observed=criteria.map(c=>{
     const found=report.criteria.filter(r=>r.id===c.id);
     if(found.length!==1)return null;
     const r=found[0];
-    const action=c.commands.find(command=>matchesCheckCommand(r.action,command));
+    const action=c.commands.find(command=>matchesCheckCommand(r.action,command,root));
     const fact=action===undefined?undefined:recorded.get(action);
     const taskIds=c.id.startsWith('T')?[Number(c.id.slice(1))]:r.taskIds;
     const checks=c.required.map(command=>({command,fact:recorded.get(command)}));
@@ -102,7 +123,12 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {mess
       const observation=failures.map(({command,exit})=>'Код выхода '+exit+' · '+command).join('\n');
       return {id:c.id,fact:failures[0].seq,observation:r.outcome==='defect'?r.observation+'\n'+observation:observation,outcome:'defect',taskIds};
     }
-    if(!fact||r.outcome==='missing'||checks.some(check=>!check.fact)||r.outcome==='pass'&&fact.exit!==0)return null;
+    if(r.outcome==='missing')return null;
+    if(r.outcome==='defect'){
+      return {id:c.id,fact:fact?.seq??0,observation:r.observation,outcome:'defect',taskIds,
+        checks:checks.flatMap(({command,fact})=>fact?[{command,seq:fact.seq}]:[])};
+    }
+    if(!fact||checks.some(check=>!check.fact)||fact.exit!==0)return null;
     return {id:c.id,fact:fact.seq,observation:r.observation,outcome:r.outcome,taskIds,
       checks:checks.flatMap(({command,fact})=>fact?[{command,seq:fact.seq}]:[])};
   });
@@ -110,6 +136,7 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {mess
   const incomplete=criteria.filter((_,i)=>!observed[i]).map(c=>c.id);
   if(incomplete.length&&!defects.length)return retry('Нет результата обязательных критериев: '+incomplete.join(', '));
   const last=run.verifyRound>=run.verifyLimit;
+  const warningOnly=!defects.length&&!incomplete.length&&!parsed.gate.blocking&&parsed.gate.status==='warn';
   if(defects.length||parsed.gate.blocking||(parsed.gate.status==='warn'&&!last)){
     const reason=defects.length||parsed.gate.blocking?JSON.stringify([...defects,...parsed.gate.blockers]):parsed.prose;
     const {blockers,affected_files}=parsed.gate;
@@ -122,10 +149,12 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {mess
     }
     if(!scopes.length)scopes.push({files:affected_files});
     const scope=attributeRework(m,scopes);
-    if(scope.unresolved.length||!scope.taskIds.length)
+    if(scope.unresolved.length||!scope.taskIds.length){
+      if(warningOnly)return {decision:'review',reason:parsed.prose,evidence:observed} as const;
       return {decision:'manual',reason:'Укажите Task N для исправления Verify. '+reason,scope} as const;
+    }
     if(last)return {decision:'manual',reason,scope} as const;
-    return {decision:'fix',reason,taskIds:scope.taskIds,warningOnly:!defects.length&&!incomplete.length&&!parsed.gate.blocking&&parsed.gate.status==='warn'} as const;
+    return {decision:'fix',reason,taskIds:scope.taskIds,warningOnly} as const;
   }
   return {decision:'review',reason:parsed.gate.status==='warn'?parsed.prose:null,evidence:observed} as const;
 }
@@ -143,7 +172,7 @@ export class GateLedger {
     return this.store.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:decision+'-'+run.revision,decision,basis},changes,effect);
   }
   attempt(run:HandoffRun,role:string,round:number){
-    return this.db.prepare(`SELECT a.*,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.candidate=? AND a.planVersion=? AND a.role=? AND a.round=? AND a.rowid>COALESCE((SELECT MAX(c.rowid) FROM handoff_attempts c WHERE c.runId=a.runId AND c.role='coder'),0) ORDER BY a.rowid DESC LIMIT 1`)
+    return this.db.prepare(`SELECT a.*,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.candidate=? AND a.planVersion=? AND a.role=? AND a.round=? AND a.state<>'cancelled' AND a.rowid>COALESCE((SELECT MAX(c.rowid) FROM handoff_attempts c WHERE c.runId=a.runId AND c.role='coder'),0) ORDER BY a.rowid DESC LIMIT 1`)
       .get(run.id,run.candidate,run.planVersion,role,round) as GateAttempt|undefined;
   }
   async commitProof(run:HandoffRun,bb:BbPluginApi){
@@ -171,6 +200,8 @@ export class GateLedger {
         const next=events.at(-1)!.seq;if(next<=cursor)throw new Error('Неполный журнал изменений кодера.');cursor=next;
       }
       if(diff)proof.push({...origin,diff});
+      else if(receipt?.startSnapshot && receipt?.candidate && receipt?.checked)
+        proof.push({...origin,before:receipt.startSnapshot,after:receipt.candidate});
     }
     return proof;
   }
@@ -191,12 +222,28 @@ export class GateLedger {
       const rework:Rework={source,candidate:run.candidate!,reason,taskIds:tasks.map(task=>task.id),
         verify:source==='owner'?0:run.verifyRound,review:source==='owner'?0:run.reviewRound};
       this.save(run,'execution','rework',rework);
-      const history=this.db.prepare('SELECT id,role,round,threadId FROM handoff_attempts WHERE runId=?').all(run.id);
-      this.move(run,'request_rework',reason,{phase:'implementing',taskId,reason:null,...(source==='owner'?{candidate:run.candidate,reviewRound:0,verifyRound:0}:{})},{role:'coder',taskId,round:run.revision,selection:coder,resume:source==='verify'?'resume_if_available':'never',
-        message:['Исправь только '+scope+' по правилам $aif-implement. Последнее поручение действует при закрытом checklist. Без FIX_PLAN, смены ветки, коммита, изменения плана или выдачи другим агентам.',
-          'Запрос: '+run.request,'Ссылки на вложения: '+JSON.stringify(run.contextRefs),'Бриф: '+JSON.stringify(c.brief),'План: '+m.entry+' '+run.acceptedVersion,
-          ...tasks.map(task=>'Task '+task.id+': '+task.detail),'Кандидат: '+run.candidate,
-          'Предыдущие попытки: '+JSON.stringify(history),'Замечания и наблюдаемое поведение:',reason,'Исправь и проверь. Перечисли исправленные и оставшиеся ID с причинами.'].join('\n')});
+      this.move(run,'request_rework',reason,{phase:'implementing',taskId,reason:null,...(source==='owner'?{candidate:run.candidate,reviewRound:0,verifyRound:0}:{})},{role:'coder',taskId,round:run.revision,selection:coder,resume:'never',
+        message:[
+          `${skillPrefix(c.settings.coder?.providerId)}aif-implement @${m.entry}`,
+          `REWORK REQUEST (${scope}) — THIS IS THE PRIMARY TASK`,
+          `Fix ONLY ${scope}. This rework request supersedes the checklist state of the plan — do NOT treat checked [x] items as "already done". Do NOT create FIX_PLAN, switch branches, commit, edit plan files, or delegate to other agents.`,
+          ...handoffWorkerHeader(run.id, c.root),
+          `Rework source: ${source}. Candidate: ${run.candidate}`,
+          `Original request: ${run.request}`,
+          `Context refs: ${JSON.stringify(run.contextRefs)}`,
+          `Brief: ${compactBrief(c.brief)}`,
+          `Plan: @${m.entry} (${run.acceptedVersion})`,
+          ...tasks.map(task => `Task ${task.id}: ${task.detail}`),
+          '<<<FINDINGS_AND_OBSERVED_BEHAVIOR',
+          reason,
+          'FINDINGS_AND_OBSERVED_BEHAVIOR',
+          'Rework protocol:',
+          '1) FIRST, briefly restate the rework request in your own words (1-2 sentences), referencing specific files, functions, or finding IDs.',
+          '2) Identify which files and code paths need to change; make the minimal set of changes required (do NOT refactor unrelated code).',
+          '3) Run the relevant tests/build checks and verify the fix.',
+          '4) If a finding cannot be satisfied inside this workspace (e.g. requires an external push/deploy or contradicts an earlier decision), state so EXPLICITLY in your final report — do NOT silently skip it or claim "already done".',
+          '5) In your final report, explicitly list which finding IDs were resolved and which remain unresolved (with reasons).',
+        ].join('\n')});
     }).immediate();
   }
 }
@@ -208,8 +255,8 @@ export async function gateFacts(bb:BbPluginApi,a:GateAttempt,root:string){
     for(const row of rows){
       if(row.type!=='item/completed'||row.scope.kind!=='turn'||row.scope.turnId!==a.turnId)continue;
       const i=row.data.item;
-      if(i.type==='commandExecution'&&i.cwd===root&&!i.approvalStatus&&typeof i.exitCode==='number'&&['completed','failed'].includes(i.status))
-        facts.push({seq:row.seq,command:i.command,output:i.aggregatedOutput??'',exit:i.exitCode});
+      if(i.type==='commandExecution'&&(!i.cwd||sameWorkspaceDir(i.cwd,root))&&!i.approvalStatus&&typeof i.exitCode==='number'&&['completed','failed'].includes(i.status))
+        facts.push({seq:row.seq,command:i.command,output:i.aggregatedOutput??'',exit:i.exitCode,cwd:root});
     }
     if(rows.length<100)return facts;
     const next=rows.at(-1)!.seq;if(next<=cursor)throw new Error('Неполный журнал команд проверки.');cursor=next;
@@ -235,22 +282,44 @@ export class HandoffVerify extends GateLedger {
     const a=this.attempt(run,'verify',run.verifyRound);
     if(a&&!['completed','failed'].includes(a.state))return;
     const prior=(!a||manual)&&run.reviewRound>1?this.priorReview(run):null;
-    const heading=prior?'Основание исправления по предыдущему Review '+prior.attempt:'';
+    const heading=prior?'Prior Review findings '+prior.attempt:'';
     // Recheck a persisted manual verdict once if its Verify request omitted the preceding Review.
     if(manual&&(!prior||a?.state!=='completed'||a.message.includes(heading)))return;
     const {m,delta}=await this.material(run,c);
     const criteria=verifyCriteria(m,c.brief);
     if(!a||manual){
       if(!c.settings.verifier)throw new Error('Не выбрана модель Verify.');
-      const message=[checkCommands(c.settings).verify,'Независимо проверь сохранённый план до штатного выбора по ветке. Рабочая папка '+c.root,
-        'План '+m.entry+' · принят '+run.acceptedVersion+' · прогресс '+m.version,'Документы: '+m.documents.map(d=>d.path).join(', '),
-        'В поле plan укажи версию комплекта документов с пометкой «прогресс». Прочитай документы и проверь SHA-256 каждого файла отдельным вызовом:',documentCommand(m),
-        'Ожидаемый вывод команды:',...m.documents.map(d=>hash(d.text)+'  '+d.path),
-        'Кандидат '+run.candidate,'CHANGED_FILES='+JSON.stringify(delta.files),'Существующие пути для lint: '+JSON.stringify(delta.files.filter(f=>!delta.deleted?.includes(f))),
-        ...(prior?[heading,JSON.stringify(prior),'Это факты предыдущего кандидата. Учитывай их при оценке оснований исправления. Текущий кандидат проверь заново.']:[]),
-        'Выполни команды Verify. У отдельно назначенных в плане проверок Review будет свой тред и свой журнал результатов.',
-        c.settings.git?'Учитывай также staged, unstaged и новые файлы.':'Git выключен. Проверяй содержимое по указанному снимку без команд Git.',
-        'Критерии: '+JSON.stringify(criteria),'Выполни каждую команду из required отдельным вызовом и зафиксируй наблюдение по каждому ID. Проверяй результат действий владельца без публикации, коммита или других действий, порученных владельцу. Контрольная сумма плана подтверждает его редакцию. Для каждого критерия укажи подходящую команду из его списка commands и наблюдение по содержанию проверки. Перед terminal aif-gate-result помести JSON в блок handoff-verify с полями candidate, plan и criteria. Элемент criteria: {id,action,observation,outcome,taskIds?}. Для дефекта укажи ID исходных задач в taskIds. Если блокер gate повторяет дефект критерия, используй тот же ID. У самостоятельного блокера укажи его собственный ID и файл. action — точная исполненная команда в журнале этого turn, outcome — pass, defect или missing.'].join('\n');
+      const message=[
+        checkCommands(c.settings).verify,
+        ...handoffWorkerHeader(run.id, c.root, { readOnly: true }),
+        'Independently verify the saved implementation plan against the current workspace. If verification finds issues, report them in the final `aif-gate-result` block and stop.',
+        `Plan: @${m.entry} · accepted ${run.acceptedVersion} · progress ${m.version}`,
+        `Documents: ${m.documents.map(d=>d.path).join(', ')}`,
+        'Use the `progress` document-set version in the `plan` field. Read the documents and verify the SHA-256 checksum of every plan file in its own verbatim command:',
+        documentCommand(m),
+        'If sha256sum is unavailable (e.g. on Windows), run:',
+        documentNodeCommand(m),
+        'Expected checksum output:',
+        ...m.documents.map(d=>hash(d.text)+'  '+d.path),
+        `Candidate: ${run.candidate}`,
+        'CHANGED_FILES='+JSON.stringify(delta.files),
+        ...(delta.deleted?.length ? ['Deleted paths (skip for lint): ' + JSON.stringify(delta.deleted)] : []),
+        ...(prior?[heading,JSON.stringify(prior),'These are facts from the previous candidate. Consider them when checking whether prior findings were fixed, and re-verify the current candidate in full.']:[]),
+        ...(run.verifyRound>1&&run.reason?[`Reason for repeating the previous Verify attempt: ${run.reason}. Fix this exact issue in the new run.`]:[]),
+        'Run the Verify commands only. Checks assigned specifically to Review will run in their own Review thread and log.',
+        c.settings.git?'Include staged, unstaged, and untracked files in your verification.':'Git is disabled. Verify file contents directly from the current workspace snapshot without Git commands.',
+        'Declared verification commands (valid `action` values for `B*` and `plan` criteria): ' + JSON.stringify([...new Set(criteria.flatMap(cr => cr.commands))]),
+        'Criteria (read full task specs from the plan documents on disk): ' + JSON.stringify(criteria.map(cr => {
+          const entry: Record<string, unknown> = { id: cr.id };
+          if (cr.id.startsWith('B')) entry.description = cr.description.length > 160 ? cr.description.slice(0, 160) + '…' : cr.description;
+          if (cr.required.length) entry.required = cr.required;
+          if (cr.commands.length && cr.required.length === 0 && !cr.id.startsWith('B') && cr.id !== 'plan') entry.commands = cr.commands;
+          return entry;
+        })),
+        'CRITICAL: Run the SHA-256 command and every `required` command as its EXACT verbatim string in a separate shell call — WITHOUT pipes (| tail, | grep), WITHOUT redirects (> /tmp/...), and WITHOUT chaining extra commands via ; or &&, otherwise the BB command log cannot verify exit codes.',
+        'Record an observation for every criterion ID. Do not commit, publish, or execute actions assigned to the owner. For each criterion, cite a matching command from its `commands` list in `action` (exact command executed in this turn) and set `outcome` to `pass`, `defect`, or `missing`. For every `defect`, list the responsible plan task IDs in `taskIds`. If a gate blocker mirrors a criterion defect, reuse the same ID; for an independent blocker, give it its own ID and `file`.',
+        'Before the terminal `aif-gate-result` fence, output a fenced `handoff-verify` JSON block with `{candidate, plan, criteria: [{id, action, observation, outcome, taskIds?}]}`.',
+      ].join('\n');
       this.move(run,'start_verify',String(run.verifyRound),{reason:null},{role:'verify',round:run.verifyRound,taskId:run.taskId,selection:c.settings.verifier,message});return;
     }
     const facts=a.state==='completed'?await gateFacts(this.bb,a,c.root):[];

@@ -28,13 +28,21 @@ test('content snapshots include new, moved, dirty and binary files and keep repo
   await mkdir(join(root,'coverage'));await writeFile(join(root,'coverage/report.xml'),'<test/>');
   const report=await saveTaskReport({...scope,file:'coverage/report.xml'},storage);
   assert.match(report.hash,/^[a-f0-9]{64}$/);assert.equal(await capture(),candidate);
-  await symlink(join(root,'.env'),join(root,'report'));
-  for(const file of ['../main/.env','.env','report'])await assert.rejects(saveTaskReport({...scope,file},storage));
+  let linkedReport = true;
+  try { await symlink(join(root, '.env'), join(root, 'report'), 'file'); }
+  catch (e: any) {
+    if (process.platform === 'win32' && e.code === 'EPERM') linkedReport = false;
+    else throw e;
+  }
+  for (const file of linkedReport ? ['../main/.env', '.env', 'report'] : ['../main/.env', '.env']) {
+    await assert.rejects(saveTaskReport({ ...scope, file }, storage));
+  }
 });
 test('binary patch, replay, independent working copies and atomic collision preserve the owner index',async t=>{
   const {root,dir,storage,runId}=await workspace(t);
   const git=(cwd:string,...args:string[])=>execFileSync('git',['-C',cwd,...args],{encoding:'utf8'}).trim();
   git(root,'init','-qb','main');
+  git(root,'config','core.autocrlf','false');
   for(const name of ['old','other','owner','conflict'])await writeFile(join(root,name),name+'\n');
   git(root,'add','.');git(root,'-c','user.name=Test','-c','user.email=t@localhost','commit','-qm','base');
   const sha=git(root,'rev-parse','HEAD');
@@ -61,4 +69,13 @@ test('binary patch, replay, independent working copies and atomic collision pres
   assert.equal((await readFile(join(root,'moved'),'utf8')).replace(/\r\n/g,'\n'),'old\n');
   await assert.rejects(prepare(empty),/Пустой/);assert.equal(git(root,'write-tree'),index);
   assert.equal(await readFile(join(root,'owner'),'utf8'),'unstaged');assert.equal(git(root,'rev-parse','HEAD'),sha);
+
+  // Branch drift detection when expected branch is supplied.
+  assert.ok((await captureCandidate({ ...scope, git: true, branch: 'main', exclude: ['plan.md'] }, storage)).id);
+  git(root, 'checkout', '-qb', 'other-branch');
+  await assert.rejects(
+    captureCandidate({ ...scope, git: true, branch: 'main', exclude: ['plan.md'] }, storage),
+    /Ветка репозитория изменилась: ожидалась «main», текущая «other-branch»/,
+  );
+  git(root, 'checkout', '-q', 'main');
 });

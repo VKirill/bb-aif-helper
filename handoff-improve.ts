@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { reportBlock, type Manifest } from './handoff-plan-model.ts';
 import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
-import type { Settings } from './handoff-settings.ts';
+import { compactBrief, handoffWorkerHeader, skillPrefix, type Settings } from './handoff-settings.ts';
 
 const nonempty = z.string().trim().min(1);
 const patch = z.object({ path: nonempty, before: z.string().min(1), after: z.string() });
@@ -36,12 +36,53 @@ export function improveArguments(input: string) {
   return { list,peer,target,args:[...args,rest].filter(Boolean).join(' ') };
 }
 
+function replaceUniquePatch(text: string, before: string, after: string): string | null {
+  const parts = text.split(before);
+  if (parts.length === 2) return text.replace(before, () => after);
+  if (parts.length > 2) return null;
+  // Tolerate CRLF vs LF and trailing horizontal whitespace differences on whole-line blocks,
+  // while still requiring a single unambiguous match.
+  const normBefore = before.replace(/\r\n/g, '\n');
+  const trailingNl = normBefore.endsWith('\n');
+  const needles = (trailingNl ? normBefore.slice(0, -1) : normBefore)
+    .split('\n')
+    .map(line => line.replace(/[ \t]+$/, ''));
+  if (!needles.length) return null;
+  const lines: Array<{ norm: string; start: number; contentEnd: number; fullEnd: number }> = [];
+  let offset = 0;
+  for (const raw of text.match(/[^\n]*\n|[^\n]+/g) ?? []) {
+    const content = raw.replace(/\r?\n$/, '');
+    lines.push({
+      norm: content.replace(/[ \t]+$/, ''),
+      start: offset,
+      contentEnd: offset + content.length,
+      fullEnd: offset + raw.length,
+    });
+    offset += raw.length;
+  }
+  const hits: Array<{ start: number; end: number }> = [];
+  for (let i = 0; i <= lines.length - needles.length; i++) {
+    let ok = true;
+    for (let k = 0; k < needles.length; k++) {
+      if (lines[i + k].norm !== needles[k]) { ok = false; break; }
+    }
+    if (ok) {
+      const last = lines[i + needles.length - 1];
+      hits.push({ start: lines[i].start, end: trailingNl ? last.fullEnd : last.contentEnd });
+      if (hits.length > 1) return null;
+    }
+  }
+  if (hits.length !== 1) return null;
+  return text.slice(0, hits[0].start) + after + text.slice(hits[0].end);
+}
+
 export function changedDocuments(m: Manifest, proposals: Proposal[]) {
   const docs = m.documents.map(d => ({ ...d }));
   for (const p of proposals) for (const ed of p.edits) {
     const doc = docs.find(d => d.path === ed.path);
-    if (!doc || doc.text.split(ed.before).length !== 2) throw new Error('Правку ' + p.id + ' нельзя однозначно применить в ' + ed.path);
-    doc.text = doc.text.replace(ed.before,() => ed.after);
+    const next = doc ? replaceUniquePatch(doc.text, ed.before, ed.after) : null;
+    if (!doc || next === null) throw new Error('Правку ' + p.id + ' нельзя однозначно применить в ' + ed.path);
+    doc.text = next;
   }
   return docs;
 }
@@ -77,16 +118,30 @@ export class HandoffImprove {
     const history = past.map(row => JSON.parse(row.value) as Round).filter(v => v.status === 'closed')
       .map(v => ({round:v.round,selected:v.selected,opinions:v.opinions.map(i => ({id:i.id,verdict:i.verdict,reason:i.reason}))}));
     r.status = peer ? 'peer' : 'improve';
-    const command = peer ? 'Независимая проверка плана, только чтение.' :
-      '$aif-improve ' + improveArguments('@' + m.entry + (s.peer ? ' +peer' : '')).args;
-    const spec = 'Поправка = {id,requirement,place,consequence,inScope,needs:[id],edits:[{path,before,after}]}. before — уникальная точная исходная строка или фрагмент.';
-    const task = peer ? 'Сначала независимо сверь весь план с требованиями, затем оцени каждую поправку. Свои новые находки помести в additions. Для каждой поправки, включая свои, дай мнение. Уточнение требует revised с тем же ID. Верни итоговый блок handoff-peer с JSON {version,opinions:[{id,verdict:"approve"|"reject"|"refine",reason,revised?}],additions:[поправка]}.' :
-      'Перечитай комплект с диска. Предложи отдельные поправки, сохрани файлы плана в исходном виде. В конце верни блок handoff-improve с JSON {version,proposals:[поправка]}.';
-    const message = [command,'Run '+run.id+' · '+s.control+' · круг '+r.round+'. Только анализ, запись выполняет координатор.',
-      'Исходный запрос: '+run.request,'Сводка и ограничения: '+JSON.stringify(c.brief),'Версия: '+m.version,
-      JSON.stringify(m.documents),spec,task,JSON.stringify({proposals:r.proposals,previousOpinions:r.opinions,selected:r.selected,history}),
-      ...(r.subsetChecked ? ['Проверь совместимость выбранного подмножества. Сохрани доводы по отклонённым поправкам.'] : []),
-      ...(s.git ? [] : ['Git отключён. Читай файлы в рабочей папке.'])].join('\n');
+    const command = peer ? 'Independent read-only plan review.' :
+      `${skillPrefix(model.providerId)}aif-improve ` + improveArguments('@' + m.entry + (s.peer ? ' +peer' : '')).args;
+    const spec = 'Proposal schema: `{id, requirement, place, consequence, inScope, needs:[id], edits:[{path, before, after}]}`. `before` must be an exact unique substring in `path`.';
+    const task = peer
+      ? 'First independently verify the full plan against the requirements, then review every proposal. Put any new findings in `additions`. Give an opinion on every proposal (including your own). `refine` requires `revised` with the same `id`. End with a fenced Markdown `handoff-peer` JSON block: `{version, opinions:[{id, verdict:"approve"|"reject"|"refine", reason, revised?}], additions:[proposal]}`.'
+      : 'Read the plan documents from disk. Propose discrete refinements without modifying plan files on disk (the coordinator applies accepted edits). End with a fenced Markdown `handoff-improve` JSON block: `{version, proposals:[proposal]}`.';
+    const docsJson = JSON.stringify(m.documents);
+    const docsSection = docsJson.length <= 8_000
+      ? docsJson
+      : 'Plan files on disk (read directly in workspace): ' + JSON.stringify(m.documents.map(d => d.path));
+    const message = [
+      command,
+      ...handoffWorkerHeader(run.id, null, { readOnly: true }),
+      `Control: ${s.control} · Improve round ${r.round}. Read-only analysis — do NOT edit files on disk.`,
+      'Original request: ' + run.request,
+      'Brief and constraints: ' + compactBrief(c.brief),
+      'Plan version: ' + m.version,
+      docsSection,
+      spec,
+      task,
+      JSON.stringify({proposals:r.proposals,previousOpinions:r.opinions,selected:r.selected,history}),
+      ...(r.subsetChecked ? ['Verify compatibility of the selected subset and preserve rationale for rejected proposals.'] : []),
+      ...(s.git ? [] : ['Git is disabled. Read files directly in the workspace directory.']),
+    ].join('\n');
     this.edit(run,r,{question:null,reason:null},m.version,{role:peer?'peer':'improve',taskId:null,round:r.round,selection:model,message,resume:peer?'never':'resume_if_available'});
   }
 

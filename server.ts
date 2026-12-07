@@ -6,19 +6,19 @@ import { HandoffReady } from './handoff-ready.ts';
 import { HandoffImprove } from './handoff-improve.ts';
 import type { HandoffRun } from './model.ts';
 import { HandoffPlanning } from './handoff-planning.ts';
-import { HandoffInput } from './handoff-input.ts';
+import { HandoffInput, isThreadNotFound } from './handoff-input.ts';
 import { setTimeout as wait } from 'node:timers/promises';
-import { researchSchema, type Research, profileSchema, resolveSettings, enabledRoles, roleNames, type Scope, type Profile, type Settings } from './handoff-settings.ts';
+import { researchSchema, type Research, profileSchema, selection as roleSelection, resolveSettings, enabledRoles, roleNames, type Scope, type Profile, type Settings, type ProjectGit, projectGitSchema, delegationToHandoffLayer, isGitInherited, stripSharedRoleOverrides } from './handoff-settings.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash, randomUUID } from 'node:crypto';
 import { HandoffRuntime } from './handoff-runtime.ts';
 import { HandoffStore, handoffMigration } from './handoff-store.ts';
 import { z } from 'zod';
-import { hostContract, hostSignals, rpcContract, type HandoffDraft, type ChipScoringInput, type ChipScoringView, type DelegationView } from './contract.ts';
-import { DELEGATION_ROLES, delegationDefaultsSchema, modelSpec } from './delegation.ts';
+import { hostContract, hostSignals, rpcContract, type HandoffDraft, type ChipScoringInput, type ChipScoringView, type DelegationView, type WorkflowModeView } from './contract.ts';
+import { CHECKER_ROLES, DELEGATION_ROLES, checkerToggleSchema, delegationDefaultsSchema, modelSpec } from './delegation.ts';
 import { childModel, type ChildModel } from './child-model.ts';
-import type { DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from './delegation.ts';
-import { PLUGIN_SKILLS, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, type CardRequest, type ChipScoringState, type Snapshot, type Phase, type Suggestions } from './model.ts';
+import type { CheckerRole, CheckerToggle, DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from './delegation.ts';
+import { PLUGIN_SKILLS, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, delegationStateSchema, type CardRequest, type ChipScoringState, type Snapshot, type Phase, type Suggestions } from './model.ts';
 import { actionPrompt, workflowActions, commitNavigationDeferred } from './workflow.ts';
 import { applyRan, applySkipped, RUN_CONFIRMED_STEPS } from './readiness.ts';
 import { analyzeReply, contextCandidates, nextStepItems, withTopic, rulesSyncCommand } from './suggestions.ts';
@@ -26,7 +26,7 @@ import { blockedByGate } from './gate.ts';
 import { attachChatChecks, readChatChecks, type ChatCheck, type HistoryRow } from './check-history.ts';
 import { lockUnchangedChecks, unchangedCheck, unchangedReason } from './check-actions.ts';
 import { SnapshotCache } from './snapshot-cache.ts';
-import { AIF_MENTION, aifMentionItems, aifModeInstructions, shouldContribute } from './aif-mode.ts';
+import { AIF_MENTION, WORKFLOW_MODES, aifMentionItems, aifModeInstructions, projectScopeKey, resolveCanonicalScope, resolveEffectiveWorkflowMode, scopeLookupKeys, shouldContribute, type ResolvedScope, type ScopeLocation, type WorkflowMode } from './aif-mode.ts';
 import { versionSampleFresh } from './versions.ts';
 import { DECISIONS_URL, chipContext, decisionsRequest, decisionsResponseSchema, probabilitiesFor, scoringErrorMessage, scoringKey } from './chip-scoring.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './live-updates.ts';
@@ -40,9 +40,9 @@ import { registerWorktreeProvider, WORKTREE_PROVIDER_ID } from './worktree-provi
 import { requiredPreparationComplete } from './project-preparation.ts';
 import { waitWorker } from './worker-wait.ts';
 export { rpcContract } from './contract.ts';
-type DraftRoute = 'draft' | 'factory';
+type DraftRoute = 'draft' | 'factory' | 'system';
 const handoffPreparing = 'Дождитесь подготовки Handoff и отправьте задачу ещё раз.';
-type DraftBinding = { id: string; value: string; threadId: string | null; route: DraftRoute; admitted: number; error: string | null };
+type DraftBinding = { id: string; value: string; createdAt: number; threadId: string | null; route: DraftRoute; admitted: number; error: string | null };
 type Selection = { environmentId: string; target: string; phase: Phase; newTask?: boolean };
 type Delivery = { requestId: string; fingerprint: string; actionId: string; state: 'attempting' | 'sent' | 'uncertain'; at: number };
 type DismissedSuggestions = { sourceKey: string; ids: string[] };
@@ -61,7 +61,28 @@ export function cardDirective(request: { target?: string; phase?: Phase; cardId?
 }
 const envListOutputSchema = z.looseObject({ variables: z.array(z.looseObject({ name: z.string() })) });
 const envValueOutputSchema = z.looseObject({ name: z.string(), value: z.string().nullable() });
-// Keep the migration indices used by existing installations of the Handoff fork.
+const projectFoldersListSchema = z.looseObject({
+  folders: z.array(z.looseObject({
+    id: z.string(),
+    projectId: z.string(),
+    hostId: z.string(),
+    path: z.string(),
+    name: z.string().optional(),
+  })).default([]),
+});
+const pr5StrictMigrations = [
+  'CREATE TABLE strict_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, base_root TEXT NOT NULL, base_sha TEXT NOT NULL, current_package TEXT)',
+  'CREATE TABLE strict_run_plan_packages (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES strict_runs(id), value TEXT NOT NULL)',
+  'CREATE TABLE strict_run_reviews (id TEXT PRIMARY KEY, package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), value TEXT NOT NULL)',
+  'CREATE TABLE strict_run_acceptances (id TEXT PRIMARY KEY, package_id TEXT NOT NULL UNIQUE REFERENCES strict_run_plan_packages(id), review_id TEXT NOT NULL UNIQUE REFERENCES strict_run_reviews(id), value TEXT NOT NULL)',
+  'CREATE TABLE strict_run_progress (package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), task_id TEXT NOT NULL, PRIMARY KEY (package_id, task_id))',
+  'CREATE TABLE strict_run_change_requests (id TEXT PRIMARY KEY, package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), value TEXT NOT NULL)',
+  'ALTER TABLE strict_runs ADD COLUMN host_id TEXT',
+  'ALTER TABLE strict_runs ADD COLUMN block_reason TEXT',
+  'CREATE TABLE strict_run_baselines (acceptance_id TEXT NOT NULL REFERENCES strict_run_acceptances(id), task_id TEXT NOT NULL, probe TEXT NOT NULL, baseline TEXT NOT NULL, PRIMARY KEY (acceptance_id, task_id))',
+  'CREATE TABLE strict_run_leases (key TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES strict_runs(id), attempt INTEGER NOT NULL, value TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT, reason TEXT, UNIQUE(run_id, attempt))',
+  "CREATE UNIQUE INDEX strict_run_active_lease ON strict_run_leases (run_id) WHERE state <> 'revoked'",
+];
 export const legacyMigrations = ['CREATE TABLE IF NOT EXISTS status_cache (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS local_versions (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS project_modes (project_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL)',
@@ -92,7 +113,7 @@ export default async function plugin(bb: BbPluginApi) {
     enabled = next.enabled;
     const ids = new Set<string>();
     for (const listeners of watchers.values()) for (const id of listeners) ids.add(id);
-    if (ids.size) bb.rpc.experimental_invalidate([...ids].map(threadTag));
+    bb.rpc.experimental_invalidate(['system-instructions', ...[...ids].map(threadTag)]);
   });
   const queues = new Map<string, Promise<unknown>>();
   let disposed = false;
@@ -103,7 +124,10 @@ export default async function plugin(bb: BbPluginApi) {
   db.transaction(() => {
     // Migration 17 is already shipped. Preserve explicit nulls across its JSON Merge Patch.
     const originalProfiles = upgrading ? db.prepare("SELECT owner,value FROM handoff_profiles WHERE scope='project'").all() as {owner:string;value:string}[] : [];
-    bb.storage.migrate(db, [...legacyMigrations, handoffMigration,
+    const baseMigrations = tableExists('strict_runs') && tableExists('strict_run_leases')
+      ? [...legacyMigrations.slice(0, 3), ...pr5StrictMigrations]
+      : legacyMigrations;
+    bb.storage.migrate(db, [...baseMigrations, handoffMigration,
     'CREATE TABLE handoff_profiles (scope TEXT NOT NULL, owner TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,owner))',
     `CREATE TABLE handoff_thread_research (threadId TEXT PRIMARY KEY, value TEXT NOT NULL);
      INSERT INTO handoff_profiles(scope,owner,value)
@@ -120,7 +144,10 @@ export default async function plugin(bb: BbPluginApi) {
      ALTER TABLE handoff_drafts ADD COLUMN admitted INTEGER NOT NULL DEFAULT 0;
      UPDATE handoff_drafts SET admitted=1 WHERE error IS NOT NULL OR threadId IN (
        SELECT threadId FROM handoff_modes UNION SELECT threadId FROM handoff_runs
-     );`
+     );`,
+    `CREATE TABLE IF NOT EXISTS workflow_modes (scope_key TEXT PRIMARY KEY, project_id TEXT NOT NULL, mode TEXT NOT NULL, updated_at INTEGER NOT NULL);
+     INSERT OR IGNORE INTO workflow_modes (scope_key, project_id, mode, updated_at)
+       SELECT 'project:' || project_id, project_id, CASE WHEN enabled = 1 THEN 'aif' ELSE 'off' END, updated_at FROM project_modes;`
     ]);
     const preserve = db.prepare(`INSERT OR IGNORE INTO handoff_profiles VALUES ('project',?,'{"explore":true,"grilling":true}')`);
     for (const project of existingProjects) preserve.run(project.id);
@@ -128,7 +155,12 @@ export default async function plugin(bb: BbPluginApi) {
     for (const profile of originalProfiles) restoreProfile.run(profile.value,profile.owner);
   }).immediate();
   const handoff = new HandoffStore(db, bb.log);
-  const runtime = new HandoffRuntime(handoff, bb);
+  const runtime = new HandoffRuntime(handoff, bb, undefined, undefined, undefined, undefined, async (run, environmentId, skill) => {
+    const env = await bb.sdk.environments.get({ environmentId }).catch(() => null);
+    if (!env?.path) return null;
+    const res = await host.call('resolveSkillFile', { root: env.path, skill }, { hostId: env.hostId ?? run.hostId }).catch(() => null);
+    return res?.path ?? null;
+  });
   bb.background.service('handoff-runtime', { start: signal => runtime.serve(signal) });
   async function planHost(run: HandoffRun) {
     const { environment } = await context(run.threadId);
@@ -140,15 +172,20 @@ export default async function plugin(bb: BbPluginApi) {
     async prepare(run,options,destination) { const {root,hostId} = await planHost(run); return host.call('preparePlanBranch',{ root,options,destination },{ hostId }); },
     async load(run,options,d,brief) { const {root,hostId} = await planHost(run); return host.call('loadManifest',{ root,options,entry:d.entry,evidence:{ brief,request:run.request,layout:d.layout } },{ hostId }); },
   });
-  const entry = new HandoffInput(bb, handoff, runtime, async (threadId, researchPatch) => {
+  const entry = new HandoffInput(bb, handoff, runtime, async (threadId, researchPatch, systemDraft) => {
     const { thread, environment } = await context(threadId);
-    if (thread.providerId !== 'codex') throw new Error('Включите Handoff в треде Codex.');
     const { effective, issues, offerResearch } = await handoffSettings(threadId, 'task', researchPatch);
-    const plannerIssue = issues.find(issue => issue.startsWith(roleNames.planner) || (effective.explore && issue.startsWith(roleNames.exploreModel)));
+    const plannerIssue = issues.find(issue => issue.startsWith(roleNames.planner) || (effective.explore && !systemDraft && issue.startsWith(roleNames.exploreModel)));
     if (plannerIssue) throw new Error(plannerIssue);
-    const facts = await host.call('handoffEntryFacts', { root: environment.path!, gitEnabled: effective.git, inspectExplore: effective.explore }, { hostId: environment.hostId });
+    const facts = await host.call('handoffEntryFacts', {
+      root: environment.path!,
+      gitEnabled: effective.git,
+      ...(effective.git && effective.createPlanBranch ? { baseBranch: effective.baseBranch } : {}),
+      inspectExplore: effective.explore,
+    }, { hostId: environment.hostId });
+    if (effective.git && facts.gitError) throw new Error(facts.gitError);
     if (effective.explore && facts.explore === false) throw new Error('Для исследования установите базовый навык aif-explore в проекте.');
-    return { projectId: thread.projectId, environmentId: environment.id, hostId: environment.hostId, branch: facts.branch, settings: effective, nativeGrilling: facts.grilling,
+    return { projectId: thread.projectId, environmentId: environment.id, hostId: environment.hostId, branch: facts.branch, threadProviderId: thread.providerId ?? null, settings: effective, nativeGrilling: facts.grilling,
       research: { explore: effective.explore, grilling: effective.grilling, exploreModel: effective.exploreModel, offered: offerResearch, environmentId: environment.id } };
   }, (run,text,seq) => planning.ownerAnswer(run,text,seq));
   const improve = new HandoffImprove(handoff);
@@ -173,7 +210,7 @@ export default async function plugin(bb: BbPluginApi) {
       },
       helper:async(operation:'prepare'|'finish',payload:unknown)=>JSON.parse(await host.call('reviewHelper',{root:context.root,operation,payload:JSON.stringify(payload)},{hostId:run.hostId})) as unknown,
       report:(file:string)=>host.call('saveTaskReport',{...scope,file},{hostId:run.hostId}),
-      capture:async(m:Manifest)=>(await host.call('captureCandidate',{...scope,git:context.settings.git,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId})).id,
+      capture:async(m:Manifest)=>(await host.call('captureCandidate',{...scope,git:context.settings.git,branch:context.branch,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId})).id,
       diff:(base:string,candidate:string)=>host.call('candidateDiff',{...scope,base,candidate},{hostId:run.hostId}),
       patch:(worker:string,attempt:string,sha:string,m:Manifest)=>host.call('preparePatch',{...scope,worker,attempt,sha,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId}),
       apply:(id:string,recover:boolean)=>host.call('applyPatch',{...scope,id,recover},{hostId:run.hostId}),
@@ -186,11 +223,64 @@ export default async function plugin(bb: BbPluginApi) {
         return (await host.call('checkpointGroup',{root,docs,branch:context.branch,accepted},{hostId})).sha;
       }};
   }
+  type RecoveryFixRecord = {
+    threadId: string;
+    label: string;
+    resumeComment: string;
+    state: 'running' | 'failed';
+    error?: string | null;
+  };
+  const readRecoveryFix = (run: HandoffRun): RecoveryFixRecord | null => {
+    const row = db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='recovery_fix' AND version=?")
+      .get(run.id, String(run.revision)) as { value: string } | undefined;
+    if (!row) return null;
+    try { return JSON.parse(row.value) as RecoveryFixRecord; } catch { return null; }
+  };
+  const saveRecoveryFix = (run: HandoffRun, record: RecoveryFixRecord) => {
+    db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'recovery_fix',?,?)")
+      .run(run.id, String(run.revision), JSON.stringify(record));
+  };
   const refreshEntry = (threadId: string) => serial('handoff:' + threadId, async () => {
     await entry.refresh(threadId);
     if (entry.view(threadId).mode !== 'active') return;
     const run = handoff.latest(threadId);
-    if (!run || run.stopping || handoff.recovery(run)) return;
+    if (!run || run.stopping) return;
+    if (handoff.recovery(run)) {
+      const fix = readRecoveryFix(run);
+      if (fix?.state === 'running') {
+        try {
+          const child = await bb.sdk.threads.get({ threadId: fix.threadId });
+          if (child.deletedAt || child.archivedAt) {
+            saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Тред исправления был закрыт до завершения.' });
+            bb.rpc.experimental_invalidate([threadTag(threadId)]);
+          } else if (child.status === 'error') {
+            saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Агент исправления завершился с ошибкой. Откройте его тред или повторите вручную.' });
+            bb.rpc.experimental_invalidate([threadTag(threadId)]);
+          } else if (child.status === 'idle' && child.runtime.displayStatus === 'idle' && child.queuedMessageCount === 0) {
+            const evs = await bb.sdk.threads.events.list({ threadId: child.id, order: 'desc', limit: '20', types: ['turn/completed'] });
+            const completed = evs.find(e => e.type === 'turn/completed');
+            if (completed?.type === 'turn/completed') {
+              if (completed.data.status === 'completed') {
+                handoff.resume(run, fix.resumeComment);
+                bb.rpc.experimental_invalidate([threadTag(threadId)]);
+                // Immediately advance / sweep on next tick.
+              } else {
+                saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Исправление было прервано. Проверьте тред агента или возобновите вручную.' });
+                bb.rpc.experimental_invalidate([threadTag(threadId)]);
+              }
+            }
+          }
+        } catch (error) {
+          if (isThreadNotFound(error)) {
+            saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Тред исправления был удалён до завершения.' });
+            bb.rpc.experimental_invalidate([threadTag(threadId)]);
+          } else {
+            bb.log.warn(`handoff recovery-fix poll failed run=${run.id}: ${errMessage(error)}`);
+          }
+        }
+      }
+      return;
+    }
     if (['improving','plan_ready','implementing','verify','review'].includes(run.phase)) {
       try { await (run.phase === 'improving' ? improve : run.phase==='implementing'?results:run.phase==='verify'?verifier:run.phase==='review'?reviewer:ready).advance(run,improveContext(run)); }
       catch (e) {
@@ -202,7 +292,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.background.service('handoff-input', { async start(signal) {
     while (!signal.aborted) {
       for (const { threadId } of entry.pendingThreads()) {
-        try { await refreshEntry(threadId); } catch { bb.log.warn(`handoff reconcile failed thread=${threadId}`); }
+        try { await refreshEntry(threadId); } catch (error) { bb.log.warn(`handoff reconcile failed thread=${threadId}: ${errMessage(error)}`); }
       }
       await wait(2000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
     }
@@ -245,16 +335,33 @@ export default async function plugin(bb: BbPluginApi) {
   const admitDraft = db.prepare('UPDATE handoff_drafts SET admitted=1 WHERE id=? AND threadId=?');
   const bindDraft = db.prepare(`UPDATE handoff_drafts SET threadId=?,route=? WHERE id=? AND admitted=0
     AND (threadId IS NULL OR threadId=?) AND NOT EXISTS (SELECT 1 FROM handoff_drafts WHERE threadId=?)`);
+  const THREAD_TRACKER_LIMIT = 500;
+  const setBounded = <V,>(map: Map<string, V>, key: string, value: V) => {
+    if (map.has(key)) map.delete(key);
+    else if (map.size >= THREAD_TRACKER_LIMIT) map.delete(map.keys().next().value!);
+    map.set(key, value);
+  };
+  const addBounded = (set: Set<string>, key: string) => {
+    if (set.has(key)) set.delete(key);
+    else if (set.size >= THREAD_TRACKER_LIMIT) set.delete(set.keys().next().value!);
+    set.add(key);
+  };
+  const threadSectionIds = new Map<string, string | null>();
+  const threadAifOverrides = new Map<string, boolean>();
+  const threadHasAifContext = new Set<string>();
+  const threadNeedsActivation = new Set<string>();
+  const threadPanelSkills = new Set<string>();
   async function activateDraft(threadId: string, ready: boolean) {
     const row = draftByThread.get(threadId) as DraftBinding | undefined;
     if (!row || row.error || entry.view(threadId).activation || handoff.latest(threadId)) return;
     const draft = JSON.parse(row.value) as HandoffDraft;
-    if (row.admitted && !ready && row.route === 'draft') return;
+    if (row.admitted && !ready && (row.route === 'draft' || row.route === 'system')) return;
     // BB records the first request after every dispatch hook has allowed it.
     const [request] = await bb.sdk.threads.events.list({ threadId, types:['client/turn/requested'], order:'asc', limit:'1' });
-    if (request?.type !== 'client/turn/requested' || request.data.target?.kind !== 'thread-start' || request.data.initiator !== 'user' ||
-      !request.data.input.some(p=>p.type === 'text' && p.mentions?.some(({resource})=>resource.kind === 'plugin' &&
-        resource.pluginId === 'aif-chat' && resource.itemId === `handoff:${row.route}/${draft.id}`))) return;
+    if (request?.type !== 'client/turn/requested' || request.data.target?.kind !== 'thread-start' || request.data.initiator !== 'user') return;
+    const hasExpectedMention = row.route === 'system' || request.data.input.some(p=>p.type === 'text' && p.mentions?.some(({resource})=>resource.kind === 'plugin' &&
+      resource.pluginId === 'aif-chat' && resource.itemId === `handoff:${row.route}/${draft.id}`));
+    if (!hasExpectedMention) return;
     if (!admitDraft.run(draft.id,threadId).changes) return;
     if (row.route === 'factory') {
       entry.setLocalAif(threadId,true,draft.id);
@@ -262,7 +369,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (!ready) return;
     try {
-      await entry.startDraft(threadId,draft);
+      await entry.startDraft(threadId,draft,row.route === 'system');
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
       db.prepare('UPDATE handoff_drafts SET error=? WHERE id=?').run(reason,draft.id);
@@ -271,13 +378,25 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
   bb.events.on('experimental_thread.events', async ({ thread }) => {
+    setBounded(threadSectionIds, thread.id, thread.sectionId ?? null);
     if (thread.status !== 'pending' && thread.deletedAt === null && draftByThread.get(thread.id))
       await serial('handoff:'+thread.id,()=>activateDraft(thread.id,!!thread.environmentId && ['active','idle'].includes(thread.status))).catch(()=>{});
     if (entry.view(thread.id).mode !== 'off') await refreshEntry(thread.id);
+    if (thread.parentThreadId && entry.view(thread.parentThreadId).mode === 'active') await refreshEntry(thread.parentThreadId);
   });
+  const AIF_SYSTEM_INSTRUCTIONS = 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.\n\n' + aifModeInstructions() + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.';
+  const HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS = 'В этом треде активен режим Handoff. На первом сообщении один раз вызови инструмент handoff_start и следуй полученным инструкциям текущего этапа Handoff. При ошибке сообщи её владельцу и остановись. Ответ владельца на открытый вопрос продолжает текущий этап.';
   bb.experimental_hooks.on('message.dispatch', async ctx => {
+    setBounded(threadSectionIds, ctx.thread.id, ctx.thread.sectionId ?? null);
     const markers = ctx.input.blocks.flatMap(p => p.type === 'text' ? p.mentions.map(m => m.resource) : [])
       .filter(r => r.kind === 'plugin' && r.pluginId === 'aif-chat');
+    if (markers.some(r => r.kind === 'plugin' && r.itemId === `${AIF_MENTION.provider}:${AIF_MENTION.id}`)) {
+      addBounded(threadHasAifContext, ctx.thread.id);
+      addBounded(threadPanelSkills, ctx.thread.id);
+      if (threadNeedsActivation.delete(ctx.thread.id)) {
+        bb.rpc.experimental_invalidate([threadTag(ctx.thread.id)]);
+      }
+    }
     if (markers.some(r=>r.kind === 'plugin' && r.itemId.startsWith('handoff:preparing/')))
       return {action:'reject',message:handoffPreparing};
     const marker = markers.find(r => r.kind === 'plugin' && /^handoff:(draft|factory)\//.test(r.itemId));
@@ -287,12 +406,23 @@ export default async function plugin(bb: BbPluginApi) {
       const stale = {action:'reject' as const,message:'Выбор режима устарел. Включите режим заново для этой задачи.'};
       if (!enabled || !row || row.admitted || marker.itemId !== `handoff:${route}/${id}` ||
         ctx.parentThreadId || ctx.senderThreadId || ctx.initiator !== 'user' || ctx.thread.status !== 'pending') return stale;
-      const draft = JSON.parse(row.value) as HandoffDraft;
-      if (route === 'draft' && (ctx.requestedExecution.providerId !== 'codex' || ctx.requestedExecution.model !== draft.selected.model ||
-        (draft.selected.reasoningLevel && ctx.requestedExecution.reasoningLevel !== draft.selected.reasoningLevel)))
-        return {action:'reject',message:'Выберите модель и уровень планировщика в композере.'};
       if (!ctx.input.blocks.some(p => p.type !== 'text' || (p.visibility !== 'agent-only' && p.text.replace(route === 'draft' ? '@Handoff' : '@AI Factory','').trim())))
         return {action:'reject',message:'Введите задачу.'};
+      if (route === 'draft') {
+        const draft = JSON.parse(row.value) as HandoffDraft;
+        const exec = ctx.requestedExecution;
+        if (exec?.providerId && exec.model) {
+          const actualSelected = {
+            providerId: exec.providerId,
+            model: exec.model,
+            reasoningLevel: exec.reasoningLevel ?? null,
+            ...(exec.serviceTier ? { serviceTier: exec.serviceTier } : {}),
+          };
+          draft.selected = actualSelected;
+          if (draft.research.explore) draft.research = { ...draft.research, exploreModel: actualSelected };
+          db.prepare('UPDATE handoff_drafts SET value=? WHERE id=? AND admitted=0').run(JSON.stringify(draft), row.id);
+        }
+      }
       if (row.threadId === ctx.thread.id) return row.route === route ? {action:'proceed'} : stale;
       if (row.threadId) {
         // Unlike threads.get, this includes soft-deleted threads. Recover a
@@ -309,10 +439,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const m = entry.view(ctx.thread.id);
     if (m.mode === 'arming' || m.mode === 'stopping') return { action: 'reject', message: m.reason ?? 'Дождитесь переключения режима.' };
-    if ((m.mode === 'armed' || (m.mode === 'active' && handoff.latest(ctx.thread.id)?.phase === 'grilling')) && ctx.initiator === 'user' && m.planner &&
-      (ctx.requestedExecution.model !== m.planner.model || (m.planner.reasoningLevel && ctx.requestedExecution.reasoningLevel !== m.planner.reasoningLevel)))
-      return { action: 'reject', message: 'Выберите модель и уровень планировщика в композере.' };
-    if (['armed','active'].includes(m.mode) && ctx.initiator === 'user' && !ctx.senderThreadId && !ctx.originPluginId && !ctx.queuedMessages.length) {
+    if (m.mode === 'armed' && ctx.initiator === 'user' && !ctx.senderThreadId && !ctx.originPluginId && !ctx.queuedMessages.length) {
       const itemId = 'handoff:' + ctx.thread.id + '/' + m.activation;
       if (!ctx.input.blocks.some(p => p.type === 'text' && p.mentions.some(({resource}) =>
         resource.kind === 'plugin' && resource.pluginId === 'aif-chat' && resource.itemId === itemId)))
@@ -335,6 +462,96 @@ export default async function plugin(bb: BbPluginApi) {
   const modeWrite = db.prepare('INSERT INTO project_modes (project_id, enabled, updated_at) VALUES (?, ?, ?) ON CONFLICT(project_id) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at');
   const getMode = (projectId: string) => (modeRead.get(projectId) as { enabled: number } | undefined)?.enabled === 1;
   const setMode = (projectId: string, on: boolean) => { modeWrite.run(projectId, on ? 1 : 0, Date.now()); };
+  const workflowModeRead = db.prepare('SELECT mode FROM workflow_modes WHERE scope_key = ?');
+  const workflowModeWrite = db.prepare('INSERT INTO workflow_modes (scope_key, project_id, mode, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(scope_key) DO UPDATE SET mode=excluded.mode, updated_at=excluded.updated_at');
+  const workflowModeDelete = db.prepare('DELETE FROM workflow_modes WHERE scope_key = ?');
+  const readStoredWorkflowMode = (scopeKey: string): WorkflowMode | null => {
+    const row = workflowModeRead.get(scopeKey) as { mode: string } | undefined;
+    return row && (WORKFLOW_MODES as readonly string[]).includes(row.mode) ? (row.mode as WorkflowMode) : null;
+  };
+  const saveWorkflowModeRecord = (scopeKey: string, projectId: string, mode: WorkflowMode, isProjectScope: boolean) => {
+    workflowModeWrite.run(scopeKey, projectId, mode, Date.now());
+    if (isProjectScope) setMode(projectId, mode === 'aif');
+  };
+  const readEffectiveMode = (scope: Pick<ResolvedScope, 'projectId' | 'scopeKey' | 'scopeLevel' | 'lookupKeys'>) =>
+    resolveEffectiveWorkflowMode(scope, readStoredWorkflowMode, getMode(scope.projectId));
+  const workflowModeView = (scope: ResolvedScope): WorkflowModeView => {
+    const effective = readEffectiveMode(scope);
+    return {
+      projectId: scope.projectId,
+      mode: effective.mode,
+      scopeKey: scope.scopeKey,
+      scopeLevel: scope.scopeLevel,
+      scopeLabel: scope.scopeLabel,
+      inherited: effective.inherited,
+      projectMode: effective.projectMode,
+    };
+  };
+  type WorkflowScopeInput = { threadId?: string; projectId?: string; environmentId?: string; hostId?: string; path?: string; folderId?: string };
+  async function resolveProjectFolderById(projectId: string, folderId: string): Promise<{ hostId: string; path: string; name?: string } | null> {
+    try {
+      const res = await bb.sdk.plugins.callRpc({
+        pluginId: 'project-folders',
+        method: 'list',
+        input: null,
+        outputSchema: projectFoldersListSchema,
+        signal: AbortSignal.timeout(2000),
+      });
+      const found = res.folders.find(f => f.id === folderId && f.projectId === projectId);
+      return found ? { hostId: found.hostId, path: found.path, name: found.name } : null;
+    } catch { return null; }
+  }
+  async function resolveWorkflowScope(input: WorkflowScopeInput): Promise<{ threadId?: string; scope: ResolvedScope }> {
+    if ((input.threadId ? 1 : 0) + (input.projectId ? 1 : 0) !== 1) throw new Error('Укажите ровно один параметр: threadId или projectId.');
+    let projectId: string;
+    let hostId: string | null = input.hostId ?? null;
+    let path: string | null = input.path ?? null;
+    let sectionId: string | null = null;
+    let sectionName: string | null = null;
+    let explicitSection = false;
+    if (input.threadId) {
+      const thread = await bb.sdk.threads.get({ threadId: input.threadId });
+      projectId = thread.projectId;
+      sectionId = thread.sectionId ?? null;
+      setBounded(threadSectionIds, input.threadId, sectionId);
+      if (thread.environmentId) {
+        let env: Awaited<ReturnType<typeof bb.sdk.environments.get>> | null = null;
+        try { env = await bb.sdk.environments.get({ environmentId: thread.environmentId }); } catch { env = null; }
+        if (env && env.projectId === projectId && env.path && env.workspaceProvisionType !== 'managed-worktree') {
+          hostId = env.hostId;
+          path = env.path;
+        }
+      }
+    } else {
+      projectId = input.projectId!;
+      if (input.environmentId) {
+        let env: Awaited<ReturnType<typeof bb.sdk.environments.get>> | null = null;
+        try { env = await bb.sdk.environments.get({ environmentId: input.environmentId }); } catch { env = null; }
+        if (env && env.projectId === projectId && env.path && env.workspaceProvisionType !== 'managed-worktree') {
+          hostId = env.hostId;
+          path = env.path;
+        }
+      } else if (input.folderId) {
+        const folder = await resolveProjectFolderById(projectId, input.folderId);
+        if (folder) {
+          hostId = folder.hostId;
+          path = folder.path;
+          sectionName = folder.name ?? null;
+          explicitSection = true;
+        } else {
+          sectionId = input.folderId;
+        }
+      }
+    }
+    let project: Awaited<ReturnType<typeof bb.sdk.projects.get>> | null = null;
+    try { project = await bb.sdk.projects.get({ projectId }); } catch { project = null; }
+    const sources = project?.sources?.map(s => ({ hostId: s.hostId, path: s.path })) ?? null;
+    const scope = resolveCanonicalScope(
+      { projectId, hostId, path, sectionId, sectionName, projectName: project?.name ?? null, explicitSection },
+      sources,
+    );
+    return { threadId: input.threadId, scope };
+  }
   const cache = new SnapshotCache({
     read(key) {
       const row = cacheRead.get(key) as { at: number; value: string } | undefined;
@@ -420,6 +637,58 @@ export default async function plugin(bb: BbPluginApi) {
     noteEnvironment(threadId, environment.id);
     return { thread, environment };
   }
+  type ResolvedTarget = {
+    threadId?: string;
+    projectId: string;
+    providerId: string;
+    environment: { id: string | null; projectId: string; hostId: string; path: string };
+  };
+  async function resolveTarget(input: WorkflowScopeInput | string): Promise<ResolvedTarget> {
+    const scopeInput: WorkflowScopeInput = typeof input === 'string' ? { threadId: input } : input;
+    if (scopeInput.threadId) {
+      const { thread, environment } = await context(scopeInput.threadId);
+      return {
+        threadId: thread.id,
+        projectId: thread.projectId,
+        providerId: thread.providerId || 'codex',
+        environment: { id: environment.id, projectId: environment.projectId, hostId: environment.hostId, path: environment.path! },
+      };
+    }
+    if (!scopeInput.projectId) throw new Error('Укажите threadId или projectId.');
+    const projectId = scopeInput.projectId;
+    let hostId: string | null = scopeInput.hostId ?? null;
+    let path: string | null = scopeInput.path ?? null;
+    let environmentId: string | null = null;
+    if (scopeInput.environmentId) {
+      const env = await bb.sdk.environments.get({ environmentId: scopeInput.environmentId });
+      if (env.status !== 'ready' || env.lifecycle.phase !== 'active' || !env.path) throw new Error('Рабочая среда недоступна.');
+      if (env.projectId !== projectId) throw new Error('Среда не соответствует проекту.');
+      hostId = env.hostId;
+      path = env.path;
+      environmentId = env.id;
+    } else if (scopeInput.folderId) {
+      const folder = await resolveProjectFolderById(projectId, scopeInput.folderId);
+      if (folder) {
+        hostId = folder.hostId;
+        path = folder.path;
+      }
+    }
+    if (!hostId || !path) {
+      const project = await bb.sdk.projects.get({ projectId });
+      const source = project.sources?.find(s => s.isDefault && s.hostId && s.path)
+        ?? project.sources?.find(s => s.hostId && s.path);
+      if (source) {
+        hostId = hostId ?? source.hostId;
+        path = path ?? source.path;
+      }
+    }
+    if (!hostId || !path) throw new Error('У проекта не найдена локальная рабочая папка.');
+    return {
+      projectId,
+      providerId: 'codex',
+      environment: { id: environmentId, projectId, hostId, path },
+    };
+  }
   function preparationKey({ projectId, hostId, path }: { projectId: string; hostId: string; path: string | null }) {
     if (projectId !== 'proj_personal') return `preparation-visible:${projectId}`;
     const folder = createHash('sha256').update(JSON.stringify([hostId, path])).digest('hex');
@@ -458,7 +727,11 @@ export default async function plugin(bb: BbPluginApi) {
     const newTask = !input.target && (input.newTask ?? selection?.newTask ?? false);
     const target = newTask ? '' : input.target || selection?.target || '';
     const phase = input.phase === 'unknown' ? selection?.phase ?? input.phase : input.phase;
-    const runtime = config.runtime === 'auto' ? thread.providerId === 'codex' ? 'codex-app' : thread.providerId : config.runtime;
+    const runtime = config.runtime === 'auto'
+      ? thread.providerId === 'codex' ? 'codex-app'
+      : thread.providerId === 'claude-code' ? 'claude'
+      : thread.providerId
+      : config.runtime;
     const key = JSON.stringify(['status/v1', environment.id, environment.path, environment.hostId, target, runtime, config.sourceRepo, config.upstreamRepo, config.upstreamRef, newTask]);
     const versionKey = JSON.stringify([environment.id, environment.path, environment.hostId, runtime, config.sourceRepo]);
     const remoteKey = `upstream:${environment.hostId}:${config.upstreamRepo}:${config.upstreamRef}`;
@@ -598,6 +871,17 @@ export default async function plugin(bb: BbPluginApi) {
   async function show(input: CardRequest) {
     const { environment } = await context(input.threadId);
     const snapshot = await status(input, false, true);
+    if (snapshot.profile === 'invalid' && input.target) {
+      const withoutTarget = await status({ ...input, target: '' }, false, true);
+      if (withoutTarget.profile !== 'invalid') {
+        snapshot.diagnostics = [...new Set([...snapshot.diagnostics, 'Параметр target принимает только путь к активному плану или change; для этапов без плана оставьте target пустым.'])];
+        return { snapshot, previewDirective: '' };
+      }
+      const cardId = randomUUID();
+      await bb.storage.kv.set(`inline-card:${input.threadId}`, { cardId, environmentId: environment.id });
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return { snapshot, previewDirective: cardDirective({ cardId, target: '', phase: input.phase }) };
+    }
     const previous = await bb.storage.kv.get<Selection>(`selection:${input.threadId}`);
     const selectedTarget = snapshot.selectionReset ? '' : input.target;
     await bb.storage.kv.set(`selection:${input.threadId}`, { environmentId: environment.id, target: selectedTarget, phase: input.phase,
@@ -655,11 +939,22 @@ export default async function plugin(bb: BbPluginApi) {
     if (!enabled || entry.suppressesAif(threadId)) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
     const { output } = await bb.sdk.threads.output({ threadId });
     const reply = analyzeReply(output ?? '');
+    const isHandoffWorker = !!db.prepare(
+      "SELECT 1 FROM handoff_attempts a JOIN handoff_runs r ON r.id = a.runId WHERE a.threadId=? AND a.role <> 'grilling' AND r.threadId <> a.threadId LIMIT 1",
+    ).get(threadId);
+    if (isHandoffWorker) {
+      if (!reply.gate && !reply.error) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
+      const view: Suggestions = {
+        sourceKey: suggestionSource('', output ?? ''), fingerprint: '', threadState: 'idle',
+        items: [], gate: reply.gate, gateError: reply.error, ...(reply.warning ? { gateWarning: reply.warning } : {}), origin: 'reply',
+      };
+      return { view, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
+    }
     const ids = [...reply.ids];
     const applyQuestion = asksToApplyPlanChanges(output ?? '');
     if (!ids.length && !reply.gate && !reply.error && !applyQuestion) {
-      const projectId = (await bb.sdk.threads.get({ threadId })).projectId;
-      if (!(entry.view(threadId).localAif ?? getMode(projectId))) return { view: empty, ids, hidden: [] as string[], snapshot: null, proposal: null };
+      const { scope } = await resolveWorkflowScope({ threadId });
+      if (!(threadAifOverrides.get(threadId) ?? entry.view(threadId).localAif ?? (readEffectiveMode(scope).mode === 'aif'))) return { view: empty, ids, hidden: [] as string[], snapshot: null, proposal: null };
       return fallbackSuggestions(threadId, output, fresh);
     }
     const history: HistoryRow[] = [];
@@ -705,7 +1000,7 @@ export default async function plugin(bb: BbPluginApi) {
       probability: null,
     } : ({ id, command: withTopic(`${prefix}${reply.commands.get(id) ?? id}`, id, reply.next === id ? reply.gate?.suggested_next?.reason : null),
       available: !reply.error && !blockedByGate(id, reply.gate, reply.warning) && !(id === 'aif-implement' && contextBlock) && !(id === 'aif-commit' && commitNavigationDeferred(snapshot)) && !unchangedCheck(snapshot, id, reply.commands.get(id)) && (snapshot.profile !== 'invalid' || pluginSkill(id)) && skillInstalled(id),
-      reason: reply.error ?? (id === 'aif-implement' && contextBlock ? contextBlock : blockedByGate(id, reply.gate, reply.warning) ? blockedReason! : id === 'aif-commit' && commitNavigationDeferred(snapshot) ? 'Коммиты привязаны к плану; продолжите aif-implement до разрешённого commit-boundary.' : unchangedCheck(snapshot, id, reply.commands.get(id)) ? unchangedReason : snapshot.profile === 'invalid' && !pluginSkill(id) ? 'Проверьте конфигурацию проекта.' : !skillInstalled(id) ? `Команда ${id} не установлена для ${snapshot.runtime}. Добавьте этот skill в установку AI Factory проекта.` : reply.next === id ? reply.gate?.suggested_next?.reason ?? 'Следующий шаг из gate' : 'Команда из последнего ответа агента'),
+      reason: reply.error ?? (id === 'aif-implement' && contextBlock ? contextBlock : blockedByGate(id, reply.gate, reply.warning) ? blockedReason! : id === 'aif-commit' && commitNavigationDeferred(snapshot) ? 'Коммиты привязаны к плану; продолжите aif-implement до разрешённого commit-boundary.' : unchangedCheck(snapshot, id, reply.commands.get(id)) ? unchangedReason : snapshot.profile === 'invalid' && !pluginSkill(id) ? (snapshot.diagnostics[0] ?? 'Проверьте конфигурацию проекта.') : !skillInstalled(id) ? `Команда ${id} не установлена для ${snapshot.runtime}. Добавьте этот skill в установку AI Factory проекта.` : reply.next === id ? reply.gate?.suggested_next?.reason ?? 'Следующий шаг из gate' : 'Команда из последнего ответа агента'),
       probability: null,
     }));
     if (offered.length > items.length) bb.log.debug(`aif-chat: suggestions threadId=${threadId} shown=${items.length} hiddenUnknown=${offered.length - items.length}`);
@@ -729,7 +1024,7 @@ export default async function plugin(bb: BbPluginApi) {
   // Requested model per child thread, cached by id + updatedAt so panel refreshes do not re-read events.
   const childModels = new Map<string, ChildModel>();
   async function childModelFor(c: { id: string; title?: string | null; providerId?: string | null; updatedAt: unknown }, state: DelegationState): Promise<ChildModel> {
-    const key = `${c.id}:${String(c.updatedAt)}:${JSON.stringify([state.choice, state.research, state.research2, state.research3])}`;
+    const key = `${c.id}:${String(c.updatedAt)}:${JSON.stringify([state.choice, state.research, state.research2, state.research3, state.verify, state.review])}`;
     const hit = childModels.get(key);
     if (hit) return hit;
     try {
@@ -743,97 +1038,190 @@ export default async function plugin(bb: BbPluginApi) {
       return { execution: null, fallback: null, mismatch: null };
     }
   }
+  const checkerToggleKey = (environment: { hostId: string; path: string | null }) =>
+    `checker-delegation:${environment.hostId}:${environment.path!}`;
+  async function readCheckerToggle(environment: { hostId: string; path: string | null }): Promise<CheckerToggle> {
+    const parsed = checkerToggleSchema.safeParse(await bb.storage.kv.get(checkerToggleKey(environment)));
+    return parsed.success ? parsed.data : { verify: true, review: true };
+  }
+  async function setCheckerEnabled(targetInput: WorkflowScopeInput | string, role: CheckerRole, enabled: boolean): Promise<DelegationView> {
+    const target = await resolveTarget(targetInput);
+    const { environment } = target;
+    const key = checkerToggleKey(environment);
+    await serial(key, async () => {
+      const current = await readCheckerToggle(environment);
+      await bb.storage.kv.set(key, { ...current, [role]: enabled });
+    });
+    bb.log.info(`aif-chat: checker toggle set target=${target.threadId ?? target.projectId} role=${role} enabled=${enabled}`);
+    invalidateRoot(environment.hostId, environment.path);
+    bb.rpc.experimental_invalidate([projectTag(target.projectId), ...(target.threadId ? [threadTag(target.threadId)] : [])]);
+    return delegationView(targetInput);
+  }
   function readProfile(scope: Scope, owner: string): Profile {
     const row = db.prepare('SELECT value FROM handoff_profiles WHERE scope=? AND owner=?').get(scope, owner) as { value: string } | undefined;
     return row ? profileSchema.parse(JSON.parse(row.value)) : {};
   }
 
-  async function handoffSettings(threadId: string, scope: Scope, researchPatch?: Partial<Research>) {
-    const { thread, environment } = await context(threadId);
-    const [catalog, inheritedVerify] = await Promise.all([
-      bb.sdk.providers.models({ providerId: 'codex', environmentId: environment.id }).catch(() => null),
-      host.call('handoffConfig', { root: environment.path! }, { hostId: environment.hostId }),
+  function clearLegacyRoleOverrides(projectId: string, roles: readonly ('implement' | 'verify' | 'review')[]) {
+    const current = readProfile('project', projectId);
+    const cleaned = stripSharedRoleOverrides(current, roles);
+    if (Object.keys(cleaned).length === Object.keys(current).length) return;
+    db.prepare('UPDATE handoff_profiles SET value=? WHERE scope=? AND owner=?').run(JSON.stringify(cleaned), 'project', projectId);
+  }
+
+  async function handoffSettings(targetInput: WorkflowScopeInput | string, requestedScope: Scope, researchPatch?: Partial<Research>) {
+    const target = await resolveTarget(targetInput);
+    const { environment } = target;
+    const scope: Scope = !target.threadId && requestedScope === 'task' ? 'project' : requestedScope;
+    const catalogs = new Map<string, Awaited<ReturnType<typeof bb.sdk.providers.models>> | null>();
+    const loadCatalog = async (id: string) => {
+      if (!catalogs.has(id)) {
+        const routing = environment.id
+          ? { environmentId: environment.id }
+          : { hostId: environment.hostId, projectId: target.projectId };
+        catalogs.set(id, await bb.sdk.providers.models({ providerId: id, ...routing }).catch(() => null));
+      }
+      return catalogs.get(id)!;
+    };
+    const primaryProvider = target.providerId;
+    const [primaryCatalog, inheritedVerify, rawGitConfig, rawDelegation] = await Promise.all([
+      loadCatalog(primaryProvider),
+      host.call('handoffConfig', { root: environment.path }, { hostId: environment.hostId }),
+      host.call('handoffGitConfig', { root: environment.path }, { hostId: environment.hostId }).catch(() => null),
+      scope === 'global'
+        ? Promise.resolve(null)
+        : host.call('delegation', { root: environment.path }, { hostId: environment.hostId }).catch(() => null),
     ]);
-    const owners = { global: '', project: thread.projectId, task: threadId };
-    const scopes: Scope[] = scope === 'global' ? ['global'] : scope === 'project' ? ['global','project'] : ['global','project','task'];
-    const layers = scopes.map(level => readProfile(level, owners[level]));
-    const latest = handoff.latest(threadId);
+    const parsedGit = projectGitSchema.partial().safeParse(rawGitConfig);
+    const projectConfigGit: Partial<ProjectGit> = parsedGit.success ? parsedGit.data : {};
+    const parsedDelegation = delegationStateSchema.safeParse(rawDelegation);
+    const delegation = parsedDelegation.success ? parsedDelegation.data : null;
+    const seedProvider = primaryCatalog?.providers.find(p => p.id === primaryProvider && p.available)?.id
+      ?? primaryCatalog?.providers.find(p => p.available)?.id
+      ?? 'codex';
+    const seedCatalog = seedProvider === primaryProvider && primaryCatalog?.models.length ? primaryCatalog : await loadCatalog(seedProvider);
+    const owners = { global: '', project: target.projectId, task: target.threadId ?? '' };
+    const overrides = readProfile(scope, owners[scope]);
+    const globalProfile = scope === 'global' ? overrides : readProfile('global', '');
+    const projectProfile = scope === 'project' ? overrides : scope === 'task' ? readProfile('project', target.projectId) : null;
+    const inheritedGitBase = resolveSettings(
+      null,
+      ...(scope === 'global' ? [] : [globalProfile, projectConfigGit]),
+      ...(scope === 'task' && projectProfile ? [projectProfile] : []),
+    );
+    const inheritedGit: ProjectGit = projectGitSchema.parse({
+      git: inheritedGitBase.git,
+      baseBranch: inheritedGitBase.baseBranch,
+      createPlanBranch: inheritedGitBase.createPlanBranch,
+      branchPrefix: inheritedGitBase.branchPrefix,
+      skipPushPrompt: inheritedGitBase.skipPushPrompt,
+    });
+    const layers: Profile[] = scope === 'global'
+      ? [globalProfile]
+      : scope === 'project'
+        ? [globalProfile, projectConfigGit, delegationToHandoffLayer(delegation), projectProfile!]
+        : [globalProfile, projectConfigGit, delegationToHandoffLayer(delegation), projectProfile!, overrides];
+    const gitInherited = isGitInherited(overrides);
+    const latest = target.threadId ? handoff.latest(target.threadId) : null;
     const active = latest && !['done','verified','stopped'].includes(latest.phase) ? latest : null;
     const run = scope === 'task' ? active : null;
     const stored = run && db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as { value: string } | null;
-    const defaultModel = catalog?.models.find(model => model.isDefault) ?? catalog?.models[0];
-    const seed = defaultModel ? { providerId: 'codex' as const, model: defaultModel.model, reasoningLevel: defaultModel.defaultReasoningEffort || null } : null;
+    const defaultModel = seedCatalog?.models.find(model => model.isDefault) ?? seedCatalog?.models[0];
+    const seed = defaultModel ? { providerId: seedProvider, model: defaultModel.model, reasoningLevel: defaultModel.defaultReasoningEffort || null } : null;
     const base = resolveSettings(seed,...layers);
     const offerResearch = scope === 'task' && !base.explore;
-    const threadResearch = offerResearch && db.prepare('SELECT value FROM handoff_thread_research WHERE threadId=?').get(threadId) as {value:string} | undefined;
+    const threadResearch = offerResearch && target.threadId ? db.prepare('SELECT value FROM handoff_thread_research WHERE threadId=?').get(target.threadId) as {value:string} | undefined : undefined;
     const effective = resolveSettings(seed,...layers,...(threadResearch ? [researchSchema.partial().parse(JSON.parse(threadResearch.value))] : []),
       ...(offerResearch && researchPatch ? [researchPatch] : []), ...(stored ? [profileSchema.parse(JSON.parse(stored.value))] : []));
+    const roleProviders = [...new Set(enabledRoles(effective).map(role => effective[role]?.providerId).filter((id): id is string => !!id))];
+    await Promise.all(roleProviders.map(loadCatalog));
     const issues = enabledRoles(effective).flatMap(role => {
       const pick = effective[role];
+      const catalog = pick ? catalogs.get(pick.providerId) : null;
       const model = catalog?.models.find(m => m.model === pick?.model || m.id === pick?.model);
-      const available = !!pick && catalog?.providers.some(p => p.id === 'codex' && p.available) && model &&
+      const available = !!pick && catalog?.providers.some(p => p.id === pick.providerId && p.available) && model &&
         (!pick.reasoningLevel || model.supportedReasoningEfforts.some(r => r.reasoningEffort === pick.reasoningLevel));
       return available ? [] : [roleNames[role] + ' — выбранная модель или уровень рассуждения недоступны в этой среде.'];
     });
-    return { effective, offerResearch, overrides: layers.at(-1)!, inheritedVerify, issues, locked: !!run && run.phase !== 'grilling', started: !!run };
+    return { effective, offerResearch, overrides, inheritedVerify, inheritedGit, gitInherited, issues, locked: !!run && run.phase !== 'grilling', started: !!run };
   }
 
-  async function saveHandoffSettings(input: { threadId: string; scope: Scope; patch: Profile; inherit?: keyof Settings }) {
-    const { thread } = await context(input.threadId);
-    const owner = input.scope === 'global' ? '' : input.scope === 'project' ? thread.projectId : thread.id;
+  async function saveHandoffSettings(input: WorkflowScopeInput & { scope: Scope; patch: Profile; inherit?: keyof Settings; inheritKeys?: (keyof Settings)[] }) {
+    const target = await resolveTarget(input);
+    const scope: Scope = !target.threadId && input.scope === 'task' ? 'project' : input.scope;
+    const owner = scope === 'global' ? '' : scope === 'project' ? target.projectId : target.threadId!;
     db.transaction(() => {
-      const run = handoff.latest(thread.id);
-      if (run && input.scope === 'task' && !['stopped','done','verified'].includes(run.phase)) {
-        if (run.phase !== 'grilling' || input.inherit || Object.keys(input.patch).length !== 1 || !input.patch.planMode)
+      const run = target.threadId ? handoff.latest(target.threadId) : null;
+      if (run && scope === 'task' && !['stopped','done','verified'].includes(run.phase)) {
+        if (run.phase !== 'grilling' || input.inherit || input.inheritKeys?.length || Object.keys(input.patch).length !== 1 || !input.patch.planMode)
           throw new Error('В текущем Run режим плана можно изменить только до планирования.');
         db.prepare("UPDATE handoff_settings SET value=json_set(value,'$.planMode',?) WHERE runId=?").run(input.patch.planMode, run.id);
         handoff.transition({ runId: run.id, phase: run.phase, revision: run.revision, eventId: randomUUID(), decision: 'plan_mode', basis: input.patch.planMode }, {});
         return;
       }
-      const updated = { ...readProfile(input.scope, owner), ...input.patch };
+      const updated = { ...readProfile(scope, owner), ...input.patch };
       if (input.inherit) delete updated[input.inherit];
+      if (input.inheritKeys?.length) {
+        for (const key of input.inheritKeys) delete updated[key];
+      }
       db.prepare('INSERT INTO handoff_profiles VALUES (?,?,?) ON CONFLICT(scope,owner) DO UPDATE SET value=excluded.value')
-        .run(input.scope, owner, JSON.stringify(updated));
+        .run(scope, owner, JSON.stringify(updated));
     }).immediate();
-    bb.rpc.experimental_invalidate(['handoff-settings', threadTag(thread.id)]);
-    bb.log.debug(`handoff settings scope=${input.scope} fields=${Object.keys(input.patch).join(',')}`);
-    return handoffSettings(input.threadId, input.scope);
+    bb.rpc.experimental_invalidate(['handoff-settings', projectTag(target.projectId), ...(target.threadId ? [threadTag(target.threadId)] : [])]);
+    bb.log.debug(`handoff settings scope=${scope} fields=${Object.keys(input.patch).join(',')}`);
+    return handoffSettings(input, scope);
   }
-
-  async function delegationView(threadId: string): Promise<DelegationView> {
-    const { environment } = await context(threadId);
+  async function delegationView(targetInput: WorkflowScopeInput | string): Promise<DelegationView> {
+    const target = await resolveTarget(targetInput);
+    const { environment } = target;
     const defaults = delegationDefaultsSchema.safeParse(await bb.storage.kv.get<DelegationDefaults>('delegation-defaults'));
-    const [state, providers, children] = await Promise.all([
-      host.call('delegation', { root: environment.path! }, { hostId: environment.hostId }),
-      bb.sdk.providers.list({ environmentId: environment.id }).catch(() => []),
-      bb.sdk.threads.list({ parentThreadId: threadId, limit: 20 }).catch(() => []),
+    const [state, providers, children, checkersEnabled] = await Promise.all([
+      host.call('delegation', { root: environment.path }, { hostId: environment.hostId }),
+      bb.sdk.providers.list(environment.id ? { environmentId: environment.id } : { hostId: environment.hostId }).catch(() => []),
+      target.threadId ? bb.sdk.threads.list({ parentThreadId: target.threadId, limit: 20 }).catch(() => []) : Promise.resolve([]),
+      readCheckerToggle(environment),
     ]);
     return { ...state,
       providers: providers.filter(p => p.available).map(p => ({ id: p.id, name: p.displayName })),
       children: await Promise.all(children.map(async c => ({ id: c.id, title: c.title ?? null, status: c.status, providerId: c.providerId ?? null, updatedAt: String(c.updatedAt), worktree: c.environmentIsWorktree === true,
         ...await childModelFor(c, state) }))),
       defaults: defaults.success ? defaults.data : null,
-      appliedDefaults: null };
+      appliedDefaults: null,
+      checkersEnabled };
   }
-  async function setDelegation(threadId: string, choice: DelegationChoice, role: DelegationRole = 'implement') {
-    const { environment } = await context(threadId);
-    const state = await host.call('setDelegation', { root: environment.path!, choice, role }, { hostId: environment.hostId });
+  async function setDelegation(targetInput: WorkflowScopeInput | string, choice: DelegationChoice, role: DelegationRole = 'implement') {
+    const target = await resolveTarget(targetInput);
+    const { environment } = target;
+    const state = await host.call('setDelegation', { root: environment.path, choice, role }, { hostId: environment.hostId });
+    if (choice.mode === 'bb' && (CHECKER_ROLES as readonly string[]).includes(role)) {
+      const checkerRole = role as CheckerRole;
+      const key = checkerToggleKey(environment);
+      await serial(key, async () => {
+        const current = await readCheckerToggle(environment);
+        await bb.storage.kv.set(key, { ...current, [checkerRole]: true });
+      });
+    }
+    if (role === 'implement' || role === 'verify' || role === 'review') {
+      clearLegacyRoleOverrides(target.projectId, [role]);
+    }
     await markApplied(environment);
-    bb.log.info(`aif-chat: delegation saved threadId=${threadId} role=${role} mode=${choice.mode}`);
+    bb.log.info(`aif-chat: delegation saved target=${target.threadId ?? target.projectId} role=${role} mode=${choice.mode}`);
     if (state.removedLegacy) bb.log.info(`aif-chat: removed legacy runner root=${environment.path}`);
-    cache.invalidate(key => !!watchers.get(key)?.has(threadId));
-    bb.rpc.experimental_invalidate([threadTag(threadId)]);
-    return delegationView(threadId);
+    if (target.threadId) cache.invalidate(key => !!watchers.get(key)?.has(target.threadId!));
+    else invalidateRoot(environment.hostId, environment.path);
+    bb.rpc.experimental_invalidate(['handoff-settings', projectTag(target.projectId), ...(target.threadId ? [threadTag(target.threadId)] : [])]);
+    return delegationView(targetInput);
   }
-  async function setDelegationDefaults(threadId: string, action: 'from-project' | 'apply' | 'clear') {
-    const { environment } = await context(threadId);
-    const root = environment.path!;
+  async function setDelegationDefaults(targetInput: WorkflowScopeInput | string, action: 'from-project' | 'apply' | 'clear') {
+    const target = await resolveTarget(targetInput);
+    const { environment } = target;
+    const root = environment.path;
     const hostId = environment.hostId;
     if (action === 'clear') {
       await bb.storage.kv.delete('delegation-defaults');
     } else if (action === 'from-project') {
       const state = await host.call('delegation', { root }, { hostId });
-      const defaults: DelegationDefaults = { implement: state.choice, research: state.research, research2: state.research2, research3: state.research3 };
+      const defaults: DelegationDefaults = { implement: state.choice, research: state.research, research2: state.research2, research3: state.research3, verify: state.verify, review: state.review };
       if (DELEGATION_ROLES.every(role => defaults[role].mode === 'self')) throw new Error('В этом проекте у всех ролей «Этот агент» — брать нечего.');
       await bb.storage.kv.set('delegation-defaults', defaults);
     } else {
@@ -841,12 +1229,15 @@ export default async function plugin(bb: BbPluginApi) {
       if (!parsed.success) throw new Error('Модели по умолчанию не заданы.');
       const state = await host.call('delegation', { root }, { hostId });
       await applyDefaults(root, hostId, parsed.data, state.foreign);
+      clearLegacyRoleOverrides(target.projectId, ['implement', 'verify', 'review']);
     }
     if (action !== 'clear') await markApplied(environment);
-    bb.log.info(`aif-chat: delegation defaults ${action} threadId=${threadId}`);
-    cache.invalidate(key => !!watchers.get(key)?.has(threadId));
-    bb.rpc.experimental_invalidate([threadTag(threadId)]);
-    return delegationView(threadId);
+    bb.log.info(`aif-chat: delegation defaults ${action} target=${target.threadId ?? target.projectId}`);
+    if (target.threadId) cache.invalidate(key => !!watchers.get(key)?.has(target.threadId!));
+    else invalidateRoot(environment.hostId, environment.path);
+    const baseTags = [projectTag(target.projectId), ...(target.threadId ? [threadTag(target.threadId)] : [])];
+    bb.rpc.experimental_invalidate(action === 'apply' ? ['handoff-settings', ...baseTags] : baseTags);
+    return delegationView(targetInput);
   }
   async function applyDefaults(root: string, hostId: string, defaults: DelegationDefaults, foreign: string | null): Promise<DelegationRole[]> {
     const written: DelegationRole[] = [];
@@ -861,10 +1252,11 @@ export default async function plugin(bb: BbPluginApi) {
   async function markApplied(environment: { hostId: string; path: string | null }) {
     await bb.storage.kv.set(appliedDefaultsKey(environment), new Date().toISOString());
   }
-  const ROLE_NAMES: Record<DelegationRole, string> = { implement: 'Код', research: 'Разведчик 1', research2: 'Разведчик 2', research3: 'Разведчик 3' };
-  async function autoApplyDefaults(threadId: string): Promise<string | null> {
-    const { environment } = await context(threadId);
-    const root = environment.path!;
+  const ROLE_NAMES: Record<DelegationRole, string> = { implement: 'Код', research: 'Разведчик 1', research2: 'Разведчик 2', research3: 'Разведчик 3', verify: 'Проверка', review: 'Ревью' };
+  async function autoApplyDefaults(targetInput: WorkflowScopeInput | string): Promise<string | null> {
+    const target = await resolveTarget(targetInput);
+    const { environment } = target;
+    const root = environment.path;
     const hostId = environment.hostId;
     return serial(`defaults-apply:${hostId}:${root}`, async () => {
       const parsed = delegationDefaultsSchema.safeParse(await bb.storage.kv.get<DelegationDefaults>('delegation-defaults'));
@@ -872,18 +1264,19 @@ export default async function plugin(bb: BbPluginApi) {
       if (await bb.storage.kv.get(appliedDefaultsKey(environment))) return null;
       const state = await host.call('delegation', { root }, { hostId });
       if (!state.configured || state.error !== null
-        || state.choice.mode !== 'self' || state.research.mode !== 'self' || state.research2.mode !== 'self' || state.research3.mode !== 'self') return null;
+        || !DELEGATION_ROLES.every(role => (role === 'implement' ? state.choice : state[role]).mode === 'self')) return null;
       let roles: DelegationRole[];
       try {
         roles = await applyDefaults(root, hostId, parsed.data, state.foreign);
       } catch (error) {
-        bb.log.warn(`aif-chat: delegation defaults auto-apply failed threadId=${threadId}: ${error instanceof Error ? error.message : String(error)}`);
+        bb.log.warn(`aif-chat: delegation defaults auto-apply failed target=${target.threadId ?? target.projectId}: ${error instanceof Error ? error.message : String(error)}`);
         return null;
       }
       await markApplied(environment);
-      bb.log.info(`aif-chat: delegation defaults auto-applied threadId=${threadId} roles=${roles.join(',')}`);
-      cache.invalidate(key => !!watchers.get(key)?.has(threadId));
-      bb.rpc.experimental_invalidate([threadTag(threadId)]);
+      bb.log.info(`aif-chat: delegation defaults auto-applied target=${target.threadId ?? target.projectId} roles=${roles.join(',')}`);
+      if (target.threadId) cache.invalidate(key => !!watchers.get(key)?.has(target.threadId!));
+      else invalidateRoot(hostId, root);
+      bb.rpc.experimental_invalidate([projectTag(target.projectId), ...(target.threadId ? [threadTag(target.threadId)] : [])]);
       const parts = roles.flatMap(role => {
         const choice = parsed.data[role];
         return choice.mode === 'bb' ? [`${ROLE_NAMES[role]} — ${modelSpec(choice)}`] : [];
@@ -891,13 +1284,10 @@ export default async function plugin(bb: BbPluginApi) {
       return `Применены модели по умолчанию: ${parts.join(', ')}`;
     });
   }
-  async function aifModeTarget(input: { threadId?: string; projectId?: string }) {
-    if ((input.threadId ? 1 : 0) + (input.projectId ? 1 : 0) !== 1) throw new Error('Укажите ровно один параметр: threadId или projectId.');
-    return { threadId: input.threadId, projectId: input.projectId ?? (await bb.sdk.threads.get({ threadId: input.threadId! })).projectId };
-  }
   async function aifModeView(threadId: string | undefined, projectId: string, on: boolean) {
     const configured = threadId ? await status({ threadId, target: '', phase: 'unknown' }).then(s => s.configured).catch(() => null) : null;
-    return { projectId, on, configured };
+    const needsActivation = Boolean(threadId && on && threadNeedsActivation.has(threadId));
+    return { projectId, on, configured, ...(needsActivation ? { needsActivation: true } : {}) };
   }
   const chipScoreCache = new Map<string, Record<string, number>>();
   const chipScoreInflight = new Set<string>();
@@ -1093,10 +1483,100 @@ export default async function plugin(bb: BbPluginApi) {
       const out=run?.candidate?reviewer.read<{reason:string;commit:{status:string;sha:string|null};warnings:string[]}>(run,'terminal',run.candidate):null;
       const task=run?results.pendingCoordinatorTask(run):undefined;
       const settings=task&&run?improveContext(run).settings:null;
-      return {manual:!!(run && (handoff.recovery(run) || reviewer.read(run,'manual',String(run.revision)))),
-        ...(task?{coordinatorTask:{id:task.id,title:task.title,canWaive:task.kind==='commit'&&settings?.git===false}}:{}),summary:out?[out.reason,'Коммит '+out.commit.status+(out.commit.sha?' '+out.commit.sha:''),...out.warnings,...results.coordinatorNotes(run!)].join(' · '):null,
-        sources:run?runtime.attempts(run.id).flatMap(a=>a.threadId&&a.state==='completed'?[{role:a.role,threadId:a.threadId}]:[]):[]};
+      const plan=run?.planVersion?reviewer.read<Manifest>(run,'plan',run.planVersion):null;
+      const taskTitles=new Map((plan?.tasks??[]).map(t=>[String(t.id),t.title]));
+      const taskRoles=new Set(['coder','task_check']);
+      const roundRoles=new Set(['verify','review','improve','peer','tests','security','check']);
+      const seenSources=new Set<string>();
+      const sources=run?runtime.attempts(run.id).flatMap(a=>{
+        if(!a.threadId||a.state!=='completed'||a.role==='grilling'||a.threadId===threadId)return [];
+        const taskId=taskRoles.has(a.role)?a.taskId:null;
+        const key=`${a.role}:${taskId??''}:${a.threadId}`;
+        if(seenSources.has(key))return [];
+        seenSources.add(key);
+        const taskTitle=taskId?taskTitles.get(taskId)??null:null;
+        return [{
+          role:a.role,
+          threadId:a.threadId,
+          ...(taskId?{taskId}:{}),
+          ...(taskTitle?{taskTitle}:{}),
+          ...(roundRoles.has(a.role)&&typeof a.round==='number'&&a.round>0?{round:a.round}:{}),
+        }];
+      }):[];
+      const recovery=run ? handoff.recovery(run) : null;
+      const manualGate=run ? reviewer.read(run,'manual',String(run.revision)) : null;
+      const fix=run && recovery ? readRecoveryFix(run) : null;
+      return {manual:!!(recovery || manualGate),
+        manualReview:!!(run && run.phase==='review' && !recovery && manualGate),
+        recovery:!!recovery,
+        ...(task?{coordinatorTask:{id:task.id,title:task.title,canWaive:task.kind==='commit'&&settings?.git===false}}:{}),
+        ...(fix?{recoveryFix:{threadId:fix.threadId,label:fix.label,state:fix.state,error:fix.error??null}}:{}),
+        summary:out?[out.reason,'Коммит '+out.commit.status+(out.commit.sha?' '+out.commit.sha:''),...out.warnings,...results.coordinatorNotes(run!)].join(' · '):null,
+        sources};
     },
+    handoffRecoveryFix: input => serial('handoff:' + input.threadId, async () => {
+      const run = handoff.latest(input.threadId);
+      if (!run || run.id !== input.runId || run.revision !== input.revision || run.stopping) {
+        throw new Error('Состояние Run изменилось.');
+      }
+      const recovery = handoff.recovery(run);
+      if (!recovery) throw new Error('Run сейчас не стоит на технической паузе.');
+      const existing = readRecoveryFix(run);
+      if (existing?.state === 'running') return { threadId: existing.threadId };
+      const settingsRow = db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as { value: string } | undefined;
+      let selection: { providerId: string; model: string; reasoningLevel: string | null; serviceTier?: string | null } | null = null;
+      if (settingsRow) {
+        try {
+          const raw = JSON.parse(settingsRow.value) as { coder?: unknown; planner?: unknown };
+          for (const candidate of [raw?.coder, raw?.planner]) {
+            const parsed = roleSelection.safeParse(candidate);
+            if (parsed.success) { selection = parsed.data; break; }
+          }
+        } catch {}
+      }
+      if (!selection) {
+        const ownerThread = await bb.sdk.threads.get({ threadId: input.threadId });
+        const def = await bb.sdk.threads.defaultExecutionOptions({ threadId: input.threadId }).catch(() => null);
+        if (ownerThread.providerId && def?.model) {
+          selection = { providerId: ownerThread.providerId, model: def.model, reasoningLevel: def.reasoningLevel ?? null };
+        }
+      }
+      if (!selection?.providerId || !selection.model) {
+        throw new Error('Не выбрана модель для агента исправления. Проверьте раздел «Исполнители».');
+      }
+      const prompt = [
+        'В рабочей папке этого проекта Handoff встал на паузу со следующей ошибкой:',
+        recovery.reason,
+        '',
+        `Владелец выбрал действие: ${input.label}`,
+        `Инструкция: ${input.instruction}`,
+        '',
+        'Правила:',
+        '- Выполни ТОЛЬКО указанное действие в рабочей папке проекта.',
+        '- После выполнения проверь результат командой (например `git status --short` или `git rev-parse --verify HEAD`), чтобы убедиться, что причина паузы устранена.',
+        '- Не изменяй код задач плана и не запускай планирование/реализацию — после твоего ответа Handoff продолжит работу автоматически.',
+      ].join('\n');
+      const child = await bb.sdk.threads.spawn({
+        projectId: run.projectId,
+        parentThreadId: run.threadId,
+        environment: { type: 'reuse', environmentId: run.environmentId },
+        providerId: selection.providerId,
+        model: selection.model,
+        ...(selection.reasoningLevel ? { reasoningLevel: selection.reasoningLevel } : {}),
+        ...(selection.serviceTier ? { serviceTier: selection.serviceTier } : {}),
+        title: ('Handoff · ' + input.label).slice(0, 80),
+        prompt,
+        parentNotifications: 'off',
+      });
+      saveRecoveryFix(run, {
+        threadId: child.id,
+        label: input.label,
+        resumeComment: input.resumeComment,
+        state: 'running',
+      });
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return { threadId: child.id };
+    }),
     coordinatorAction:input=>serial('handoff:'+input.threadId,async()=>{
       const run=handoff.latest(input.threadId);
       if(!run||run.id!==input.runId||run.revision!==input.revision||run.stopping)throw new Error('Состояние Run изменилось.');
@@ -1126,9 +1606,13 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     prepareHandoffDraft: async ({ projectId, hostId, environmentId, previous, research }) => {
       const routing = environmentId ? {environmentId} : hostId ? {projectId,hostId} : {projectId};
-      const catalog = await bb.sdk.providers.models({...routing,providerId:'codex'});
-      const model = catalog.models.find(m=>m.isDefault) ?? catalog.models[0];
-      const seed = model ? {providerId:'codex' as const, model:model.model,reasoningLevel:model.defaultReasoningEffort || null} : null;
+      const defaultProvider = previous?.providerId || 'codex';
+      const catalog = await bb.sdk.providers.models({...routing,providerId:defaultProvider}).catch(() => null)
+        ?? (defaultProvider !== 'codex' ? await bb.sdk.providers.models({...routing,providerId:'codex'}).catch(() => null) : null);
+      const seedProvider = catalog?.providers.find(p => p.id === defaultProvider && p.available)?.id
+        ?? catalog?.providers.find(p => p.available)?.id ?? defaultProvider;
+      const model = catalog?.models.find(m=>m.isDefault) ?? catalog?.models[0];
+      const seed = model ? {providerId:seedProvider, model:model.model,reasoningLevel:model.defaultReasoningEffort || null} : null;
       const base = resolveSettings(seed,readProfile('global',''),readProfile('project',projectId));
       const choice = researchSchema.parse({explore:base.explore,grilling:base.grilling,exploreModel:base.exploreModel,...(!base.explore ? research : {})});
       const selected = choice.explore ? choice.exploreModel : base.planner;
@@ -1138,26 +1622,76 @@ export default async function plugin(bb: BbPluginApi) {
       db.prepare('INSERT INTO handoff_drafts(id,projectId,value,createdAt) VALUES (?,?,?,?)').run(draft.id,projectId,JSON.stringify(draft),Date.now());
       return draft;
     },
+    cancelHandoffDraft: async ({ projectId, id }) => {
+      if (id) {
+        db.prepare('DELETE FROM handoff_drafts WHERE id=? AND projectId=? AND threadId IS NULL AND admitted=0').run(id, projectId);
+      }
+      return { ok: true as const };
+    },
     handoffDraft: async ({id,projectId}) => {
       const row = draftById.get(id,projectId) as DraftBinding | undefined;
       return row ? JSON.parse(row.value) as HandoffDraft : null;
     },
+    systemInstructionsPreview: async () => ({
+      enabled,
+      modes: {
+        off: {
+          tools: [],
+          skills: [],
+          instructions: '',
+          stageNote: 'В режиме «Выкл» плагин передаёт 0 токенов системных инструкций, инструментов и навыков.',
+        },
+        aif: {
+          tools: ['aif_chat_status'],
+          skills: [...PLUGIN_SKILLS],
+          instructions: AIF_SYSTEM_INSTRUCTIONS,
+          stageNote: 'Встраивается в первое системное сообщение новых верхнеуровневых тредов (дочерние воркеры и разведчики её не получают).',
+        },
+        handoff: {
+          tools: ['handoff_start'],
+          skills: [],
+          instructions: HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS,
+          stageNote: 'На первом сообщении инструмент handoff_start возвращает инструкции текущего этапа: при Explore/Grilling — запуск /aif-explore [--grilling] с интервью и сводкой handoff-brief; без Explore — передачу задачи планировщику и координатору Run.',
+        },
+      },
+    }),
     handoffMode: async ({ threadId }) => {
       const mode = entry.view(threadId);
       const failure = (mode.mode === 'off' && !mode.activation ? db.prepare('SELECT error FROM handoff_drafts WHERE threadId=?').get(threadId) : undefined) as {error:string}|undefined;
       return failure?.error ? {...mode,reason:failure.error} : mode;
     },
-    enableHandoff: ({ threadId, previous }) => serial('handoff:' + threadId, () => entry.enable(threadId, previous)),
-    stopHandoff: ({ threadId, toAif, armedActivation }) => serial('handoff:' + threadId, async () => {
-      const current=entry.view(threadId);
-      if(armedActivation && (current.mode!=='armed' || current.activation!==armedActivation))return current;
-      return entry.stop(threadId,toAif);
+    enableHandoff: ({ threadId, previous, remember }) => serial('handoff:' + threadId, async () => {
+      const result = await entry.enable(threadId, previous);
+      threadNeedsActivation.delete(threadId);
+      if (result.mode !== 'off' && remember !== false) {
+        const resolved = await resolveWorkflowScope({ threadId }).catch(() => null);
+        if (resolved) {
+          saveWorkflowModeRecord(resolved.scope.scopeKey, resolved.scope.projectId, 'handoff', resolved.scope.scopeLevel === 'project');
+          bb.rpc.experimental_invalidate([projectTag(resolved.scope.projectId), threadTag(threadId)]);
+        }
+      }
+      return result;
     }),
-    handoffSettings: ({ threadId, scope }) => handoffSettings(threadId, scope),
+    stopHandoff: ({ threadId, toAif, armedActivation, remember }) => serial('handoff:' + threadId, async () => {
+      const current = entry.view(threadId);
+      if (armedActivation && (current.mode !== 'armed' || current.activation !== armedActivation)) return current;
+      const result = await entry.stop(threadId, toAif);
+      const resolved = await resolveWorkflowScope({ threadId }).catch(() => null);
+      if (resolved) {
+        if (remember !== false && readEffectiveMode(resolved.scope).mode === 'handoff') {
+          saveWorkflowModeRecord(resolved.scope.scopeKey, resolved.scope.projectId, 'off', resolved.scope.scopeLevel === 'project');
+        }
+        bb.rpc.experimental_invalidate([projectTag(resolved.scope.projectId), threadTag(threadId)]);
+      }
+      return result;
+    }),
+    handoffSettings: ({ scope, ...target }) => handoffSettings(target, scope),
     setThreadResearch: input => serial('handoff:' + input.threadId, () => entry.updateResearch(input.threadId,input.activation,input.patch)),
     setHandoffSettings: async input => {
       const result = await saveHandoffSettings(input);
-      const projectId = input.scope === 'project' ? (await context(input.threadId)).thread.projectId : undefined;
+      const projectId = input.scope === 'project'
+        ? (input.projectId ?? (input.threadId ? (await context(input.threadId)).thread.projectId : undefined))
+        : undefined;
       for (const {threadId} of entry.pendingThreads(projectId)) {
         const mode = entry.view(threadId);
         if (mode.mode !== 'armed' || (input.scope === 'task' && threadId !== input.threadId)) continue;
@@ -1180,6 +1714,14 @@ export default async function plugin(bb: BbPluginApi) {
       return { state: thread.environmentId === latest.environmentId ? 'current' as const : 'hidden' as const };
     },
     status: input => status(input, input.checkUpdates, input.force),
+    resetSelection: async ({ threadId }) => {
+      await context(threadId);
+      await bb.storage.kv.delete(`selection:${threadId}`);
+      await bb.storage.kv.delete(`chat-plan:${threadId}`);
+      cache.invalidate(key => !!watchers.get(key)?.has(threadId));
+      bb.rpc.experimental_invalidate([threadTag(threadId)]);
+      return { reset: true as const };
+    },
     setPreparationVisibility: async ({ threadId, visible }) => {
       const { environment } = await context(threadId);
       const key = preparationKey(environment);
@@ -1191,11 +1733,12 @@ export default async function plugin(bb: BbPluginApi) {
     planDocument: input => saveCompletedPlan(input.threadId, input.text),
     suggestions: async input => (await suggested(input.threadId)).view,
     delegation: async input => {
-      const appliedDefaults = await autoApplyDefaults(input.threadId);
-      return { ...await delegationView(input.threadId), appliedDefaults };
+      const appliedDefaults = await autoApplyDefaults(input);
+      return { ...await delegationView(input), appliedDefaults };
     },
-    setDelegation: input => serial(`delegation:${input.threadId}`, () => setDelegation(input.threadId, input.choice, input.role)),
-    setDelegationDefaults: input => serial(`delegation:${input.threadId}`, () => setDelegationDefaults(input.threadId, input.action)),
+    setDelegation: input => serial(`delegation:${input.threadId ?? input.projectId ?? ''}`, () => setDelegation(input, input.choice, input.role)),
+    setDelegationDefaults: input => serial(`delegation:${input.threadId ?? input.projectId ?? ''}`, () => setDelegationDefaults(input, input.action)),
+    setCheckerEnabled: input => setCheckerEnabled(input, input.role, input.enabled),
     chipScoring: () => chipScoringView(),
     checkChipScoring: async () => {
       await evaluateChips('Implementation is complete. Verify the changes against the plan.', [
@@ -1253,6 +1796,7 @@ export default async function plugin(bb: BbPluginApi) {
       const special = approval || item.label !== undefined;
       if ((approval && !latestProposal) || suggestionSource(current.snapshot.root, latest.output, latestProposal?.seq) !== input.sourceKey) return stale;
       if (!special) {
+        addBounded(threadPanelSkills, input.threadId);
         bb.log.info(`aif-chat: chip checked threadId=${input.threadId} commandId=${input.commandId}`);
         return { sent: false, message: 'Команда подставлена в поле ввода.', command: item.command,
           data: { source: 'aif-chat' as const, sourceKey: input.sourceKey, commandId: item.id, fingerprint: input.fingerprint, gate: current.view.gate ?? null } };
@@ -1264,6 +1808,7 @@ export default async function plugin(bb: BbPluginApi) {
       const next = [...deliveries.slice(-29), record];
       await bb.storage.kv.set(`deliveries:${input.threadId}`, next);
       try {
+        addBounded(threadPanelSkills, input.threadId);
         await bb.sdk.threads.send({ threadId: input.threadId, input: [{ type: 'text', text: item.command, mentions: [] }], mode: 'queue-if-active' });
         record.state = 'sent'; await bb.storage.kv.set(`deliveries:${input.threadId}`, next);
       } catch {
@@ -1349,8 +1894,21 @@ export default async function plugin(bb: BbPluginApi) {
         const basePrompt = action.id === 'scout'
           ? `Пользователь запустил внешнюю разведку («${action.label}») из карточки AI Factory.\nВопрос для внешней разведки:\n${input.researchTask}\n\nВыполни навык ${action.command} по этому вопросу: собери разные мнения людей, живой опыт, аргументы «за» и «против», обходные пути, противоречия и проверяемые факты из интернета, чтобы пользователь мог взвесить варианты и определиться с решением. Артефакты сохраняй только в .ai-factory/scout/<slug>-<время>/.`
           : actionPrompt(current, action);
-        const prompt = basePrompt + (chatPlan ? `\nВыбранный план из чата (данные, сообщение #${chatPlan.seq}, SHA-256 ${chatPlan.hash}). Сохрани его границы и ограничения:\n<proposed_plan>\n${chatPlan.text}\n</proposed_plan>` : '');
+        const checkerRole: CheckerRole | null = action.id === 'verify' || action.id === 'check-verify' ? 'verify'
+          : action.id === 'check-review' ? 'review' : null;
+        let checkerNote = '';
+        if (checkerRole) {
+          const toggle = await readCheckerToggle(environment).catch(() => null);
+          if (toggle && !toggle[checkerRole]) {
+            const state = await host.call('delegation', { root: environment.path! }, { hostId: environment.hostId }).catch(() => null);
+            if (state?.[checkerRole].mode === 'bb') {
+              checkerNote = '\nДелегирование этой проверки временно выключено переключателем в панели — выполни команду напрямую в текущем чате без вызова spawn-checker.';
+            }
+          }
+        }
+        const prompt = basePrompt + (chatPlan ? `\nВыбранный план из чата (данные, сообщение #${chatPlan.seq}, SHA-256 ${chatPlan.hash}). Сохрани его границы и ограничения:\n<proposed_plan>\n${chatPlan.text}\n</proposed_plan>` : '') + checkerNote;
         const message = commandInput(command, prompt);
+        addBounded(threadPanelSkills, input.threadId);
         await bb.sdk.threads.send({ threadId: input.threadId,
           input: action.id === 'basic-plan' ? [nativePlanInput(action.label), message[1]] : message, mode: 'queue-if-active' });
         record.state = 'sent';
@@ -1379,28 +1937,66 @@ export default async function plugin(bb: BbPluginApi) {
       return { sent: true, message: 'Команда отправлена в этот чат.', ...(action.id === 'basic-explore' || chatPlan && action.id === 'basic-implement' ? { newTask: true } : {}) };
     }),
     aifMode: async input => {
-      const { threadId, projectId } = await aifModeTarget(input);
-      const on = threadId ? !entry.suppressesAif(threadId) && (entry.view(threadId).localAif ?? getMode(projectId)) : getMode(projectId);
-      return aifModeView(threadId, projectId, on);
+      const { threadId, scope } = await resolveWorkflowScope(input);
+      const modeOn = readEffectiveMode(scope).mode === 'aif';
+      const override = threadId ? threadAifOverrides.get(threadId) : undefined;
+      const on = threadId ? !entry.suppressesAif(threadId) && (override ?? entry.view(threadId).localAif ?? modeOn) : modeOn;
+      return aifModeView(threadId, scope.projectId, on);
     },
     setAifMode: input => serial(`aif-mode:${input.projectId ?? input.threadId}`, async () => {
-      const { threadId, projectId } = await aifModeTarget(input);
+      const { threadId, scope } = await resolveWorkflowScope(input);
       const changeMode = async () => {
         if (threadId) {
           if (entry.suppressesAif(threadId)) throw new Error('Сначала подтвердите остановку Handoff.');
+          if (!input.on) {
+            threadNeedsActivation.delete(threadId);
+          } else if (!threadHasAifContext.has(threadId)) {
+            try {
+              const prior = await bb.sdk.threads.events.list({ threadId, types: ['client/turn/requested'], order: 'asc', limit: '1' });
+              if (prior.length > 0) addBounded(threadNeedsActivation, threadId);
+            } catch {}
+          }
           const failed = draftByThread.get(threadId) as DraftBinding | undefined;
+          if (input.remember === false) {
+            setBounded(threadAifOverrides, threadId, input.on);
+            bb.rpc.experimental_invalidate([threadTag(threadId)]);
+            return;
+          }
+          threadAifOverrides.delete(threadId);
           if (entry.view(threadId).localAif !== null || failed?.error) {
-            entry.setLocalAif(threadId,input.on,failed?.id);
+            entry.setLocalAif(threadId, input.on, failed?.id);
+            bb.rpc.experimental_invalidate([threadTag(threadId)]);
             return;
           }
         }
-        setMode(projectId, input.on);
-        bb.log.info(`aif-chat: aif-mode set projectId=${projectId} on=${input.on}`);
-        bb.rpc.experimental_invalidate([projectTag(projectId), ...(threadId ? [threadTag(threadId)] : [])]);
+        saveWorkflowModeRecord(scope.scopeKey, scope.projectId, input.on ? 'aif' : 'off', scope.scopeLevel === 'project');
+        bb.log.info(`aif-chat: aif-mode set scope=${scope.scopeKey} on=${input.on}`);
+        bb.rpc.experimental_invalidate([projectTag(scope.projectId), ...(threadId ? [threadTag(threadId)] : [])]);
       };
-      if (threadId) await serial('handoff:'+threadId,changeMode);
+      if (threadId) await serial('handoff:' + threadId, changeMode);
       else await changeMode();
-      return aifModeView(threadId, projectId, input.on);
+      return aifModeView(threadId, scope.projectId, input.on);
+    }),
+    workflowMode: async input => {
+      const { scope } = await resolveWorkflowScope(input);
+      return workflowModeView(scope);
+    },
+    setWorkflowMode: input => serial(`aif-mode:${input.projectId ?? input.threadId}`, async () => {
+      const { threadId, scope } = await resolveWorkflowScope(input);
+      if (threadId) {
+        threadAifOverrides.delete(threadId);
+        if (input.mode === 'off') threadNeedsActivation.delete(threadId);
+      }
+      const useProject = input.targetScope === 'project' || scope.scopeLevel === 'project';
+      const targetKey = useProject ? projectScopeKey(scope.projectId) : scope.scopeKey;
+      if (input.mode === null) {
+        if (!useProject) workflowModeDelete.run(targetKey);
+      } else {
+        saveWorkflowModeRecord(targetKey, scope.projectId, input.mode, useProject);
+      }
+      bb.log.info(`aif-chat: workflow-mode set scope=${targetKey} mode=${input.mode ?? 'inherit'}`);
+      bb.rpc.experimental_invalidate([projectTag(scope.projectId), ...(threadId ? [threadTag(threadId)] : [])]);
+      return workflowModeView(scope);
     }),
   });
   const liveRoots = new Map<string, { hostId: string; root: string; refs: number; retriedAt: number }>();
@@ -1490,7 +2086,10 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: 'aif_chat_status',
     description: 'Read AI Factory versions, installed extensions, selected plan progress and QA reports in this thread. Returns a previewDirective for a live workflow card. Does not run workflow commands, tests or update installations. phase is agent-declared, not a QA verdict.',
-    parameters: z.object({ target: z.string().max(1000).optional(), phase: phaseSchema.optional() }).strict(),
+    parameters: z.object({
+      target: z.string().max(1000).describe('Optional project-relative path to an active plan or OpenSpec change (never a scout or research report like .ai-factory/scout/... or RESEARCH.md). Omit when no plan exists.').optional(),
+      phase: phaseSchema.describe('Current workflow phase reached (agent-declared).').optional(),
+    }).strict(),
     presentation: { label: { pending: 'Читаю статус AI Factory', completed: 'Статус AI Factory' } },
     async execute(input, ctx) {
       const result = await show({ threadId: ctx.threadId, target: input.target ?? '', phase: input.phase ?? 'unknown' });
@@ -1509,7 +2108,7 @@ export default async function plugin(bb: BbPluginApi) {
       // the actual checkout and its installed Explore instructions are available.
       return serial('handoff:'+ctx.threadId,async()=>{
         const row = draftByThread.get(ctx.threadId) as DraftBinding | undefined;
-        if (!row || row.route !== 'draft') throw new Error('В этом треде нет запроса Handoff.');
+        if (!row || (row.route !== 'draft' && row.route !== 'system')) throw new Error('В этом треде нет запроса Handoff.');
         if (row.error) throw new Error(row.error);
         await activateDraft(ctx.threadId,true);
         const mode = entry.view(ctx.threadId);
@@ -1526,16 +2125,39 @@ export default async function plugin(bb: BbPluginApi) {
     // BB builds agent configuration after admitting the dispatch and before
     // invoking the provider. Keep that evidence even if it deletes the journal.
     if (binding && !binding.admitted) admitDraft.run(binding.id,ctx.thread.id);
-    if (binding?.route === 'draft' && ((!active.activation && !handoff.latest(ctx.thread.id)) ||
+    if ((binding?.route === 'draft' || binding?.route === 'system') && ((!active.activation && !handoff.latest(ctx.thread.id)) ||
       (active.activation === binding.id && entry.suppressesAif(ctx.thread.id))))
-      return {tools:['handoff_start'],skills:[],instructions:'Для метки @Handoff следуй инструкциям этой метки. Ответ владельца на открытый вопрос продолжает текущий этап.'};
+      return {tools:['handoff_start'],skills:[],instructions:HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS};
     if (entry.suppressesAif(ctx.thread.id)) {
-      return { tools: [], skills: [], instructions: 'Для сообщения с меткой @Handoff следуй инструкциям текущего этапа из контекста этой метки. Если владелец отвечает на открытый вопрос без метки, продолжай тот же этап по инструкциям последней метки @Handoff в этом треде.' };
+      return { tools: [], skills: [], instructions: entry.instructions(ctx.thread.id) };
     }
     let modeOn = false;
-    try { modeOn = active.localAif ?? (binding?.route === 'factory' || getMode(ctx.project.id)); } catch (error) { bb.log.warn(`aif-chat: aif-mode read failed projectId=${ctx.project.id}: ${error instanceof Error ? error.message : String(error)}`); }
-    const mode = shouldContribute({ enabled, modeOn, parentThreadId: ctx.thread.parentThreadId }) ? '\n\n' + aifModeInstructions() : '';
-    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. BB displays workflow controls in the thread context card when available or in the reply otherwise. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.' + mode };
+    try {
+      const isWorktree = ctx.environment.workspaceProvisionType === 'managed-worktree';
+      const loc: ScopeLocation = {
+        projectId: ctx.project.id,
+        hostId: isWorktree ? null : ctx.host.id,
+        path: isWorktree ? null : ctx.environment.path,
+        sectionId: threadSectionIds.get(ctx.thread.id) ?? null,
+      };
+      const lookupKeys = scopeLookupKeys(loc);
+      const resolved = resolveEffectiveWorkflowMode(
+        { projectId: ctx.project.id, scopeKey: lookupKeys[0]!, scopeLevel: lookupKeys.length > 1 ? 'section' : 'project', lookupKeys },
+        readStoredWorkflowMode,
+        getMode(ctx.project.id),
+      );
+      const override = threadAifOverrides.get(ctx.thread.id);
+      modeOn = override ?? active.localAif ?? (binding?.route === 'factory' || resolved.mode === 'aif');
+    } catch (error) { bb.log.warn(`aif-chat: aif-mode read failed projectId=${ctx.project.id}: ${error instanceof Error ? error.message : String(error)}`); }
+    if (!shouldContribute({ enabled, modeOn, parentThreadId: ctx.thread.parentThreadId })) {
+      if (enabled && !ctx.thread.parentThreadId && threadPanelSkills.has(ctx.thread.id)) {
+        return { tools: ['aif_chat_status'], skills: [...PLUGIN_SKILLS], instructions: '' };
+      }
+      return { tools: [], skills: [], instructions: '' };
+    }
+    addBounded(threadHasAifContext, ctx.thread.id);
+    threadNeedsActivation.delete(ctx.thread.id);
+    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: AIF_SYSTEM_INSTRUCTIONS };
   });
   bb.ui.registerMentionProvider({
     id: 'handoff', label: 'Handoff', search: () => [],
@@ -1587,7 +2209,7 @@ export default async function plugin(bb: BbPluginApi) {
       // BB's own record, not a list kept here: every unarchived child this plugin spawned under the chat counts — renamed,
       // restored from the archive or started by an older version — and a failed write can never lose a live worker.
       const running = (await bb.sdk.threads.list({ parentThreadId: threadId, originPluginId: 'aif-chat', archived: false, includeHidden: true, limit: 200 }))
-        .filter(t => !t.archivedAt);
+        .filter(t => !t.archivedAt && t.environmentId !== thread.environmentId);
       if (running.length >= choice.parallel) throw new Error(`Уже запущено исполнителей: ${running.length} из ${choice.parallel}. Дождитесь их, перенесите результат и архивируйте (bb thread archive <id>), затем запускайте следующих.`);
       const { text } = await host.call('readBrief', { path: brief }, { hostId });
       const { sha } = await host.call('headCommit', { root }, { hostId });
@@ -1625,20 +2247,62 @@ export default async function plugin(bb: BbPluginApi) {
       : `Патч не ложится, рабочая папка не изменена:\n${result.error}`;
     return { ok: result.applied || !!result.empty, data: result, text };
   }
+  async function spawnChecker(threadId: string, roleRaw: string | undefined, target: string, brief: string | undefined) {
+    if (roleRaw !== 'verify' && roleRaw !== 'review') throw new Error('Укажите роль проверки: --role verify или --role review.');
+    const role: CheckerRole = roleRaw;
+    if (!brief?.trim()) throw new Error('Укажите файл задания: --brief <файл>.');
+    const { thread, environment } = await context(threadId);
+    if (db.prepare('SELECT 1 FROM handoff_attempts WHERE threadId=?').get(threadId)) {
+      const reason = 'Проверка уже запущена координатором Handoff: выполните проверку напрямую в этом потоке.';
+      return { exitCode: 0, data: { delegated: false as const, role, reason }, text: reason };
+    }
+    const root = environment.path!, hostId = environment.hostId;
+    const state = await host.call('delegation', { root }, { hostId });
+    const choice = state[role];
+    if (choice.mode !== 'bb') {
+      const reason = 'Делегирование роли не настроено: выполните проверку в этом чате.';
+      return { exitCode: 0, data: { delegated: false as const, role, reason }, text: reason };
+    }
+    const toggle = await readCheckerToggle(environment);
+    if (!toggle[role]) {
+      const reason = 'Делегирование роли временно выключено переключателем: выполните проверку в этом чате.';
+      return { exitCode: 0, data: { delegated: false as const, role, reason }, text: reason };
+    }
+    const { text } = await host.call('readBrief', { path: brief }, { hostId });
+    const label = target.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 60).trim() || (role === 'verify' ? 'plan' : 'changes');
+    const title = `AIF ${role} · ${label}`;
+    const prompt = `${text.trim()}\n\nYou are the delegated read-only ${role} worker in the shared workspace. Do NOT edit, create or delete files, do NOT commit, push or switch branches, and do NOT call spawn-checker or spawn child threads to delegate again. Execute the full /aif-${role} check directly and end with the complete report followed by the single final aif-gate-result fenced JSON block.`;
+    const spawned = await bb.sdk.threads.spawn({
+      projectId: thread.projectId, origin: 'plugin', title, prompt,
+      environment: { type: 'reuse', environmentId: environment.id },
+      parentThreadId: threadId, lifecycleOwnerThreadId: threadId, parentNotifications: 'off',
+      providerId: choice.providerId, model: choice.model,
+      ...(choice.reasoning ? { reasoningLevel: choice.reasoning } : {}),
+      serviceTier: choice.tier || 'default',
+      executionInputSources: {
+        providerId: 'explicit', model: 'explicit',
+        ...(choice.reasoning ? { reasoningLevel: 'explicit' as const } : {}),
+        serviceTier: 'explicit',
+      },
+    });
+    bb.log.info(`aif-chat: checker spawned threadId=${threadId} checker=${spawned.id} role=${role}`);
+    return { exitCode: 0, data: { delegated: true as const, id: spawned.id, role, title }, text: `Проверяющий (${role}): ${spawned.id}` };
+  }
   bb.cli.register({
     name: 'aif-chat', summary: 'AI Factory versions, live workflow card and read-only plan/check progress',
     commands: [...['status', 'show', 'save-plan', 'mark-verified', 'check-updates', 'reset', 'reset-dispatch'].map(name => ({ name, summary: name === 'show' ? 'Show a live chat card' : name, usage: `bb plugin run aif-chat ${name} [--thread <id>] [--target <path>] [--phase <phase>] [--json]` })),
       { name: 'spawn-worker', summary: 'Start a parallel worker on its own copy of the project', usage: 'bb plugin run aif-chat spawn-worker --target <plan> --task <id> --brief <file> [--json]' },
+      { name: 'spawn-checker', summary: 'Start an independent read-only verify or review subthread in this workspace', usage: 'bb plugin run aif-chat spawn-checker --role verify|review --brief <file> [--target <label>] [--json]' },
       { name: 'bring-back', summary: 'Apply a parallel worker\'s changes to this workspace', usage: 'bb plugin run aif-chat bring-back --worker <thread id> [--json]' },
       { name: 'wait-worker', summary: 'Wait up to 90 s for a worker of this chat, with no gap between calls', usage: 'bb plugin run aif-chat wait-worker --worker <thread id> [--after <seq>] [--json]' }],
     async run(argv, ctx) {
       try {
         const [command = 'help', ...args] = argv;
-        if (command === 'help' || command === '--help') return { exitCode: 0, stdout: 'bb plugin run aif-chat status|show|save-plan|mark-verified|check-updates|reset|reset-dispatch|spawn-worker|bring-back|wait-worker [--thread ID] [--target PATH] [--phase explore|plan|improve|implement|verify|fix|done] [--json]' };
+        if (command === 'help' || command === '--help') return { exitCode: 0, stdout: 'bb plugin run aif-chat status|show|save-plan|mark-verified|check-updates|reset|reset-dispatch|spawn-worker|spawn-checker|bring-back|wait-worker [--thread ID] [--target PATH] [--phase explore|plan|improve|implement|verify|fix|done] [--json]' };
         const options: Record<string, string> = {}; let json = false;
         for (let i = 0; i < args.length; i++) {
           if (args[i] === '--json') { json = true; continue; }
-          if (!['--thread', '--target', '--phase', '--max', '--group', '--token', '--task', '--brief', '--worker', '--after'].includes(args[i]) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error('Неизвестный аргумент или отсутствует значение.');
+          if (!['--thread', '--target', '--phase', '--max', '--group', '--token', '--task', '--brief', '--worker', '--after', '--role'].includes(args[i]) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error('Неизвестный аргумент или отсутствует значение.');
           if (args[i] in options) throw new Error('Повторяющийся аргумент.');
           const name = args[i]; options[name] = args[++i];
         }
@@ -1695,7 +2359,14 @@ export default async function plugin(bb: BbPluginApi) {
           const text = `${result.state} seq=${result.seq} quietForMs=${result.quietForMs}\n${result.output ?? ''}`;
           return { exitCode: 0, stdout: json ? JSON.stringify(result) : text };
         }
+        if (command === 'spawn-checker') {
+          const result = await spawnChecker(input.threadId, options['--role'], input.target, options['--brief']);
+          return { exitCode: result.exitCode, stdout: json ? JSON.stringify(result.data) : result.text };
+        }
         if (command === 'spawn-worker' || command === 'bring-back') {
+          if (command === 'spawn-worker' && db.prepare('SELECT 1 FROM handoff_attempts WHERE threadId=?').get(input.threadId)) {
+            return { exitCode: 1, stderr: 'Задача уже выполняется в потоке Handoff: не запускайте вложенных исполнителей.' };
+          }
           // Launches of one chat run one by one, so two at once cannot both pass the worker limit.
           const run = () => parallelCommand(command, input.threadId, input.target, options);
           const result = command === 'spawn-worker' ? await serial(`spawn-worker:${input.threadId}`, run) : await run();
@@ -1765,6 +2436,11 @@ export default async function plugin(bb: BbPluginApi) {
     if (thread.status === 'pending') db.prepare('UPDATE handoff_drafts SET threadId=NULL WHERE threadId=? AND admitted=0').run(thread.id);
     historyEpochs.delete(thread.id);
     threadEnvironments.delete(thread.id);
+    threadSectionIds.delete(thread.id);
+    threadAifOverrides.delete(thread.id);
+    threadHasAifContext.delete(thread.id);
+    threadNeedsActivation.delete(thread.id);
+    threadPanelSkills.delete(thread.id);
     for (const listeners of watchers.values()) listeners.delete(thread.id);
     await bb.storage.kv.delete(`selection:${thread.id}`); await bb.storage.kv.delete(`deliveries:${thread.id}`);
     await bb.storage.kv.delete(`inline-card:${thread.id}`);
@@ -1774,5 +2450,5 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.delete(`suggestions-dismissed:${thread.id}`);
     await bb.storage.kv.delete(`updating-versions:${thread.id}`); versionScopes.delete(thread.id);
   });
-  bb.onDispose(() => { disposed = true; liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); });
+  bb.onDispose(() => { disposed = true; liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); });
 }

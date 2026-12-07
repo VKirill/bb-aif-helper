@@ -1,6 +1,6 @@
 import type { Manifest } from './handoff-plan-model.ts';
 import { groupPlanTasks } from './parallel-plan.ts';
-import type { Settings } from './handoff-settings.ts';
+import { compactBrief, handoffWorkerHeader, skillPrefix, type Settings } from './handoff-settings.ts';
 import type { HandoffStore, AttemptSpec } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
 
@@ -21,12 +21,21 @@ export function nextGroup(m:Manifest, settings:Settings, sequential:boolean, wai
 export function coderEffect(run:HandoffRun,m:Manifest,t:Task,c:GroupContext,group:Group):AttemptSpec {
   if(!c.settings.coder)throw new Error('Выберите модель кодера.');
   const copy=group.ids.length>1 ? {basePath:group.root,ref:group.sha!,name:'handoff-'+run.id+'-'+run.revision+'-'+t.id}:undefined;
-  const message=['Выполни только назначенную Task '+t.id+' по правилам $aif-implement. Не запускай другие задачи, треды, commit/push или смену ветки. Координатор сам ведёт checklist. Материалы плана доступны только для чтения.',
-    'Run '+run.id+'. Исходная задача: '+run.request,'Сводка и ограничения: '+JSON.stringify(c.brief),'План: '+m.entry+' · версия комплекта документов '+m.version,
-    'Источник задачи: '+t.source,'Задание: '+t.detail,'База: '+(group.sha??run.base??'снимок рабочей папки'),
-    copy?'Работай в текущей рабочей копии BB '+copy.name+'.':'Рабочая папка: '+(c.root??'текущая среда BB'),
-    'Files — подсказка. Изменяй необходимые файлы в границах задачи. Выполни локальную проверку и дай отчёт с командой, результатом и изменёнными файлами.',
-    c.settings.git?'Сохрани текущую ветку.':'Git отключён.'].join('\n');
+  const message = [
+    `${skillPrefix(c.settings.coder.providerId)}aif-implement @${m.entry}`,
+    `Implement ONLY the assigned Task ${t.id}. Do not execute other tasks, spawn child threads, commit/push, or switch branches. The coordinator owns the plan checklist — treat plan files as read-only.`,
+    ...handoffWorkerHeader(run.id, copy ? null : (c.root ?? null)),
+    'HANDOFF_SKIP_REVIEW: 0',
+    `Original request: ${run.request}`,
+    'Brief and constraints: ' + compactBrief(c.brief),
+    `Plan: @${m.entry} · document set version ${m.version}`,
+    `Task source: ${t.source}`,
+    `Task ${t.id} details:\n${t.detail}`,
+    `Base snapshot: ${group.sha ?? run.base ?? 'workspace snapshot'}`,
+    copy ? `Work inside the assigned BB worker copy: ${copy.name}.` : `Workspace directory: ${c.root ?? 'current BB environment'}.`,
+    'Execution rules: `Files` is a hint — modify only the files needed for this task, run the task\'s local verification command, and report the command, its result, and modified files.',
+    c.settings.git ? 'Keep the current Git branch.' : 'Git is disabled.',
+  ].join('\n');
   return {role:'coder',taskId:String(t.id),round:1,selection:c.settings.coder,message,resume:copy?'never':'resume_if_available',copy};
 }
 

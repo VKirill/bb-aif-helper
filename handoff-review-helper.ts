@@ -18,7 +18,7 @@ export async function reviewHelper(input:{root:string;operation:'prepare'|'finis
       await writeFile(path.join(sandbox,name),body,{mode:0o600,flag:'wx'});
     }
     const result=await new Promise<string>((resolve,reject)=>{
-      const child=execFile('node',[path.join(sandbox,'check-workflow.mjs'),input.operation],{cwd:sandbox,timeout:30000,maxBuffer:64<<20,
+      const child=execFile(process.execPath,[path.join(sandbox,'check-workflow.mjs'),input.operation],{cwd:sandbox,timeout:30000,maxBuffer:64<<20,
         env:{PATH:process.env.PATH,SystemRoot:process.env.SystemRoot}},(err,stdout)=>err?reject(new Error('Штатный helper Review не смог обработать пакет.')):resolve(stdout));
       child.stdin!.on('error',reject);child.stdin!.end(input.payload);
     });

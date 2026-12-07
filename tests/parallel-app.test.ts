@@ -22,7 +22,9 @@ const child = (id: string, title: string, worktree: boolean) => ({
   execution: null, fallback: null, mismatch: null,
 });
 function delegationView(choice: unknown, children: unknown[] = [], research: unknown = SELF) {
-  return { choice, research, research2: research, research3: research, configured: true, foreign: null, error: null,
+  return { choice, research, research2: research, research3: research, verify: SELF, review: SELF,
+    checkersEnabled: { verify: true, review: true },
+    configured: true, foreign: null, error: null,
     providers: [{ id: 'codex', name: 'Codex' }], children, defaults: null, appliedDefaults: null };
 }
 const tab = () => app.tabs.find(t => t.id === 'workflow')!;

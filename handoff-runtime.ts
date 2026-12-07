@@ -19,20 +19,24 @@ type Attempt = {
 const active = "state IN ('reserved','sent','uncertain')";
 const spawnRejected = 'BB отклонил запуск исполнителя до выдачи задания.';
 
-function isSpawnRejected(error: unknown) {
+function isWorktreeSpawnRejected(error: unknown) {
   if (!(error instanceof Error) || error.name !== 'BbHttpError' || !('status' in error) || !('code' in error)) return false;
-  // Only BB refusals known to precede the first dispatch settle a possibly delivered spawn.
   if (error.status === 400) {
-    return error.code === 'parent_thread_invalid' || (error.code === 'invalid_request' &&
-      (error.message === 'HTTP 400: unknown environment provider' ||
-        error.message.startsWith(`HTTP 400: The "${WORKTREE_PROVIDER_ID}" environment provider `)));
+    return error.code === 'environment_provider_rejected' || /environment provider|worktree/i.test(error.message);
   }
-  if (error.status === 404) return error.code === 'project_not_found';
   return error.status === 409 && (error.code === 'environment_provider_rejected' ||
     (error.code === 'invalid_request' && error.message === 'HTTP 409: No project source configured for this host'));
 }
+
+function isSpawnRejected(error: unknown) {
+  if (!(error instanceof Error) || error.name !== 'BbHttpError' || !('status' in error) || !('code' in error)) return false;
+  // Only BB refusals known to precede the first dispatch settle a possibly delivered spawn.
+  if (error.status === 400) return true;
+  if (error.status === 404) return error.code === 'project_not_found';
+  return isWorktreeSpawnRejected(error);
+}
 const textMatches = (parts: readonly { type: string; text?: string }[], message: string) =>
-  parts.some(part => part.type === 'text' && part.text === message);
+  parts.some(part => part.type === 'text' && (part.text === message || (message.startsWith('/plan ') && part.text === message.slice(6))));
 
 function evidence(rows: Events, message: string) {
   const requests = rows.filter(row => row.type === 'client/turn/requested' && textMatches(row.data.input, message));
@@ -54,8 +58,19 @@ function evidence(rows: Events, message: string) {
 }
 
 export class HandoffRuntime {
+  private static readonly AUTO_RETRY_ROLES = new Set<AttemptSpec['role']>(['review', 'tests', 'security', 'check', 'task_check', 'improve', 'peer']);
   private running: Promise<void> | null = null;
-  constructor(private store: HandoffStore, private bb: BbPluginApi) {}
+  private uncertainSince = new Map<string, number>();
+  private retryDueAt = new Map<string, number>();
+  constructor(
+    private store: HandoffStore,
+    private bb: BbPluginApi,
+    private stallTimeoutMs = 15 * 60_000,
+    private uncertainStopTimeoutMs = 30_000,
+    private autoRetryLimit = 2,
+    private autoRetryBackoffMs = 15_000,
+    private resolveSkillPath?: (run: HandoffRun, environmentId: string, skill: string) => Promise<string | null>,
+  ) {}
   private get db() { return this.store.db; }
   private get threads() { return this.bb.sdk.threads; }
 
@@ -85,6 +100,7 @@ export class HandoffRuntime {
       const before = this.attemptState(attempt.id);
       try { await this.reconcile(attempt); }
       catch (error) {
+        if (!(error instanceof EvidenceError)) this.bb.log.warn(`handoff attempt=${attempt.id} error=${error instanceof Error ? error.message : String(error)}`);
         this.note(attempt, error instanceof EvidenceError ? error.message : 'Не удалось сверить исполнителя с BB.');
       }
       if (before !== this.attemptState(attempt.id)) changed.add(this.store.get(attempt.runId).threadId);
@@ -164,25 +180,134 @@ export class HandoffRuntime {
     return t;
   }
 
+  private async supportsPlanMode(environmentId: string, providerId: string): Promise<boolean> {
+    try {
+      const providers = await this.bb.sdk.providers.list({ environmentId });
+      const provider = providers.find(p => p.id === providerId);
+      if (!provider) return ['codex', 'claude-code'].includes(providerId);
+      const plan = provider.composerActions.find(action => action.kind === 'plan');
+      return plan?.kind === 'plan' && plan.command.trigger === '/' && plan.command.name === 'plan';
+    } catch {
+      return ['codex', 'claude-code'].includes(providerId);
+    }
+  }
+
+  private async resolveSkillDispatch(
+    run: HandoffRun,
+    environmentId: string,
+    providerId: string,
+    text: string,
+    skillOffset: number,
+  ): Promise<{
+    mention: {
+      start: number;
+      end: number;
+      resource: {
+        kind: 'command';
+        trigger: '/' | '$';
+        name: string;
+        source: 'skill';
+        origin: 'builtin' | 'project' | 'user';
+        label: string;
+        argumentHint: string | null;
+      };
+    } | null;
+    fallbackPath: string | null;
+  }> {
+    const match = /^([/$])(aif(?:-[a-z0-9]+)*)(?=\s|$)/.exec(text.slice(skillOffset));
+    if (!match) return { mention: null, fallbackPath: null };
+    const trigger = match[1] as '/' | '$';
+    const name = match[2]!;
+    const start = skillOffset;
+    const end = skillOffset + match[0].length;
+    try {
+      const { commands } = await this.bb.sdk.projects.commands({ projectId: run.projectId, environmentId, provider: providerId });
+      const skill = commands.find(c => c.source === 'skill' && c.name === name);
+      if (skill) {
+        return {
+          mention: {
+            start,
+            end,
+            resource: {
+              kind: 'command',
+              trigger,
+              name: skill.name,
+              source: 'skill',
+              origin: skill.origin,
+              label: skill.name,
+              argumentHint: skill.argumentHint ?? null,
+            },
+          },
+          fallbackPath: null,
+        };
+      }
+    } catch { /* projects.commands unavailable or unsupported */ }
+    const fallbackPath = await this.resolveSkillPath?.(run, environmentId, name).catch(() => null) ?? null;
+    return { mention: null, fallbackPath };
+  }
+
   private async dispatch(a: Attempt, run: HandoffRun) {
     if (this.db.prepare("SELECT 1 FROM handoff_attempts WHERE runId=? AND id<>? AND (state='uncertain' OR (state='sent' AND reason IS NOT NULL))").get(run.id, a.id)) return;
     const selection = JSON.parse(a.requested) as Selection;
     const target = await this.target(a, run);
-    if (!selection.model || selection.providerId !== 'codex' || (target && target.providerId !== selection.providerId)) {
-      throw new EvidenceError('Выбор модели Codex недоступен для этой попытки.');
+    if (!selection.model || !selection.providerId || (target && target.providerId !== selection.providerId)) {
+      throw new EvidenceError('Выбор модели недоступен для этой попытки.');
     }
     if (this.store.get(run.id).stopping) return;
     // Commit the uncertain boundary before crossing the process boundary, including the resume destination.
     if (!this.db.prepare("UPDATE handoff_attempts SET state='uncertain', threadId=?, reason=NULL WHERE id=? AND state='reserved' AND reason IS NOT ?")
       .run(target?.id ?? null, a.id, spawnRejected).changes) return;
-    const execution = { model: selection.model, reasoningLevel: selection.reasoningLevel ?? undefined };
+    const execution = { model: selection.model, reasoningLevel: selection.reasoningLevel ?? undefined,
+      ...(selection.serviceTier ? { serviceTier: selection.serviceTier } : {}) };
     this.bb.log.debug(`handoff dispatch attempt=${a.id} model=${selection.model}`);
     if (target) {
-      await this.threads.send({ threadId: target.id, input: [{ type: 'text', text: a.message, mentions: [] }], mode: 'start', ...execution });
+      const { mention, fallbackPath } = await this.resolveSkillDispatch(run, a.environmentId, selection.providerId, a.message, 0);
+      const input: Array<{ type: 'text'; text: string; mentions: Array<NonNullable<typeof mention>>; visibility?: 'agent-only' }> = [
+        { type: 'text', text: a.message, mentions: mention ? [mention] : [] },
+      ];
+      if (fallbackPath) {
+        input.push({
+          type: 'text',
+          text: `Skill contract fallback (not registered natively for this provider): read ${fallbackPath} before executing and follow its rules.`,
+          mentions: [],
+          visibility: 'agent-only',
+        });
+      }
+      await this.threads.send({ threadId: target.id, input, mode: 'start', ...execution });
     } else {
       const readOnly = ['peer','review','tests','security','check'].includes(a.role);
-      const submission = readOnly ? { input: [{ type:'text' as const, text:a.message, mentions:[{ start:0,end:5,
-        resource:{ kind:'command' as const, trigger:'/' as const, name:'plan',source:'command' as const, origin:'builtin' as const,label:'plan',argumentHint:null } }] }] } : { prompt:a.message };
+      const usePlanCommand = readOnly && a.message.startsWith('/plan ') && await this.supportsPlanMode(a.environmentId, selection.providerId);
+      const primaryText = usePlanCommand ? a.message : (readOnly && a.message.startsWith('/plan ') ? a.message.slice(6) : a.message);
+      const mentions: Array<{
+        start: number;
+        end: number;
+        resource: {
+          kind: 'command';
+          trigger: '/' | '$';
+          name: string;
+          source: 'command' | 'skill';
+          origin: 'builtin' | 'project' | 'user';
+          label: string;
+          argumentHint: string | null;
+        };
+      }> = usePlanCommand
+        ? [{ start: 0, end: 5, resource: { kind: 'command', trigger: '/', name: 'plan', source: 'command', origin: 'builtin', label: 'plan', argumentHint: null } }]
+        : [];
+      const { mention: skillMention, fallbackPath } = await this.resolveSkillDispatch(run, a.environmentId, selection.providerId, primaryText, usePlanCommand ? 6 : 0);
+      if (skillMention) mentions.push(skillMention);
+      const submission = mentions.length > 0 || fallbackPath
+        ? {
+            input: [
+              { type: 'text' as const, text: primaryText, mentions },
+              ...(fallbackPath ? [{
+                type: 'text' as const,
+                text: `Skill contract fallback (not registered natively for this provider): read ${fallbackPath} before executing and follow its rules.`,
+                mentions: [],
+                visibility: 'agent-only' as const,
+              }] : []),
+            ],
+          }
+        : { prompt: primaryText };
       const copy=this.workerCopy(a);
       let thread:Thread;
       try {
@@ -191,12 +316,20 @@ export class HandoffRuntime {
           {type:'reuse',environmentId:a.environmentId},
         providerId: selection.providerId, title: 'Handoff · ' + a.role, ...submission, parentNotifications: 'off', ...execution });
       } catch(error) {
+        const worktreeRejected = !!copy && isWorktreeSpawnRejected(error);
         const rejected = isSpawnRejected(error);
-        if (copy) this.sequential(a, rejected ? spawnRejected : undefined);
+        if (copy && (worktreeRejected || !rejected)) this.sequential(a, worktreeRejected ? spawnRejected : undefined);
         if (!rejected) throw error;
-        // A refusal outside parallel dispatch pauses this attempt and leaves Stop able to cancel it.
-        if (!copy) this.db.prepare("UPDATE handoff_attempts SET state='reserved',reason=? WHERE id=? AND state='uncertain'")
-          .run(spawnRejected,a.id);
+        if (worktreeRejected) {
+          this.bb.log.warn(`handoff worktree spawn rejected attempt=${a.id}`);
+          return;
+        }
+        // A non-worktree refusal (e.g. invalid provider/model/parent thread) pauses the run for owner recovery
+        // while keeping the attempt reserved so Stop can cancel it immediately and Resume can retry it.
+        const detail = error instanceof Error && error.message ? `${spawnRejected} ${error.message}` : spawnRejected;
+        this.db.prepare("UPDATE handoff_attempts SET state='reserved',reason=? WHERE id=? AND state='uncertain'")
+          .run(spawnRejected, a.id);
+        this.store.pause(this.store.get(run.id), new Error(detail));
         this.bb.log.warn(`handoff spawn rejected attempt=${a.id}`);
         return;
       }
@@ -258,12 +391,31 @@ export class HandoffRuntime {
   private async reconcile(a: Attempt) {
     const run = this.store.get(a.runId);
     if (a.state === 'reserved') {
-      if (run.stopping) this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE id=? AND state='reserved'").run(a.id);
-      else if (!this.store.recovery(run) && a.reason !== spawnRejected) await this.dispatch(a, run);
+      if (run.stopping) {
+        this.retryDueAt.delete(a.id);
+        this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE id=? AND state='reserved'").run(a.id);
+      } else if (!this.store.recovery(run) && a.reason !== spawnRejected) {
+        const dueAt = this.retryDueAt.get(a.id);
+        if (dueAt && Date.now() < dueAt) return;
+        if (dueAt) this.retryDueAt.delete(a.id);
+        await this.dispatch(a, run);
+      }
       return;
     }
     const t = await this.locate(a, run);
-    if (!t) throw new EvidenceError('Исход запуска не подтверждён журналом BB.');
+    if (!t) {
+      if (this.store.get(run.id).stopping && a.state === 'uncertain' && !a.threadId) {
+        const since = this.uncertainSince.get(a.id) ?? Date.now();
+        this.uncertainSince.set(a.id, since);
+        if (Date.now() - since >= this.uncertainStopTimeoutMs) {
+          this.uncertainSince.delete(a.id);
+          this.db.prepare("UPDATE handoff_attempts SET state='cancelled', reason=NULL WHERE id=? AND state='uncertain' AND threadId IS NULL").run(a.id);
+          return;
+        }
+      }
+      throw new EvidenceError('Исход запуска не подтверждён журналом BB.');
+    }
+    this.uncertainSince.delete(a.id);
     const rows=await this.history(t.id);
     const trace=evidence(rows,a.message);
     if(a.role==='task_check' && trace && !trace.output && trace.status==='completed' && rows.some(r=>r.type==='item/completed'&&r.scope.kind==='turn'&&r.scope.turnId===trace.turnId&&r.data.item.type==='commandExecution'))
@@ -284,18 +436,50 @@ export class HandoffRuntime {
     const selected = JSON.parse(a.requested) as Selection;
     const mismatch = selected.providerId !== t.providerId || (trace.execution && (selected.model !== trace.execution.model ||
       (selected.reasoningLevel !== null && selected.reasoningLevel !== trace.execution.reasoning))) || (trace.fallback && trace.fallback.to !== selected.model);
+    const stalled = !trace.status && t.status === 'active' && typeof t.updatedAt === 'number' && t.updatedAt > 0
+      && this.stallTimeoutMs > 0 && Date.now() - t.updatedAt > this.stallTimeoutMs;
     const reason = mismatch ? 'Отправленный выбор модели или reasoning расходится со снимком роли.' :
       trace.status && trace.status !== 'completed' ? 'Попытка прервана. Требуется возобновление.' :
       trace.status === 'completed' && !trace.output ? 'Завершённый turn не содержит отчёта.' :
-      !trace.status && t.status === 'idle' && !owned.length ? 'BB ожидает. Завершение этой попытки не подтверждено.' : null;
+      !trace.status && t.status === 'idle' && !owned.length ? 'BB ожидает. Завершение этой попытки не подтверждено.' :
+      stalled ? `Исполнитель не проявляет активности дольше ${Math.round(this.stallTimeoutMs / 60_000)} мин. Остановите или перезапустите Run.` : null;
     this.db.prepare(`UPDATE handoff_attempts SET state='sent',threadId=?,environmentId=?,turnId=?,requestId=?,sessionId=?,effective=?,reportedModel=?,fallback=?,reason=? WHERE id=?`)
       .run(t.id,a.environmentId, trace.turnId, trace.requestId, trace.sessionId, trace.execution ? JSON.stringify({ ...trace.execution, providerId: t.providerId }) : null,
         trace.fallback?.to ?? null, trace.fallback ? JSON.stringify(trace.fallback) : null, reason, a.id);
     if(reason && trace.turnId && trace.status){
+      let scheduledRetry: { id: string; attemptNo: number } | null = null;
       this.db.transaction(()=>{
         this.db.prepare("UPDATE handoff_attempts SET state='failed' WHERE id=? AND state='sent'").run(a.id);
-        if(a.role!=='verify')this.store.pause(this.store.get(run.id),new HandoffAttemptError(a.id,reason));
+        const latestRun = this.store.get(run.id);
+        const canAutoRetry = !mismatch
+          && !latestRun.stopping
+          && !this.store.recovery(latestRun)
+          && HandoffRuntime.AUTO_RETRY_ROLES.has(a.role)
+          && this.autoRetryLimit > 0;
+        if (canAutoRetry) {
+          const failedCount = (this.db.prepare(
+            "SELECT COUNT(*) AS n FROM handoff_attempts WHERE runId=? AND role=? AND round=? AND COALESCE(taskId,'')=COALESCE(?,'') AND state='failed'",
+          ).get(a.runId, a.role, a.round, a.taskId) as { n: number }).n;
+          if (failedCount <= this.autoRetryLimit) {
+            const cleanMessage = a.message.replace(/^\/plan /, '').replace(/\n<!-- handoff-attempt:[\w-]+ -->$/, '');
+            this.store.transition(
+              { runId: latestRun.id, phase: latestRun.phase, revision: latestRun.revision, eventId: 'auto-retry-' + latestRun.revision, decision: 'auto_retry', basis: `${a.role} ${a.id} (${failedCount}/${this.autoRetryLimit}): ${reason}` },
+              { reason: null },
+              { role: a.role, round: a.round, taskId: a.taskId, selection: JSON.parse(a.requested), resume: 'never', environmentId: a.environmentId, message: cleanMessage },
+            );
+            const created = this.db.prepare('SELECT id FROM handoff_attempts WHERE runId=? ORDER BY rowid DESC LIMIT 1').get(latestRun.id) as { id: string } | undefined;
+            if (created) scheduledRetry = { id: created.id, attemptNo: failedCount };
+            return;
+          }
+        }
+        if(a.role!=='verify')this.store.pause(latestRun,new HandoffAttemptError(a.id,reason));
       }).immediate();
+      if (scheduledRetry) {
+        const retry = scheduledRetry as { id: string; attemptNo: number };
+        const delayMs = this.autoRetryBackoffMs * retry.attemptNo;
+        if (delayMs > 0) this.retryDueAt.set(retry.id, Date.now() + delayMs);
+        this.bb.log.warn(`handoff auto-retry role=${a.role} attempt=${a.id} -> ${retry.id} (${retry.attemptNo}/${this.autoRetryLimit}) delayMs=${delayMs}`);
+      }
       return;
     }
     if (reason) {

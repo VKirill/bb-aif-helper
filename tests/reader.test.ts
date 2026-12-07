@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { collectSnapshot, parseYaml, safeRelative, taskList, lastGate } from '../reader.ts';
+import { collectSnapshot, inheritedGitConfig, parseYaml, safeRelative, taskList, lastGate } from '../reader.ts';
+import { DEFAULT_PROJECT_GIT } from '../handoff-settings.ts';
 import { fixture } from './fixtures.ts';
 import { markPlanVerified } from '../plan-document.ts';
 import { planVerification } from '../plan-verification.ts';
@@ -126,6 +127,23 @@ test('deleted and archived AI Factory plans reset selection while unknown files 
       assert.equal(s.profile, 'invalid', target);
       assert(!s.selectionReset, target);
     }
+    await f.write('.ai-factory/scout/demo/report.md', '# Scout report\n');
+    await f.write('.ai-factory/RESEARCH.md', '# Research\n');
+    await f.write('.ai-factory/research/seo/report.md', '# Research bundle\n');
+    for (const target of [
+      '.ai-factory/scout/demo/report.md',
+      '.ai-factory/RESEARCH.md',
+      '.ai-factory/research/seo/report.md',
+    ]) {
+      const s = await collectSnapshot(input(f.root, target));
+      assert.equal(s.profile, 'upstream', target);
+      assert.equal(s.selectionReset, true, target);
+      assert.equal(s.target, null, target);
+      assert(s.diagnostics.some(value => value.includes('исследования/разведки')), target);
+    }
+    const unsafeScout = await collectSnapshot(input(f.root, '../.ai-factory/scout/demo/report.md'));
+    assert.equal(unsafeScout.profile, 'invalid');
+    assert(!unsafeScout.selectionReset);
   } finally { await f.cleanup(); }
 });
 
@@ -449,4 +467,76 @@ test('plan and QA directories from config.yaml may end with a slash', async () =
 test('taskList keeps implement-coordinator marks [~] and [!] as open tasks', () => {
   const tasks = taskList('## Tasks\n<!-- parallel: tasks 1, 2 -->\n- [~] Task 1: A <!-- in-progress -->\n- [!] Task 2: B <!-- failed: tests -->\n- [x] Task 3: C\n');
   assert.deepEqual(tasks.map(t => [t.id, t.done]), [['1', false], ['2', false], ['3', true]]);
+});
+
+test('inheritedGitConfig reads project git settings and falls back safely on missing, invalid, or malformed config', async () => {
+  const f = await fixture();
+  try {
+    await fs.unlink(path.join(f.root, '.ai-factory/config.yaml'));
+    assert.deepEqual(await inheritedGitConfig(f.root), DEFAULT_PROJECT_GIT);
+
+    await f.write('.ai-factory/config.yaml', [
+      'git:',
+      '  enabled: false',
+      '  base_branch: dev',
+      '  create_branches: true',
+      '  branch_prefix: feat/',
+      '  skip_push_after_commit: true',
+    ].join('\n'));
+    assert.deepEqual(await inheritedGitConfig(f.root), {
+      git: false,
+      baseBranch: 'dev',
+      createPlanBranch: true,
+      branchPrefix: 'feat/',
+      skipPushPrompt: true,
+    });
+
+    for (const invalidBase of ['..bad', '-flag']) {
+      await f.write('.ai-factory/config.yaml', [
+        'git:',
+        '  enabled: false',
+        `  base_branch: ${invalidBase}`,
+        '  create_branches: true',
+        '  branch_prefix: feat/',
+        '  skip_push_after_commit: true',
+      ].join('\n'));
+      assert.deepEqual(await inheritedGitConfig(f.root), {
+        git: false,
+        baseBranch: DEFAULT_PROJECT_GIT.baseBranch,
+        createPlanBranch: true,
+        branchPrefix: 'feat/',
+        skipPushPrompt: true,
+      });
+    }
+
+    await f.write('.ai-factory/config.yaml', 'git:\n  enabled: [unclosed\n');
+    assert.deepEqual(await inheritedGitConfig(f.root), DEFAULT_PROJECT_GIT);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('collect maps BB claude-code provider to the claude AI Factory installation in multi-agent repos', async () => {
+  const f = await fixture();
+  try {
+    await f.write('.ai-factory.json', JSON.stringify({
+      version: '2.23.0',
+      agents: [
+        { id: 'claude', skillsDir: '.claude/skills', installedSkills: ['aif-plan', 'aif-explore'] },
+        { id: 'codex', skillsDir: '.agents/skills', installedSkills: ['aif-plan', 'aif-explore'] },
+      ],
+    }));
+    await f.write('.claude/skills/aif-plan/SKILL.md', '# Plan\n');
+    await f.write('.claude/skills/aif-explore/SKILL.md', '# Explore\n');
+    const s = await collectSnapshot({
+      root: f.root, target: '', phase: 'unknown', runtime: 'claude-code',
+      sourceRepo: '', checkUpdates: false, upstreamRepo: '', upstreamRef: 'main',
+    });
+    assert.equal(s.runtime, 'claude');
+    assert.ok(s.skills.includes('aif-plan'));
+    assert.ok(s.skills.includes('aif-explore'));
+    assert.ok(!s.diagnostics.some(d => d.includes('установка не найдена')));
+  } finally {
+    await f.cleanup();
+  }
 });

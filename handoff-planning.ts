@@ -1,7 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { briefSchema, reportBlock, type Brief, type Destination, type PlanOptions, type Manifest } from './handoff-plan-model.ts';
-import { settingsSchema, type Settings } from './handoff-settings.ts';
+import { handoffWorkerHeader, skillPrefix, settingsSchema, type Settings } from './handoff-settings.ts';
 import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
 import { threadTag } from './live-updates.ts';
@@ -118,42 +118,53 @@ export class HandoffPlanning {
     if (attempt) {
       if (attempt.state !== 'completed' || !attempt.value) return;
       const savedAnswer = this.value<string>(run,'answer',attempt.id);
-      if (savedAnswer) feedback = 'Владелец ответил на вопрос по текущему плану: ' + savedAnswer;
+      if (savedAnswer) feedback = 'Owner answered the planning question: ' + savedAnswer;
       else {
         try {
-          const result = answer.parse(reportBlock('handoff-plan',attempt.value));
-          if (result.kind === 'question') {
-            const latest = await this.bb.sdk.threads.events.list({ threadId: run.threadId, order: 'desc', limit: '1' });
-            this.db.transaction(() => {
-              this.save(run,'question_after',attempt.id,latest[0]?.seq ?? 0);
-              this.store.transition(this.event(run,'owner_question',attempt.id),{ question: [result.question,...result.options].join('\n'), reason: null });
-            }).immediate();
-            return;
+          let writtenEntry: string | null = null;
+          if (/^```handoff-plan\b/m.test(attempt.value)) {
+            const result = answer.parse(reportBlock('handoff-plan',attempt.value));
+            if (result.kind === 'question') {
+              const latest = await this.bb.sdk.threads.events.list({ threadId: run.threadId, order: 'desc', limit: '1' });
+              this.db.transaction(() => {
+                this.save(run,'question_after',attempt.id,latest[0]?.seq ?? 0);
+                this.store.transition(this.event(run,'owner_question',attempt.id),{ question: [result.question,...result.options].join('\n'), reason: null });
+              }).immediate();
+              return;
+            }
+            if (result.entry !== p.destination.entry) throw new Error('Путь результата отличается от зарезервированного.');
+            writtenEntry = result.entry;
+          } else {
+            // Canonical fallback (matches upstream planner.ts readPlanFromDisk): if the planner
+            // wrote a valid plan directly to the reserved entry path but omitted the handoff-plan
+            // JSON fence, load and validate the file from disk instead of wasting a retry turn.
+            writtenEntry = p.destination.entry;
           }
-          if (result.entry !== p.destination.entry) throw new Error('Путь результата отличается от зарезервированного.');
           const manifest = await this.ops.load(run,p.options,p.destination,p.brief);
           this.db.transaction(() => {
             this.save(run,'plan',manifest.version,manifest);
             this.store.transition(this.event(run,'plan_format',manifest.version),{ planVersion: manifest.version, phase: s.improve ? 'improving' : 'plan_ready', reason: null });
           }).immediate();
+          void writtenEntry;
           return;
-        } catch (e) { feedback = 'Исправь план или итоговый отчёт: ' + (e instanceof Error ? e.message : String(e)); }
+        } catch (e) { feedback = 'Fix the plan or final handoff-plan block: ' + (e instanceof Error ? e.message : String(e)); }
       }
     } else await this.ops.prepare(run,p.options,p.destination);
     const d = p.destination;
     const prompt = [
-      '$aif-plan ' + s.planMode, 'HANDOFF_MODE=1', 'HANDOFF_TASK_ID=' + run.id,
-      ...(s.git ? ['HANDOFF_BRANCH_PREPARED=' + Number(d.prepared), ...(d.prepared ? ['HANDOFF_BRANCH_NAME=' + d.branch] : [])] : []),
-      'Эффективная конфигурация только этого вызова: ' + JSON.stringify({ git:{ enabled:s.git,create_branches:false },paths:{ plan:d.plan,plans:d.plans } }),
-      'Рабочая папка ' + d.checkout + '. Выбранное имя темы ' + p.options.slug + '. Сохрани результат в ' + d.entry + '.',
-      s.git ? 'Координатор подготовил ветку. Сохрани её и рабочую копию.' : 'Git отключён для всех действий и разведчиков.',
-      'Не запускай следующий этап, внешний MCP sync или отдельное согласование сводки. Для независимых технических вопросов используй настройки разведчиков BB Helper. Один вопрос каждому, вернуть факты с путями. План пишет планировщик.',
-      'Исходная переписка @thread:' + run.threadId + '. Вложения и ссылки: ' + JSON.stringify(run.contextRefs),
-      'Исходный запрос (дословно):\n' + run.request, s.explore ? 'Сводка и цитаты: ' + JSON.stringify(p.brief) : 'Начни планирование по исходному запросу и его вложениям.',
-      'Образец одной строки checklist: - [ ] Task 1: Название. Files: `src/file.ts`. Depends on none. Для зависимой задачи укажи, например, Depends on 1, 2.',
-      'Если процесс проекта назначает исполняемую проверку именно на Review, оформи её отдельным пунктом списка «- Review:» в Definition of Done. Внутри этого пункта укажи «Проверка: `команда`». Команды Verify оставь в своих пунктах.',
-      'Для проверки формата укажи цель, границы и вне объёма, ## Definition of Done с общими проверками. Для каждой Task N укажи Files и Depends on в checklist, локальную проверку и ожидаемый результат. Укажи точную исполняемую команду проверки отдельной строкой «Проверка: `команда`» или в блоке sh/bash в описании задачи. Сохрани Original Request.',
-      'В конце верни блок Markdown handoff-plan с JSON {"kind":"written","entry":"путь"} или {"kind":"question","question":"продуктовый выбор","options":["вариант"]}.',
+      `${skillPrefix(s.planner?.providerId)}aif-plan ${s.planMode} @${d.entry}`,
+      ...handoffWorkerHeader(run.id, d.checkout, s.git ? { branchPrepared: d.prepared, branchName: d.branch } : undefined),
+      'Effective configuration for this run only: ' + JSON.stringify({ git:{ enabled:s.git,create_branches:false },paths:{ plan:d.plan,plans:d.plans } }),
+      `Selected topic slug: ${p.options.slug}. Always write the final plan to ${d.entry}.`,
+      s.git ? 'The coordinator prepared the branch — stay on it and preserve the working copy. Do NOT run git checkout -b.' : 'Git is disabled for all actions and checks.',
+      'Do not start the next stage, run external MCP sync, or ask for separate summary approval. Write plan prose in the user\'s language while preserving required Markdown headings and checklist tokens.',
+      `Origin thread: @thread:${run.threadId}. Attachments and context refs: ${JSON.stringify(run.contextRefs)}`,
+      'Original request (verbatim):\n' + run.request,
+      s.explore ? 'Explore brief and citations: ' + JSON.stringify(p.brief) : 'Start planning from the original request and its attachments.',
+      'Checklist item format example: `- [ ] Task 1: Title. Files: `src/file.ts`. Depends on none.` (for dependent tasks use e.g. `Depends on 1, 2.`).',
+      'If a release check belongs specifically to Review, place it as a separate `- Review:` list item under `## Definition of Done` with `Verification: \`command\`` inside it. Keep Verify commands in their own items. Every Verify and Review command MUST be runnable on an uncommitted local workspace candidate before any git commit or git push — never put post-push or remote CI commands (such as `test-bench .`, `git push`, or remote deploy checks) as runnable Verification commands; note them as post-Handoff manual release steps instead.',
+      'Include Goal, Scope / Out of Scope, `## Definition of Done` with global verification commands, and preserve `Original Request`. For every `Task N`, include `Files` and `Depends on` in the checklist, plus an exact runnable verification command on its own line (`Verification: \`command\`` or a `sh`/`bash` fenced block) and expected outcome.',
+      'End your reply with a fenced Markdown `handoff-plan` JSON block: `{"kind":"written","entry":"<path>"}` or `{"kind":"question","question":"product choice","options":["option"]}`.',
       feedback,
     ].filter(Boolean).join('\n');
     this.store.transition(this.event(run,'planner',attempt?.id ?? d.entry),{ reason: feedback || null, question: null },

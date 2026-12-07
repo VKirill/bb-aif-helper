@@ -8,6 +8,7 @@ import plugin, { legacyMigrations } from '../server.ts';
 import { HandoffStore, handoffMigration } from '../handoff-store.ts';
 import { HandoffRuntime } from '../handoff-runtime.ts';
 import { handoffWorkspace } from '../host.ts';
+import { snapshot } from './fixtures.ts';
 
 const origin = { threadId: 'owner', projectId: 'project', hostId: 'host', environmentId: 'env', request: '  Второй\nвариант. ',
   branch: 'main', contextRefs: ['owner#42'], constraints: [], messageId: 'seq-43', settings: {} };
@@ -90,7 +91,7 @@ for (const branch of ['main', null]) test(`shared workspace waits across restart
   t.after(() => rm(root, { force: true, recursive: true }));
   const checkout = join(root, 'checkout');
   await mkdir(checkout);
-  await symlink(checkout, join(root, 'alias'));
+  await symlink(checkout, join(root, 'alias'), process.platform === 'win32' ? 'junction' : 'dir');
   const artifact = '.ai-factory/PLAN.md';
   const workspace = await handoffWorkspace({ root: checkout, artifact });
   assert.deepEqual(await handoffWorkspace({ root: join(root, 'alias'), artifact }), workspace);
@@ -252,4 +253,495 @@ for (const refused of [true, false]) test(refused
   assert.match(reason!, refused ? /отклонил запуск/ : /не подтверждён/);
   assert.equal(runtime.attempts(run.id)[0].state, refused ? 'cancelled' : 'uncertain');
   assert.equal(spawns, 1);
+});
+
+test('Handoff worker threads never recurse into spawn-checker or spawn-worker and watchdog flags stalled active workers', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb, 60_000);
+  const run = store.start(origin);
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run.id, effect.taskId);
+  const workerEffect = { ...effect, role: 'verify' as const, taskId: null, selection: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'high', serviceTier: 'fast' } };
+  store.transition({ runId: run.id, eventId: 'verify-start', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'verify' }, {}, workerEffect);
+  const attempt = runtime.attempts(run.id)[0];
+  const child = makeThreadResponse({ id: 'handoff-verify-child', providerId: 'claude-code', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'active', updatedAt: Date.now() - 120_000 });
+  const msg = (store.db.prepare('SELECT message FROM handoff_attempts WHERE id=?').get(attempt.id) as { message: string }).message;
+  h.harness.sdk.stub('threads.spawn', () => child);
+  h.harness.sdk.stub('threads.get', () => child);
+  h.harness.sdk.stub('environments.get', () => ({ id: origin.environmentId, hostId: origin.hostId, projectId: origin.projectId, path: '/proj', status: 'ready', lifecycle: { phase: 'active' } }));
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'req-1', input: [{ type: 'text', text: msg }], execution: { model: 'sonnet', reasoningLevel: 'high' } } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'turn-1' }, data: { clientRequestId: 'req-1', providerThreadId: 'sess-1' } },
+  ]);
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  await runtime.sweep(); // dispatch
+  await runtime.sweep(); // reconcile -> detects stall > 60s
+  assert.match(runtime.attempts(run.id)[0].reason ?? '', /не проявляет активности/);
+
+  const checker = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'handoff-verify-child', '--role', 'verify', '--brief', '/tmp/b.md', '--json']);
+  assert.equal(checker.exitCode, 0);
+  assert.equal(JSON.parse(checker.stdout!).delegated, false);
+
+  const worker = await h.harness.behavior.runCli(['spawn-worker', '--thread', 'handoff-verify-child', '--target', 'plan.md', '--task', '1', '--brief', '/tmp/b.md']);
+  assert.equal(worker.exitCode, 1);
+  assert.match(worker.stderr ?? '', /Handoff/);
+});
+
+test('read-only Handoff roles omit /plan mention on providers without builtin plan mode (e.g. pi) and still reconcile', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb);
+  const run = store.start(origin);
+  store.transition({ runId: run.id, eventId: 'review-pi', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'review' }, { phase: 'review' }, {
+    role: 'review', taskId: null, round: 1,
+    selection: { providerId: 'pi', model: 'openai-codex/gpt-6.2-astra', reasoningLevel: 'high' },
+    message: '/aif-review check changes',
+  });
+  const spawned: any[] = [];
+  const child = makeThreadResponse({ id: 'review-pi-child', providerId: 'pi', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'idle' });
+  h.harness.sdk.stub('providers.list', () => [{ id: 'pi', available: true, composerActions: [{ kind: 'skills', trigger: '/' }] }]);
+  h.harness.sdk.stub('threads.spawn', (input: any) => { spawned.push(input); return child; });
+  h.harness.sdk.stub('threads.get', () => child);
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'req-pi', input: [{ type: 'text', text: spawned[0].prompt }], execution: { model: 'openai-codex/gpt-6.2-astra', reasoningLevel: 'high' } } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'turn-pi' }, data: { clientRequestId: 'req-pi', providerThreadId: 'sess-pi' } },
+    { seq: 3, type: 'item/completed', scope: { kind: 'turn', turnId: 'turn-pi' }, data: { item: { type: 'agentMessage', text: 'review ok' } } },
+    { seq: 4, type: 'turn/completed', scope: { kind: 'turn', turnId: 'turn-pi' }, data: { status: 'completed' } },
+  ]);
+  await runtime.sweep();
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].input, undefined, 'must not pass /plan mention when provider lacks plan action');
+  assert.match(spawned[0].prompt, /^\/aif-review check changes/);
+  await runtime.sweep();
+  assert.equal(runtime.attempts(run.id)[0].state, 'completed');
+});
+
+test('Stop cancels an uncreated uncertain attempt after the grace timeout instead of deadlocking forever', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb, 15 * 60_000, 1);
+  const run = store.start(origin);
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run.id, effect.taskId);
+  store.transition({ runId: run.id, eventId: 'ambig', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'brief' }, {}, effect);
+  h.harness.sdk.stub('threads.spawn', () => {
+    throw Object.assign(new Error('HTTP 500: transient'), { name: 'BbHttpError', status: 500, code: 'internal' });
+  });
+  h.harness.sdk.stub('threads.childSummary', () => ({ nonDeletedChildCount: 0 }));
+  await runtime.sweep(); // transitions to uncertain
+  assert.equal(runtime.attempts(run.id)[0].state, 'uncertain');
+  await runtime.stop(run.id); // first check starts grace timer
+  await new Promise(r => setTimeout(r, 15));
+  await runtime.sweep(); // grace elapsed with 0 created child threads -> cancels cleanly
+  assert.equal(store.get(run.id).phase, 'stopped');
+  assert.equal(runtime.attempts(run.id)[0].state, 'cancelled');
+});
+
+test('HTTP 400 non-worktree spawn refusal pauses the Run for owner recovery and Resume retries dispatch cleanly', async t => {
+  for (const withCopy of [false, true]) {
+    const h = setup();
+    t.after(() => h.harness.lifecycle.dispose());
+    await plugin(h.bb);
+    const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+    const runtime = new HandoffRuntime(store, h.bb);
+    const run = store.start(origin);
+    store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run.id, effect.taskId);
+    const spec = withCopy
+      ? { ...effect, copy: { basePath: '/proj', name: 'copy-1', ref: 'deadbeef' } }
+      : effect;
+    store.transition({ runId: run.id, eventId: 'refuse-pause', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'brief' }, {}, spec);
+    let spawns = 0;
+    let shouldFail = true;
+    const child = makeThreadResponse({ id: 'retry-child', providerId: 'codex', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'idle' });
+    h.harness.sdk.stub('threads.spawn', () => {
+      spawns++;
+      if (shouldFail) {
+        throw Object.assign(new Error('HTTP 400: Invalid model requested'), { name: 'BbHttpError', status: 400, code: 'invalid_request' });
+      }
+      return child;
+    });
+    h.harness.sdk.stub('environments.get', () => ({
+      id: origin.environmentId, hostId: origin.hostId, projectId: origin.projectId, path: '/proj', status: 'ready',
+      environmentProviderId: 'aif-chat-worktree',
+      environmentProviderSelection: { inputs: { basePath: '/proj', name: 'copy-1', ref: 'deadbeef' } },
+      lifecycle: { phase: 'active' },
+    }));
+    await runtime.sweep();
+    const paused = store.get(run.id);
+    const recovery = store.recovery(paused);
+    assert.ok(recovery, `non-worktree HTTP 400 (withCopy=${withCopy}) must pause Run with recovery`);
+    assert.match(recovery.reason, /Invalid model requested/);
+    assert.equal(runtime.attempts(run.id)[0].state, 'reserved');
+    assert.equal(
+      store.db.prepare("SELECT 1 FROM handoff_versions WHERE runId=? AND kind='execution' AND version='sequential'").get(run.id),
+      undefined,
+      'non-worktree HTTP 400 must not downgrade to sequential',
+    );
+    // Repeated sweep while paused does not re-dispatch.
+    await runtime.sweep();
+    assert.equal(spawns, 1);
+
+    // Owner resolves the issue and clicks Resume -> reserved attempt reason clears and next sweep dispatches cleanly.
+    shouldFail = false;
+    store.resume(paused, 'Исправил модель');
+    assert.equal(store.recovery(store.get(run.id)), null);
+    await runtime.sweep();
+    assert.equal(spawns, 2);
+    assert.equal(runtime.attempts(run.id)[0].state, 'sent');
+  }
+});
+
+test('handoffOutcome excludes owner grilling turns and deduplicates completed worker threads', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const run = store.start(origin);
+  store.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,message)
+    VALUES ('g1',?,'grilling',NULL,1,'completed','{}','env','never',?,'q1'),
+           ('g2',?,'grilling',NULL,2,'completed','{}','env','never',?,'q2'),
+           ('p1',?,'planner',NULL,1,'completed','{}','env','never','thr_plan','plan1'),
+           ('p2',?,'planner',NULL,2,'completed','{}','env','never','thr_plan','plan2')`)
+    .run(run.id, origin.threadId, run.id, origin.threadId, run.id, run.id);
+  const outcome = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as { sources: { role: string; threadId: string; taskId?: string; taskTitle?: string; round?: number }[] };
+  assert.deepEqual(outcome.sources, [{ role: 'planner', threadId: 'thr_plan' }]);
+
+  // Enrich taskId, taskTitle (from saved plan), and round (for gate/review roles).
+  store.transition({ runId: run.id, revision: run.revision, phase: 'grilling', eventId: 'plan_v1', decision: 'plan', basis: 'test' }, { planVersion: 'v1' });
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,?,?,?)").run(
+    run.id, 'plan', 'v1', JSON.stringify({ entry: 'PLAN.md', version: 'v1', format: 'x', documents: [], verification: '', tasks: [{ id: 4, title: 'Миграции SQLite' }] }),
+  );
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'4','{}')").run(run.id);
+  store.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,message)
+    VALUES ('c4',?,'coder','4',1,'completed','{}','env','never','thr_c4','code'),
+           ('tc4',?,'task_check','4',1,'completed','{}','env','never','thr_c4','check'),
+           ('v1',?,'verify','4',1,'completed','{}','env','never','thr_v1','verify1'),
+           ('v2',?,'verify','4',2,'completed','{}','env','never','thr_v2','verify2')`)
+    .run(run.id, run.id, run.id, run.id);
+  const enriched = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as { sources: unknown[] };
+  assert.deepEqual(enriched.sources, [
+    { role: 'planner', threadId: 'thr_plan' },
+    { role: 'coder', threadId: 'thr_c4', taskId: '4', taskTitle: 'Миграции SQLite' },
+    { role: 'task_check', threadId: 'thr_c4', taskId: '4', taskTitle: 'Миграции SQLite' },
+    { role: 'verify', threadId: 'thr_v1', round: 1 },
+    { role: 'verify', threadId: 'thr_v2', round: 2 },
+  ]);
+});
+
+test('handoffRecoveryFix spawns a scoped repair thread and auto-resumes the paused Run when the repair thread completes', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const run = store.start({
+    ...origin,
+    settings: {
+      planner: { providerId: 'claude-code', model: 'claude-opus-5-5', reasoningLevel: 'high' },
+      coder: { providerId: 'acp-antigravity', model: 'gemini-4-hydrogen', reasoningLevel: 'low' },
+    },
+  });
+  // Activate handoff_modes row for the owner thread so experimental_thread.events triggers refreshEntry.
+  store.db.prepare('INSERT INTO handoff_modes VALUES (?,?)').run(origin.threadId, JSON.stringify({
+    mode: 'active', since: 0, projectId: origin.projectId, environmentId: origin.environmentId,
+    hostId: origin.hostId, branch: 'main', settings: {}, runId: run.id, toAif: false,
+    previous: null, planner: null, activation: 'act', reason: null, localAif: false,
+  }));
+  store.pause(run, new Error('Перед группой нужно разобрать изменения: AGENTS.md'));
+  const paused = store.get(run.id);
+  assert.ok(store.recovery(paused));
+
+  let childStatus: 'active' | 'idle' = 'active';
+  const spawned: any[] = [];
+  const childThread = () => makeThreadResponse({
+    id: 'thr_repair_1', projectId: origin.projectId, parentThreadId: origin.threadId,
+    environmentId: origin.environmentId, providerId: 'acp-antigravity',
+    status: childStatus, runtime: { displayStatus: childStatus }, queuedMessageCount: 0,
+  });
+  h.harness.sdk.stub('threads.spawn', (input: any) => { spawned.push(input); return childThread(); });
+  h.harness.sdk.stub('threads.get', ({ threadId }: { threadId: string }) =>
+    threadId === 'thr_repair_1' ? childThread() : makeThreadResponse({ id: threadId, projectId: origin.projectId, environmentId: origin.environmentId, status: 'idle' }),
+  );
+  h.harness.sdk.stub('threads.events.list', ({ threadId }: { threadId: string }) =>
+    threadId === 'thr_repair_1' && childStatus === 'idle'
+      ? [{ seq: 5, type: 'turn/completed', scope: { kind: 'turn', turnId: 't1' }, data: { status: 'completed' } }]
+      : [],
+  );
+
+  const res = await h.harness.behavior.callRpc('handoffRecoveryFix', {
+    threadId: origin.threadId, runId: paused.id, revision: paused.revision,
+    label: 'Закоммитить AGENTS.md',
+    instruction: 'Выполни git add -- "AGENTS.md" и git commit.',
+    resumeComment: 'Агент закоммитил AGENTS.md, можно продолжать.',
+  }) as { threadId: string };
+  assert.equal(res.threadId, 'thr_repair_1');
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].providerId, 'acp-antigravity');
+  assert.equal(spawned[0].model, 'gemini-4-hydrogen');
+  assert.match(spawned[0].prompt, /AGENTS\.md/);
+
+  const runningOutcome = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as any;
+  assert.equal(runningOutcome.recoveryFix?.state, 'running');
+  assert.equal(runningOutcome.recoveryFix?.threadId, 'thr_repair_1');
+
+  // Once the repair thread completes, experimental_thread.events auto-resumes the paused Run.
+  childStatus = 'idle';
+  await h.harness.behavior.emitThreadEvent('experimental_thread.events', { thread: childThread(), sequence: 5 });
+  const resumed = store.get(run.id);
+  assert.equal(store.recovery(resumed), null, 'Run must auto-resume after repair thread finishes');
+  assert.equal(resumed.reason, null);
+  assert.ok(resumed.revision > paused.revision);
+});
+
+test('HandoffInput abandons a deleted (404) thread instead of retrying forever', async t => {
+  const { HandoffInput } = await import('../handoff-input.ts');
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb);
+  const input = new HandoffInput(h.bb, store, runtime, async () => { throw new Error('unused'); }, () => {});
+  const run = store.start({ ...origin, threadId: 'thr_deleted_404' });
+  store.db.prepare('INSERT OR REPLACE INTO handoff_modes VALUES (?,?)').run(
+    'thr_deleted_404',
+    JSON.stringify({ mode: 'active', activation: 'a1', previous: null, planner: null, reason: null, localAif: null, since: 0, projectId: 'project', environmentId: 'env', hostId: 'host', branch: 'main', settings: {}, runId: run.id, toAif: false }),
+  );
+  h.harness.sdk.stub('threads.events.list', () => { throw new Error('HTTP 404: Thread not found'); });
+  assert.equal(input.pendingThreads().some(row => row.threadId === 'thr_deleted_404'), true);
+  await input.refresh('thr_deleted_404');
+  assert.equal(input.pendingThreads().some(row => row.threadId === 'thr_deleted_404'), false);
+  assert.equal(input.view('thr_deleted_404').mode, 'off');
+  assert.equal(store.get(run.id).stopping, true);
+});
+
+test('handoffOutcome distinguishes technical review recovery from manual review pause, recovery guidance retries crashes in verify/review, and 404 unlocks recoveryFix', async t => {
+  const { handoffRecoveryGuidance } = await import('../lib/handoff-recovery.ts');
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const run = store.start(origin);
+  const inReview = store.transition({ runId: run.id, revision: run.revision, phase: run.phase, eventId: 'to-review', decision: 'review', basis: 'test' }, { phase: 'review' });
+
+  // Technical pause (recovery) in phase === 'review' must NOT expose manualReview=true.
+  store.pause(inReview, new Error('Проверяющий не завершил работу.'));
+  const paused = store.get(run.id);
+  const techOutcome = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as { manual: boolean; manualReview?: boolean; recovery?: boolean };
+  assert.equal(techOutcome.manual, true);
+  assert.equal(techOutcome.recovery, true);
+  assert.equal(techOutcome.manualReview, false);
+
+  // Technical crash in review or verify must offer 1-click instant_resume instead of Task N.
+  for (const [phase, reason] of [
+    ['review', 'Проверяющий не завершил работу.'],
+    ['review', 'Перепроверка прервана.'],
+    ['review', 'В журнале Review отсутствует команда: npm test'],
+    ['verify', 'Попытка прервана.'],
+  ] as const) {
+    const g = handoffRecoveryGuidance(reason, phase, '4', { isRecovery: true });
+    assert.equal(g.options[0].mode, 'instant_resume', `expected instant_resume for ${phase}: ${reason}`);
+  }
+  const manualVerifyGuidance = handoffRecoveryGuidance('Укажите Task N для исправления Verify.', 'verify', '4', { isRecovery: false });
+  assert.equal(manualVerifyGuidance.options[0].mode, 'fill_comment');
+  assert.equal(manualVerifyGuidance.options[1].mode, 'reverify');
+
+  // If recoveryFix child thread returns 404, polling marks it failed so manual UI unlocks.
+  store.db.prepare('INSERT INTO handoff_modes VALUES (?,?)').run(origin.threadId, JSON.stringify({
+    mode: 'active', since: 0, projectId: origin.projectId, environmentId: origin.environmentId,
+    hostId: origin.hostId, branch: 'main', settings: {}, runId: run.id, toAif: false,
+    previous: null, planner: null, activation: 'act', reason: null, localAif: false,
+  }));
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'recovery_fix',?,?)").run(
+    run.id, String(paused.revision), JSON.stringify({ threadId: 'thr_gone_404', label: 'Fix', resumeComment: 'done', state: 'running', error: null }),
+  );
+  h.harness.sdk.stub('threads.get', ({ threadId }: { threadId: string }) => {
+    if (threadId === 'thr_gone_404') throw Object.assign(new Error('HTTP 404: Thread not found'), { status: 404 });
+    return makeThreadResponse({ id: threadId, projectId: origin.projectId, environmentId: origin.environmentId, status: 'idle' });
+  });
+  h.harness.sdk.stub('threads.events.list', () => []);
+  await h.harness.behavior.emitThreadEvent('experimental_thread.events', {
+    thread: makeThreadResponse({ id: 'thr_gone_404', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'idle' }),
+    sequence: 1,
+  });
+  const after404 = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as { recoveryFix?: { state: string; error: string | null } };
+  assert.equal(after404.recoveryFix?.state, 'failed');
+  assert.match(after404.recoveryFix?.error ?? '', /удалён/i);
+
+  // Genuine manual Review pause (without recovery) exposes manualReview=true.
+  store.resume(paused, 'Повторить');
+  const resumed = store.get(run.id);
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'manual',?,?)").run(
+    run.id, String(resumed.revision), JSON.stringify({ reason: 'Manual review required' }),
+  );
+  const manualOutcome = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as { manual: boolean; manualReview?: boolean; recovery?: boolean };
+  assert.equal(manualOutcome.manual, true);
+  assert.equal(manualOutcome.recovery, false);
+  assert.equal(manualOutcome.manualReview, true);
+
+  // Handoff worker subthreads suppress suggested command chips while preserving gate summary.
+  store.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,message)
+    VALUES ('rev-w1',?,'review',NULL,1,'completed','{}','env','never','thr_worker_review','review')`).run(run.id);
+  h.harness.sdk.stub('threads.output', ({ threadId }: { threadId: string }) => ({
+    output: threadId === 'thr_worker_review'
+      ? 'Done.\n```aif-gate-result\n' + JSON.stringify({
+          schema_version: 1, gate: 'review', status: 'fail', blocking: true,
+          blockers: [{ id: 'R1', severity: 'error', summary: 'Fix bug' }],
+          affected_files: ['a.ts'], suggested_next: { command: '/aif-fix', reason: 'Fix R1' },
+        }) + '\n```'
+      : '',
+  }));
+  const workerSuggestions = await h.harness.behavior.callRpc('suggestions', { threadId: 'thr_worker_review' }) as { items: unknown[]; gate: { status: string } | null };
+  assert.equal(workerSuggestions.items.length, 0);
+  assert.equal(workerSuggestions.gate?.status, 'fail');
+
+  // Dedicated recovery UX for branch drift, closure-first review pause, and provider quota/rate-limit.
+  const driftG = handoffRecoveryGuidance('Ветка репозитория изменилась: ожидалась «feature/cabinet», текущая «main».', 'review', '17');
+  assert.equal(driftG.options[0].mode, 'agent_fix');
+  assert.match(driftG.options[0].label, /feature\/cabinet/);
+  const closureG = handoffRecoveryGuidance('Все прежние блокеры Review закрыты, но найдены новые (review.R55) — требуется решение владельца. review.R55 Bug', 'review', '17', { isRecovery: false });
+  assert.equal(closureG.options[0].mode, 'fill_comment');
+  assert.match(closureG.hint, /Принять без доработки/);
+  const quotaG = handoffRecoveryGuidance('HTTP 429 rate limit exceeded', 'review', '17', { isRecovery: true });
+  assert.equal(quotaG.options[0].mode, 'instant_resume');
+  assert.match(quotaG.hint, /лимит/i);
+});
+
+test('HandoffRuntime auto-retries transient read-only failures up to limit before pausing', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb, 60_000, 30_000, 2, 0);
+  const run = store.start(origin);
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(run.id);
+  store.transition({ runId: run.id, eventId: 'rev-start', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'review' },
+    { phase: 'review', reviewRound: 1 }, { ...effect, role: 'review', taskId: '1', round: 1 });
+  let spawnIdx = 0;
+  const msgs = new Map<string, string>();
+  h.harness.sdk.stub('threads.spawn', ({ prompt, input }: { prompt?: string; input?: { text: string }[] }) => {
+    const id = `thr-rev-${++spawnIdx}`;
+    msgs.set(id, prompt ?? input?.[0]?.text ?? '');
+    return makeThreadResponse({ id, providerId: effect.selection.providerId, projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'idle' });
+  });
+  h.harness.sdk.stub('threads.get', ({ threadId }: { threadId: string }) =>
+    makeThreadResponse({ id: threadId, providerId: effect.selection.providerId, projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'idle' }));
+  h.harness.sdk.stub('environments.get', () => ({ id: origin.environmentId, hostId: origin.hostId, projectId: origin.projectId, path: '/proj', status: 'ready', lifecycle: { phase: 'active' } }));
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  h.harness.sdk.stub('threads.events.list', ({ threadId }: { threadId: string }) => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: `req-${threadId}`, input: [{ type: 'text', text: msgs.get(threadId) ?? '' }], execution: { model: effect.selection.model, reasoningLevel: effect.selection.reasoningLevel } } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: `turn-${threadId}` }, data: { clientRequestId: `req-${threadId}`, providerThreadId: `sess-${threadId}` } },
+    { seq: 3, type: 'turn/completed', scope: { kind: 'turn', turnId: `turn-${threadId}` }, data: { status: 'failed' } },
+  ]);
+
+  // Attempt 1 fails -> auto-retry #1 queued, run NOT paused.
+  await runtime.sweep(); await runtime.sweep();
+  assert.equal(store.recovery(store.get(run.id)), null);
+  assert.equal(runtime.attempts(run.id).length, 2);
+  assert.equal(runtime.attempts(run.id)[1].state, 'reserved');
+
+  // Attempt 2 fails -> auto-retry #2 queued, run NOT paused.
+  await runtime.sweep(); await runtime.sweep();
+  assert.equal(store.recovery(store.get(run.id)), null);
+  assert.equal(runtime.attempts(run.id).length, 3);
+  assert.equal(runtime.attempts(run.id)[2].state, 'reserved');
+
+  // Attempt 3 fails -> limit (2 retries) reached, run pauses for manual recovery.
+  await runtime.sweep(); await runtime.sweep();
+  assert.ok(store.recovery(store.get(run.id)));
+  assert.equal(runtime.attempts(run.id).length, 3);
+  assert.equal(runtime.attempts(run.id)[2].state, 'failed');
+});
+
+test('owner thread with grilling attempt is not misclassified as a Handoff worker in suggestions', async t => {
+  const snap = snapshot({ root: '/proj', skills: ['aif-verify', 'aif-fix', 'aif-plan', 'aif-implement'] });
+  const h = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat'], experimental_hostEntry: true,
+    experimental_callHostRpc: async ({ method }) => {
+      if (method === 'watch' || method === 'unwatch') return { ok: true as const };
+      return structuredClone(snap);
+    },
+  });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const run = store.start(origin);
+  // Simulate a completed grilling attempt recorded on the owner thread, then Handoff stopped.
+  store.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,message)
+    VALUES ('grill-1',?,'grilling',NULL,1,'completed','{}','env','never',?,'interview')`).run(run.id, origin.threadId);
+  store.transition({ runId: run.id, eventId: 'stop-done', phase: run.phase, revision: run.revision, decision: 'stopped', basis: 'done' }, { phase: 'stopped', stopping: false, reason: null });
+  h.harness.sdk.stub('threads.get', () => makeThreadResponse({ id: origin.threadId, projectId: origin.projectId, environmentId: origin.environmentId, providerId: 'claude-code', status: 'idle' }));
+  h.harness.sdk.stub('environments.get', () => ({ id: origin.environmentId, hostId: origin.hostId, projectId: origin.projectId, path: '/proj', status: 'ready', lifecycle: { phase: 'active' } }));
+  h.harness.sdk.stub('threads.events.list', () => []);
+  h.harness.sdk.stub('threads.output', () => ({ output: 'Done.\nNext step: `/aif-verify`' }));
+  const view = await h.harness.behavior.callRpc('suggestions', { threadId: origin.threadId }) as { items: Array<{ id: string }> };
+  assert.ok(view.items.some(item => item.id === 'aif-verify'), 'owner thread after grilling must still receive AI Factory command suggestions');
+});
+
+test('HandoffRuntime attaches native BB skill mentions when available and falls back to agent-only SKILL.md path otherwise', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { resolveSkillFile } = await import('../handoff-workspace.ts');
+  const dir = await mkdtemp(join(tmpdir(), 'handoff-skill-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, '.claude/skills/aif-implement'), { recursive: true });
+  await writeFile(join(dir, '.ai-factory.json'), JSON.stringify({ agents: [{ id: 'claude', skillsDir: '.claude/skills' }] }));
+  await writeFile(join(dir, '.claude/skills/aif-implement/SKILL.md'), '# aif-implement\n');
+  assert.deepEqual(await resolveSkillFile({ root: dir, skill: 'aif-implement' }), { path: '.claude/skills/aif-implement/SKILL.md' });
+  assert.deepEqual(await resolveSkillFile({ root: dir, skill: 'aif-missing' }), { path: null });
+
+  const spawned: Array<{ providerId: string; prompt?: string; input?: Array<{ type: string; text: string; mentions?: Array<{ start: number; end: number; resource: { kind: string; source: string; name: string; trigger: string } }>; visibility?: string }> }> = [];
+  h.harness.sdk.stub('providers.list', () => [
+    { id: 'claude-code', composerActions: [{ kind: 'plan', command: { trigger: '/', name: 'plan' } }] },
+    { id: 'acp-antigravity', composerActions: [] },
+  ]);
+  h.harness.sdk.stub('projects.commands', ({ provider }: { provider: string }) => ({
+    commands: provider === 'claude-code'
+      ? [{ name: 'aif-review', source: 'skill', origin: 'project', description: 'Review', argumentHint: null }]
+      : [],
+  }));
+  h.harness.sdk.stub('threads.spawn', (payload: typeof spawned[number]) => {
+    spawned.push(payload);
+    return makeThreadResponse({ id: `thr-skill-${spawned.length}`, providerId: payload.providerId, projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'active' });
+  });
+  h.harness.sdk.stub('threads.get', ({ threadId }: { threadId: string }) =>
+    makeThreadResponse({ id: threadId, providerId: 'claude-code', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'active' }));
+  h.harness.sdk.stub('threads.events.list', () => []);
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+
+  const runtime = new HandoffRuntime(store, h.bb, 60_000, 30_000, 2, 0, async (_run, _env, skill) => (await resolveSkillFile({ root: dir, skill })).path);
+
+  // Case 1: claude-code review -> gets BOTH native /plan AND native /aif-review skill mention!
+  const run1 = store.start(origin);
+  store.transition({ runId: run1.id, eventId: 'rev-skill', phase: run1.phase, revision: run1.revision, decision: 'dispatch', basis: 'review' },
+    { phase: 'review', reviewRound: 1 }, { ...effect, role: 'review', taskId: null, round: 1, selection: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: null }, message: '/aif-review in draft-preparation mode.' });
+  await runtime.sweep();
+  assert.equal(spawned[0].input?.length, 1);
+  assert.deepEqual(
+    spawned[0].input?.[0].mentions?.map(m => ({ name: m.resource.name, source: m.resource.source, slice: spawned[0].input![0].text.slice(m.start, m.end) })),
+    [
+      { name: 'plan', source: 'command', slice: '/plan' },
+      { name: 'aif-review', source: 'skill', slice: '/aif-review' },
+    ],
+  );
+
+  // Case 2: acp-antigravity coder when skills are only in .claude/skills -> gets agent-only SKILL.md fallback block while block 0 stays exact!
+  const run2 = store.start({ ...origin, threadId: 'owner-2', messageId: 'm2' });
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(run2.id);
+  store.transition({ runId: run2.id, eventId: 'coder-skill', phase: run2.phase, revision: run2.revision, decision: 'dispatch', basis: 'coder' },
+    { taskId: '1' }, { ...effect, role: 'coder', taskId: '1', round: 1, selection: { providerId: 'acp-antigravity', model: 'gemini', reasoningLevel: null }, message: '/aif-implement @PLAN.md\nImplement Task 1.' });
+  await runtime.sweep();
+  assert.equal(spawned[1].input?.length, 2);
+  assert.match(spawned[1].input?.[0].text ?? '', /^\/aif-implement @PLAN\.md/);
+  assert.equal(spawned[1].input?.[1].visibility, 'agent-only');
+  assert.match(spawned[1].input?.[1].text ?? '', /\.claude\/skills\/aif-implement\/SKILL\.md/);
 });

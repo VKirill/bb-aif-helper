@@ -9,19 +9,26 @@ import type { HandoffRuntime } from './handoff-runtime.ts';
 import type { HandoffRun } from './model.ts';
 import { briefInstructions } from './handoff-planning.ts';
 import grillingText from './lib/grilling-text.json' with { type: 'json' };
-import type { Research, Settings } from './handoff-settings.ts';
+import { skillPrefix, type Research, type Settings } from './handoff-settings.ts';
 
 type View = z.infer<typeof handoffModeView>;
 type Mode = View & { since: number; readThrough?: number; projectId: string; environmentId: string; hostId: string; branch: string | null;
-  nativeGrilling?: boolean; fromDraft?: boolean; settings: Settings; runId: string | null; toAif: boolean };
+  threadProviderId?: string | null; nativeGrilling?: boolean; fromDraft?: boolean; systemDraft?: boolean; settings: Settings; runId: string | null; toAif: boolean };
 type Rows = Awaited<ReturnType<BbPluginApi['sdk']['threads']['events']['list']>>;
-type Context = { projectId: string; environmentId: string; hostId: string; branch: string | null; settings: Settings; nativeGrilling: boolean; research: NonNullable<View['research']> };
+type Context = { projectId: string; environmentId: string; hostId: string; branch: string | null; threadProviderId?: string | null; settings: Settings; nativeGrilling: boolean; research: NonNullable<View['research']> };
+const settledStatus = (status?: string | null) => status === 'idle' || status === 'error';
+export const isThreadNotFound = (error: unknown) => {
+  const status = typeof error === 'object' && error !== null && 'status' in error ? (error as { status?: unknown }).status : null;
+  if (status === 404) return true;
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  return /\b404\b|thread not found|not_found/i.test(msg);
+};
 const off: View = { mode: 'off', previous: null, planner: null, activation: null, reason: null, localAif: null };
 const interviewInstructions = 'с дословным сообщением владельца как темой. Перед текстом темы поставь слово «Тема:», чтобы первые слова запроса всегда оставались частью темы. Веди интервью в этом треде. Ответы продолжают начатое интервью. Когда решений для плана достаточно, верни итоговую сводку. Для seq используй события client/turn/requested в bb thread log --self --json. ' + briefInstructions;
 
 export class HandoffInput {
   constructor(private bb: BbPluginApi, private store: HandoffStore, private runtime: HandoffRuntime,
-    private prepare: (threadId: string, patch?: Partial<Research>) => Promise<Context>, private answer: (run: HandoffRun, text: string, seq: number) => void) {}
+    private prepare: (threadId: string, patch?: Partial<Research>, systemDraft?: boolean) => Promise<Context>, private answer: (run: HandoffRun, text: string, seq: number) => void) {}
 
   private get db() { return this.store.db; }
   private read(threadId: string): Mode | null {
@@ -34,7 +41,8 @@ export class HandoffInput {
     const m = this.read(threadId);
     if (m && m.settings.explore !== false && (['arming','armed'].includes(m.mode) || (m.mode === 'active' && this.store.latest(threadId)?.phase === 'grilling'))) {
       const grill = m.settings.grilling !== false;
-      const command = grill ? '$aif-explore --grilling' : '$aif-explore';
+      const prefix = skillPrefix(m.threadProviderId ?? m.planner?.providerId);
+      const command = grill ? `${prefix}aif-explore --grilling` : `${prefix}aif-explore`;
       const embedded = grill && m.nativeGrilling === false ? '\n\nПрименяй это дополнение перед базовыми инструкциями aif-explore:\n' + grillingText : '';
       return 'Вызови ' + command + ' ' + interviewInstructions + embedded;
     }
@@ -56,15 +64,23 @@ export class HandoffInput {
     const [thread, list, pending] = await Promise.all([this.bb.sdk.threads.get({ threadId }),
       this.bb.sdk.threads.list({ threadIds: [threadId], includeHidden: true }), this.bb.sdk.threads.interactions.list({ threadId })]);
     const activity = list.find(t => t.id === threadId)?.activity;
-    if (thread.status !== 'idle' || thread.runtime.displayStatus !== 'idle' || thread.queuedMessageCount > 0 ||
+    if (!settledStatus(thread.status) || !settledStatus(thread.runtime.displayStatus) || thread.queuedMessageCount > 0 ||
       thread.activeBackgroundAgentCount > 0 || !!activity?.activeWorkflowCount || !!activity?.activePlanModeCount ||
       !!activity?.activeBackgroundCommandCount || pending.length > 0) return true;
     const history = await this.bb.sdk.threads.events.list({ threadId, limit: '100', order: 'desc', types: ['client/turn/requested','item/completed'] });
     return pendingConfirmation(history);
   }
   async enable(threadId: string, previous: View['previous']) {
-    const prior = this.view(threadId);
-    if (prior.mode !== 'off') return prior;
+    let prior = this.view(threadId);
+    if (prior.mode !== 'off') {
+      const m = this.read(threadId);
+      const latestRun = m?.runId ? this.store.get(m.runId) : null;
+      if (m && latestRun && ['done', 'verified', 'stopped'].includes(latestRun.phase)) {
+        await this.finish(threadId, m);
+        prior = this.view(threadId);
+      }
+      if (prior.mode !== 'off') return prior;
+    }
     const context = await this.prepare(threadId);
     if (!context.settings.planner) throw new Error('В настройках Handoff недоступен планировщик.');
     const busy = await this.busy(threadId);
@@ -77,17 +93,25 @@ export class HandoffInput {
   }
   // The host provisions a new thread after dispatch. Its first user turn must be
   // consumed from the start of its journal, without stopping the session being opened.
-  async startDraft(threadId: string, draft: HandoffDraft) {
+  async startDraft(threadId: string, draft: HandoffDraft, systemDraft = false) {
     if (this.read(threadId)) return;
-    const context = await this.prepare(threadId, draft.offered ? draft.research : undefined);
-    const selected = context.settings.explore ? context.settings.exploreModel : context.settings.planner;
-    if (context.projectId !== draft.projectId || !selected || selected.model !== draft.selected.model ||
-      selected.reasoningLevel !== draft.selected.reasoningLevel || context.settings.explore !== draft.research.explore ||
+    // A new-thread composer always carries the owner's actual model/provider selection on draft.selected.
+    const context = await this.prepare(threadId, draft.offered ? draft.research : undefined, true);
+    const defaultSelected = context.settings.explore ? context.settings.exploreModel : context.settings.planner;
+    const selected = draft.selected ?? defaultSelected;
+    if (context.projectId !== draft.projectId || !selected ||
+      context.settings.explore !== draft.research.explore ||
       (context.settings.explore && context.settings.grilling !== draft.research.grilling))
       throw new Error('Настройки Handoff изменились. Включите Handoff заново в этом треде.');
+    const settings = context.settings.explore
+      ? { ...context.settings, exploreModel: selected }
+      : context.settings;
+    const research = context.settings.explore
+      ? { ...context.research, exploreModel: selected }
+      : context.research;
     if (draft.offered && context.research.offered)
-      this.db.prepare('INSERT OR REPLACE INTO handoff_thread_research VALUES (?,?)').run(threadId,JSON.stringify(draft.research));
-    this.save(threadId,{...off,...context,fromDraft:true,mode:'armed',since:0,activation:draft.id,localAif:false,planner:selected,
+      this.db.prepare('INSERT OR REPLACE INTO handoff_thread_research VALUES (?,?)').run(threadId,JSON.stringify({ ...draft.research, ...(context.settings.explore ? { exploreModel: selected } : {}) }));
+    this.save(threadId,{...off,...context,threadProviderId:selected.providerId ?? context.threadProviderId ?? null,settings,research,fromDraft:true,systemDraft,mode:'armed',since:0,activation:draft.id,localAif:false,planner:selected,
       previous:draft.previous,runId:null,toAif:false});
   }
   async updateResearch(threadId: string, activation: string, patch?: Partial<Research>) {
@@ -113,8 +137,6 @@ export class HandoffInput {
     if (patch && !ctx.research.offered) throw new Error('Исследование уже включено в меню Handoff.');
     const planner = ctx.settings.explore ? ctx.settings.exploreModel : ctx.settings.planner;
     if (!planner) throw new Error('Выберите модель в настройках Handoff.');
-    if (planner.model !== m.planner?.model || planner.reasoningLevel !== m.planner?.reasoningLevel)
-      await this.bb.sdk.threads.update({ threadId, model: planner.model, reasoningLevel: planner.reasoningLevel });
     this.db.transaction(() => {
       if (patch) {
         const row = this.db.prepare('SELECT value FROM handoff_thread_research WHERE threadId=?').get(threadId) as {value:string} | undefined;
@@ -130,17 +152,16 @@ export class HandoffInput {
   private async arm(threadId: string, mode: Mode) {
     const threads = this.bb.sdk.threads;
     const thread = await threads.get({ threadId });
-    if (thread.providerId !== 'codex' || thread.environmentId !== mode.environmentId) {
-      this.save(threadId, { ...mode, mode: 'off', reason: 'Для Handoff нужен тред Codex в выбранной среде.' });
+    if (thread.environmentId !== mode.environmentId) {
+      this.save(threadId, { ...mode, mode: 'off', reason: 'Для Handoff нужен тред в выбранной среде.' });
       return;
     }
     const saved = await threads.defaultExecutionOptions({ threadId });
-    const previous = mode.previous ?? (saved ? { providerId: 'codex', model: saved.model, reasoningLevel: saved.reasoningLevel } : null);
-    mode = { ...mode, mode: 'arming', previous, reason: 'Подготовка сессии Codex.' };
+    const previous = mode.previous ?? (saved ? { providerId: thread.providerId, model: saved.model, reasoningLevel: saved.reasoningLevel } : null);
+    mode = { ...mode, threadProviderId: thread.providerId ?? mode.threadProviderId ?? null, mode: 'arming', previous, reason: 'Подготовка сессии Handoff.' };
     this.save(threadId, mode);
-    await threads.stop({ threadId });
+    try { await threads.stop({ threadId }); } catch {}
     if (await this.busy(threadId)) { this.save(threadId, { ...mode, reason: 'Ожидается подтверждение освобождения сессии.' }); return; }
-    await threads.update({ threadId, model: mode.planner!.model, reasoningLevel: mode.planner!.reasoningLevel });
     const last = await threads.events.list({ threadId, order: 'desc', limit: '1' });
     this.save(threadId, { ...mode, mode: 'armed', since: last[0]?.seq ?? 0, reason: null });
   }
@@ -148,8 +169,8 @@ export class HandoffInput {
   async stop(threadId: string, toAif: boolean) {
     const m = this.read(threadId);
     if (!m || m.mode === 'off') return this.view(threadId);
-    if (m.mode === 'pending_if_busy') {
-      this.save(threadId, { ...m, mode: 'off', localAif: toAif, reason: null });
+    if (m.mode === 'pending_if_busy' || ((m.mode === 'armed' || m.mode === 'arming') && !m.runId)) {
+      this.save(threadId, { ...m, mode: 'off', planner: null, localAif: toAif, reason: null });
     } else {
       this.save(threadId, { ...m, mode: 'stopping', toAif, reason: 'Ожидается остановка исполнителей.' });
       await this.refresh(threadId);
@@ -166,16 +187,18 @@ export class HandoffInput {
           decision: 'stop', basis: 'Команда владельца.' }, { stopping: true, reason: 'Ожидается остановка исполнителей.' });
       }
     }
-    const terminal=m.runId && ['done','verified'].includes(this.store.get(m.runId).phase);
-    if(!terminal)await threads.stop({ threadId });
-    const thread = await threads.get({ threadId });
-    if (thread.status !== 'idle' || thread.runtime.displayStatus !== 'idle') return;
+    const terminal = m.runId && ['done','verified'].includes(this.store.get(m.runId).phase);
+    let thread = await threads.get({ threadId });
+    if (!terminal && !settledStatus(thread.status)) {
+      try { await threads.stop({ threadId }); } catch {}
+      thread = await threads.get({ threadId });
+    }
+    if (!settledStatus(thread.status) || !settledStatus(thread.runtime.displayStatus)) return;
     if (m.runId) {
       this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE runId=? AND role='grilling' AND state='sent'").run(m.runId);
       await this.runtime.sweep();
       if (!['stopped','done','verified'].includes(this.store.get(m.runId).phase)) return;
     }
-    await threads.update({ threadId, model: m.previous?.model ?? null, reasoningLevel: m.previous?.reasoningLevel ?? null });
     this.save(threadId, { ...m, mode: 'off', planner: null, reason: null, localAif: m.mode === 'stopping' ? m.toAif : null });
   }
 
@@ -188,39 +211,59 @@ export class HandoffInput {
     return this.db.prepare("SELECT threadId FROM handoff_modes WHERE json_extract(mode,'$.mode') <> 'off' AND (? IS NULL OR json_extract(mode,'$.projectId')=?)").all(projectId ?? null,projectId ?? null) as { threadId: string }[];
   }
 
+  private abandonMissingThread(threadId: string, m: Mode) {
+    if (m.runId) {
+      const run = this.store.get(m.runId);
+      if (run.phase !== 'done' && run.phase !== 'verified' && run.phase !== 'stopped' && !run.stopping) {
+        this.store.transition({ runId: run.id, eventId: 'missing-thread-' + run.revision, phase: run.phase, revision: run.revision,
+          decision: 'stop', basis: 'Исходный тред удалён.' }, { stopping: true, reason: 'Исходный тред удалён.' });
+      }
+    }
+    this.save(threadId, { ...m, mode: 'off', planner: null, reason: null, localAif: null });
+    this.bb.log.info(`handoff abandoned missing thread=${threadId}`);
+  }
+
   async refresh(threadId: string) {
     const m = this.read(threadId);
     if (!m || m.mode === 'off') return;
-    if (m.mode === 'pending_if_busy' || m.mode === 'arming') {
-      if (!(await this.busy(threadId))) {
-        const ctx = await this.prepare(threadId);
-        await this.arm(threadId,{...m,...ctx,planner:ctx.settings.explore ? ctx.settings.exploreModel : ctx.settings.planner});
+    try {
+      if (m.mode === 'pending_if_busy' || m.mode === 'arming') {
+        if (!(await this.busy(threadId))) {
+          const ctx = await this.prepare(threadId);
+          await this.arm(threadId,{...m,...ctx,planner:ctx.settings.explore ? ctx.settings.exploreModel : ctx.settings.planner});
+        }
+        return;
       }
-      return;
+      if (m.mode === 'stopping' || (m.runId && ['done','verified'].includes(this.store.get(m.runId).phase))) {
+        await this.finish(threadId, m); return;
+      }
+      if (m.runId) {
+        const current = this.store.get(m.runId);
+        if (current.phase !== 'grilling' && !(current.phase === 'planning' && current.question)) return;
+      }
+      if (m.readThrough !== undefined) {
+        const probe = await this.bb.sdk.threads.events.list({ threadId, afterSeq: String(m.readThrough), order: 'asc', limit: '1' });
+        if (!probe.length) return;
+      }
+      const rows: Rows = [];
+      let afterSeq = String(m.since);
+      for (;;) {
+        const page = await this.bb.sdk.threads.events.list({ threadId, afterSeq, order: 'asc', limit: '100',
+          types: ['client/turn/requested','turn/input/accepted','item/completed','turn/completed','system/userQuestion/lifecycle','system/interaction/lifecycle'] });
+        rows.push(...page);
+        if (page.length < 100) break;
+        const cursor = String(page.at(-1)!.seq);
+        if (cursor === afterSeq) throw new Error('BB не вернул следующую страницу журнала интервью.');
+        afterSeq = cursor;
+      }
+      if (rows.length) this.db.transaction(() => this.consume(threadId, m, rows)).immediate();
+    } catch (error) {
+      if (isThreadNotFound(error)) {
+        this.abandonMissingThread(threadId, m);
+        return;
+      }
+      throw error;
     }
-    if (m.mode === 'stopping' || (m.runId && ['done','verified'].includes(this.store.get(m.runId).phase))) {
-      await this.finish(threadId, m); return;
-    }
-    if (m.runId) {
-      const current = this.store.get(m.runId);
-      if (current.phase !== 'grilling' && !(current.phase === 'planning' && current.question)) return;
-    }
-    if (m.readThrough !== undefined) {
-      const probe = await this.bb.sdk.threads.events.list({ threadId, afterSeq: String(m.readThrough), order: 'asc', limit: '1' });
-      if (!probe.length) return;
-    }
-    const rows: Rows = [];
-    let afterSeq = String(m.since);
-    for (;;) {
-      const page = await this.bb.sdk.threads.events.list({ threadId, afterSeq, order: 'asc', limit: '100',
-        types: ['client/turn/requested','turn/input/accepted','item/completed','turn/completed','system/userQuestion/lifecycle','system/interaction/lifecycle'] });
-      rows.push(...page);
-      if (page.length < 100) break;
-      const cursor = String(page.at(-1)!.seq);
-      if (cursor === afterSeq) throw new Error('BB не вернул следующую страницу журнала интервью.');
-      afterSeq = cursor;
-    }
-    if (rows.length) this.db.transaction(() => this.consume(threadId, m, rows)).immediate();
   }
 
   private consume(threadId: string, m: Mode, rows: Rows) {
@@ -233,7 +276,7 @@ export class HandoffInput {
         const request = requests.get(row.data.clientRequestId);
         if (!request || request.data.initiator !== 'user' || request.data.retryOfRequestId || request.data.senderThreadId ||
           (request.data.systemMessageKind && request.data.systemMessageKind !== 'unlabeled')) continue;
-        if (m.fromDraft && !m.runId && !request.data.input.some(p=>p.type === 'text' && p.mentions?.some(({resource})=>
+        if (m.fromDraft && !m.systemDraft && !m.runId && !request.data.input.some(p=>p.type === 'text' && p.mentions?.some(({resource})=>
           resource.kind === 'plugin' && resource.pluginId === 'aif-chat' && resource.itemId === 'handoff:draft/' + m.activation))) continue;
         const text = request.data.input.flatMap(p => {
           if (p.type !== 'text' || p.visibility === 'agent-only') return [];
@@ -265,9 +308,6 @@ export class HandoffInput {
           VALUES (?,?,'grilling',1,'sent',?,'resume_if_available',?,?,?,?,?,?,?)`).run(attemptId,m.runId,m.environmentId,threadId,row.scope.turnId,
           request.data.requestId,row.data.providerThreadId,JSON.stringify(m.planner),JSON.stringify(request.data.execution),text);
         this.record(m.runId, threadId, request.seq, 'owner', text, null);
-        const ex = request.data.execution;
-        if (ex.model !== m.planner?.model || (m.planner.reasoningLevel && ex.reasoningLevel !== m.planner.reasoningLevel))
-          this.record(m.runId, threadId, row.seq, 'selection_mismatch', 'Отправленный выбор не совпал с выбором планировщика.', null);
       } else if (m.runId && row.scope.kind === 'turn' && turns.has(row.scope.turnId)) {
         if (row.type === 'item/completed' && row.data.item.type === 'agentMessage' && !row.data.item.parentToolCallId) {
           const text = row.data.item.text;
