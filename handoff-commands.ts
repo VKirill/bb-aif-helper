@@ -196,7 +196,7 @@ export function checksByPhase(markdown: string) {
 export const shellArg = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
 function unwrapCdToRoot(command: string, root: string): string | null {
-  const match = /^cd[ \t]+(?:--[ \t]+)?(?:'([^']+)'|"([^"\\$`]+)"|([^ \t;&|"'`]+))[ \t]*&&[ \t]*(.+)$/s.exec(command.trim());
+  const match = /^cd[ \t]+(?:--[ \t]+)?(?:'([^']+)'|"([^"\\$`]+)"|([^ \t;&|"'`]+))[ \t]*(?:&&|;)[ \t]*(.+)$/s.exec(command.trim());
   if (!match) return null;
   const dir = match[1] ?? match[2] ?? match[3];
   return dir && sameWorkspaceDir(dir, root) ? match[4].trim() : null;

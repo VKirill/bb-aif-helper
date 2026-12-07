@@ -485,11 +485,23 @@ test('matchCommandEvidence compares direct vs split seq freshness, enforces asce
   assert.equal(bridgedAcrossDirectFail?.exit, 1);
   assert.equal(bridgedAcrossDirectFail?.seq, 2);
 
-  // (g) verifyOutcome passes root so `cd <root> && <cmd>` in r.action matches criterion command
+  // (g) verifyOutcome passes root so `cd <root> && <cmd>` and Claude Code's `cd <root>; <cmd>` match, while pipes remain rejected
   const r = { candidate: 'snapshot', verifyLimit: 2, verifyRound: 1 } as HandoffRun;
   const cdFacts = facts.map(f => ({ ...f, cwd: '/workspace/app' }));
   const cdBody = output('pass').replaceAll('"action":"node --check extra.js"', '"action":"cd /workspace/app && node --check extra.js"');
   assert.equal(verifyOutcome(cdBody, { id: 'a' }, r, m, criteria, cdFacts).decision, 'review');
+  const semiFacts = cdFacts.map(f => ({ ...f, command: `cd /workspace/app; ${f.command}` }));
+  assert.equal(verifyOutcome(output('pass'), { id: 'a' }, r, m, criteria, semiFacts).decision, 'review');
+  assert.equal(matchesCheckCommand('cd /workspace/app; npm test 2>&1 | tail -20', 'npm test', '/workspace/app'), false);
+  assert.equal(matchesCheckCommand('cd /other/dir; npm test', 'npm test', '/workspace/app'), false);
+  // Real defects reported by Verify still route immediately to coder fix even if a passing check command was piped (while PASS remains strictly gated).
+  const pipedDefectBody = fence('handoff-verify', {
+    candidate: r.candidate, plan: m.version,
+    criteria: criteria.map(c => ({ id: c.id, action: 'node --check extra.js', observation: c.id === 'T1' ? 'Broken migration order' : 'ok', outcome: c.id === 'T1' ? 'defect' : 'pass', ...(c.id === 'T1' ? { taskIds: ['T1'] } : {}) })),
+  }) + '\n' + fence('aif-gate-result', { ...gate('fail'), blockers: [{ id: 'T1', severity: 'error', file: 'main.js', summary: 'Broken migration order' }] });
+  const pipedFacts = [semiFacts[0], { ...semiFacts[1], command: 'cd /workspace/app; node --check extra.js 2>&1 | tail -20' }];
+  assert.equal(verifyOutcome(pipedDefectBody, { id: 'a' }, r, m, criteria, pipedFacts).decision, 'fix');
+  assert.equal(verifyOutcome(output('pass'), { id: 'a' }, r, m, criteria, pipedFacts).decision, 'retry');
 
   // (h) reviewSource normalizes T-prefixed and numeric changes[].taskId
   const revRun = { candidate: 'snap-1', reviewRound: 1 } as HandoffRun;

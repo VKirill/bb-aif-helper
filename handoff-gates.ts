@@ -118,7 +118,12 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {mess
       const observation=failures.map(({command,exit})=>'Код выхода '+exit+' · '+command).join('\n');
       return {id:c.id,fact:failures[0].seq,observation:r.outcome==='defect'?r.observation+'\n'+observation:observation,outcome:'defect',taskIds};
     }
-    if(!fact||r.outcome==='missing'||checks.some(check=>!check.fact)||r.outcome==='pass'&&fact.exit!==0)return null;
+    if(r.outcome==='missing')return null;
+    if(r.outcome==='defect'){
+      return {id:c.id,fact:fact?.seq??0,observation:r.observation,outcome:'defect',taskIds,
+        checks:checks.flatMap(({command,fact})=>fact?[{command,seq:fact.seq}]:[])};
+    }
+    if(!fact||checks.some(check=>!check.fact)||fact.exit!==0)return null;
     return {id:c.id,fact:fact.seq,observation:r.observation,outcome:r.outcome,taskIds,
       checks:checks.flatMap(({command,fact})=>fact?[{command,seq:fact.seq}]:[])};
   });
@@ -268,9 +273,10 @@ export class HandoffVerify extends GateLedger {
         'Ожидаемый вывод команды:',...m.documents.map(d=>hash(d.text)+'  '+d.path),
         'Кандидат '+run.candidate,'CHANGED_FILES='+JSON.stringify(delta.files),'Существующие пути для lint: '+JSON.stringify(delta.files.filter(f=>!delta.deleted?.includes(f))),
         ...(prior?[heading,JSON.stringify(prior),'Это факты предыдущего кандидата. Учитывай их при оценке оснований исправления. Текущий кандидат проверь заново.']:[]),
+        ...(run.verifyRound>1&&run.reason?[`Причина повтора предыдущего Verify: ${run.reason}. Исправь именно это в новом прогоне.`]:[]),
         'Выполни команды Verify. У отдельно назначенных в плане проверок Review будет свой тред и свой журнал результатов.',
         c.settings.git?'Учитывай также staged, unstaged и новые файлы.':'Git выключен. Проверяй содержимое по указанному снимку без команд Git.',
-        'Критерии: '+JSON.stringify(criteria),'Выполни каждую команду из required отдельным вызовом и зафиксируй наблюдение по каждому ID. Проверяй результат действий владельца без публикации, коммита или других действий, порученных владельцу. Контрольная сумма плана подтверждает его редакцию. Для каждого критерия укажи подходящую команду из его списка commands и наблюдение по содержанию проверки. Перед terminal aif-gate-result помести JSON в блок handoff-verify с полями candidate, plan и criteria. Элемент criteria: {id,action,observation,outcome,taskIds?}. Для дефекта укажи ID исходных задач в taskIds. Если блокер gate повторяет дефект критерия, используй тот же ID. У самостоятельного блокера укажи его собственный ID и файл. action — точная исполненная команда в журнале этого turn, outcome — pass, defect или missing.'].join('\n');
+        'Критерии: '+JSON.stringify(criteria),'Выполни команду SHA-256 и каждую команду из required ТОЧНОЙ строкой отдельным вызовом — БЕЗ пайпов (| tail, | grep), БЕЗ редиректов (> /tmp/...) и БЕЗ дописывания других команд через ; или &&, иначе журнал BB не сможет подтвердить код выхода. Зафиксируй наблюдение по каждому ID. Проверяй результат действий владельца без публикации, коммита или других действий, порученных владельцу. Контрольная сумма плана подтверждает его редакцию. Для каждого критерия укажи подходящую команду из его списка commands и наблюдение по содержанию проверки. Перед terminal aif-gate-result помести JSON в блок handoff-verify с полями candidate, plan и criteria. Элемент criteria: {id,action,observation,outcome,taskIds?}. Для дефекта укажи ID исходных задач в taskIds. Если блокер gate повторяет дефект критерия, используй тот же ID. У самостоятельного блокера укажи его собственный ID и файл. action — точная исполненная команда в журнале этого turn, outcome — pass, defect или missing.'].join('\n');
       this.move(run,'start_verify',String(run.verifyRound),{reason:null},{role:'verify',round:run.verifyRound,taskId:run.taskId,selection:c.settings.verifier,message});return;
     }
     const facts=a.state==='completed'?await gateFacts(this.bb,a,c.root):[];
