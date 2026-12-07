@@ -140,7 +140,8 @@ export const systemInstructionsPreviewSchema = z.object({
 export type SystemInstructionsPreview = z.infer<typeof systemInstructionsPreviewSchema>;
 
 export const rpcContract = defineRpcContract({
-  handoffOutcome:{input:suggestionRequestSchema,output:z.object({manual:z.boolean(),summary:z.string().nullable(),coordinatorTask:z.object({id:z.number().int().positive(),title:z.string(),canWaive:z.boolean()}).optional(),sources:z.array(z.object({role:z.string(),threadId:z.string()}))}),tags:input=>[threadTag(input.threadId)]},
+  handoffOutcome:{input:suggestionRequestSchema,output:z.object({manual:z.boolean(),summary:z.string().nullable(),coordinatorTask:z.object({id:z.number().int().positive(),title:z.string(),canWaive:z.boolean()}).optional(),recoveryFix:z.object({threadId:z.string(),label:z.string(),state:z.enum(['running','failed']),error:z.string().nullable()}).optional(),sources:z.array(z.object({role:z.string(),threadId:z.string()}))}),tags:input=>[threadTag(input.threadId)]},
+  handoffRecoveryFix:{input:z.object({threadId:z.string().min(1),runId:z.string().min(1),revision:z.number().int(),label:z.string().trim().min(1).max(200),instruction:z.string().trim().min(1).max(2000),resumeComment:z.string().trim().min(1).max(1000)}),output:z.object({threadId:z.string()})},
   coordinatorAction:{input:z.object({threadId:z.string(),runId:z.string(),revision:z.number().int(),taskId:z.number().int().positive(),
     result:z.string().trim().min(1).max(4000),waived:z.boolean()}),output:handoffRunSchema},
   outcomeAction:{input:z.object({threadId:z.string(),runId:z.string(),revision:z.number().int(),action:z.enum(['approve_done','request_changes','restart']),comment:z.string()}),output:handoffRunSchema},

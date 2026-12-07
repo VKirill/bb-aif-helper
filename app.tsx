@@ -3064,6 +3064,7 @@ function HandoffRunCard() {
   const [mobileExpanded, setMobileExpanded] = useState(false);
   const [savingResearch,setSavingResearch] = useState(false);
   const [repeating,setRepeating] = useState(false);
+  const [fixingRecovery,setFixingRecovery] = useState(false);
   const [ids,setIds] = useState('');
   const [comment,setComment] = useState('');
   const [error,setError] = useState('');
@@ -3114,20 +3115,25 @@ function HandoffRunCard() {
     || (current.phase === 'plan_ready' && settings?.effective.control === 'manual')
     || (current.phase === 'improving' && current.question)
   ));
-  const isRunningInBg = !!(current && !current.stopping && !needsDecision && (
-    activeWorkers.length > 0 || ['planning', 'improving', 'plan_ready', 'implementing', 'verify', 'review'].includes(current.phase)
+  const recoveryFixRunning = outcome?.recoveryFix?.state === 'running';
+  const isRunningInBg = !!(current && !current.stopping && (
+    recoveryFixRunning || (!needsDecision && (
+      activeWorkers.length > 0 || ['planning', 'improving', 'plan_ready', 'implementing', 'verify', 'review'].includes(current.phase)
+    ))
   ));
   const statusPill = current?.stopping
     ? { label: 'Останавливается…', tone: 'muted' as const, pulse: false }
-    : needsDecision
-      ? { label: current?.phase === 'done' ? 'Готово' : 'Нужно решение', tone: 'accent' as const, pulse: false }
-      : isRunningInBg
-        ? { label: activeWorkers.length > 1 ? `В фоне: ${activeWorkers.length}` : 'Работает в фоне', tone: 'live' as const, pulse: true }
-        : current?.phase === 'grilling' && current.question
-          ? { label: 'Ждёт ответа', tone: 'muted' as const, pulse: false }
-          : current?.taskId
-            ? { label: `Задача ${current.taskId}`, tone: 'muted' as const, pulse: false }
-            : null;
+    : recoveryFixRunning
+      ? { label: 'Исправляет в фоне', tone: 'live' as const, pulse: true }
+      : needsDecision
+        ? { label: current?.phase === 'done' ? 'Готово' : 'Нужно решение', tone: 'accent' as const, pulse: false }
+        : isRunningInBg
+          ? { label: activeWorkers.length > 1 ? `В фоне: ${activeWorkers.length}` : 'Работает в фоне', tone: 'live' as const, pulse: true }
+          : current?.phase === 'grilling' && current.question
+            ? { label: 'Ждёт ответа', tone: 'muted' as const, pulse: false }
+            : current?.taskId
+              ? { label: `Задача ${current.taskId}`, tone: 'muted' as const, pulse: false }
+              : null;
   const stepIndex = current ? handoffPipelineStep(current.phase) : -1;
   const showExploreStep = !!(current && (current.phase === 'grilling' || mode.research?.explore !== false));
   const pipelineSteps = current ? [
@@ -3272,23 +3278,92 @@ function HandoffRunCard() {
           ? handoffRecoveryGuidance(current.reason, current.phase, current.taskId)
           : null;
         return <div className="flex flex-col gap-2">
-          {guidance && (
+          {outcome.recoveryFix?.state === 'running' ? (
+            <div className="flex flex-col gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/8 p-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+                  <span className="inline-block size-1.5 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" aria-hidden="true" />
+                  Агент выполняет: {outcome.recoveryFix.label}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => navigate.toThread(outcome.recoveryFix!.threadId, { split: true })}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-card px-2 py-0.5 text-xs text-foreground hover:bg-muted"
+                >
+                  <span>Открыть тред</span>
+                  <Icon name="ExternalLink" className="size-3 text-muted-foreground" aria-hidden="true" />
+                </button>
+              </div>
+              <p className="m-0 text-xs text-muted-foreground">
+                После завершения Handoff автоматически продолжит работу с текущего этапа.
+              </p>
+            </div>
+          ) : guidance && (
             <div className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted/35 p-2">
+              {outcome.recoveryFix?.state === 'failed' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/8 px-2 py-1 text-xs text-destructive">
+                  <span>{outcome.recoveryFix.error ?? 'Агент не смог завершить исправление.'}</span>
+                  <button
+                    type="button"
+                    onClick={() => navigate.toThread(outcome.recoveryFix!.threadId, { split: true })}
+                    className="inline-flex cursor-pointer items-center gap-1 underline"
+                  >
+                    Открыть тред
+                  </button>
+                </div>
+              )}
               <p className="m-0 text-xs leading-snug text-muted-foreground">{guidance.hint}</p>
               <div role="group" aria-label="Варианты продолжения" className="flex flex-wrap items-center gap-1.5">
                 {guidance.options.map(opt => {
-                  const selected = comment.trim() === opt.comment.trim();
+                  const selected = opt.mode === 'fill_comment' && comment.trim() === opt.comment.trim();
                   return (
                     <button
                       key={opt.id}
                       type="button"
-                      aria-pressed={selected}
-                      onClick={() => setComment(opt.comment)}
+                      disabled={fixingRecovery}
+                      aria-pressed={opt.mode === 'fill_comment' ? selected : undefined}
+                      onClick={async () => {
+                        if (fixingRecovery) return;
+                        if (opt.mode === 'fill_comment') {
+                          setComment(opt.comment);
+                          setError('');
+                          return;
+                        }
+                        setFixingRecovery(true);
+                        setError('');
+                        try {
+                          if (opt.mode === 'agent_fix' && opt.instruction) {
+                            await rpc.call('handoffRecoveryFix', {
+                              threadId,
+                              runId: current.id,
+                              revision: current.revision,
+                              label: opt.label,
+                              instruction: opt.instruction,
+                              resumeComment: opt.comment,
+                            });
+                          } else {
+                            await rpc.call('outcomeAction', {
+                              threadId,
+                              runId: current.id,
+                              revision: current.revision,
+                              action: 'restart',
+                              comment: opt.comment,
+                            });
+                          }
+                          setComment('');
+                        } catch (e) {
+                          setError(e instanceof Error ? e.message : String(e));
+                        } finally {
+                          setFixingRecovery(false);
+                        }
+                      }}
                       className={cn(
-                        'inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-left text-xs transition-colors',
+                        'inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-left text-xs transition-colors disabled:pointer-events-none disabled:opacity-50',
                         selected
                           ? 'border-primary bg-primary/12 font-medium text-foreground'
-                          : 'border-border/80 bg-card text-foreground hover:bg-muted',
+                          : opt.recommended
+                            ? 'border-primary/45 bg-card font-medium text-foreground hover:bg-primary/10'
+                            : 'border-border/80 bg-card text-foreground hover:bg-muted',
                       )}
                     >
                       <span className="truncate">{opt.label}</span>
@@ -3303,6 +3378,7 @@ function HandoffRunCard() {
               </div>
             </div>
           )}
+          {!recoveryFixRunning && <>
           <Input
             aria-label="Описание исправления"
             placeholder={guidance ? guidance.placeholder : 'Task N и описание исправления'}
@@ -3311,7 +3387,7 @@ function HandoffRunCard() {
           />
           <div className="flex flex-wrap items-center gap-1.5">
             {(current.phase==='done'?['approve_done','request_changes'] as const:['restart'] as const).map(action=>
-              <Button key={action} size="sm" variant={action==='approve_done' || (action==='restart' && !!comment.trim()) ? 'default' : 'outline'} disabled={action!=='approve_done'&&!comment.trim()} onClick={async()=>{
+              <Button key={action} size="sm" variant={action==='approve_done' || (action==='restart' && !!comment.trim()) ? 'default' : 'outline'} disabled={fixingRecovery || (action!=='approve_done'&&!comment.trim())} onClick={async()=>{
                 try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment});setComment('');setError('');}
                 catch(e){setError(e instanceof Error?e.message:String(e));}
               }}>{{approve_done:'Подтвердить результат',request_changes:'Запросить изменения',restart:'Возобновить после разбора'}[action]}</Button>)}
@@ -3359,6 +3435,7 @@ function HandoffRunCard() {
               </Button>
             )}
           </div>
+          </>}
           {error && <span role="alert">{error}</span>}
         </div>;
       })()}

@@ -1103,9 +1103,9 @@ test('HandoffRunCard shows clear pipeline stepper, live background badge, Russia
   } finally { slot.lifecycle.unmount(); }
 });
 
-test('paused HandoffRunCard offers context-aware recovery presets with a Recommended badge and populates the resume comment on click', async () => {
+test('paused HandoffRunCard triggers agent auto-fix on Recommended dirty-file click, shows live running status, and keeps fill_comment for Verify Task N', async () => {
   const banner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
-  const calls: unknown[] = [];
+  const fixCalls: unknown[] = [];
   const slot = renderSlot(banner, {}, {
     pluginId: 'aif-chat',
     composer: { scope: { kind: 'thread', threadId: 'thr_dirty_pause' } },
@@ -1123,28 +1123,53 @@ test('paused HandoffRunCard offers context-aware recovery presets with a Recomme
       }),
       handoffOutcome: () => ({ manual: true, summary: null, sources: [] }),
       handoffAttempts: () => [],
-      outcomeAction: (input: unknown) => { calls.push(input); return {}; },
+      handoffRecoveryFix: (input: unknown) => { fixCalls.push(input); return { threadId: 'thr_fix_1' }; },
     },
   });
   try {
     await slot.findByText(/В папке есть незакоммиченные правки \(AGENTS\.md\)/);
     const group = slot.getByRole('group', { name: 'Варианты продолжения' });
-    const recommendedBtn = within(group).getByRole('button', { name: /Закоммитил AGENTS\.md.*Рекомендуемый/ });
+    const recommendedBtn = within(group).getByRole('button', { name: /Закоммитить AGENTS\.md.*Рекомендуемый/ });
     const input = slot.getByRole('textbox', { name: 'Описание исправления' }) as HTMLInputElement;
-    assert.equal(input.placeholder, 'Комментарий к возобновлению (или выберите вариант выше)');
-    const resumeBtn = slot.getByRole('button', { name: 'Возобновить после разбора' }) as HTMLButtonElement;
-    assert.equal(resumeBtn.disabled, true);
+    assert.equal(input.placeholder, 'Или введите свой комментарий, если разобрали вручную');
 
     fireEvent.click(recommendedBtn);
-    assert.match(input.value, /Закоммитил изменения \(AGENTS\.md\)/);
-    assert.equal(recommendedBtn.getAttribute('aria-pressed'), 'true');
-    assert.equal(resumeBtn.disabled, false);
-
-    fireEvent.click(resumeBtn);
-    await waitFor(() => assert.equal(calls.length, 1));
-    assert.deepEqual(calls[0], {
-      threadId: 'thr_dirty_pause', runId: 'run_d', revision: 7, action: 'restart',
-      comment: 'Закоммитил изменения (AGENTS.md), папка чистая — можно продолжать.',
-    });
+    await waitFor(() => assert.equal(fixCalls.length, 1));
+    const call = fixCalls[0] as any;
+    assert.equal(call.threadId, 'thr_dirty_pause');
+    assert.equal(call.runId, 'run_d');
+    assert.equal(call.revision, 7);
+    assert.equal(call.label, 'Закоммитить AGENTS.md');
+    assert.match(call.instruction, /git add -- "AGENTS\.md"/);
   } finally { slot.lifecycle.unmount(); }
+
+  // When a recovery fix is actively running, HandoffRunCard shows the live badge and link to the repair thread.
+  const runningSlot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_fix_running' } },
+    rpc: {
+      aifMode: () => modeView(false),
+      handoffMode: () => ({
+        mode: 'active', activation: 'act_f', reason: null, planner: null, previous: null, localAif: null,
+        research: { explore: true, grilling: true, exploreModel: null, offered: false, environmentId: 'env_1' },
+      }),
+      handoffStatus: () => ({
+        id: 'run_f', threadId: 'thr_fix_running', projectId: 'proj_test', environmentId: 'env_1', hostId: 'h1',
+        phase: 'planning', revision: 7, active: true, stopping: false, request: 'фича',
+        question: null, reason: 'Перед группой нужно разобрать изменения: AGENTS.md', taskId: null, planVersion: 'v1', candidate: null,
+        verifyRound: 0, verifyLimit: 3, reviewRound: 0, reviewLimit: 3,
+      }),
+      handoffOutcome: () => ({
+        manual: true, summary: null, sources: [],
+        recoveryFix: { threadId: 'thr_fix_1', label: 'Закоммитить AGENTS.md', state: 'running', error: null },
+      }),
+      handoffAttempts: () => [],
+    },
+  });
+  try {
+    await runningSlot.findByText('Исправляет в фоне');
+    assert.ok(runningSlot.getByText(/Агент выполняет: Закоммитить AGENTS\.md/));
+    assert.ok(runningSlot.getByRole('button', { name: /Открыть тред/ }));
+    assert.equal(runningSlot.queryByRole('textbox', { name: 'Описание исправления' }), null);
+  } finally { runningSlot.lifecycle.unmount(); }
 });

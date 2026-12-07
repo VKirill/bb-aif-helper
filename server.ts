@@ -8,7 +8,7 @@ import type { HandoffRun } from './model.ts';
 import { HandoffPlanning } from './handoff-planning.ts';
 import { HandoffInput } from './handoff-input.ts';
 import { setTimeout as wait } from 'node:timers/promises';
-import { researchSchema, type Research, profileSchema, resolveSettings, enabledRoles, roleNames, type Scope, type Profile, type Settings, type ProjectGit, projectGitSchema, delegationToHandoffLayer, isGitInherited, stripSharedRoleOverrides } from './handoff-settings.ts';
+import { researchSchema, type Research, profileSchema, selection as roleSelection, resolveSettings, enabledRoles, roleNames, type Scope, type Profile, type Settings, type ProjectGit, projectGitSchema, delegationToHandoffLayer, isGitInherited, stripSharedRoleOverrides } from './handoff-settings.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash, randomUUID } from 'node:crypto';
 import { HandoffRuntime } from './handoff-runtime.ts';
@@ -218,11 +218,59 @@ export default async function plugin(bb: BbPluginApi) {
         return (await host.call('checkpointGroup',{root,docs,branch:context.branch,accepted},{hostId})).sha;
       }};
   }
+  type RecoveryFixRecord = {
+    threadId: string;
+    label: string;
+    resumeComment: string;
+    state: 'running' | 'failed';
+    error?: string | null;
+  };
+  const readRecoveryFix = (run: HandoffRun): RecoveryFixRecord | null => {
+    const row = db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='recovery_fix' AND version=?")
+      .get(run.id, String(run.revision)) as { value: string } | undefined;
+    if (!row) return null;
+    try { return JSON.parse(row.value) as RecoveryFixRecord; } catch { return null; }
+  };
+  const saveRecoveryFix = (run: HandoffRun, record: RecoveryFixRecord) => {
+    db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'recovery_fix',?,?)")
+      .run(run.id, String(run.revision), JSON.stringify(record));
+  };
   const refreshEntry = (threadId: string) => serial('handoff:' + threadId, async () => {
     await entry.refresh(threadId);
     if (entry.view(threadId).mode !== 'active') return;
     const run = handoff.latest(threadId);
-    if (!run || run.stopping || handoff.recovery(run)) return;
+    if (!run || run.stopping) return;
+    if (handoff.recovery(run)) {
+      const fix = readRecoveryFix(run);
+      if (fix?.state === 'running') {
+        try {
+          const child = await bb.sdk.threads.get({ threadId: fix.threadId });
+          if (child.deletedAt || child.archivedAt) {
+            saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Тред исправления был закрыт до завершения.' });
+            bb.rpc.experimental_invalidate([threadTag(threadId)]);
+          } else if (child.status === 'error') {
+            saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Агент исправления завершился с ошибкой. Откройте его тред или повторите вручную.' });
+            bb.rpc.experimental_invalidate([threadTag(threadId)]);
+          } else if (child.status === 'idle' && child.runtime.displayStatus === 'idle' && child.queuedMessageCount === 0) {
+            const evs = await bb.sdk.threads.events.list({ threadId: child.id, order: 'desc', limit: '20', types: ['turn/completed'] });
+            const completed = evs.find(e => e.type === 'turn/completed');
+            if (completed?.type === 'turn/completed') {
+              if (completed.data.status === 'completed') {
+                handoff.resume(run, fix.resumeComment);
+                bb.rpc.experimental_invalidate([threadTag(threadId)]);
+                // Immediately advance / sweep on next tick.
+              } else {
+                saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Исправление было прервано. Проверьте тред агента или возобновите вручную.' });
+                bb.rpc.experimental_invalidate([threadTag(threadId)]);
+              }
+            }
+          }
+        } catch (error) {
+          bb.log.warn(`handoff recovery-fix poll failed run=${run.id}: ${errMessage(error)}`);
+        }
+      }
+      return;
+    }
     if (['improving','plan_ready','implementing','verify','review'].includes(run.phase)) {
       try { await (run.phase === 'improving' ? improve : run.phase==='implementing'?results:run.phase==='verify'?verifier:run.phase==='review'?reviewer:ready).advance(run,improveContext(run)); }
       catch (e) {
@@ -324,6 +372,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (thread.status !== 'pending' && thread.deletedAt === null && draftByThread.get(thread.id))
       await serial('handoff:'+thread.id,()=>activateDraft(thread.id,!!thread.environmentId && ['active','idle'].includes(thread.status))).catch(()=>{});
     if (entry.view(thread.id).mode !== 'off') await refreshEntry(thread.id);
+    if (thread.parentThreadId && entry.view(thread.parentThreadId).mode === 'active') await refreshEntry(thread.parentThreadId);
   });
   const AIF_SYSTEM_INSTRUCTIONS = 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.\n\n' + aifModeInstructions() + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.';
   const HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS = 'В этом треде активен режим Handoff. На первом сообщении один раз вызови инструмент handoff_start и следуй полученным инструкциям текущего этапа Handoff. При ошибке сообщи её владельцу и остановись. Ответ владельца на открытый вопрос продолжает текущий этап.';
@@ -1421,10 +1470,76 @@ export default async function plugin(bb: BbPluginApi) {
         seenSources.add(key);
         return [{role:a.role,threadId:a.threadId}];
       }):[];
+      const fix=run && handoff.recovery(run) ? readRecoveryFix(run) : null;
       return {manual:!!(run && (handoff.recovery(run) || reviewer.read(run,'manual',String(run.revision)))),
-        ...(task?{coordinatorTask:{id:task.id,title:task.title,canWaive:task.kind==='commit'&&settings?.git===false}}:{}),summary:out?[out.reason,'Коммит '+out.commit.status+(out.commit.sha?' '+out.commit.sha:''),...out.warnings,...results.coordinatorNotes(run!)].join(' · '):null,
+        ...(task?{coordinatorTask:{id:task.id,title:task.title,canWaive:task.kind==='commit'&&settings?.git===false}}:{}),
+        ...(fix?{recoveryFix:{threadId:fix.threadId,label:fix.label,state:fix.state,error:fix.error??null}}:{}),
+        summary:out?[out.reason,'Коммит '+out.commit.status+(out.commit.sha?' '+out.commit.sha:''),...out.warnings,...results.coordinatorNotes(run!)].join(' · '):null,
         sources};
     },
+    handoffRecoveryFix: input => serial('handoff:' + input.threadId, async () => {
+      const run = handoff.latest(input.threadId);
+      if (!run || run.id !== input.runId || run.revision !== input.revision || run.stopping) {
+        throw new Error('Состояние Run изменилось.');
+      }
+      const recovery = handoff.recovery(run);
+      if (!recovery) throw new Error('Run сейчас не стоит на технической паузе.');
+      const existing = readRecoveryFix(run);
+      if (existing?.state === 'running') return { threadId: existing.threadId };
+      const settingsRow = db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as { value: string } | undefined;
+      let selection: { providerId: string; model: string; reasoningLevel: string | null; serviceTier?: string | null } | null = null;
+      if (settingsRow) {
+        try {
+          const raw = JSON.parse(settingsRow.value) as { coder?: unknown; planner?: unknown };
+          for (const candidate of [raw?.coder, raw?.planner]) {
+            const parsed = roleSelection.safeParse(candidate);
+            if (parsed.success) { selection = parsed.data; break; }
+          }
+        } catch {}
+      }
+      if (!selection) {
+        const ownerThread = await bb.sdk.threads.get({ threadId: input.threadId });
+        const def = await bb.sdk.threads.defaultExecutionOptions({ threadId: input.threadId }).catch(() => null);
+        if (ownerThread.providerId && def?.model) {
+          selection = { providerId: ownerThread.providerId, model: def.model, reasoningLevel: def.reasoningLevel ?? null };
+        }
+      }
+      if (!selection?.providerId || !selection.model) {
+        throw new Error('Не выбрана модель для агента исправления. Проверьте раздел «Исполнители».');
+      }
+      const prompt = [
+        'В рабочей папке этого проекта Handoff встал на паузу со следующей ошибкой:',
+        recovery.reason,
+        '',
+        `Владелец выбрал действие: ${input.label}`,
+        `Инструкция: ${input.instruction}`,
+        '',
+        'Правила:',
+        '- Выполни ТОЛЬКО указанное действие в рабочей папке проекта.',
+        '- После выполнения проверь результат командой (например `git status --short` или `git rev-parse --verify HEAD`), чтобы убедиться, что причина паузы устранена.',
+        '- Не изменяй код задач плана и не запускай планирование/реализацию — после твоего ответа Handoff продолжит работу автоматически.',
+      ].join('\n');
+      const child = await bb.sdk.threads.spawn({
+        projectId: run.projectId,
+        parentThreadId: run.threadId,
+        environment: { type: 'reuse', environmentId: run.environmentId },
+        providerId: selection.providerId,
+        model: selection.model,
+        ...(selection.reasoningLevel ? { reasoningLevel: selection.reasoningLevel } : {}),
+        ...(selection.serviceTier ? { serviceTier: selection.serviceTier } : {}),
+        title: ('Handoff · ' + input.label).slice(0, 80),
+        prompt,
+        parentNotifications: 'off',
+      });
+      saveRecoveryFix(run, {
+        threadId: child.id,
+        label: input.label,
+        resumeComment: input.resumeComment,
+        state: 'running',
+      });
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return { threadId: child.id };
+    }),
     coordinatorAction:input=>serial('handoff:'+input.threadId,async()=>{
       const run=handoff.latest(input.threadId);
       if(!run||run.id!==input.runId||run.revision!==input.revision||run.stopping)throw new Error('Состояние Run изменилось.');

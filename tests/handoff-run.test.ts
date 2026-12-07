@@ -411,3 +411,67 @@ test('handoffOutcome excludes owner grilling turns and deduplicates completed wo
   const outcome = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as { sources: { role: string; threadId: string }[] };
   assert.deepEqual(outcome.sources, [{ role: 'planner', threadId: 'thr_plan' }]);
 });
+
+test('handoffRecoveryFix spawns a scoped repair thread and auto-resumes the paused Run when the repair thread completes', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const run = store.start({
+    ...origin,
+    settings: {
+      planner: { providerId: 'claude-code', model: 'claude-opus-5-5', reasoningLevel: 'high' },
+      coder: { providerId: 'acp-antigravity', model: 'gemini-4-hydrogen', reasoningLevel: 'low' },
+    },
+  });
+  // Activate handoff_modes row for the owner thread so experimental_thread.events triggers refreshEntry.
+  store.db.prepare('INSERT INTO handoff_modes VALUES (?,?)').run(origin.threadId, JSON.stringify({
+    mode: 'active', since: 0, projectId: origin.projectId, environmentId: origin.environmentId,
+    hostId: origin.hostId, branch: 'main', settings: {}, runId: run.id, toAif: false,
+    previous: null, planner: null, activation: 'act', reason: null, localAif: false,
+  }));
+  store.pause(run, new Error('Перед группой нужно разобрать изменения: AGENTS.md'));
+  const paused = store.get(run.id);
+  assert.ok(store.recovery(paused));
+
+  let childStatus: 'active' | 'idle' = 'active';
+  const spawned: any[] = [];
+  const childThread = () => makeThreadResponse({
+    id: 'thr_repair_1', projectId: origin.projectId, parentThreadId: origin.threadId,
+    environmentId: origin.environmentId, providerId: 'acp-antigravity',
+    status: childStatus, runtime: { displayStatus: childStatus }, queuedMessageCount: 0,
+  });
+  h.harness.sdk.stub('threads.spawn', (input: any) => { spawned.push(input); return childThread(); });
+  h.harness.sdk.stub('threads.get', ({ threadId }: { threadId: string }) =>
+    threadId === 'thr_repair_1' ? childThread() : makeThreadResponse({ id: threadId, projectId: origin.projectId, environmentId: origin.environmentId, status: 'idle' }),
+  );
+  h.harness.sdk.stub('threads.events.list', ({ threadId }: { threadId: string }) =>
+    threadId === 'thr_repair_1' && childStatus === 'idle'
+      ? [{ seq: 5, type: 'turn/completed', scope: { kind: 'turn', turnId: 't1' }, data: { status: 'completed' } }]
+      : [],
+  );
+
+  const res = await h.harness.behavior.callRpc('handoffRecoveryFix', {
+    threadId: origin.threadId, runId: paused.id, revision: paused.revision,
+    label: 'Закоммитить AGENTS.md',
+    instruction: 'Выполни git add -- "AGENTS.md" и git commit.',
+    resumeComment: 'Агент закоммитил AGENTS.md, можно продолжать.',
+  }) as { threadId: string };
+  assert.equal(res.threadId, 'thr_repair_1');
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].providerId, 'acp-antigravity');
+  assert.equal(spawned[0].model, 'gemini-4-hydrogen');
+  assert.match(spawned[0].prompt, /AGENTS\.md/);
+
+  const runningOutcome = await h.harness.behavior.callRpc('handoffOutcome', { threadId: origin.threadId }) as any;
+  assert.equal(runningOutcome.recoveryFix?.state, 'running');
+  assert.equal(runningOutcome.recoveryFix?.threadId, 'thr_repair_1');
+
+  // Once the repair thread completes, experimental_thread.events auto-resumes the paused Run.
+  childStatus = 'idle';
+  await h.harness.behavior.emitThreadEvent('experimental_thread.events', { thread: childThread(), sequence: 5 });
+  const resumed = store.get(run.id);
+  assert.equal(store.recovery(resumed), null, 'Run must auto-resume after repair thread finishes');
+  assert.equal(resumed.reason, null);
+  assert.ok(resumed.revision > paused.revision);
+});

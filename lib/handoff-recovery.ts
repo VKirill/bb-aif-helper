@@ -1,7 +1,11 @@
+export type RecoveryOptionMode = 'agent_fix' | 'instant_resume' | 'fill_comment';
+
 export type RecoveryOption = {
   id: string;
   label: string;
   comment: string;
+  mode: RecoveryOptionMode;
+  instruction?: string;
   recommended?: boolean;
 };
 
@@ -13,7 +17,7 @@ export type RecoveryGuidance = {
 
 const DIRTY_FILE_RE = /Перед группой нужно разобрать изменения:\s*(.+?)\s*$/;
 
-/** Build context-aware Russian recovery guidance and one-click comment presets for a paused Handoff Run. */
+/** Build context-aware Russian recovery guidance and one-click actions (agent auto-fix + auto-resume, instant retry, or comment fill) for a paused Handoff Run. */
 export function handoffRecoveryGuidance(
   reason: string | null | undefined,
   phase: string,
@@ -24,24 +28,30 @@ export function handoffRecoveryGuidance(
 
   if (dirtyFile) {
     return {
-      hint: `В папке есть незакоммиченные правки (${dirtyFile}). Закоммитьте их, уберите в git stash или откатите, затем выберите вариант и нажмите «Возобновить после разбора».`,
-      placeholder: 'Комментарий к возобновлению (или выберите вариант выше)',
+      hint: `В папке есть незакоммиченные правки (${dirtyFile}). Выберите действие — агент выполнит его сам и автоматически продолжит Handoff:`,
+      placeholder: 'Или введите свой комментарий, если разобрали вручную',
       options: [
         {
           id: 'commit-dirty',
-          label: `Закоммитил ${dirtyFile}`,
-          comment: `Закоммитил изменения (${dirtyFile}), папка чистая — можно продолжать.`,
+          label: `Закоммитить ${dirtyFile}`,
+          comment: `Агент закоммитил изменения (${dirtyFile}), папка чистая — можно продолжать.`,
+          mode: 'agent_fix',
+          instruction: `Проверь git status и дифф файла «${dirtyFile}», затем выполни git add -- "${dirtyFile}" и git commit с коротким осмысленным сообщением (не трогай другие файлы). Убедись, что «${dirtyFile}» больше не отображается в git status --short.`,
           recommended: true,
         },
         {
           id: 'stash-dirty',
-          label: 'Убрал в git stash',
-          comment: `Убрал незакоммиченные правки (${dirtyFile}) в git stash, можно продолжать.`,
+          label: `Убрать ${dirtyFile} в stash`,
+          comment: `Агент убрал незакоммиченные правки (${dirtyFile}) в git stash, папка чистая.`,
+          mode: 'agent_fix',
+          instruction: `Сохрани незакоммиченные правки файла «${dirtyFile}» в git stash (git stash push -u -m "handoff: save ${dirtyFile}" -- "${dirtyFile}") и убедись, что «${dirtyFile}» больше не отображается в git status --short.`,
         },
         {
           id: 'revert-dirty',
-          label: `Откатил ${dirtyFile}`,
-          comment: `Откатил лишние изменения в ${dirtyFile}, можно продолжать.`,
+          label: `Откатить ${dirtyFile}`,
+          comment: `Агент откатил лишние изменения в ${dirtyFile}, папка чистая.`,
+          mode: 'agent_fix',
+          instruction: `Если файл «${dirtyFile}» отслеживается в Git, откати изменения командой git checkout -- "${dirtyFile}"; если это неотслеживаемый временный файл, аккуратно убери его в корзину / удали. Убедись, что «${dirtyFile}» исчез из git status --short.`,
         },
       ],
     };
@@ -49,19 +59,23 @@ export function handoffRecoveryGuidance(
 
   if (/неподтверждённые изменения/i.test(text)) {
     return {
-      hint: 'В рабочей папке есть незафиксированные или неподтверждённые правки. Проверьте git status, закоммитьте нужное или уберите лишнее в stash, затем возобновите.',
-      placeholder: 'Комментарий к возобновлению (или выберите вариант выше)',
+      hint: 'В рабочей папке есть незафиксированные или неподтверждённые правки. Выберите действие — агент разберёт их и продолжит Handoff:',
+      placeholder: 'Или введите свой комментарий, если разобрали вручную',
       options: [
         {
-          id: 'cleaned-worktree',
-          label: 'Разобрал изменения в git',
-          comment: 'Проверил git status и зафиксировал изменения, можно продолжать.',
+          id: 'commit-worktree',
+          label: 'Закоммитить текущие правки',
+          comment: 'Агент проверил git status и закоммитил изменения, можно продолжать.',
+          mode: 'agent_fix',
+          instruction: 'Проверь git status --short, зафиксируй текущие незакоммиченные изменения отдельным коммитом (git add -A && git commit с понятным сообщением) и убедись, что git status --short пуст.',
           recommended: true,
         },
         {
-          id: 'stashed-worktree',
-          label: 'Убрал лишнее в stash',
-          comment: 'Убрал лишние правки в git stash, рабочая папка чистая.',
+          id: 'stash-worktree',
+          label: 'Убрать правки в stash',
+          comment: 'Агент убрал лишние правки в git stash, рабочая папка чистая.',
+          mode: 'agent_fix',
+          instruction: 'Сохрани все незакоммиченные изменения в git stash (git stash push -u -m "handoff: save working tree") и убедись, что git status --short пуст.',
         },
       ],
     };
@@ -69,19 +83,21 @@ export function handoffRecoveryGuidance(
 
   if (/отклонил запуск|модел|reasoning|провайдер/i.test(text)) {
     return {
-      hint: 'BB отклонил запуск фонового воркера. Проверьте выбранную модель и провайдера роли в настройках «Исполнители», затем возобновите.',
+      hint: 'BB отклонил запуск фонового воркера. Проверьте выбранную модель и провайдера роли в настройках «Исполнители», затем возобновите:',
       placeholder: 'Комментарий к возобновлению (или выберите вариант выше)',
       options: [
         {
           id: 'fixed-model',
-          label: 'Поправил модель роли',
+          label: 'Поправил модель роли — повторить',
           comment: 'Поправил модель/провайдера в настройках роли, повтори запуск.',
+          mode: 'fill_comment',
           recommended: true,
         },
         {
           id: 'retry-spawn',
-          label: 'Повторить запуск',
+          label: 'Повторить запуск сейчас',
           comment: 'Провайдер снова доступен, повтори запуск исполнителя.',
+          mode: 'instant_resume',
         },
       ],
     };
@@ -89,19 +105,22 @@ export function handoffRecoveryGuidance(
 
   if (/Command failed:\s*git|Git \(HEAD\)|git rev-parse|ветк/i.test(text)) {
     return {
-      hint: 'Ошибка Git в репозитории. Почините ветку/HEAD (или отключите Git в настройках «Цикл Handoff»), затем возобновите.',
-      placeholder: 'Комментарий к возобновлению (или выберите вариант выше)',
+      hint: 'Ошибка Git в репозитории. Агент может сам диагностировать и починить состояние Git, либо вы можете отключить Git в настройках «Цикл Handoff»:',
+      placeholder: 'Или введите свой комментарий, если починили вручную',
       options: [
         {
-          id: 'fixed-git',
-          label: 'Починил Git',
-          comment: 'Починил состояние Git-репозитория, повтори шаг.',
+          id: 'fix-git-agent',
+          label: 'Починить Git через агента',
+          comment: 'Агент починил состояние Git-репозитория, можно продолжать.',
+          mode: 'agent_fix',
+          instruction: 'Проверь git status, git branch -a и git rev-parse --verify HEAD. Если в репозитории нет ни одного коммита (unborn HEAD) или сломана ветка, аккуратно приведи Git в рабочее состояние (создай начальный коммит на ветке main или восстанови корректный HEAD), не теряя пользовательские файлы, и проверь git rev-parse --verify HEAD.',
           recommended: true,
         },
         {
           id: 'disabled-git',
-          label: 'Отключил Git в Handoff',
+          label: 'Отключил Git в настройках',
           comment: 'Отключил Git в настройках Handoff, продолжай без Git.',
+          mode: 'fill_comment',
         },
       ],
     };
@@ -110,19 +129,21 @@ export function handoffRecoveryGuidance(
   if (/Укажите Task N/i.test(text) || phase === 'verify' || phase === 'review') {
     const num = taskId?.trim() || '1';
     return {
-      hint: 'Проверка или ревью остановились на ручном разборе. Укажите номер задачи плана (Task N), которую нужно доработать, и нажмите «Возобновить после разбора».',
+      hint: 'Проверка или ревью требуют указать номер задачи плана (Task N) для доработки. Выберите вариант или уточните номер ниже:',
       placeholder: 'Task N и описание исправления',
       options: [
         {
           id: 'fix-task',
           label: `Доработать Task ${num}`,
           comment: `Task ${num}: исправь замечания проверки и заново прогони тесты.`,
+          mode: 'fill_comment',
           recommended: true,
         },
         {
           id: 'recheck-task',
           label: `Перепроверить Task ${num}`,
           comment: `Task ${num}: проверь критерии плана и обнови отчёт без лишних правок.`,
+          mode: 'fill_comment',
         },
       ],
     };
@@ -130,38 +151,42 @@ export function handoffRecoveryGuidance(
 
   if (/Попытка прервана|не содержит отчёта|не подтверждены журналом|не проявляет активности|Сбой/i.test(text)) {
     return {
-      hint: 'Фоновая попытка прервалась или не подтвердила проверки. Можно безопасно повторить этот шаг.',
-      placeholder: 'Комментарий к возобновлению (или выберите вариант выше)',
+      hint: 'Фоновая попытка прервалась или не подтвердила проверки. Можно сразу повторить шаг в один клик:',
+      placeholder: 'Или введите уточняющий комментарий для повтора',
       options: [
         {
           id: 'retry-full',
           label: 'Повторить шаг и проверки',
           comment: 'Повтори попытку целиком и прогони все обязательные проверки.',
+          mode: 'instant_resume',
           recommended: true,
         },
         {
           id: 'continue-current',
           label: 'Продолжить с текущими файлами',
           comment: 'Продолжи с учётом текущего состояния рабочей папки и заверши проверку.',
+          mode: 'instant_resume',
         },
       ],
     };
   }
 
   return {
-    hint: 'Этап поставлен на паузу. Устраните причину выше, выберите готовый вариант или напишите комментарий и нажмите «Возобновить после разбора».',
+    hint: 'Этап поставлен на паузу. Выберите действие или напишите комментарий и нажмите «Возобновить после разбора»:',
     placeholder: 'Комментарий к возобновлению (или выберите вариант выше)',
     options: [
       {
         id: 'resolved-retry',
-        label: 'Причина устранена — повторить',
+        label: 'Повторить текущий шаг',
         comment: 'Причина устранена, повтори текущий шаг.',
+        mode: 'instant_resume',
         recommended: true,
       },
       {
         id: 'continue-state',
         label: 'Продолжить с текущим состоянием',
         comment: 'Продолжи с текущим состоянием рабочей папки.',
+        mode: 'fill_comment',
       },
     ],
   };
