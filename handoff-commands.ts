@@ -174,10 +174,13 @@ export function checkCommandsInMarkdown(markdown: string, includeInline = false)
   return parseCheckCommands(markdown,includeInline).commands;
 }
 
+export const isPostPushCheck = (command: string) =>
+  /(?:^|[\s;&|])(?:test-bench\b|git\s+push\b|npm\s+publish\b|gh\s+(?:pr|release)\s+create\b)/i.test(command.trim());
+
 // Keep a release check assigned to Review with its Markdown list item, including nested commands.
 export function checksByPhase(markdown: string) {
   const lines=markdown.split(/\r?\n/);
-  const verify=[...lines], review=new Set<string>();
+  const verify=[...lines], review=new Set<string>(), deferred=new Set<string>();
   const walker=new Parser().parse(markdown).walker();
   for(let event=walker.next();event;event=walker.next()){
     const node=event.node;
@@ -187,10 +190,13 @@ export function checksByPhase(markdown: string) {
     if(!/^(?:(?:Give Review\b[^.]*\.\s*)?During Review,?\s+(?:run|execute)\b|(?:На этапе|Во время) Review[, ]+выполн|Review\s*[:—])/i.test(intro))continue;
     const commands=checkCommandsInMarkdown(lines.slice(first,end).join('\n'),true);
     if(!commands.length)continue;
-    for(const command of commands)review.add(command);
+    for(const command of commands){
+      if(isPostPushCheck(command))deferred.add(command);
+      else review.add(command);
+    }
     verify.fill('',first,end);
   }
-  return {verify:verify.join('\n'),review:[...review]};
+  return {verify:verify.join('\n'),review:[...review],deferred:[...deferred]};
 }
 
 export const shellArg = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";

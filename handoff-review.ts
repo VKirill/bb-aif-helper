@@ -371,7 +371,7 @@ export class HandoffReview extends GateLedger{
   async collect(run:HandoffRun,c:ResultContext):Promise<ReviewPacket|null>{
     if(this.db.prepare("SELECT 1 FROM handoff_attempts WHERE runId=? AND role IN ('review','tests','security','check') AND state IN ('reserved','sent','uncertain')").get(run.id))return null;
     const {m,delta,base}=await this.material(run,c);
-    const reviewChecks=checksByPhase(m.verification).review;
+    const { review: reviewChecks, deferred: deferredChecks } = checksByPhase(m.verification);
     const verifier=this.attempt(run,'verify',run.verifyRound);
     if(!verifier?.value||this.read<{decision:string}>(run,'verify',verifier.id)?.decision!=='review')throw new Error('Нет принятого Verify для текущего кандидата.');
     const current=this.attempt(run,'review',run.reviewRound);
@@ -431,6 +431,7 @@ export class HandoffReview extends GateLedger{
           ...sources.map(s=>s.role+': '+JSON.stringify({ observations: s.draft.observations, items: s.draft.items.map(i => ({ id: i.id, section: i.section, files: i.files, text: i.text })) })),
           format,
           ...(role==='review'&&reviewChecks.length?[`Commands explicitly assigned to Review by the plan. Run each VERBATIM as its own shell call in ${c.root} (WITHOUT pipes | tail / | grep or redirects > /tmp/...) and include the outcome in your report:`,...reviewChecks]:[]),
+          ...(role==='review'&&deferredChecks.length?[`Post-Handoff owner release checks (require committing/pushing AFTER Handoff finishes — do NOT run them on this uncommitted workspace and do NOT file them as blocking findings): ${JSON.stringify(deferredChecks)}`]:[]),
           'Types: `observations` and `changes[].taskId` are strings, `changes[].behavior` and `items[].mandatory` are booleans, `items[].taskIds` is a number array.',
           ...(role==='tests'?[]:[`Immediately after the \`handoff-review\` fence, end your draft with a separate Markdown \`aif-gate-result\` block with \`schema_version=1\`, \`gate="${role}"\`, \`status\`, \`blocking\`, \`blockers\` (array of objects \`[{id, severity:"error", file?, summary}]\` where each \`id\` matches \`items[].id\`, not bare strings), and \`affected_files\` based on your actual findings. Set \`suggested_next.command\` to \`"/aif-fix"\` on FAIL or \`null\` on PASS/WARN (never a shell command). For WARN, explain the remaining risk in \`observations\`. The coordinator handles validation and final decision.`]),
         ].join('\n');

@@ -1,5 +1,5 @@
 import { testBash } from './handoff-test-shell.ts';
-import { matchesCheckCommand,shellArg } from '../handoff-commands.ts';
+import { checksByPhase,matchesCheckCommand,shellArg } from '../handoff-commands.ts';
 import { documentChecksum } from '../handoff-gates.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -569,4 +569,19 @@ test('verifyOutcome proceeds to Review on nonblocking WARN with 0 defects/blocke
   ];
   const res = verifyOutcome(warnBody, { id: 'v-warn' }, run, twoTaskPlan, crit, warnFacts);
   assert.equal(res.decision, 'review');
+
+  // Post-push release commands (e.g. `test-bench .`, `git push`) are deferred out of pre-commit Verify/Review.
+  const withPostPush = [
+    '- [ ] Offline gate:',
+    '  Проверка: `npm test`',
+    '  Проверка: `test-bench .`',
+    '- Review: release gate on pushed branch.',
+    '  Проверка: `test-bench .`',
+    '  Проверка: `node smoke.cjs`',
+  ].join('\n');
+  const phased = checksByPhase(withPostPush);
+  assert.deepEqual(phased.review, ['node smoke.cjs']);
+  assert.deepEqual(phased.deferred, ['test-bench .']);
+  const critPostPush = verifyCriteria({ ...twoTaskPlan, verification: withPostPush }, brief);
+  assert.deepEqual(critPostPush.flatMap(c => c.command ? [c.command] : []), ['npm test']);
 });
