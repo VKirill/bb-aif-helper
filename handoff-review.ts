@@ -32,7 +32,7 @@ type Role='review'|'tests'|'security';
 const prefixedId=(role:Role,id:string)=>id.startsWith(role+'.')?id:role+'.'+id;
 export type Source={role:Role;attempt:string;thread:string;draft:z.infer<typeof draft>;gate:GateResult|null;checks?:{command:string;seq:number;exit:number;output?:string}[]};
 export type ReviewPacket={sources:Source[];items:Finding[];candidate:string;round:number;previous:string|null;files:string[];diff:string;base:string};
-export function reviewSource(role:Role,a:GateAttempt,run:HandoffRun,files:string[],tasks:string[]):Source{
+export function reviewSource(role:Role,a:GateAttempt,run:HandoffRun,_files:string[],tasks:string[]):Source{
   let parsed=parseReplyGate(a.value??'');
   // In Handoff drafts, reviewers occasionally place a shell hint (e.g. `test-bench .`)
   // in `suggested_next.command` instead of `/aif-fix` or `null`. Handoff orchestrates the

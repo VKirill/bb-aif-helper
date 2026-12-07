@@ -482,7 +482,8 @@ export class HandoffRuntime {
       }
       for (const item of owned) await this.threads.queuedMessages.delete({ threadId: t.id, queuedMessageId: item.id });
       const foreignTurnActive = !!trace && (!!trace.status || !trace.latest);
-      if (!foreignTurnActive) {
+      const queuedOnly = !trace && owned.length > 0;
+      if (!foreignTurnActive && !queuedOnly) {
         await this.threads.stop({ threadId: t.id });
         const stopped = await this.threads.get({ threadId: t.id });
         if (stopped.runtime.displayStatus !== 'idle' || stopped.status !== 'idle') throw new EvidenceError('BB ещё не подтвердил остановку.');

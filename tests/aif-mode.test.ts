@@ -534,6 +534,9 @@ test('new-thread aifMode probes workspace within project sources and refuses pro
           hasGitHead: input.root.endsWith('/ready'),
         };
       }
+      if (method === 'delegation') {
+        return { configured: true, choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' }, verify: { mode: 'self' }, review: { mode: 'self' }, parallel: 1, foreign: null, error: null };
+      }
       return structuredClone(snapshot);
     },
   });
@@ -541,6 +544,7 @@ test('new-thread aifMode probes workspace within project sources and refuses pro
     id: 'proj_probe', kind: 'standard', name: 'Products', gitRemoteUrl: null, createdAt: 1, updatedAt: 1,
     sources: [{ id: 's1', projectId: 'proj_probe', hostId: 'h1', path: '/workspace/products', type: 'local_path', isDefault: true, createdAt: 1, updatedAt: 1 }],
   }));
+  h.harness.sdk.stub('providers.list', async () => []);
   await plugin(h.bb);
   try {
     const rpc = h.harness.behavior.callRpc.bind(h.harness.behavior);
@@ -559,5 +563,40 @@ test('new-thread aifMode probes workspace within project sources and refuses pro
     assert.equal(outsideView.configured, null);
     assert.equal(outsideView.workspace, undefined);
     assert.deepEqual(probedRoots, ['/workspace/products/empty', '/workspace/products/ready']);
+
+    // resolveTarget (used by delegation/handoffSettings) also accepts child section paths and rejects outside paths.
+    const childDelegation = await rpc('delegation', { projectId: 'proj_probe', hostId: 'h1', path: '/workspace/products/seo/semantika-web' }) as any;
+    assert.ok(childDelegation);
+    await assert.rejects(
+      rpc('delegation', { projectId: 'proj_probe', hostId: 'h1', path: '/etc/secret' }),
+      /не принадлежат проекту/,
+    );
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('explicit @AI Factory mention on a new thread in Handoff mode grants aif_chat_status, skills, and AI Factory instructions', async () => {
+  const { makeMessageDispatchHookContext } = await import('@get-bb/plugin-sdk/testing');
+  const h = await setup();
+  try {
+    const rpc = h.harness.behavior.callRpc.bind(h.harness.behavior);
+    const provider = h.harness.inspection.registrations.agentConfigurationProvider!;
+    const hook = h.harness.inspection.registrations.hooks['message.dispatch']!;
+    await rpc('setWorkflowMode', { projectId: 'proj_test', mode: 'handoff' });
+
+    const aifResource = { kind: 'plugin' as const, pluginId: 'aif-chat', itemId: 'aif-mode:aif-mode', label: 'AI Factory' };
+    assert.equal((await hook(makeMessageDispatchHookContext({
+      thread: { id: 'thr_setup_handoff', sectionId: null, status: 'pending' },
+      project: { id: 'proj_test' },
+      initiator: 'user',
+      input: { text: '@AI Factory Установи AI Factory', blocks: [{ type: 'text', text: '@AI Factory Установи AI Factory', mentions: [{ start: 0, end: 11, resource: aifResource }] }] },
+    }))).action, 'proceed');
+
+    const cfg = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_test' },
+      thread: { id: 'thr_setup_handoff', parentThreadId: null },
+    }));
+    assert.deepEqual(cfg.tools, ['aif_chat_status']);
+    assert.deepEqual(cfg.skills, ['aif-chat', 'aif-scout']);
+    assert.match(cfg.instructions ?? '', /aif_chat_status/);
   } finally { await h.harness.lifecycle.dispose(); }
 });

@@ -3050,7 +3050,12 @@ function NewThreadSetupCard() {
     setError('');
     try {
       if (fresh.on) await fresh.change(false);
-      flushSync(() => composer.replace({ text: prompt, mentions: [] }));
+      const mentionPill = { kind: 'plugin' as const, pluginId: 'aif-chat', provider: AIF_MENTION.provider, id: AIF_MENTION.id, label: AIF_MENTION.label };
+      const prefix = '@' + AIF_MENTION.label;
+      flushSync(() => composer.replace({
+        text: `${prefix} ${prompt}`,
+        mentions: [{ ...mentionPill, from: 0, to: prefix.length }],
+      }));
       await composer.submit({ experimental_mode: 'queue-if-active' });
       setDismissed(true);
     } catch (e) {

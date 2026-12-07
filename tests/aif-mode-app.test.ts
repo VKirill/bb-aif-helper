@@ -1307,9 +1307,15 @@ test('NewThreadSetupCard offers install for existing unconfigured project and bo
 
   // 1) Existing non-empty project without AI Factory when mode is ON.
   let capturedInstall = '';
+  let capturedInstallMentions: unknown[] = [];
   function InstallWrapper() {
     const c = useComposer();
-    useLayoutEffect(() => { if (c.text.includes('ai-factory init')) capturedInstall = c.text; }, [c.text]);
+    useLayoutEffect(() => {
+      if (c.text.includes('ai-factory init')) {
+        capturedInstall = c.text;
+        capturedInstallMentions = [...c.draft.mentions];
+      }
+    }, [c.draft.mentions, c.text]);
     return createElement(banner.component, {});
   }
   const existingSlot = renderSlot({ component: InstallWrapper }, {}, {
@@ -1330,7 +1336,10 @@ test('NewThreadSetupCard offers install for existing unconfigured project and bo
     await existingSlot.findByText('AI Factory не установлен в этом проекте');
     fireEvent.click(await existingSlot.findByRole('button', { name: 'Установить AI Factory' }));
     await waitFor(() => assert.equal(existingSlot.inspection.composer.submits.length, 1));
+    assert.match(capturedInstall, /^@AI Factory /);
     assert.match(capturedInstall, /ai-factory init --agents codex --skills all/);
+    assert.equal(capturedInstallMentions.length, 1);
+    assert.equal((capturedInstallMentions[0] as any).provider, 'aif-mode');
   } finally { existingSlot.lifecycle.unmount(); }
 
   // 2) Brand-new empty section without files or Git HEAD: requires idea for bootstrap+plan, then submits bootstrap prompt.

@@ -494,7 +494,6 @@ test('per-composer Handoff drafts isolate sibling composers (B→A order), accep
 });
 
 test('stopping Handoff on a thread in error status completes immediately without deadlocking and arming never overwrites thread model', async t => {
-  const planner = { providerId: 'acp-antigravity', model: 'claude-opus-5.5', reasoningLevel: 'medium' };
   let threadStatus: 'idle' | 'error' = 'idle';
   const updateCalls: unknown[] = [];
   const makeErrThread = () => makeThreadResponse({

@@ -786,6 +786,29 @@ test('P0-1: deleted worker thread (404) lets Stop cancel the attempt and release
   await runtime.stop(run2.id);
   assert.deepEqual(stopCalls, []);
   assert.equal(store.get(run2.id).phase, 'stopped');
+
+  // Queued-only attempt (!trace && owned.length > 0): delete queued message and skip threads.stop so any active foreign turn survives.
+  const run3 = store.start({ ...origin, threadId: 'owner-queued', messageId: 'm-queued' });
+  store.transition({ runId: run3.id, eventId: 'p3', phase: run3.phase, revision: run3.revision, decision: 'plan', basis: 'ws3' },
+    { phase: 'planning' }, { ...effect, role: 'planner', taskId: null, round: 1, message: 'queued plan prompt' }, { checkout: '/proj3', artifact: '/proj3/PLAN.md', exists: false });
+  const a3 = store.db.prepare('SELECT id, message FROM handoff_attempts WHERE runId=?').get(run3.id) as { id: string; message: string };
+  store.db.prepare("UPDATE handoff_attempts SET state='sent', threadId='queued-worker' WHERE id=?").run(a3.id);
+  const queuedStops: string[] = [];
+  const deletedQueued: string[] = [];
+  let queueItems = [{ id: 'q1', content: [{ type: 'text', text: a3.message }] }];
+  h.harness.sdk.stub('threads.get', () => makeThreadResponse({ id: 'queued-worker', parentThreadId: run3.threadId, projectId: run3.projectId, environmentId: run3.environmentId, providerId: 'codex', status: 'active' }));
+  h.harness.sdk.stub('threads.events.list', () => []);
+  h.harness.sdk.stub('threads.queuedMessages.list', () => queueItems);
+  h.harness.sdk.stub('threads.queuedMessages.delete', ({ queuedMessageId }: { queuedMessageId: string }) => {
+    deletedQueued.push(queuedMessageId);
+    queueItems = queueItems.filter(q => q.id !== queuedMessageId);
+    return { ok: true };
+  });
+  h.harness.sdk.stub('threads.stop', ({ threadId }: { threadId: string }) => { queuedStops.push(threadId); return { ok: true }; });
+  await runtime.stop(run3.id);
+  assert.deepEqual(deletedQueued, ['q1']);
+  assert.deepEqual(queuedStops, [], 'queued-only attempt must not call threads.stop');
+  assert.equal(store.get(run3.id).phase, 'stopped');
 });
 
 test('P1-A5: waiting workspace reservation does not churn revision on identical waiting reason', async t => {

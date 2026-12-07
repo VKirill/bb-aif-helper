@@ -736,6 +736,27 @@ test('P0-2 & P1-A4: Original Request with Markdown headings validates, planner r
   }
   await planning.advance(run2.threadId);
   const paused = store.get(run2.id);
-  assert.ok(store.recovery(paused), 'planner must pause after 3 validation failures');
+  const rec = store.recovery(paused);
+  assert.ok(rec, 'planner must pause after 3 validation failures');
+  assert.equal(rec.attemptId, 'pl-3', 'recovery must record the failing planner attemptId');
   assert.match(paused.reason ?? '', /3 попыт/);
+
+  // Resuming with owner comment dispatches a fresh planner attempt carrying the comment and resets the failure cap window.
+  store.resume(paused, 'Поправь Definition of Done');
+  const resumedAttempt = store.db.prepare("SELECT id, state, message FROM handoff_attempts WHERE runId=? AND role='planner' ORDER BY rowid DESC LIMIT 1")
+    .get(run2.id) as { id: string; state: string; message: string };
+  assert.notEqual(resumedAttempt.id, 'pl-3');
+  assert.equal(resumedAttempt.state, 'reserved');
+  assert.match(resumedAttempt.message, /Поправь Definition of Done/);
+
+  // A single failure on the resumed attempt gets a new retry instead of immediately re-pausing.
+  store.db.prepare("UPDATE handoff_attempts SET state='completed' WHERE id=?").run(resumedAttempt.id);
+  store.db.prepare('INSERT INTO handoff_results VALUES (?,?)').run(resumedAttempt.id, 'still broken');
+  await planning.advance(run2.threadId);
+  const afterResumedFail = store.get(run2.id);
+  assert.equal(store.recovery(afterResumedFail), null, 'first failure after resume must retry rather than immediately re-pause');
+  const nextRetry = store.db.prepare("SELECT id, state FROM handoff_attempts WHERE runId=? AND role='planner' ORDER BY rowid DESC LIMIT 1")
+    .get(run2.id) as { id: string; state: string };
+  assert.notEqual(nextRetry.id, resumedAttempt.id);
+  assert.equal(nextRetry.state, 'reserved');
 });

@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import type { z } from 'zod';
 import { Reader, installedHandoffSkill, parseYaml, safeRelative } from './reader.ts';
-import { checkCommandsInMarkdown, markdownOutsideFences, parseCheckCommands, taskCheckCommands } from './handoff-commands.ts';
+import { markdownOutsideFences, parseCheckCommands, taskCheckCommands } from './handoff-commands.ts';
 export { taskCheckCommands };
 import { parsePlanTasksWithDetails } from './parallel-plan.ts';
 import { handoffWorkspace } from './handoff-workspace.ts';

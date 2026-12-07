@@ -87,7 +87,7 @@ function reworkTaskIds(m:Manifest,scopes:FixScope[]){
 }
 
 export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {message?:string},run:HandoffRun,m:Manifest,criteria:ReturnType<typeof verifyCriteria>,facts:Fact[]){
-  const parsed=parseReplyGate(text,{allowVerifyCommitSuggestion:true});
+  const parsed=parseReplyGate(text);
   const retry=(reason:string)=>({decision:run.verifyRound>=run.verifyLimit?'manual':'retry',reason} as const);
   if(parsed.error||parsed.warning||parsed.gate?.gate!=='verify')return retry(parsed.error??parsed.warning??'Нет итогового Verify gate.');
   let report:z.infer<typeof evidence>;

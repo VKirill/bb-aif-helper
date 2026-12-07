@@ -352,6 +352,7 @@ export default async function plugin(bb: BbPluginApi) {
   const threadHasAifContext = new Set<string>();
   const threadNeedsActivation = new Set<string>();
   const threadPanelSkills = new Set<string>();
+  const threadExplicitAifMention = new Set<string>();
   async function activateDraft(threadId: string, ready: boolean) {
     const row = draftByThread.get(threadId) as DraftBinding | undefined;
     if (!row || row.error || entry.view(threadId).activation || handoff.latest(threadId)) return;
@@ -394,6 +395,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (markers.some(r => r.kind === 'plugin' && r.itemId === `${AIF_MENTION.provider}:${AIF_MENTION.id}`)) {
       addBounded(threadHasAifContext, ctx.thread.id);
       addBounded(threadPanelSkills, ctx.thread.id);
+      addBounded(threadExplicitAifMention, ctx.thread.id);
       if (threadNeedsActivation.delete(ctx.thread.id)) {
         bb.rpc.experimental_invalidate([threadTag(ctx.thread.id)]);
       }
@@ -722,9 +724,10 @@ export default async function plugin(bb: BbPluginApi) {
         path = path ?? source.path;
       }
     } else if (!scopeInput.environmentId && !scopeInput.folderId) {
-      const project = await bb.sdk.projects.get({ projectId }).catch(() => null);
+      let project: Awaited<ReturnType<typeof bb.sdk.projects.get>> | null = null;
+      try { project = await bb.sdk.projects.get({ projectId }); } catch { project = null; }
       const sources = (project?.sources ?? []).filter(s => s.hostId && s.path);
-      if (sources.length > 0 && !sources.some(s => s.hostId === hostId && sameWorkspaceDir(s.path, path))) {
+      if (sources.length > 0 && !isAllowedWorkspacePath(hostId, path, sources)) {
         throw new Error('Выбранная машина или папка не принадлежат проекту.');
       }
     }
@@ -1875,7 +1878,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (current.snapshot.pendingConfirmation && !approval) throw new Error('Сначала ответьте на запрос подтверждения в чате.');
       if (current.snapshot.pendingQuestions === null) throw new Error('Не удалось проверить открытые вопросы. Обновите предложения.');
       if (current.snapshot.pendingQuestions) throw new Error('Сначала ответьте на открытые вопросы текущего workflow.');
-      const { thread, environment } = await context(input.threadId);
+      const { thread } = await context(input.threadId);
       if (!['idle', 'error'].includes(thread.status) || thread.queuedMessageCount > 0 || thread.activeBackgroundAgentCount > 0) throw new Error('В чате выполняется или уже ожидает работа. Дождитесь завершения.');
       // Reading project files may take time; the last answer can change during it.
       const latest = await bb.sdk.threads.output({ threadId: input.threadId });
@@ -2304,7 +2307,11 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (error) { bb.log.warn(`aif-chat: aif-mode read failed projectId=${ctx.project.id}: ${error instanceof Error ? error.message : String(error)}`); }
     if (!shouldContribute({ enabled, modeOn, parentThreadId: ctx.thread.parentThreadId })) {
       if (enabled && !ctx.thread.parentThreadId && threadPanelSkills.has(ctx.thread.id)) {
-        return { tools: ['aif_chat_status'], skills: [...PLUGIN_SKILLS], instructions: '' };
+        return {
+          tools: ['aif_chat_status'],
+          skills: [...PLUGIN_SKILLS],
+          instructions: threadExplicitAifMention.has(ctx.thread.id) ? AIF_SYSTEM_INSTRUCTIONS : '',
+        };
       }
       return { tools: [], skills: [], instructions: '' };
     }
@@ -2593,6 +2600,7 @@ export default async function plugin(bb: BbPluginApi) {
     threadAifOverrides.delete(thread.id);
     threadHasAifContext.delete(thread.id);
     threadNeedsActivation.delete(thread.id);
+    threadExplicitAifMention.delete(thread.id);
     threadPanelSkills.delete(thread.id);
     for (const listeners of watchers.values()) listeners.delete(thread.id);
     await bb.storage.kv.delete(`selection:${thread.id}`); await bb.storage.kv.delete(`deliveries:${thread.id}`);
@@ -2603,5 +2611,5 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.delete(`suggestions-dismissed:${thread.id}`);
     await bb.storage.kv.delete(`updating-versions:${thread.id}`); versionScopes.delete(thread.id);
   });
-  bb.onDispose(() => { disposed = true; liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); lastActiveWorkflowModes.clear(); workspaceProbeCache.clear(); });
+  bb.onDispose(() => { disposed = true; liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); threadExplicitAifMention.clear(); lastActiveWorkflowModes.clear(); workspaceProbeCache.clear(); });
 }

@@ -2,7 +2,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { briefSchema, reportBlock, type Brief, type Destination, type PlanOptions, type Manifest } from './handoff-plan-model.ts';
 import { handoffWorkerHeader, skillPrefix, settingsSchema, type Settings } from './handoff-settings.ts';
-import type { HandoffStore } from './handoff-store.ts';
+import { HandoffAttemptError, type HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
 import { threadTag } from './live-updates.ts';
 
@@ -141,15 +141,18 @@ export class HandoffPlanning {
           return;
         } catch (e) {
           feedback = 'Fix the plan or final handoff-plan block: ' + (e instanceof Error ? e.message : String(e));
-          const lastAnswerRow = this.db.prepare(
-            "SELECT MAX(a.rowid) AS r FROM handoff_attempts a JOIN handoff_versions v ON v.runId=a.runId AND v.kind='answer' AND v.version=a.id WHERE a.runId=? AND a.role='planner'",
+          const lastResetRow = this.db.prepare(
+            "SELECT MAX(a.rowid) AS r FROM handoff_attempts a WHERE a.runId=? AND a.role='planner' AND (" +
+            "EXISTS (SELECT 1 FROM handoff_versions v WHERE v.runId=a.runId AND v.kind='answer' AND v.version=a.id) OR " +
+            "EXISTS (SELECT 1 FROM handoff_versions v WHERE v.runId=a.runId AND v.kind='recovery' AND json_extract(v.value,'$.attemptId')=a.id)" +
+            ")",
           ).get(run.id) as { r: number | null } | undefined;
-          const afterRow = lastAnswerRow?.r ?? 0;
+          const afterRow = lastResetRow?.r ?? 0;
           const failures = (this.db.prepare(
             "SELECT COUNT(*) AS n FROM handoff_attempts a WHERE a.runId=? AND a.role='planner' AND a.state='completed' AND a.rowid>? AND NOT EXISTS (SELECT 1 FROM handoff_versions v WHERE v.runId=a.runId AND v.kind='question_after' AND v.version=a.id)",
           ).get(run.id, afterRow) as { n: number }).n;
           if (failures >= 3) {
-            this.store.pause(run, new Error(`Планировщик не смог подготовить валидный план за ${failures} попытки: ${e instanceof Error ? e.message : String(e)}`));
+            this.store.pause(run, new HandoffAttemptError(attempt.id, `Планировщик не смог подготовить валидный план за ${failures} попытки: ${e instanceof Error ? e.message : String(e)}`));
             return;
           }
         }

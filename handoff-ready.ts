@@ -3,7 +3,6 @@ import { documentSchema, reportBlock } from './handoff-plan-model.ts';
 import type { HandoffRun } from './model.ts';
 import { prepareGroup,reserveGroup,type GroupContext } from './handoff-execution.ts';
 import type { HandoffStore } from './handoff-store.ts';
-import type { Settings } from './handoff-settings.ts';
 
 type Docs = Manifest['documents'];
 export type ReadyAction = 'start_implementation'|'request_replanning'|'fast_fix';
