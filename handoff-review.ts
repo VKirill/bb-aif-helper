@@ -462,16 +462,17 @@ export class HandoffReview extends GateLedger{
       const prior=this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='finding' ORDER BY rowid DESC").all(run.id) as {value:string}[];
       const seen=new Set(items.map(f=>f.id));
       for(const row of prior){
-        const old=JSON.parse(row.value) as {finding:Finding;candidate:string;decision:Decisions[number]|null};
+        const old=JSON.parse(row.value) as {finding:Finding;candidate:string;resolved?:boolean;decision:Decisions[number]|null};
         if(seen.has(old.finding.id))continue;
         seen.add(old.finding.id);
         if(old.candidate===packet.candidate)continue;
         const closed=packet.sources.flatMap(s=>s.draft.resolved.map(v=>({...v,id:prefixedId(s.role,v.id)}))).find(v=>v.id===old.finding.id);
         if(closed){
-          this.save(run,'finding',key+'/'+old.finding.id,{finding:old.finding,candidate:packet.candidate,round:packet.round,decision:{
+          this.save(run,'finding',key+'/'+old.finding.id,{finding:old.finding,candidate:packet.candidate,round:packet.round,resolved:true,decision:{
             id:closed.id,assessment:'NOT_REAL',verdict:'drop',severity:'unchanged',reason:'Устранено в текущем кандидате.',evidence:closed.evidence,basisFiles:closed.basisFiles}});
           continue;
         }
+        if(old.resolved || old.decision?.reason==='Устранено в текущем кандидате.')continue;
         if(old.decision?.assessment!=='NOT_REAL'){
           items.push(old.decision?.assessment==='UNCLEAR'&&old.finding.mandatory?{...old.finding,section:'critical'}:old.finding);
           continue;

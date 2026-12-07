@@ -371,4 +371,23 @@ test('canonical core: git=true Review sends stat-only summary without inline dif
   assert.match(rev.message, /- src\/a\.ts \(\+1\/-0\)/);
   assert.doesNotMatch(rev.message, /SECRET_INLINE_BODY_A/, 'git=true Review must not inline raw diff into initial prompt');
   assert.doesNotMatch(rev.message, /FOCUS_BODY_B/, 'git=true Review must not inline raw diff into initial prompt');
+
+  // Previously resolved findings must NOT be resurrected as (confidence: low) when their basisFiles change later.
+  const reviewRoot = await reviewProject(t);
+  const helper = async (operation: 'prepare' | 'finish', payload: unknown) =>
+    JSON.parse(await reviewHelper({ root: reviewRoot, operation, payload: JSON.stringify(payload) }));
+  reviewer.save(store.get(run.id), 'finding', 'old-key/review.R01', {
+    finding: { ...f, id: 'review.R01', files: ['src/b.ts'], basisFiles: ['src/b.ts'] },
+    candidate: 'old-cand',
+    round: 1,
+    decision: { id: 'review.R01', assessment: 'NOT_REAL', verdict: 'drop', severity: 'unchanged', reason: 'Устранено в текущем кандидате.', evidence: 'fixed', basisFiles: ['src/b.ts'] },
+  });
+  const emptyPacket = {
+    sources: [{ role: 'review' as const, attempt: 'fresh-review-key', thread: 'r', draft: { candidate: 'new', round: 1, observations: 'Clean', changes: [], items: [], resolved: [] }, gate: null }],
+    items: [], base: 'base', candidate: 'new', round: 1, previous: null, files: ['src/a.ts', 'src/b.ts'], diff: multiDiff,
+  };
+  const validated = await reviewer.validate(store.get(run.id), { ...c, settings: { ...settings, check: false }, helper }, emptyPacket);
+  assert.ok(validated);
+  assert.equal(validated.items.length, 0, 'resolved finding must not be resurrected as (confidence: low)');
+  assert.equal(validated.finished.output.includes('review-validation-failed'), false);
 });
