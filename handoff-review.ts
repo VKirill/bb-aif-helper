@@ -25,6 +25,7 @@ const draft=z.object({candidate:z.string(),round:z.number(),items:z.array(findin
   changes:z.array(z.object({file:z.string(),taskId:changeTaskId,reason:z.string().trim().min(1),behavior:z.boolean()})).default([])});
 export type Finding=z.infer<typeof finding>;
 type Role='review'|'tests'|'security';
+const prefixedId=(role:Role,id:string)=>id.startsWith(role+'.')?id:role+'.'+id;
 export type Source={role:Role;attempt:string;thread:string;draft:z.infer<typeof draft>;gate:GateResult|null;checks?:{command:string;seq:number;exit:number;output?:string}[]};
 export type ReviewPacket={sources:Source[];items:Finding[];candidate:string;round:number;previous:string|null;files:string[];diff:string;base:string};
 export function reviewSource(role:Role,a:GateAttempt,run:HandoffRun,files:string[],tasks:string[]):Source{
@@ -33,8 +34,8 @@ export function reviewSource(role:Role,a:GateAttempt,run:HandoffRun,files:string
   if(parsed.gate?.blockers.some(b=>b.id==='review-validation-failed'))throw new Error('Review ожидает технического результата валидации.');
   const result=draft.parse(reportBlock('handoff-review',role==='tests'?a.value??'':parsed.prose));
   if(normalizeSha(result.candidate)!==run.candidate||result.round!==run.reviewRound)throw new Error('Ответ относится к другой версии Review.');
-  if(new Set(result.items.map(f=>f.id)).size!==result.items.length)throw new Error('Повторяющийся ID замечания.');
-  if(parsed.gate?.blockers.some(b=>!result.items.some(f=>f.id===b.id))){
+  if(new Set(result.items.map(f=>prefixedId(role,f.id))).size!==result.items.length)throw new Error('Повторяющийся ID замечания.');
+  if(parsed.gate?.blockers.some(b=>!result.items.some(f=>prefixedId(role,f.id)===prefixedId(role,b.id)))){
     throw new Error('Не хватает материалов по блокеру '+role+'.');
   }
   if(role==='review'&&files.some(f=>!result.changes.some(v=>v.file===f&&tasks.includes(v.taskId))))throw new Error('Не все изменения сопоставлены с задачей.');
@@ -255,7 +256,7 @@ export class HandoffReview extends GateLedger{
           format,
           ...(role==='review'&&reviewChecks.length?[`Commands explicitly assigned to Review by the plan. Run each VERBATIM as its own shell call in ${c.root} (WITHOUT pipes | tail / | grep or redirects > /tmp/...) and include the outcome in your report:`,...reviewChecks]:[]),
           'Types: `observations` and `changes[].taskId` are strings, `changes[].behavior` and `items[].mandatory` are booleans, `items[].taskIds` is a number array.',
-          ...(role==='tests'?[]:[`Immediately after the \`handoff-review\` fence, end your draft with a separate Markdown \`aif-gate-result\` block with \`schema_version=1\`, \`gate="${role}"\`, \`status\`, \`blocking\`, \`blockers\`, and \`affected_files\` based on your actual findings. For WARN, explain the remaining risk in \`observations\`. The coordinator handles validation and final decision.`]),
+          ...(role==='tests'?[]:[`Immediately after the \`handoff-review\` fence, end your draft with a separate Markdown \`aif-gate-result\` block with \`schema_version=1\`, \`gate="${role}"\`, \`status\`, \`blocking\`, \`blockers\` (array of objects \`[{id, severity:"error", file?, summary}]\` where each \`id\` matches \`items[].id\`, not bare strings), and \`affected_files\` based on your actual findings. For WARN, explain the remaining risk in \`observations\`. The coordinator handles validation and final decision.`]),
         ].join('\n');
         this.move(run,'start_'+role,String(run.reviewRound),{reason:null},{role,taskId:run.taskId,round:run.reviewRound,selection,message,resume:'never'});return null;
       }
@@ -276,7 +277,7 @@ export class HandoffReview extends GateLedger{
       } catch(error) {throw new HandoffAttemptError(attempt.id,error);}
     }
     await this.material(run,c);
-    const items=sources.flatMap(source=>source.draft.items.map(f=>({...f,id:source.role+'.'+f.id})));
+    const items=sources.flatMap(source=>source.draft.items.map(f=>({...f,id:prefixedId(source.role,f.id)})));
     const packet:ReviewPacket={sources,items,base,candidate:run.candidate!,round:run.reviewRound,previous:previous?.candidate??null,diff:delta.diff,files:delta.files};
     this.save(run,'review_packet',sources[0].attempt,packet);
     return packet;
@@ -301,7 +302,7 @@ export class HandoffReview extends GateLedger{
         if(seen.has(old.finding.id))continue;
         seen.add(old.finding.id);
         if(old.candidate===packet.candidate)continue;
-        const closed=packet.sources.flatMap(s=>s.draft.resolved.filter(v=>v.id.startsWith(s.role+'.'))).find(v=>v.id===old.finding.id);
+        const closed=packet.sources.flatMap(s=>s.draft.resolved.map(v=>({...v,id:prefixedId(s.role,v.id)}))).find(v=>v.id===old.finding.id);
         if(closed){
           this.save(run,'finding',key+'/'+old.finding.id,{finding:old.finding,candidate:packet.candidate,round:packet.round,decision:{
             id:closed.id,assessment:'NOT_REAL',verdict:'drop',severity:'unchanged',reason:'Устранено в текущем кандидате.',evidence:closed.evidence,basisFiles:closed.basisFiles}});

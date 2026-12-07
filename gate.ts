@@ -48,8 +48,11 @@ export function parseReplyGate(text: string, { allowVerifyCommitSuggestion = fal
   if (value && typeof value === 'object' && 'blockers' in value && Array.isArray(value.blockers)) {
     value = { ...value, blockers: value.blockers.map((blocker: unknown, index: number) => {
       if (typeof blocker !== 'string') return blocker;
-      const label = blocker.match(/^([\w.-]{1,200}):\s*/);
-      return { id: label?.[1] ?? `blocker-${index + 1}`, severity: 'error', summary: blocker.slice(label?.[0].length ?? 0).trim() };
+      const trimmed = blocker.trim();
+      const label = trimmed.match(/^([\w.-]{1,200}):\s*/);
+      if (label) return { id: label[1], severity: 'error', summary: trimmed.slice(label[0].length).trim() };
+      if (/^[\w.-]{1,100}$/.test(trimmed)) return { id: trimmed, severity: 'error', summary: trimmed };
+      return { id: `blocker-${index + 1}`, severity: 'error', summary: trimmed };
     }) };
   }
   const parsed = gateResultSchema.safeParse(value);

@@ -202,3 +202,40 @@ test('compactReviewDiff keeps small diffs verbatim, compacts oversized diffs ski
   assert.equal((store.db.prepare('SELECT state FROM handoff_attempts WHERE id=?').get(bad.id) as { state: string }).state, 'cancelled');
   assert.equal(reviewer.attempt(resumed, 'review', 1), undefined);
 });
+
+test('reviewSource and collect accept bare string blocker IDs and pre-prefixed item IDs without double prefixing', async t => {
+  const h = createFakePluginHost({ pluginId: 'aif-chat', experimental_hostEntry: true, agentSkillIds: ['aif-chat'] });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const reviewer = new HandoffReview(store, h.bb);
+  const model = { model: 'm', providerId: 'codex' as const, reasoningLevel: null };
+  const settings = resolveSettings(model, { git: false, tests: false, security: false });
+  const run = store.start({ threadId: 'owner', hostId: 'h', environmentId: 'e', projectId: 'p', branch: null, settings, request: 'app', contextRefs: [], constraints: [], messageId: 'm1' });
+  const m: Manifest = { version: 'v', entry: 'PLAN.md', format: 'x', documents: [{ path: 'PLAN.md', text: '[x]' }], tasks: [{ id: 1, title: 'app', phase: 1, source: 'plan', detail: 'app', dependsOn: [], kind: 'code', files: ['app.ts'], done: true }], verification: 'ok' };
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(run.id);
+  reviewer.save(run, 'execution', 'base', 'base');
+  reviewer.move(run, 'v', 'v', { phase: 'verify', taskId: '1', planVersion: 'v', candidate: 'new', verifyRound: 1 }, { role: 'verify', taskId: '1', round: 1, selection: model, message: 'verify' });
+  const v = reviewer.attempt(store.get(run.id), 'verify', 1)!;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent',threadId='v' WHERE id=?").run(v.id);
+  store.recordResult({ attemptId: v.id, runId: run.id, candidate: 'new', planVersion: 'v', taskId: '1' }, 'ok');
+  reviewer.save(store.get(run.id), 'verify', v.id, { decision: 'review' });
+  reviewer.move(store.get(run.id), 'r', 'r', { phase: 'review', reviewRound: 1 });
+  const c = { root: '/checkout', settings, brief: {}, read: async () => m, write: async () => m, capture: async () => 'new', diff: async () => ({ files: ['app.ts'], diff: 'diff' }), patch: async () => ({ id: '' }), apply: async () => {} };
+  assert.equal(await reviewer.collect(store.get(run.id), c), null);
+  const a = reviewer.attempt(store.get(run.id), 'review', 1)!;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent',threadId='r' WHERE id=?").run(a.id);
+  const reply = fence('handoff-review', {
+    candidate: 'new', round: 1, observations: 'Audit',
+    changes: [{ file: 'app.ts', taskId: '1', reason: 'fix', behavior: true }],
+    items: [{ ...f, id: 'review.R22' }, { ...f, id: 'R11' }],
+  }) + '\n' + fence('aif-gate-result', {
+    schema_version: 1, gate: 'review', status: 'fail', blocking: true,
+    affected_files: ['app.ts'],
+    blockers: ['review.R22', 'R11'],
+  });
+  store.recordResult({ attemptId: a.id, runId: run.id, candidate: 'new', planVersion: 'v', taskId: '1' }, reply);
+  const packet = await reviewer.collect(store.get(run.id), c);
+  assert.ok(packet);
+  assert.deepEqual(packet.items.map(i => i.id), ['review.R22', 'review.R11']);
+});

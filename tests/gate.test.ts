@@ -59,10 +59,11 @@ test('review FAIL accepts blocker strings without losing findings or weakening r
   assert(blockedByGate('aif-commit', reply.gate)); assert(blockedByGate('aif-implement', reply.gate));
   assert(!blockedByGate('aif-fix', reply.gate)); assert.equal(payload.blockers[0], blockers[0]);
   const mixed = parseReplyGate(gateBlock({ ...payload, blockers: [blockers[0], 'Unlabelled blocker',
-    { id: 'existing', severity: 'warning', summary: 'Explicit severity is retained.', file: 'src/demo.ts' }] }));
+    { id: 'existing', severity: 'warning', summary: 'Explicit severity is retained.', file: 'src/demo.ts' }, 'review.R22'] }));
   assert.equal(mixed.error, null);
   assert.deepEqual(mixed.gate?.blockers[1], { id: 'blocker-2', severity: 'error', summary: 'Unlabelled blocker' });
   assert.deepEqual(mixed.gate?.blockers[2], { id: 'existing', severity: 'warning', summary: 'Explicit severity is retained.', file: 'src/demo.ts' });
+  assert.deepEqual(mixed.gate?.blockers[3], { id: 'review.R22', severity: 'error', summary: 'review.R22' });
 });
 
 test('string blocker compatibility preserves limits, contradictory states and next-step restrictions', () => {
