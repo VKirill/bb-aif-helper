@@ -155,7 +155,12 @@ export default async function plugin(bb: BbPluginApi) {
     for (const profile of originalProfiles) restoreProfile.run(profile.value,profile.owner);
   }).immediate();
   const handoff = new HandoffStore(db, bb.log);
-  const runtime = new HandoffRuntime(handoff, bb);
+  const runtime = new HandoffRuntime(handoff, bb, undefined, undefined, undefined, undefined, async (run, environmentId, skill) => {
+    const env = await bb.sdk.environments.get({ environmentId }).catch(() => null);
+    if (!env?.path) return null;
+    const res = await host.call('resolveSkillFile', { root: env.path, skill }, { hostId: env.hostId ?? run.hostId }).catch(() => null);
+    return res?.path ?? null;
+  });
   bb.background.service('handoff-runtime', { start: signal => runtime.serve(signal) });
   async function planHost(run: HandoffRun) {
     const { environment } = await context(run.threadId);
@@ -934,7 +939,9 @@ export default async function plugin(bb: BbPluginApi) {
     if (!enabled || entry.suppressesAif(threadId)) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
     const { output } = await bb.sdk.threads.output({ threadId });
     const reply = analyzeReply(output ?? '');
-    const isHandoffWorker = !!db.prepare('SELECT 1 FROM handoff_attempts WHERE threadId=? LIMIT 1').get(threadId);
+    const isHandoffWorker = !!db.prepare(
+      "SELECT 1 FROM handoff_attempts a JOIN handoff_runs r ON r.id = a.runId WHERE a.threadId=? AND a.role <> 'grilling' AND r.threadId <> a.threadId LIMIT 1",
+    ).get(threadId);
     if (isHandoffWorker) {
       if (!reply.gate && !reply.error) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
       const view: Suggestions = {

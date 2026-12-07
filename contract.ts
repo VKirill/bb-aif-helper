@@ -86,6 +86,8 @@ export const hostContract = defineRpcContract({
   handoffGitConfig: { input: z.object({ root: z.string().min(1) }), output: projectGitSchema.partial(), experimental_retryable: true },
   handoffWorkspace: { input: z.object({ root: z.string().min(1), artifact: z.string().min(1) }).strict(),
     output: z.object({ checkout: z.string(), artifact: z.string(), exists: z.boolean() }), experimental_retryable: true },
+  resolveSkillFile: { input: z.object({ root: z.string().min(1).max(4096), skill: z.string().regex(/^aif(?:-[a-z0-9]+)*$/) }).strict(),
+    output: z.object({ path: z.string().nullable() }), experimental_retryable: true },
   collect: { input: hostInputSchema, output: snapshotSchema, experimental_retryable: true },
   delegation: { input: z.object({ root: z.string().min(1).max(4096) }).strict(), output: delegationStateSchema, experimental_retryable: true },
   setDelegation: { input: z.object({ root: z.string().min(1).max(4096), choice: delegationChoiceSchema, role: delegationRoleSchema.optional() }).strict(), output: delegationStateSchema },

@@ -3,7 +3,7 @@ import { releaseCandidateFiles,commitCandidate,saveTaskReport,captureCandidate,c
 import { checkpointGroup } from './handoff-checkpoint.ts';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { handoffWorkspace } from './handoff-workspace.ts';
+import { handoffWorkspace, resolveSkillFile } from './handoff-workspace.ts';
 import { planDestination, preparePlanBranch, loadManifest, updatePlanBundle } from './handoff-plan.ts';
 import { experimental_defineHostEntry } from '@get-bb/plugin-sdk';
 import type { ExperimentalHostRpcContext, ExperimentalHostWatchEvent } from '@get-bb/plugin-sdk';
@@ -102,6 +102,7 @@ export default experimental_defineHostEntry({
     handoffConfig: ({ root }) => inheritedVerifyMode(root),
     handoffGitConfig: ({ root }) => inheritedGitOverrides(root),
     handoffWorkspace,
+    resolveSkillFile,
     removeWorktree: input => removeWorktree(input),
     headCommit: input => headCommit(input),
     bringBack: input => bringBack(input),

@@ -69,6 +69,7 @@ export class HandoffRuntime {
     private uncertainStopTimeoutMs = 30_000,
     private autoRetryLimit = 2,
     private autoRetryBackoffMs = 15_000,
+    private resolveSkillPath?: (run: HandoffRun, environmentId: string, skill: string) => Promise<string | null>,
   ) {}
   private get db() { return this.store.db; }
   private get threads() { return this.bb.sdk.threads; }
@@ -191,6 +192,60 @@ export class HandoffRuntime {
     }
   }
 
+  private async resolveSkillDispatch(
+    run: HandoffRun,
+    environmentId: string,
+    providerId: string,
+    text: string,
+    skillOffset: number,
+  ): Promise<{
+    mention: {
+      start: number;
+      end: number;
+      resource: {
+        kind: 'command';
+        trigger: '/' | '$';
+        name: string;
+        source: 'skill';
+        origin: 'builtin' | 'project' | 'user';
+        label: string;
+        argumentHint: string | null;
+      };
+    } | null;
+    fallbackPath: string | null;
+  }> {
+    const match = /^([/$])(aif(?:-[a-z0-9]+)*)(?=\s|$)/.exec(text.slice(skillOffset));
+    if (!match) return { mention: null, fallbackPath: null };
+    const trigger = match[1] as '/' | '$';
+    const name = match[2]!;
+    const start = skillOffset;
+    const end = skillOffset + match[0].length;
+    try {
+      const { commands } = await this.bb.sdk.projects.commands({ projectId: run.projectId, environmentId, provider: providerId });
+      const skill = commands.find(c => c.source === 'skill' && c.name === name);
+      if (skill) {
+        return {
+          mention: {
+            start,
+            end,
+            resource: {
+              kind: 'command',
+              trigger,
+              name: skill.name,
+              source: 'skill',
+              origin: skill.origin,
+              label: skill.name,
+              argumentHint: skill.argumentHint ?? null,
+            },
+          },
+          fallbackPath: null,
+        };
+      }
+    } catch { /* projects.commands unavailable or unsupported */ }
+    const fallbackPath = await this.resolveSkillPath?.(run, environmentId, name).catch(() => null) ?? null;
+    return { mention: null, fallbackPath };
+  }
+
   private async dispatch(a: Attempt, run: HandoffRun) {
     if (this.db.prepare("SELECT 1 FROM handoff_attempts WHERE runId=? AND id<>? AND (state='uncertain' OR (state='sent' AND reason IS NOT NULL))").get(run.id, a.id)) return;
     const selection = JSON.parse(a.requested) as Selection;
@@ -206,14 +261,53 @@ export class HandoffRuntime {
       ...(selection.serviceTier ? { serviceTier: selection.serviceTier } : {}) };
     this.bb.log.debug(`handoff dispatch attempt=${a.id} model=${selection.model}`);
     if (target) {
-      await this.threads.send({ threadId: target.id, input: [{ type: 'text', text: a.message, mentions: [] }], mode: 'start', ...execution });
+      const { mention, fallbackPath } = await this.resolveSkillDispatch(run, a.environmentId, selection.providerId, a.message, 0);
+      const input: Array<{ type: 'text'; text: string; mentions: Array<NonNullable<typeof mention>>; visibility?: 'agent-only' }> = [
+        { type: 'text', text: a.message, mentions: mention ? [mention] : [] },
+      ];
+      if (fallbackPath) {
+        input.push({
+          type: 'text',
+          text: `Skill contract fallback (not registered natively for this provider): read ${fallbackPath} before executing and follow its rules.`,
+          mentions: [],
+          visibility: 'agent-only',
+        });
+      }
+      await this.threads.send({ threadId: target.id, input, mode: 'start', ...execution });
     } else {
       const readOnly = ['peer','review','tests','security','check'].includes(a.role);
       const usePlanCommand = readOnly && a.message.startsWith('/plan ') && await this.supportsPlanMode(a.environmentId, selection.providerId);
-      const submission = usePlanCommand
-        ? { input: [{ type:'text' as const, text:a.message, mentions:[{ start:0,end:5,
-            resource:{ kind:'command' as const, trigger:'/' as const, name:'plan',source:'command' as const, origin:'builtin' as const,label:'plan',argumentHint:null } }] }] }
-        : { prompt: readOnly && a.message.startsWith('/plan ') ? a.message.slice(6) : a.message };
+      const primaryText = usePlanCommand ? a.message : (readOnly && a.message.startsWith('/plan ') ? a.message.slice(6) : a.message);
+      const mentions: Array<{
+        start: number;
+        end: number;
+        resource: {
+          kind: 'command';
+          trigger: '/' | '$';
+          name: string;
+          source: 'command' | 'skill';
+          origin: 'builtin' | 'project' | 'user';
+          label: string;
+          argumentHint: string | null;
+        };
+      }> = usePlanCommand
+        ? [{ start: 0, end: 5, resource: { kind: 'command', trigger: '/', name: 'plan', source: 'command', origin: 'builtin', label: 'plan', argumentHint: null } }]
+        : [];
+      const { mention: skillMention, fallbackPath } = await this.resolveSkillDispatch(run, a.environmentId, selection.providerId, primaryText, usePlanCommand ? 6 : 0);
+      if (skillMention) mentions.push(skillMention);
+      const submission = mentions.length > 0 || fallbackPath
+        ? {
+            input: [
+              { type: 'text' as const, text: primaryText, mentions },
+              ...(fallbackPath ? [{
+                type: 'text' as const,
+                text: `Skill contract fallback (not registered natively for this provider): read ${fallbackPath} before executing and follow its rules.`,
+                mentions: [],
+                visibility: 'agent-only' as const,
+              }] : []),
+            ],
+          }
+        : { prompt: primaryText };
       const copy=this.workerCopy(a);
       let thread:Thread;
       try {

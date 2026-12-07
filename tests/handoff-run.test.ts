@@ -8,6 +8,7 @@ import plugin, { legacyMigrations } from '../server.ts';
 import { HandoffStore, handoffMigration } from '../handoff-store.ts';
 import { HandoffRuntime } from '../handoff-runtime.ts';
 import { handoffWorkspace } from '../host.ts';
+import { snapshot } from './fixtures.ts';
 
 const origin = { threadId: 'owner', projectId: 'project', hostId: 'host', environmentId: 'env', request: '  Второй\nвариант. ',
   branch: 'main', contextRefs: ['owner#42'], constraints: [], messageId: 'seq-43', settings: {} };
@@ -654,4 +655,93 @@ test('HandoffRuntime auto-retries transient read-only failures up to limit befor
   assert.ok(store.recovery(store.get(run.id)));
   assert.equal(runtime.attempts(run.id).length, 3);
   assert.equal(runtime.attempts(run.id)[2].state, 'failed');
+});
+
+test('owner thread with grilling attempt is not misclassified as a Handoff worker in suggestions', async t => {
+  const snap = snapshot({ root: '/proj', skills: ['aif-verify', 'aif-fix', 'aif-plan', 'aif-implement'] });
+  const h = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat'], experimental_hostEntry: true,
+    experimental_callHostRpc: async ({ method }) => {
+      if (method === 'watch' || method === 'unwatch') return { ok: true as const };
+      return structuredClone(snap);
+    },
+  });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const run = store.start(origin);
+  // Simulate a completed grilling attempt recorded on the owner thread, then Handoff stopped.
+  store.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,message)
+    VALUES ('grill-1',?,'grilling',NULL,1,'completed','{}','env','never',?,'interview')`).run(run.id, origin.threadId);
+  store.transition({ runId: run.id, eventId: 'stop-done', phase: run.phase, revision: run.revision, decision: 'stopped', basis: 'done' }, { phase: 'stopped', stopping: false, reason: null });
+  h.harness.sdk.stub('threads.get', () => makeThreadResponse({ id: origin.threadId, projectId: origin.projectId, environmentId: origin.environmentId, providerId: 'claude-code', status: 'idle' }));
+  h.harness.sdk.stub('environments.get', () => ({ id: origin.environmentId, hostId: origin.hostId, projectId: origin.projectId, path: '/proj', status: 'ready', lifecycle: { phase: 'active' } }));
+  h.harness.sdk.stub('threads.events.list', () => []);
+  h.harness.sdk.stub('threads.output', () => ({ output: 'Done.\nNext step: `/aif-verify`' }));
+  const view = await h.harness.behavior.callRpc('suggestions', { threadId: origin.threadId }) as { items: Array<{ id: string }> };
+  assert.ok(view.items.some(item => item.id === 'aif-verify'), 'owner thread after grilling must still receive AI Factory command suggestions');
+});
+
+test('HandoffRuntime attaches native BB skill mentions when available and falls back to agent-only SKILL.md path otherwise', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { resolveSkillFile } = await import('../handoff-workspace.ts');
+  const dir = await mkdtemp(join(tmpdir(), 'handoff-skill-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, '.claude/skills/aif-implement'), { recursive: true });
+  await writeFile(join(dir, '.ai-factory.json'), JSON.stringify({ agents: [{ id: 'claude', skillsDir: '.claude/skills' }] }));
+  await writeFile(join(dir, '.claude/skills/aif-implement/SKILL.md'), '# aif-implement\n');
+  assert.deepEqual(await resolveSkillFile({ root: dir, skill: 'aif-implement' }), { path: '.claude/skills/aif-implement/SKILL.md' });
+  assert.deepEqual(await resolveSkillFile({ root: dir, skill: 'aif-missing' }), { path: null });
+
+  const spawned: Array<{ providerId: string; prompt?: string; input?: Array<{ type: string; text: string; mentions?: Array<{ start: number; end: number; resource: { kind: string; source: string; name: string; trigger: string } }>; visibility?: string }> }> = [];
+  h.harness.sdk.stub('providers.list', () => [
+    { id: 'claude-code', composerActions: [{ kind: 'plan', command: { trigger: '/', name: 'plan' } }] },
+    { id: 'acp-antigravity', composerActions: [] },
+  ]);
+  h.harness.sdk.stub('projects.commands', ({ provider }: { provider: string }) => ({
+    commands: provider === 'claude-code'
+      ? [{ name: 'aif-review', source: 'skill', origin: 'project', description: 'Review', argumentHint: null }]
+      : [],
+  }));
+  h.harness.sdk.stub('threads.spawn', (payload: typeof spawned[number]) => {
+    spawned.push(payload);
+    return makeThreadResponse({ id: `thr-skill-${spawned.length}`, providerId: payload.providerId, projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'active' });
+  });
+  h.harness.sdk.stub('threads.get', ({ threadId }: { threadId: string }) =>
+    makeThreadResponse({ id: threadId, providerId: 'claude-code', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'active' }));
+  h.harness.sdk.stub('threads.events.list', () => []);
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+
+  const runtime = new HandoffRuntime(store, h.bb, 60_000, 30_000, 2, 0, async (_run, _env, skill) => (await resolveSkillFile({ root: dir, skill })).path);
+
+  // Case 1: claude-code review -> gets BOTH native /plan AND native /aif-review skill mention!
+  const run1 = store.start(origin);
+  store.transition({ runId: run1.id, eventId: 'rev-skill', phase: run1.phase, revision: run1.revision, decision: 'dispatch', basis: 'review' },
+    { phase: 'review', reviewRound: 1 }, { ...effect, role: 'review', taskId: null, round: 1, selection: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: null }, message: '/aif-review in draft-preparation mode.' });
+  await runtime.sweep();
+  assert.equal(spawned[0].input?.length, 1);
+  assert.deepEqual(
+    spawned[0].input?.[0].mentions?.map(m => ({ name: m.resource.name, source: m.resource.source, slice: spawned[0].input![0].text.slice(m.start, m.end) })),
+    [
+      { name: 'plan', source: 'command', slice: '/plan' },
+      { name: 'aif-review', source: 'skill', slice: '/aif-review' },
+    ],
+  );
+
+  // Case 2: acp-antigravity coder when skills are only in .claude/skills -> gets agent-only SKILL.md fallback block while block 0 stays exact!
+  const run2 = store.start({ ...origin, threadId: 'owner-2', messageId: 'm2' });
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(run2.id);
+  store.transition({ runId: run2.id, eventId: 'coder-skill', phase: run2.phase, revision: run2.revision, decision: 'dispatch', basis: 'coder' },
+    { taskId: '1' }, { ...effect, role: 'coder', taskId: '1', round: 1, selection: { providerId: 'acp-antigravity', model: 'gemini', reasoningLevel: null }, message: '/aif-implement @PLAN.md\nImplement Task 1.' });
+  await runtime.sweep();
+  assert.equal(spawned[1].input?.length, 2);
+  assert.match(spawned[1].input?.[0].text ?? '', /^\/aif-implement @PLAN\.md/);
+  assert.equal(spawned[1].input?.[1].visibility, 'agent-only');
+  assert.match(spawned[1].input?.[1].text ?? '', /\.claude\/skills\/aif-implement\/SKILL\.md/);
 });
