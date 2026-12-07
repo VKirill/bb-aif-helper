@@ -377,7 +377,19 @@ export class HandoffReview extends GateLedger{
     if(action==='approve_done' && run.phase==='done'){
       this.move(run,'approve_done','Подтверждение владельца.',{phase:'verified'});return;
     }
-    const manual=this.read<ManualRework>(run,'manual',String(run.revision));
+    const manual=this.read<ManualRework & {attempt?:string}>(run,'manual',String(run.revision));
+    if(action==='approve_done' && run.phase==='review' && manual){
+      const m=await c.read();
+      const current=await c.capture(m);
+      const base=this.read<string>(run,'execution','base');
+      if(!base||m.version!==run.planVersion||current!==run.candidate)throw new Error('Кандидат изменился после проверки.');
+      const key=manual.attempt??('owner-'+run.revision);
+      const reason=comment.trim()||'Принято владельцем после ручного разбора Review.';
+      const intent={base,candidate:current,key,reason,warnings:[manual.reason],sources:manual.attempt?[manual.attempt]:[]};
+      this.save(run,'accepting',current,intent);
+      await this.finishAccepted(run,c,intent);
+      return;
+    }
     if(action==='reverify'){
       if(run.phase!=='verify'||!manual)throw new Error('Повторный запуск Verify доступен только на паузе этапа Verify.');
       const m=await c.read();

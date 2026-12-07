@@ -3445,11 +3445,11 @@ function HandoffRunCard() {
             onChange={event=>setComment(event.target.value)}
           />
           <div className="flex flex-wrap items-center gap-1.5">
-            {(current.phase==='done'?['approve_done','request_changes'] as const:['restart'] as const).map(action=>
-              <Button key={action} size="sm" variant={action==='approve_done' || (action==='restart' && !!comment.trim()) ? 'default' : 'outline'} disabled={fixingRecovery || (action!=='approve_done'&&!comment.trim())} onClick={async()=>{
+            {(current.phase==='done'?['approve_done','request_changes'] as const:current.phase==='review'&&outcome?.manual?['restart','approve_done'] as const:['restart'] as const).map(action=>
+              <Button key={action} size="sm" variant={(action==='approve_done' && current.phase==='done') || (action==='restart' && !!comment.trim()) ? 'default' : 'outline'} disabled={fixingRecovery || (action!=='approve_done'&&!comment.trim())} onClick={async()=>{
                 try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment});setComment('');setError('');}
                 catch(e){setError(e instanceof Error?e.message:String(e));}
-              }}>{{approve_done:'Подтвердить результат',request_changes:'Запросить изменения',restart:'Возобновить после разбора'}[action]}</Button>)}
+              }}>{{approve_done:current.phase==='review'?'Принять без доработки':'Подтвердить результат',request_changes:'Запросить изменения',restart:'Возобновить после разбора'}[action]}</Button>)}
             {current.phase === 'done' && (
               <Button
                 type="button"

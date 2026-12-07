@@ -238,4 +238,10 @@ test('reviewSource and collect accept bare string blocker IDs and pre-prefixed i
   const packet = await reviewer.collect(store.get(run.id), c);
   assert.ok(packet);
   assert.deepEqual(packet.items.map(i => i.id), ['review.R22', 'review.R11']);
+
+  const paused = reviewer.move(store.get(run.id), 'manual_review_required', a.id, { reason: 'External post-push check' });
+  reviewer.save(paused, 'manual', String(paused.revision), { reason: 'External post-push check', attempt: a.id });
+  await reviewer.owner(paused, { ...c, terminalCommit: async () => ({ status: 'not_required', sha: null }) }, 'approve_done', 'Accepted after manual review');
+  assert.equal(store.get(run.id).phase, 'done');
+  assert.equal(store.get(run.id).reason, 'Accepted after manual review');
 });

@@ -152,7 +152,7 @@ export class HandoffPlanning {
       'Original request (verbatim):\n' + run.request,
       s.explore ? 'Explore brief and citations: ' + JSON.stringify(p.brief) : 'Start planning from the original request and its attachments.',
       'Checklist item format example: `- [ ] Task 1: Title. Files: `src/file.ts`. Depends on none.` (for dependent tasks use e.g. `Depends on 1, 2.`).',
-      'If a release check belongs specifically to Review, place it as a separate `- Review:` list item under `## Definition of Done` with `Verification: \`command\`` inside it. Keep Verify commands in their own items.',
+      'If a release check belongs specifically to Review, place it as a separate `- Review:` list item under `## Definition of Done` with `Verification: \`command\`` inside it. Keep Verify commands in their own items. Every Verify and Review command MUST be runnable on an uncommitted local workspace candidate before any git commit or git push — never put post-push or remote CI commands (such as `test-bench .`, `git push`, or remote deploy checks) as runnable Verification commands; note them as post-Handoff manual release steps instead.',
       'Include Goal, Scope / Out of Scope, `## Definition of Done` with global verification commands, and preserve `Original Request`. For every `Task N`, include `Files` and `Depends on` in the checklist, plus an exact runnable verification command on its own line (`Verification: \`command\`` or a `sh`/`bash` fenced block) and expected outcome.',
       'End your reply with a fenced Markdown `handoff-plan` JSON block: `{"kind":"written","entry":"<path>"}` or `{"kind":"question","question":"product choice","options":["option"]}`.',
       feedback,
