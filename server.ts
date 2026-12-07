@@ -470,7 +470,14 @@ export default async function plugin(bb: BbPluginApi) {
     const row = workflowModeRead.get(scopeKey) as { mode: string } | undefined;
     return row && (WORKFLOW_MODES as readonly string[]).includes(row.mode) ? (row.mode as WorkflowMode) : null;
   };
+  const lastActiveWorkflowModes = new Map<string, 'aif' | 'handoff'>();
+  const rememberLastActiveMode = (scopeKey: string, mode: WorkflowMode | null | undefined) => {
+    if (mode === 'aif' || mode === 'handoff') setBounded(lastActiveWorkflowModes, scopeKey, mode);
+  };
   const saveWorkflowModeRecord = (scopeKey: string, projectId: string, mode: WorkflowMode, isProjectScope: boolean) => {
+    const prev = readStoredWorkflowMode(scopeKey);
+    if (mode === 'aif' || mode === 'handoff') rememberLastActiveMode(scopeKey, mode);
+    else if (prev === 'aif' || prev === 'handoff') rememberLastActiveMode(scopeKey, prev);
     workflowModeWrite.run(scopeKey, projectId, mode, Date.now());
     if (isProjectScope) setMode(projectId, mode === 'aif');
   };
@@ -478,6 +485,10 @@ export default async function plugin(bb: BbPluginApi) {
     resolveEffectiveWorkflowMode(scope, readStoredWorkflowMode, getMode(scope.projectId));
   const workflowModeView = (scope: ResolvedScope): WorkflowModeView => {
     const effective = readEffectiveMode(scope);
+    const lastActiveMode = effective.mode !== 'off'
+      ? effective.mode
+      : (scope.lookupKeys.map(k => lastActiveWorkflowModes.get(k)).find(Boolean)
+        ?? (effective.projectMode !== 'off' ? effective.projectMode : undefined));
     return {
       projectId: scope.projectId,
       mode: effective.mode,
@@ -486,6 +497,7 @@ export default async function plugin(bb: BbPluginApi) {
       scopeLabel: scope.scopeLabel,
       inherited: effective.inherited,
       projectMode: effective.projectMode,
+      ...(lastActiveMode ? { lastActiveMode } : {}),
     };
   };
   type WorkflowScopeInput = { threadId?: string; projectId?: string; environmentId?: string; hostId?: string; path?: string; folderId?: string };
@@ -1698,6 +1710,7 @@ export default async function plugin(bb: BbPluginApi) {
       const resolved = await resolveWorkflowScope({ threadId }).catch(() => null);
       if (resolved) {
         if (remember !== false && readEffectiveMode(resolved.scope).mode === 'handoff') {
+          rememberLastActiveMode(resolved.scope.scopeKey, 'handoff');
           saveWorkflowModeRecord(resolved.scope.scopeKey, resolved.scope.projectId, 'off', resolved.scope.scopeLevel === 'project');
         }
         bb.rpc.experimental_invalidate([projectTag(resolved.scope.projectId), threadTag(threadId)]);
@@ -2531,5 +2544,5 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.delete(`suggestions-dismissed:${thread.id}`);
     await bb.storage.kv.delete(`updating-versions:${thread.id}`); versionScopes.delete(thread.id);
   });
-  bb.onDispose(() => { disposed = true; liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); });
+  bb.onDispose(() => { disposed = true; liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); lastActiveWorkflowModes.clear(); });
 }

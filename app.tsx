@@ -3723,13 +3723,14 @@ function AifModeAction() {
       markManualDraftScope();
       if (fresh.on && await fresh.change(false, undefined, toAif)) {
         setConfirm(false);
-        if (toAif) void rememberMode('aif');
+        await rememberMode(toAif ? 'aif' : 'off');
+        await workflowQuery.refetch();
       }
       return;
     }
     setPending(true); setError('');
     try {
-      await rpc.call('stopHandoff', { threadId, toAif, remember: toAif });
+      await rpc.call('stopHandoff', { threadId, toAif, remember: true });
       if (toAif) await rememberMode('aif');
       setConfirm(false);
       await handoff.refetch();
@@ -3768,7 +3769,14 @@ function AifModeAction() {
   const factoryOn = (localFactory || !!view?.on) && !handoffOn;
   const currentMode: WorkflowMode = handoffOn ? 'handoff' : factoryOn ? 'aif' : 'off';
   const isOn = currentMode !== 'off';
-  const preferredActiveMode: 'aif' | 'handoff' = workflowView?.mode === 'handoff' ? 'handoff' : 'aif';
+  const preferredActiveMode: 'aif' | 'handoff' =
+    workflowView?.mode === 'handoff'
+      ? 'handoff'
+      : workflowView?.mode === 'aif'
+        ? 'aif'
+        : workflowView?.lastActiveMode === 'handoff'
+          ? 'handoff'
+          : 'aif';
 
   async function toggleMode() {
     if (pending || fresh.busy) return;
@@ -3810,9 +3818,9 @@ function AifModeAction() {
     || (currentMode === 'aif'
       ? `AI Factory включён (${scopeNoun}) — нажмите, чтобы выключить`
       : currentMode === 'handoff'
-        ? 'Handoff включён — нажмите, чтобы выключить для этого треда'
+        ? `Handoff включён (${scopeNoun}) — нажмите, чтобы выключить`
         : preferredActiveMode === 'handoff'
-          ? `Включить Handoff для этого треда (по умолчанию для ${scopeNoun}) · сейчас 0 токенов инструкции`
+          ? `Включить Handoff (${scopeNoun}) · сейчас 0 токенов инструкции`
           : `Включить AI Factory (${scopeNoun}) · сейчас 0 токенов инструкции`);
 
   return <>

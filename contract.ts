@@ -42,6 +42,7 @@ export const workflowModeViewSchema = z.object({
   scopeLabel: z.string().nullable(),
   inherited: z.boolean(),
   projectMode: workflowModeSchema,
+  lastActiveMode: z.enum(['aif', 'handoff']).optional(),
 });
 export type WorkflowModeView = z.infer<typeof workflowModeViewSchema>;
 export type DelegationView = z.infer<typeof delegationViewSchema>;

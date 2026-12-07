@@ -268,7 +268,7 @@ test('Handoff activation preserves other mentions and attachments; stopping an a
     assert.equal(trigger.getAttribute('data-mode'), 'handoff');
     // Armed (not yet started) stops in one click without dialog.
     fireEvent.click(trigger);
-    await waitFor(() => assert.deepEqual(stops, [{ threadId: 'owner', toAif: false, remember: false }]));
+    await waitFor(() => assert.deepEqual(stops, [{ threadId: 'owner', toAif: false, remember: true }]));
     await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'off'));
     assert.equal(body.queryByRole('dialog'), null);
 
@@ -301,7 +301,7 @@ test('Handoff activation preserves other mentions and attachments; stopping an a
     assert.deepEqual(activeStops, []);
     fireEvent.click(trigger);
     fireEvent.click(await body.findByRole('button', { name: 'Остановить Handoff' }));
-    await waitFor(() => assert.deepEqual(activeStops, [{ threadId: 'owner', toAif: false, remember: false }]));
+    await waitFor(() => assert.deepEqual(activeStops, [{ threadId: 'owner', toAif: false, remember: true }]));
     await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'off'));
   } finally { activeSlot.lifecycle.unmount(); }
 });
@@ -583,6 +583,8 @@ test('new-thread composer auto-arms Handoff from remembered section mode and doe
   const sectionDraft = { ...initialHandoffDraft, projectId: 'proj_clients' };
   const savedModes: unknown[] = [];
   const workflowInputs: unknown[] = [];
+  let currentWorkflowMode: 'off' | 'aif' | 'handoff' = 'handoff';
+  let lastActiveMode: 'aif' | 'handoff' | undefined = 'handoff';
   const slot = renderSlot(modeAction, {}, {
     pluginId: 'aif-chat',
     composer: { scope: { kind: 'new-thread', projectId: 'proj_clients' }, selection: sectionSelection },
@@ -590,13 +592,15 @@ test('new-thread composer auto-arms Handoff from remembered section mode and doe
       aifMode: () => ({ projectId: 'proj_clients', on: false, configured: null }),
       workflowMode: (input: any) => {
         workflowInputs.push(input);
-        return { projectId: 'proj_clients', mode: 'handoff', scopeKey: 'folder:proj_clients:h1:/workspace/clients/ett22.ru',
-          scopeLevel: 'section', scopeLabel: 'ett22.ru', inherited: false, projectMode: 'off' };
+        return { projectId: 'proj_clients', mode: currentWorkflowMode, scopeKey: 'folder:proj_clients:h1:/workspace/clients/ett22.ru',
+          scopeLevel: 'section', scopeLabel: 'ett22.ru', inherited: false, projectMode: 'off', ...(lastActiveMode ? { lastActiveMode } : {}) };
       },
       setWorkflowMode: (input: any) => {
         savedModes.push(input);
-        return { projectId: 'proj_clients', mode: input.mode ?? 'off', scopeKey: 'folder:proj_clients:h1:/workspace/clients/ett22.ru',
-          scopeLevel: 'section', scopeLabel: 'ett22.ru', inherited: false, projectMode: 'off' };
+        currentWorkflowMode = input.mode ?? 'off';
+        if (currentWorkflowMode !== 'off') lastActiveMode = currentWorkflowMode;
+        return { projectId: 'proj_clients', mode: currentWorkflowMode, scopeKey: 'folder:proj_clients:h1:/workspace/clients/ett22.ru',
+          scopeLevel: 'section', scopeLabel: 'ett22.ru', inherited: false, projectMode: 'off', ...(lastActiveMode ? { lastActiveMode } : {}) };
       },
       prepareHandoffDraft: () => sectionDraft,
       handoffDraft: () => sectionDraft,
@@ -609,18 +613,21 @@ test('new-thread composer auto-arms Handoff from remembered section mode and doe
     assert.equal(slot.inspection.composer.selection?.model, 'old', 'Handoff must keep the user bottom composer model intact');
     assert.equal(savedModes.length, 0, 'auto-arming must not rewrite remembered mode');
 
-    // Manual click turns Handoff off on this draft without wiping Settings Handoff preference, restores prior model, and never re-arms in a loop.
+    // Manual click turns Handoff off, syncs Settings mode to 'off', restores prior model, and never re-arms in a loop.
     fireEvent.click(trigger);
     await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'off'));
-    assert.equal(savedModes.length, 0);
+    await waitFor(() => assert.equal(savedModes.length, 1));
+    assert.equal((savedModes[0] as any).mode, 'off');
     assert.equal(slot.inspection.composer.selection?.model, 'old');
     await act(async () => {});
     assert.equal(trigger.getAttribute('data-mode'), 'off');
     assert.equal(slot.inspection.rpcCalls.filter(c => c.method === 'prepareHandoffDraft').length, 1);
 
-    // Clicking the icon again re-arms Handoff immediately because preferredActiveMode stayed 'handoff'.
+    // Clicking the icon again re-arms Handoff immediately because lastActiveMode stayed 'handoff' and syncs Settings back to 'handoff'.
     fireEvent.click(trigger);
     await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'handoff'));
+    await waitFor(() => assert.equal(savedModes.length, 2));
+    assert.equal((savedModes[1] as any).mode, 'handoff');
     assert.equal(slot.inspection.rpcCalls.filter(c => c.method === 'prepareHandoffDraft').length, 2);
   } finally { slot.lifecycle.unmount(); }
 });
@@ -761,19 +768,28 @@ test('Settings shows Планировщик and expanded Цикл Handoff when m
   } finally { aifSlot.lifecycle.unmount(); window.sessionStorage.clear(); }
 });
 
-test('single ON/OFF icon turns armed thread Handoff off with remember:false so preference stays handoff', async () => {
+test('single ON/OFF icon turns armed thread Handoff off with remember:true so Settings syncs to off and next click re-arms Handoff', async () => {
   const stopCalls: unknown[] = [];
+  const enableCalls: unknown[] = [];
+  let wfMode: 'off' | 'handoff' = 'handoff';
   let hMode: { mode: string; activation: string | null; reason: null; planner: null; previous: null; localAif: null } = { mode: 'armed', activation: 'act_1', reason: null, planner: null, previous: null, localAif: null };
   const slot = renderSlot(modeAction, {}, {
     pluginId: 'aif-chat',
     composer: { scope: { kind: 'thread', threadId: 'thr_keep_h' }, selection: priorHandoffSelection },
     rpc: {
       aifMode: () => modeView(false),
-      workflowMode: () => workflowView('handoff'),
+      workflowMode: () => ({ ...workflowView(wfMode), lastActiveMode: 'handoff' }),
       handoffMode: () => hMode,
       stopHandoff: (input: any) => {
         stopCalls.push(input);
+        wfMode = 'off';
         hMode = { ...hMode, mode: 'off', activation: null };
+        return hMode;
+      },
+      enableHandoff: (input: any) => {
+        enableCalls.push(input);
+        wfMode = 'handoff';
+        hMode = { ...hMode, mode: 'armed', activation: 'act_2' };
         return hMode;
       },
     },
@@ -783,7 +799,11 @@ test('single ON/OFF icon turns armed thread Handoff off with remember:false so p
     await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'handoff'));
     fireEvent.click(trigger);
     await waitFor(() => assert.equal(stopCalls.length, 1));
-    assert.deepEqual(stopCalls[0], { threadId: 'thr_keep_h', toAif: false, remember: false });
+    assert.deepEqual(stopCalls[0], { threadId: 'thr_keep_h', toAif: false, remember: true });
+    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'off'));
+    fireEvent.click(trigger);
+    await waitFor(() => assert.equal(enableCalls.length, 1));
+    await waitFor(() => assert.equal(trigger.getAttribute('data-mode'), 'handoff'));
   } finally { slot.lifecycle.unmount(); }
 });
 

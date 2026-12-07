@@ -496,6 +496,18 @@ test('setWorkflowMode in an open thread arms Handoff immediately and flags mid-t
     assert.equal(aif.on, false);
     assert.equal(aif.needsActivation, undefined);
 
+    // Turning Handoff off via composer icon syncs workflowMode to 'off' while preserving lastActiveMode='handoff'.
+    await rpc('stopHandoff', { threadId: 'thr_sync', toAif: false, remember: true });
+    const afterOff = await rpc('workflowMode', { threadId: 'thr_sync' }) as any;
+    assert.equal(afterOff.mode, 'off');
+    assert.equal(afterOff.lastActiveMode, 'handoff');
+
+    // Re-enabling Handoff syncs workflowMode back to 'handoff'.
+    await rpc('enableHandoff', { threadId: 'thr_sync', previous: planner });
+    const afterOn = await rpc('workflowMode', { threadId: 'thr_sync' }) as any;
+    assert.equal(afterOn.mode, 'handoff');
+    assert.equal(afterOn.lastActiveMode, 'handoff');
+
     // Switching Settings back to AI Factory disarms Handoff and re-flags needsActivation.
     await rpc('setWorkflowMode', { threadId: 'thr_sync', mode: 'aif' });
     hm = await rpc('handoffMode', { threadId: 'thr_sync' }) as any;
