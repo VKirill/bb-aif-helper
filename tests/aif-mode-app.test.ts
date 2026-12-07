@@ -1102,3 +1102,49 @@ test('HandoffRunCard shows clear pipeline stepper, live background badge, Russia
     assert.equal(workerBtn.getAttribute('title'), 'Открыть фоновый тред thr_6iux5babuc');
   } finally { slot.lifecycle.unmount(); }
 });
+
+test('paused HandoffRunCard offers context-aware recovery presets with a Recommended badge and populates the resume comment on click', async () => {
+  const banner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
+  const calls: unknown[] = [];
+  const slot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_dirty_pause' } },
+    rpc: {
+      aifMode: () => modeView(false),
+      handoffMode: () => ({
+        mode: 'active', activation: 'act_d', reason: null, planner: null, previous: null, localAif: null,
+        research: { explore: true, grilling: true, exploreModel: null, offered: false, environmentId: 'env_1' },
+      }),
+      handoffStatus: () => ({
+        id: 'run_d', threadId: 'thr_dirty_pause', projectId: 'proj_test', environmentId: 'env_1', hostId: 'h1',
+        phase: 'planning', revision: 7, active: true, stopping: false, request: 'фича',
+        question: null, reason: 'Перед группой нужно разобрать изменения: AGENTS.md', taskId: null, planVersion: 'v1', candidate: null,
+        verifyRound: 0, verifyLimit: 3, reviewRound: 0, reviewLimit: 3,
+      }),
+      handoffOutcome: () => ({ manual: true, summary: null, sources: [] }),
+      handoffAttempts: () => [],
+      outcomeAction: (input: unknown) => { calls.push(input); return {}; },
+    },
+  });
+  try {
+    await slot.findByText(/В папке есть незакоммиченные правки \(AGENTS\.md\)/);
+    const group = slot.getByRole('group', { name: 'Варианты продолжения' });
+    const recommendedBtn = within(group).getByRole('button', { name: /Закоммитил AGENTS\.md.*Рекомендуемый/ });
+    const input = slot.getByRole('textbox', { name: 'Описание исправления' }) as HTMLInputElement;
+    assert.equal(input.placeholder, 'Комментарий к возобновлению (или выберите вариант выше)');
+    const resumeBtn = slot.getByRole('button', { name: 'Возобновить после разбора' }) as HTMLButtonElement;
+    assert.equal(resumeBtn.disabled, true);
+
+    fireEvent.click(recommendedBtn);
+    assert.match(input.value, /Закоммитил изменения \(AGENTS\.md\)/);
+    assert.equal(recommendedBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(resumeBtn.disabled, false);
+
+    fireEvent.click(resumeBtn);
+    await waitFor(() => assert.equal(calls.length, 1));
+    assert.deepEqual(calls[0], {
+      threadId: 'thr_dirty_pause', runId: 'run_d', revision: 7, action: 'restart',
+      comment: 'Закоммитил изменения (AGENTS.md), папка чистая — можно продолжать.',
+    });
+  } finally { slot.lifecycle.unmount(); }
+});

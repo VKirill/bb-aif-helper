@@ -8,6 +8,7 @@ import { rpcContract, type ChipScoringInput, type ChipScoringView, type Delegati
 import { CHECKER_ROLES, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
 import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessHelp, type SkippableStepId } from './readiness.ts';
 import { parseReplyGate } from './gate.ts';
+import { handoffRecoveryGuidance } from './lib/handoff-recovery.ts';
 import { checkHelp, rowActions, supplementaryChecks, toolHelp } from './check-actions.ts';
 import { updateInVersionDetails, VERSION_TTL } from './versions.ts';
 import { contextSetupInDetails } from './workflow.ts';
@@ -3266,60 +3267,101 @@ function HandoffRunCard() {
         </div>
       )}
       {['done','verified'].includes(current.phase) && outcome?.summary && <p className="m-0 break-words text-xs text-muted-foreground">{outcome.summary}</p>}
-      {outcome && (current.phase==='done'||outcome.manual) && <div className="flex flex-col gap-2">
-        <Input aria-label="Описание исправления" placeholder="Task N и описание исправления" value={comment} onChange={event=>setComment(event.target.value)} />
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(current.phase==='done'?['approve_done','request_changes'] as const:['restart'] as const).map(action=>
-            <Button key={action} size="sm" variant={action==='approve_done' ? 'default' : 'outline'} disabled={action!=='approve_done'&&!comment.trim()} onClick={async()=>{
-              try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment});setComment('');setError('');}
-              catch(e){setError(e instanceof Error?e.message:String(e));}
-            }}>{{approve_done:'Подтвердить результат',request_changes:'Запросить изменения',restart:'Возобновить после разбора'}[action]}</Button>)}
-          {current.phase === 'done' && (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={repeating}
-              onClick={async () => {
-                if (repeating) return;
-                const selected = composer.selection;
-                if (!selected?.providerId) {
-                  setError('Для повтора цикла Handoff выберите провайдера и модель в поле ввода.');
-                  return;
-                }
-                setRepeating(true);
-                setError('');
-                try {
-                  await rpc.call('outcomeAction', { threadId, runId: current.id, revision: current.revision, action: 'approve_done', comment: '' });
-                  try {
-                    await rpc.call('enableHandoff', {
-                      threadId,
-                      previous: selected.model ? {
-                        providerId: selected.providerId,
-                        model: selected.model,
-                        reasoningLevel: selected.reasoningLevel ?? null,
-                        ...(selected.serviceTier ? { serviceTier: selected.serviceTier } : {}),
-                      } : null,
-                    });
-                  } catch (e) {
-                    const msg = e instanceof Error ? e.message : String(e);
-                    toast.error(`Результат подтверждён, но не удалось запустить новый цикл Handoff: ${msg}`);
-                  }
-                  setComment('');
-                  await modeQuery.refetch();
-                } catch (e) {
-                  setError(e instanceof Error ? e.message : String(e));
-                } finally {
-                  setRepeating(false);
-                }
-              }}
-            >
-              Повторить цикл Handoff
-            </Button>
+      {outcome && (current.phase==='done'||outcome.manual) && (() => {
+        const guidance = current.phase !== 'done' && outcome.manual
+          ? handoffRecoveryGuidance(current.reason, current.phase, current.taskId)
+          : null;
+        return <div className="flex flex-col gap-2">
+          {guidance && (
+            <div className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted/35 p-2">
+              <p className="m-0 text-xs leading-snug text-muted-foreground">{guidance.hint}</p>
+              <div role="group" aria-label="Варианты продолжения" className="flex flex-wrap items-center gap-1.5">
+                {guidance.options.map(opt => {
+                  const selected = comment.trim() === opt.comment.trim();
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => setComment(opt.comment)}
+                      className={cn(
+                        'inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-left text-xs transition-colors',
+                        selected
+                          ? 'border-primary bg-primary/12 font-medium text-foreground'
+                          : 'border-border/80 bg-card text-foreground hover:bg-muted',
+                      )}
+                    >
+                      <span className="truncate">{opt.label}</span>
+                      {opt.recommended && (
+                        <span className="shrink-0 rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                          Рекомендуемый
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           )}
-        </div>
-        {error && <span role="alert">{error}</span>}
-      </div>}
+          <Input
+            aria-label="Описание исправления"
+            placeholder={guidance ? guidance.placeholder : 'Task N и описание исправления'}
+            value={comment}
+            onChange={event=>setComment(event.target.value)}
+          />
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(current.phase==='done'?['approve_done','request_changes'] as const:['restart'] as const).map(action=>
+              <Button key={action} size="sm" variant={action==='approve_done' || (action==='restart' && !!comment.trim()) ? 'default' : 'outline'} disabled={action!=='approve_done'&&!comment.trim()} onClick={async()=>{
+                try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment});setComment('');setError('');}
+                catch(e){setError(e instanceof Error?e.message:String(e));}
+              }}>{{approve_done:'Подтвердить результат',request_changes:'Запросить изменения',restart:'Возобновить после разбора'}[action]}</Button>)}
+            {current.phase === 'done' && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={repeating}
+                onClick={async () => {
+                  if (repeating) return;
+                  const selected = composer.selection;
+                  if (!selected?.providerId) {
+                    setError('Для повтора цикла Handoff выберите провайдера и модель в поле ввода.');
+                    return;
+                  }
+                  setRepeating(true);
+                  setError('');
+                  try {
+                    await rpc.call('outcomeAction', { threadId, runId: current.id, revision: current.revision, action: 'approve_done', comment: '' });
+                    try {
+                      await rpc.call('enableHandoff', {
+                        threadId,
+                        previous: selected.model ? {
+                          providerId: selected.providerId,
+                          model: selected.model,
+                          reasoningLevel: selected.reasoningLevel ?? null,
+                          ...(selected.serviceTier ? { serviceTier: selected.serviceTier } : {}),
+                        } : null,
+                      });
+                    } catch (e) {
+                      const msg = e instanceof Error ? e.message : String(e);
+                      toast.error(`Результат подтверждён, но не удалось запустить новый цикл Handoff: ${msg}`);
+                    }
+                    setComment('');
+                    await modeQuery.refetch();
+                  } catch (e) {
+                    setError(e instanceof Error ? e.message : String(e));
+                  } finally {
+                    setRepeating(false);
+                  }
+                }}
+              >
+                Повторить цикл Handoff
+              </Button>
+            )}
+          </div>
+          {error && <span role="alert">{error}</span>}
+        </div>;
+      })()}
       {current.phase==='implementing' && outcome?.coordinatorTask && <div className="flex flex-col gap-1.5">
         <p className="m-0 text-xs">Task {outcome.coordinatorTask.id} · {outcome.coordinatorTask.title}</p>
         <Input aria-label="Результат действия владельца" value={comment} onChange={event=>setComment(event.target.value)} />
