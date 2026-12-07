@@ -8,7 +8,7 @@ import { matchCommandEvidence, sameWorkspaceDir } from './handoff-commands.ts';
 import { taskCheckCommands } from './handoff-plan.ts';
 import {gateFacts,verifyCriteria,verifyOutcome,type GateAttempt} from './handoff-gates.ts';
 import { handoffWorkerHeader } from './handoff-settings.ts';
-import { compactReviewDiff, reviewVerdict, type ReviewPacket, type SavedReview } from './handoff-review.ts';
+import { compactReviewDiff, diffStatSummary, reviewVerdict, type ReviewPacket, type SavedReview } from './handoff-review.ts';
 
 type Attempt={rowid:number;id:string;state:string;threadId:string;turnId:string;environmentId:string;taskId:string;role:string};
 type Evidence={seq:number;command:string;cwd:string;exitCode:number;outputRef:string;report:{file:string;hash:string}|null};
@@ -189,7 +189,9 @@ export class HandoffResults {
             ...commands,
             ...criteria.map(({task}) => `Task ${task.id} criteria: ${task.detail}`),
             'Changed files: ' + delta.files.join(', '),
-            compactReviewDiff(delta.diff, delta.files, 40_000),
+            c.settings.git
+              ? 'Changed summary (inspect details on demand with git diff / Read):\n' + diffStatSummary(delta.diff, delta.files, 4_000)
+              : (delta.diff.length <= 8_000 ? delta.diff : compactReviewDiff(delta.diff, delta.files, 16_000)),
             'If a standard report file was written, end your reply with `HANDOFF_REPORT <relative-path>`.',
           ].join('\n')});
         return;

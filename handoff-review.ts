@@ -7,7 +7,7 @@ import { GateLedger,attributeRework,gateFacts,normalizeSha,taskIdNum,type GateAt
 import type { HandoffStore } from './handoff-store.ts';
 import { checksByPhase,matchCommandEvidence } from './handoff-commands.ts';
 import { reportBlock } from './handoff-plan-model.ts';
-import { checkCommands, handoffWorkerHeader, skillPrefix } from './handoff-settings.ts';
+import { checkCommands, compactBrief, handoffWorkerHeader, skillPrefix } from './handoff-settings.ts';
 import type { ResultContext } from './handoff-results.ts';
 import type { HandoffRun,GateResult } from './model.ts';
 
@@ -38,14 +38,16 @@ export function reviewSource(role:Role,a:GateAttempt,run:HandoffRun,files:string
   if(parsed.gate?.blockers.some(b=>!result.items.some(f=>prefixedId(role,f.id)===prefixedId(role,b.id)))){
     throw new Error('Не хватает материалов по блокеру '+role+'.');
   }
-  if(role==='review'&&files.some(f=>!result.changes.some(v=>v.file===f&&tasks.includes(v.taskId))))throw new Error('Не все изменения сопоставлены с задачей.');
+  if(role==='review'&&result.changes.some(v=>!tasks.includes(v.taskId)))throw new Error('Не все изменения сопоставлены с задачей.');
   return {role,attempt:a.id,thread:a.threadId,gate:parsed.gate,draft:result};
 }
 export function reviewRoles(files:string[],behavior:boolean,tests:boolean,security:boolean):Role[]{
   const testChanges=files.some(f=>/(^|\/)(__tests__|tests?|spec)(\/|$)|[._-](test|spec)[._-]/i.test(f));
   return ['review',...(tests&&(behavior||testChanges)?['tests' as const]:[]),...(security?['security' as const]:[])];
 }
-const format='Before the final gate, return a fenced `handoff-review` JSON block `{candidate, round, observations, changes, items}`. `changes`: `[{file, taskId, reason, behavior}]` for every changed path. `items`: `[{id, section, text, files, input, expected, actual, impact, evidence, mandatory, basisFiles, taskIds?}]`. For every defect list responsible task IDs in `taskIds`; `section` is `"critical"` or `"suggestion"`. For previously reported findings that are now fixed, return `resolved: [{id, evidence, basisFiles}]` reusing the stable ID from history with concrete evidence on the current candidate. For PASS set `suggested_next.command` to `null`. Reuse previous finding IDs and include every gate blocker with its exact ID and evidence. The `tests` role ends with the `handoff-review` block.';
+const REVIEW_DIFF_SCOPE_RULE =
+  "Review scope rule: review ONLY code that changed as part of this task's implementation (the diff introduced by the current plan's tasks). Do NOT audit unrelated files, pre-existing code paths, or broader project concerns. Ignore pre-existing issues unless they are directly aggravated by the change. Your job is to validate the delta, not the whole codebase.";
+const format='Before the final gate, return a fenced `handoff-review` JSON block `{candidate, round, observations, changes?, items, resolved?}`. `changes` is optional: include `[{file, taskId, reason, behavior}]` only for files whose task mapping is ambiguous or that alter runtime behavior (do NOT enumerate routine plan-mapped files). `items`: `[{id, section, text, files, input, expected, actual, impact, evidence, mandatory, basisFiles, taskIds?}]`. For every defect list responsible task IDs in `taskIds`; `section` is `"critical"` or `"suggestion"`. For previously reported open findings that are now fixed, return `resolved: [{id, evidence, basisFiles}]` reusing the exact ID with concrete evidence on the current candidate. For PASS set `suggested_next.command` to `null`. Include every gate blocker with its exact ID and evidence. The `tests` role ends with the `handoff-review` block.';
 type Helper=(operation:'prepare'|'finish',value:unknown)=>Promise<unknown>;
 type CommitOutcome={status:'not_required'|'not_applicable'|'no_changes'|'committed';sha:string|null};
 export function savedCommitOutcome(task:{executionOwner?:string;autoQueueCommitStatus?:string|null;commitSha?:string|null}|null,git:boolean):CommitOutcome|null{
@@ -249,30 +251,107 @@ function compactValidationItems(items: Finding[]): string {
   })));
 }
 
-function compactReports(reports: unknown[]): string {
-  const full = JSON.stringify(reports);
-  if (full.length <= REVIEW_REPORTS_BUDGET) return full;
-  return JSON.stringify(reports.map(r => {
-    if (!r || typeof r !== 'object') return r;
-    const rec = r as { taskId?: unknown; threadId?: unknown; value?: unknown };
-    const value = typeof rec.value === 'string' && rec.value.length > 800
-      ? rec.value.slice(0, 800) + '…'
-      : rec.value;
-    return { ...rec, value };
+export function diffStatSummary(diff: string, files: string[], maxChars = 8_000): string {
+  const rawChunks = splitDiffChunks(diff);
+  const parsed = rawChunks.map(chunk => {
+    const file = diffChunkFile(chunk);
+    const binary = BINARY_CHUNK_RE.test(chunk);
+    let added = 0, removed = 0;
+    if (!binary) {
+      for (const line of chunk.split('\n')) {
+        if (line.startsWith('+') && !line.startsWith('+++')) added++;
+        else if (line.startsWith('-') && !line.startsWith('---')) removed++;
+      }
+    }
+    return { file, added, removed, binary, lock: LOCKFILE_RE.test(file) };
+  });
+  const seen = new Set(parsed.map(p => p.file));
+  const lines = [
+    ...parsed.map(p => {
+      if (p.binary && p.lock) return `- ${p.file} (binary, lockfile)`;
+      if (p.binary) return `- ${p.file} (binary)`;
+      return `- ${p.file} (+${p.added}/-${p.removed}${p.lock ? ', lockfile' : ''})`;
+    }),
+    ...files.filter(f => !seen.has(f)).map(f => `- ${f}`),
+  ];
+  const out = lines.join('\n');
+  return out.length <= maxChars ? out : out.slice(0, maxChars - 40) + `\n… [${lines.length} files total]`;
+}
+
+export function focusReviewDiff(diff: string, files: string[], focusFiles: Set<string>, maxChars = 30_000): string {
+  if (!focusFiles.size) return compactReviewDiff(diff, files, maxChars);
+  const lines = diff.split('\n');
+  const hasHeaders = lines.some(line => DIFF_HEADER_RE.test(line) || /^--- (?:a\/|\/dev\/null)/.test(line));
+  if (!hasHeaders) return diff.length <= maxChars ? diff : diff.slice(0, maxChars);
+  const rawChunks = splitDiffChunks(diff);
+  const matched = rawChunks
+    .map(chunk => ({ file: diffChunkFile(chunk), chunk, binary: BINARY_CHUNK_RE.test(chunk), lock: LOCKFILE_RE.test(diffChunkFile(chunk)) }))
+    .filter(item => focusFiles.has(item.file) && !item.binary && !item.lock);
+  if (!matched.length) return compactReviewDiff(diff, files, maxChars, focusFiles);
+  const header = `[Focused diff: ${matched.length} finding file(s) out of ${files.length || rawChunks.length} changed. Read any other file directly in the workspace.]\n` + diffStatSummary(diff, files, 4_000);
+  let budget = maxChars - header.length - 120;
+  if (budget <= 1000) return header.slice(0, maxChars);
+  const included: string[] = [];
+  for (const item of matched) {
+    if (budget <= 0) break;
+    if (item.chunk.length <= budget) {
+      included.push(item.chunk);
+      budget -= item.chunk.length + 2;
+    } else if (budget > 800) {
+      included.push(item.chunk.slice(0, budget - 80) + `\n... [truncated for ${item.file}; read directly in the workspace]`);
+      budget = 0;
+    }
+  }
+  return [header, ...included].join('\n\n');
+}
+
+export { compactBrief };
+
+export function compactFindingHistory(rows: Array<{ version: string; value: string }>, maxChars = 12_000): string {
+  const latest = new Map<string, { finding: Finding; decision: Decisions[number] | null }>();
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.value) as { finding?: Finding; decision?: Decisions[number] | null };
+      if (parsed?.finding?.id) latest.set(parsed.finding.id, { finding: parsed.finding, decision: parsed.decision ?? null });
+    } catch {}
+  }
+  const open: Array<{ id: string; section: string; files: string[]; text: string }> = [];
+  const resolvedIds: string[] = [];
+  for (const [id, entry] of latest) {
+    if (entry.decision?.assessment === 'NOT_REAL') resolvedIds.push(id);
+    else open.push({ id, section: entry.finding.section, files: entry.finding.files, text: entry.finding.text.slice(0, 300) });
+  }
+  const out = JSON.stringify({ open, resolvedIds });
+  return out.length <= maxChars ? out : JSON.stringify({ open: open.map(({ id, section, files }) => ({ id, section, files })), resolvedIds });
+}
+
+function compactReports(reports: Array<{ taskId?: unknown; threadId?: unknown; value?: unknown }>): string {
+  const byTask = new Map<string, { taskId?: unknown; threadId?: unknown; value?: unknown }>();
+  for (const r of reports) {
+    if (!r || typeof r !== 'object') continue;
+    byTask.set(String(r.taskId ?? r.threadId ?? byTask.size), r);
+  }
+  const latest = [...byTask.values()].map(rec => ({
+    taskId: rec.taskId,
+    threadId: rec.threadId,
+    value: typeof rec.value === 'string' && rec.value.length > 400 ? rec.value.slice(0, 400) + '…' : rec.value,
   }));
+  const encoded = JSON.stringify(latest);
+  return encoded.length <= 8_000 ? encoded : JSON.stringify(latest.map(({ taskId, threadId }) => ({ taskId, threadId })));
 }
 
 function compactTasks(tasks: Array<{ id: number; title: string; files: string[]; dependsOn: number[]; done: boolean; kind: string; detail?: string }>): string {
-  const full = JSON.stringify(tasks);
-  if (full.length <= 12_000) return full;
-  return JSON.stringify(tasks.map(({ id, title, files, dependsOn, done, kind }) => ({ id, title, files, dependsOn, done, kind })));
+  const slim = tasks.map(({ id, title, files, dependsOn, done, kind }) => ({ id, title, files, dependsOn, done, kind }));
+  const full = JSON.stringify(slim);
+  if (full.length <= 8_000) return full;
+  return JSON.stringify(slim.map(({ id, title, done, kind }) => ({ id, title, done, kind })));
 }
 
 function compactVerifyReport(report: string): string {
-  if (report.length <= 6_000) return report;
-  const stripped = report.replace(/```handoff-verify[\s\S]*?```/g, '[handoff-verify JSON omitted for brevity; all criteria verified by coordinator]');
-  if (stripped.length <= 6_000) return stripped;
-  return stripped.slice(0, 3_500) + '\n… [truncated]\n' + stripped.slice(-2_200);
+  if (report.length <= 4_000) return report;
+  const stripped = report.replace(/```handoff-verify[\s\S]*?```/g, '[handoff-verify JSON omitted; criteria verified by coordinator]');
+  if (stripped.length <= 4_000) return stripped;
+  return stripped.slice(0, 2_000) + '\n… [truncated]\n' + stripped.slice(-1_800);
 }
 
 export class HandoffReview extends GateLedger{
@@ -287,12 +366,14 @@ export class HandoffReview extends GateLedger{
     const cached=current&&this.read<ReviewPacket>(run,'review_packet',current.id);
     if(cached?.candidate===run.candidate && reviewChecks.every(cmd=>cached.sources[0]?.checks?.some(f=>f.command===cmd)))return cached;
     const previous=this.read<{candidate:string;round:number}>(run,'review','previous');
-    const history=this.db.prepare("SELECT version,value FROM handoff_versions WHERE runId=? AND kind='finding' ORDER BY rowid").all(run.id);
-    const reports=this.db.prepare("SELECT a.taskId,a.threadId,r.value FROM handoff_attempts a JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.role='coder' ORDER BY a.rowid").all(run.id);
+    const history=this.db.prepare("SELECT version,value FROM handoff_versions WHERE runId=? AND kind='finding' ORDER BY rowid").all(run.id) as Array<{version:string;value:string}>;
+    const reports=this.db.prepare("SELECT a.taskId,a.threadId,r.value FROM handoff_attempts a JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.role='coder' ORDER BY a.rowid").all(run.id) as Array<{taskId:string|null;threadId:string|null;value:string}>;
     const taskIds=m.tasks.filter(t=>t.kind==='code').map(t=>String(t.id));
     const sources:Source[]=[];
     for(const role of ['review','tests','security'] as const){
-      const behavior=sources[0]?.draft.changes.some(f=>f.behavior)??false;
+      const behavior=sources[0]?.draft.changes.length
+        ? sources[0].draft.changes.some(f=>f.behavior)
+        : delta.files.some(f=>!/\.(?:md|txt|rst|adoc|lock|ya?ml)$/i.test(f));
       if(!reviewRoles(delta.files,behavior,c.settings.tests,c.settings.security).includes(role))continue;
       const attempt=this.attempt(run,role,run.reviewRound);
       if(!attempt){
@@ -300,29 +381,42 @@ export class HandoffReview extends GateLedger{
         const selection=role==='review'?c.settings.reviewer:role==='tests'?c.settings.testsModel:c.settings.securityModel;
         if(!selection)throw new Error('Не выбрана модель '+role+'.');
         const instructions={
-          review:`${checkCommands(c.settings).review} in draft-preparation mode. Hand off the draft to the coordinator before prepare/dispatch/finish — Handoff orchestrates all additional roles. Map every changed file to its Task ID and review for correctness, regression risks, performance, and maintainability.`,
+          review:`${checkCommands(c.settings).review} in draft-preparation mode. Hand off the draft to the coordinator before prepare/dispatch/finish — Handoff orchestrates all additional roles. Review changed code for correctness, regression risks, performance, and maintainability.`,
           tests:'Audit test quality. Report protected behaviors, real defects, prior coverage, weakened assertions, excessive mocking, and coverage gaps. Compare existing checks before and after the change.',
           security:`Perform a read-only static security audit using ${skillPrefix(selection.providerId)}aif-security-checklist on the changed code and diff (auth, validation, secrets, injection, unsafe shell/file handling). `+(c.settings.git?'Use available project evidence.':'Git is disabled — skip scripts/audit.sh and all Git commands (tracking .env is not applicable); verify all remaining applicable criteria against the workspace snapshot.'),
         };
+        const diffSection = c.settings.git
+          ? [
+              'Changed files (use git diff / Read / Grep on demand in the workspace; start with high-risk logic, state, auth, and migrations; skip lockfiles and binaries):',
+              diffStatSummary(delta.diff, delta.files),
+            ]
+          : [
+              'Diff / changes (Git is disabled; read files directly in the workspace for full context):',
+              delta.diff.length <= 8_000 ? delta.diff : compactReviewDiff(delta.diff, delta.files, 24_000),
+            ];
+        const prevDiffSection = previous
+          ? (c.settings.git
+              ? [`Changed since Review ${previous.round}:`, diffStatSummary(previousDiff!.diff, previousDiff!.files, 4_000)]
+              : [`Changes since Review ${previous.round}:`, previousDiff!.diff.length <= 8_000 ? previousDiff!.diff : compactReviewDiff(previousDiff!.diff, previousDiff!.files, 12_000)])
+          : [];
         const message=[
           instructions[role],
           ...handoffWorkerHeader(run.id, c.root, { readOnly: true }),
+          REVIEW_DIFF_SCOPE_RULE,
           'Do not spawn child roles or modify any files.',
           `Original request: ${run.request}`,
           `Context refs: ${JSON.stringify(run.contextRefs)}`,
-          `Brief: ${JSON.stringify(c.brief)}`,
+          `Brief: ${compactBrief(c.brief)}`,
           `Plan: @${m.entry} · document set version ${m.version}`,
-          'Plan file SHA-256 checksums: '+JSON.stringify(m.documents.map(d=>({file:d.path,sha256:createHash('sha256').update(d.text).digest('hex')}))),
           `Tasks: ${compactTasks(m.tasks)}`,
           `Verification criteria: ${m.verification}`,
-          `Author reports: ${compactReports(reports)}`,
+          `Author reports (latest per task): ${compactReports(reports)}`,
           `Verify (${verifier.threadId}): ${compactVerifyReport(verifier.value)}`,
           `Snapshots: ${base} → ${run.candidate} · Review round ${run.reviewRound}`,
-          'Diff summary / changes:',
-          compactReviewDiff(delta.diff,delta.files,REVIEW_DIFF_BUDGET),
-          `Previous findings: ${JSON.stringify(history)}`,
-          ...(previous?[`Changes since Review ${previous.round}:`,compactReviewDiff(previousDiff!.diff,previousDiff!.files,REVIEW_PREVIOUS_DIFF_BUDGET)]:[]),
-          ...sources.map(s=>s.role+': '+JSON.stringify(s.draft)),
+          ...diffSection,
+          `Previous findings (deduplicated): ${compactFindingHistory(history)}`,
+          ...prevDiffSection,
+          ...sources.map(s=>s.role+': '+JSON.stringify({ observations: s.draft.observations, items: s.draft.items.map(i => ({ id: i.id, section: i.section, files: i.files, text: i.text })) })),
           format,
           ...(role==='review'&&reviewChecks.length?[`Commands explicitly assigned to Review by the plan. Run each VERBATIM as its own shell call in ${c.root} (WITHOUT pipes | tail / | grep or redirects > /tmp/...) and include the outcome in your report:`,...reviewChecks]:[]),
           'Types: `observations` and `changes[].taskId` are strings, `changes[].behavior` and `items[].mandatory` are booleans, `items[].taskIds` is a number array.',
@@ -387,12 +481,12 @@ export class HandoffReview extends GateLedger{
           items.push({...old.finding,text:old.finding.text+' (confidence: low)'});
       }
       const focusFiles=new Set(items.flatMap(item=>[...item.files,...item.basisFiles]));
-      const validationDiff=compactReviewDiff(packet.diff,packet.files,REVIEW_DIFF_BUDGET,focusFiles);
+      const validationDiff=focusReviewDiff(packet.diff,packet.files,focusFiles,30_000);
       const sha=createHash('sha256').update(validationDiff).digest('hex');
       prepared=preparedSchema.parse(await c.helper('prepare',{review:{items,reviewed_files:packet.files,
         uncertainty:packet.sources.some(s=>s.gate?.status==='warn'&&!s.draft.items.length)},diff:validationDiff,
         source:{mode:'snapshot',base:packet.base,candidate:packet.candidate,files:packet.files,diff:{sha256:sha,bytes:Buffer.byteLength(validationDiff)}},
-        project_context:run.request+'\n'+JSON.stringify(c.brief),validator:{available:false,read_only_enforced:false},lenses:c.settings.coupling?['coupling']:[]}));
+        project_context:run.request+'\n'+compactBrief(c.brief),validator:{available:false,read_only_enforced:false},lenses:c.settings.coupling?['coupling']:[]}));
       this.save(run,'review_prepared',key,prepared);
     }
     const items=prepared.review.items;
@@ -539,7 +633,17 @@ export class HandoffReview extends GateLedger{
         if(!open.has(blocker.id))scopes.push({id:blocker.id,taskIds:undefined,files:blocker.file?[blocker.file]:[]});
       }
       const scope=attributeRework(m,scopes,packet.sources.filter(source=>source.role==='review').flatMap(source=>source.draft.changes));
-      const report=[result.bbReply.output,JSON.stringify(packet.sources),JSON.stringify(result.decisions)].join('\n');
+      const blockingSnapshot=[...open.values()].map(item=>({
+        id:item.id,section:item.section,files:item.files,text:item.text,
+        expected:item.expected,actual:item.actual,evidence:item.evidence,taskIds:item.taskIds,
+      }));
+      const failedChecks=packet.sources.flatMap(s=>(s.checks??[]).filter(ch=>ch.exit!==0).map(ch=>({command:ch.command,exit:ch.exit})));
+      const report=[
+        'BLOCKING_FINDINGS_SNAPSHOT:',
+        JSON.stringify(blockingSnapshot,null,2),
+        ...(failedChecks.length?['FAILED_REVIEW_CHECKS: '+JSON.stringify(failedChecks)]:[]),
+        ...(result.decisions.length?['VALIDATOR_DECISIONS: '+JSON.stringify(result.decisions.filter(d=>d.assessment!=='NOT_REAL'))]:[]),
+      ].join('\n');
       const ambiguous=scope.unresolved.length||!scope.taskIds.length;
       if(ambiguous||verdict.decision==='manual_review_required'){
         const reason=(ambiguous?'Укажите Task N для исправления Review. ':'')+verdict.reason;

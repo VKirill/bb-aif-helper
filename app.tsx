@@ -2501,11 +2501,28 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
   const busy = composerBusy || !!data && !['idle', 'error'].includes(data.threadState);
   if (!data?.items.length && !data?.gate && !data?.gateError && !error && !notice) return null;
   return <section className="aif-suggestions" aria-label="Предложенные команды AI Factory">
-    {(data?.gate || data?.gateError) && <div className={`aif-message-gate${data.gate?.blocking || data.gateError ? ' aif-message-gate-blocking' : ''}`} role="group" aria-label="Gate из последнего ответа">
-      {data.gate && <><div className="aif-message-gate-heading">
-        <strong>{data.gate.gate} · {data.gate.status.toUpperCase()} в ответе</strong>
-        <span>{!data.gateError && data.gate.blocking ? 'Блокирует следующий этап' : data.gateError || data.gateWarning ? 'Переход не подтверждён' : 'Не блокирует'}</span>
-      </div>
+    {(data?.gate || data?.gateError) && <details className={`group/gate aif-message-gate${data.gate?.blocking || data.gateError ? ' aif-message-gate-blocking' : ''}`} role="group" aria-label="Gate из последнего ответа">
+      <summary className="aif-message-gate-summary">
+        <span className="aif-message-gate-title">
+          <Icon name="ChevronRight" className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-open/gate:rotate-90" aria-hidden="true" />
+          {data.gate ? (
+            <>
+              <strong>{data.gate.gate} · {data.gate.status.toUpperCase()} в ответе</strong>
+              {data.gate.blockers.length > 0 && <span className="aif-muted">· {data.gate.blockers.length} бл.</span>}
+              {data.gate.affected_files.length > 0 && <span className="aif-muted">· {data.gate.affected_files.length} ф.</span>}
+            </>
+          ) : (
+            <strong>Некорректный gate</strong>
+          )}
+        </span>
+        <span className="aif-message-gate-status">
+          {data.gate
+            ? (!data.gateError && data.gate.blocking ? 'Блокирует следующий этап' : data.gateError || data.gateWarning ? 'Переход не подтверждён' : 'Не блокирует')
+            : 'Ошибка формата'}
+        </span>
+      </summary>
+      <div className="aif-message-gate-body">
+      {data.gate && <>
         <p className="aif-muted aif-small">Заявленный результат из чата. Актуальность отчёта для текущих файлов проверяет владелец workflow.</p>
         {data.gate.blockers.length ? <details className="group min-w-0" open>
           <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-md py-0.5 text-xs font-medium text-foreground outline-none hover:text-foreground/80 focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
@@ -2525,7 +2542,8 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
       </>}
       {data.gateError && <p className="aif-error" role="alert">Некорректный gate: {data.gateError}</p>}
       {data.gateWarning && <p className="aif-muted aif-small" role="note">Формат ответа: {data.gateWarning}</p>}
-    </div>}
+      </div>
+    </details>}
     {!!data?.items.length && (() => {
       const scored = data.items.some(i => typeof i.probability === 'number');
       const items = scored ? [...data.items].sort((a, b) => (b.probability ?? -1) - (a.probability ?? -1)) : data.items;
@@ -3120,7 +3138,7 @@ function HandoffRunCard() {
   const navigate=useBbNavigate();
   const rpc = useRpc<typeof rpcContract>();
   const compact = useIsCompactViewport();
-  const [mobileExpanded, setMobileExpanded] = useState(false);
+  const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
   const [savingResearch,setSavingResearch] = useState(false);
   const [repeating,setRepeating] = useState(false);
   const [fixingRecovery,setFixingRecovery] = useState(false);
@@ -3129,7 +3147,7 @@ function HandoffRunCard() {
   const [error,setError] = useState('');
   const composer = useComposer();
   const threadId = composer.scope.kind === 'thread' ? composer.scope.threadId : '';
-  useEffect(() => { setMobileExpanded(false); }, [threadId]);
+  useEffect(() => { setExpandedOverride(null); }, [threadId]);
   const input = { threadId };
   const modeQuery = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input, enabled: !!threadId });
   const mode = modeQuery.data;
@@ -3165,7 +3183,7 @@ function HandoffRunCard() {
     : mode.research && mode.mode === 'armed'
       ? researchStage(mode.research)
       : undefined;
-  const expanded = !compact || mobileExpanded;
+  const expanded = expandedOverride !== null ? expandedOverride : !compact;
   const activeWorkers = (attempts ?? []).filter(a => ['sent', 'reserved', 'uncertain'].includes(a.state));
   const needsDecision = !!(current && (
     current.phase === 'done'
@@ -3235,20 +3253,18 @@ function HandoffRunCard() {
             {statusPill.label}
           </span>
         )}
-        {compact && (
-          <button
-            type="button"
-            aria-expanded={mobileExpanded}
-            aria-label={mobileExpanded ? 'Свернуть панель Handoff' : 'Развернуть панель Handoff'}
-            onClick={() => setMobileExpanded(v => !v)}
-            className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <Icon name={mobileExpanded ? 'ChevronUp' : 'ChevronDown'} className="size-3.5" aria-hidden="true" />
-          </button>
-        )}
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-label={expanded ? 'Свернуть панель Handoff' : 'Развернуть панель Handoff'}
+          onClick={() => setExpandedOverride(prev => !(prev !== null ? prev : !compact))}
+          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <Icon name={expanded ? 'ChevronUp' : 'ChevronDown'} className="size-3.5" aria-hidden="true" />
+        </button>
       </div>
     </div>
-    {expanded && <div className={cn('flex min-w-0 flex-col gap-1.5', compact && 'max-h-[38dvh] overflow-y-auto overscroll-contain pt-0.5')}>
+    {expanded && <div className={cn('flex min-w-0 flex-col gap-1.5', compact ? 'max-h-[38dvh] overflow-y-auto overscroll-contain pt-0.5' : 'max-h-[40dvh] overflow-y-auto overscroll-contain')}>
     {mode.reason && <span className="break-words text-xs text-muted-foreground">{mode.reason}</span>}
     {mode.mode === 'armed' && mode.research?.offered && <fieldset className="m-0 grid min-w-0 border-0 p-0" disabled={savingResearch}>
       <ResearchControls thread value={mode.research} environmentId={mode.research.environmentId} change={async patch => {

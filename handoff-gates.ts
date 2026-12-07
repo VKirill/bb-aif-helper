@@ -9,7 +9,7 @@ import type { ResultContext,Rework } from './handoff-results.ts';
 import type { ReviewPacket,SavedReview } from './handoff-review.ts';
 import { filesOverlap } from './parallel-plan.ts';
 import { checkCommandsInMarkdown, checksByPhase, matchCommandEvidence, matchesCheckCommand, sameWorkspaceDir, shellArg } from './handoff-commands.ts';
-import { checkCommands, handoffWorkerHeader, skillPrefix } from './handoff-settings.ts';
+import { checkCommands, compactBrief, handoffWorkerHeader, skillPrefix } from './handoff-settings.ts';
 import type { HandoffRun } from './model.ts';
 import type { AttemptSpec,HandoffStore } from './handoff-store.ts';
 
@@ -222,8 +222,7 @@ export class GateLedger {
       const rework:Rework={source,candidate:run.candidate!,reason,taskIds:tasks.map(task=>task.id),
         verify:source==='owner'?0:run.verifyRound,review:source==='owner'?0:run.reviewRound};
       this.save(run,'execution','rework',rework);
-      const history=this.db.prepare('SELECT id,role,round,threadId FROM handoff_attempts WHERE runId=?').all(run.id);
-      this.move(run,'request_rework',reason,{phase:'implementing',taskId,reason:null,...(source==='owner'?{candidate:run.candidate,reviewRound:0,verifyRound:0}:{})},{role:'coder',taskId,round:run.revision,selection:coder,resume:source==='verify'?'resume_if_available':'never',
+      this.move(run,'request_rework',reason,{phase:'implementing',taskId,reason:null,...(source==='owner'?{candidate:run.candidate,reviewRound:0,verifyRound:0}:{})},{role:'coder',taskId,round:run.revision,selection:coder,resume:'never',
         message:[
           '================================================',
           '  REWORK REQUEST — THIS IS THE PRIMARY TASK',
@@ -233,10 +232,9 @@ export class GateLedger {
           `Rework source: ${source}. Candidate: ${run.candidate}`,
           `Original request: ${run.request}`,
           `Context refs: ${JSON.stringify(run.contextRefs)}`,
-          `Brief: ${JSON.stringify(c.brief)}`,
+          `Brief: ${compactBrief(c.brief)}`,
           `Plan: @${m.entry} (${run.acceptedVersion})`,
           ...tasks.map(task => `Task ${task.id}: ${task.detail}`),
-          `Previous attempts: ${JSON.stringify(history)}`,
           '<<<FINDINGS_AND_OBSERVED_BEHAVIOR',
           reason,
           'FINDINGS_AND_OBSERVED_BEHAVIOR',
@@ -305,12 +303,15 @@ export class HandoffVerify extends GateLedger {
         ...m.documents.map(d=>hash(d.text)+'  '+d.path),
         `Candidate: ${run.candidate}`,
         'CHANGED_FILES='+JSON.stringify(delta.files),
-        'Existing paths for lint: '+JSON.stringify(delta.files.filter(f=>!delta.deleted?.includes(f))),
+        ...(delta.deleted?.length ? ['Deleted paths (skip for lint): ' + JSON.stringify(delta.deleted)] : []),
         ...(prior?[heading,JSON.stringify(prior),'These are facts from the previous candidate. Consider them when checking whether prior findings were fixed, and re-verify the current candidate in full.']:[]),
         ...(run.verifyRound>1&&run.reason?[`Reason for repeating the previous Verify attempt: ${run.reason}. Fix this exact issue in the new run.`]:[]),
         'Run the Verify commands only. Checks assigned specifically to Review will run in their own Review thread and log.',
         c.settings.git?'Include staged, unstaged, and untracked files in your verification.':'Git is disabled. Verify file contents directly from the current workspace snapshot without Git commands.',
-        'Criteria: '+JSON.stringify(criteria),
+        'Criteria (read full task specs from plan documents on disk): '+JSON.stringify(criteria.map(cr => ({
+          ...cr,
+          description: cr.description.length > 240 ? cr.description.slice(0, 240) + '…' : cr.description,
+        }))),
         'CRITICAL: Run the SHA-256 command and every `required` command as its EXACT verbatim string in a separate shell call — WITHOUT pipes (| tail, | grep), WITHOUT redirects (> /tmp/...), and WITHOUT chaining extra commands via ; or &&, otherwise the BB command log cannot verify exit codes.',
         'Record an observation for every criterion ID. Do not commit, publish, or execute actions assigned to the owner. For each criterion, cite a matching command from its `commands` list in `action` (exact command executed in this turn) and set `outcome` to `pass`, `defect`, or `missing`. For every `defect`, list the responsible plan task IDs in `taskIds`. If a gate blocker mirrors a criterion defect, reuse the same ID; for an independent blocker, give it its own ID and `file`.',
         'Before the terminal `aif-gate-result` fence, output a fenced `handoff-verify` JSON block with `{candidate, plan, criteria: [{id, action, observation, outcome, taskIds?}]}`.',

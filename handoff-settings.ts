@@ -155,6 +155,22 @@ export function checkCommands(s: Settings) {
     review: [`${skillPrefix(s.reviewer?.providerId)}aif-review`, ...(s.check ? ['+check'] : []), ...(s.coupling ? ['+coupling'] : [])].join(' ') };
 }
 
+export function compactBrief(brief: unknown, maxChars = 3_000): string {
+  const full = JSON.stringify(brief);
+  if (full.length <= maxChars) return full;
+  if (!brief || typeof brief !== 'object' || Array.isArray(brief)) return full.slice(0, maxChars) + '…';
+  const rec = brief as Record<string, unknown>;
+  const slim: Record<string, unknown> = {};
+  for (const key of ['slug', 'goal', 'constraints', 'outOfScope', 'criteria', 'research']) {
+    if (rec[key] !== undefined) slim[key] = rec[key];
+  }
+  if (Array.isArray(rec.decisions)) {
+    slim.decisions = rec.decisions.map(d => (d && typeof d === 'object' && 'decision' in d ? (d as { decision: unknown }).decision : d));
+  }
+  const encoded = JSON.stringify(slim);
+  return encoded.length <= maxChars ? encoded : encoded.slice(0, maxChars) + '…';
+}
+
 export const settingsView = z.object({
   effective: settingsSchema,
   overrides: profileSchema,

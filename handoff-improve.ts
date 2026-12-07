@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { reportBlock, type Manifest } from './handoff-plan-model.ts';
 import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
-import { handoffWorkerHeader, skillPrefix, type Settings } from './handoff-settings.ts';
+import { compactBrief, handoffWorkerHeader, skillPrefix, type Settings } from './handoff-settings.ts';
 
 const nonempty = z.string().trim().min(1);
 const patch = z.object({ path: nonempty, before: z.string().min(1), after: z.string() });
@@ -83,14 +83,18 @@ export class HandoffImprove {
     const task = peer
       ? 'First independently verify the full plan against the requirements, then review every proposal. Put any new findings in `additions`. Give an opinion on every proposal (including your own). `refine` requires `revised` with the same `id`. End with a fenced Markdown `handoff-peer` JSON block: `{version, opinions:[{id, verdict:"approve"|"reject"|"refine", reason, revised?}], additions:[proposal]}`.'
       : 'Read the plan documents from disk. Propose discrete refinements without modifying plan files on disk (the coordinator applies accepted edits). End with a fenced Markdown `handoff-improve` JSON block: `{version, proposals:[proposal]}`.';
+    const docsJson = JSON.stringify(m.documents);
+    const docsSection = docsJson.length <= 8_000
+      ? docsJson
+      : 'Plan files on disk (read directly in workspace): ' + JSON.stringify(m.documents.map(d => d.path));
     const message = [
       command,
       ...handoffWorkerHeader(run.id, null, { readOnly: true }),
       `Control: ${s.control} · Improve round ${r.round}. Read-only analysis — do NOT edit files on disk.`,
       'Original request: ' + run.request,
-      'Brief and constraints: ' + JSON.stringify(c.brief),
+      'Brief and constraints: ' + compactBrief(c.brief),
       'Plan version: ' + m.version,
-      JSON.stringify(m.documents),
+      docsSection,
       spec,
       task,
       JSON.stringify({proposals:r.proposals,previousOpinions:r.opinions,selected:r.selected,history}),

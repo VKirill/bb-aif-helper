@@ -1,6 +1,6 @@
 import type { Manifest } from './handoff-plan-model.ts';
 import { groupPlanTasks } from './parallel-plan.ts';
-import { handoffWorkerHeader, skillPrefix, type Settings } from './handoff-settings.ts';
+import { compactBrief, handoffWorkerHeader, skillPrefix, type Settings } from './handoff-settings.ts';
 import type { HandoffStore, AttemptSpec } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
 
@@ -25,7 +25,7 @@ export function coderEffect(run:HandoffRun,m:Manifest,t:Task,c:GroupContext,grou
     `Implement ONLY the assigned Task ${t.id} following ${skillPrefix(c.settings.coder.providerId)}aif-implement rules. Do not execute other tasks, spawn child threads, commit/push, or switch branches. The coordinator owns the plan checklist — treat plan files as read-only.`,
     ...handoffWorkerHeader(run.id, copy ? null : (c.root ?? null)),
     `Original request: ${run.request}`,
-    'Brief and constraints: ' + JSON.stringify(c.brief),
+    'Brief and constraints: ' + compactBrief(c.brief),
     `Plan: @${m.entry} · document set version ${m.version}`,
     `Task source: ${t.source}`,
     `Task ${t.id} details:\n${t.detail}`,

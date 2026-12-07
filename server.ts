@@ -934,6 +934,15 @@ export default async function plugin(bb: BbPluginApi) {
     if (!enabled || entry.suppressesAif(threadId)) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
     const { output } = await bb.sdk.threads.output({ threadId });
     const reply = analyzeReply(output ?? '');
+    const isHandoffWorker = !!db.prepare('SELECT 1 FROM handoff_attempts WHERE threadId=? LIMIT 1').get(threadId);
+    if (isHandoffWorker) {
+      if (!reply.gate && !reply.error) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
+      const view: Suggestions = {
+        sourceKey: suggestionSource('', output ?? ''), fingerprint: '', threadState: 'idle',
+        items: [], gate: reply.gate, gateError: reply.error, ...(reply.warning ? { gateWarning: reply.warning } : {}), origin: 'reply',
+      };
+      return { view, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
+    }
     const ids = [...reply.ids];
     const applyQuestion = asksToApplyPlanChanges(output ?? '');
     if (!ids.length && !reply.gate && !reply.error && !applyQuestion) {

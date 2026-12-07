@@ -581,4 +581,20 @@ test('handoffOutcome distinguishes technical review recovery from manual review 
   assert.equal(manualOutcome.manual, true);
   assert.equal(manualOutcome.recovery, false);
   assert.equal(manualOutcome.manualReview, true);
+
+  // Handoff worker subthreads suppress suggested command chips while preserving gate summary.
+  store.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,message)
+    VALUES ('rev-w1',?,'review',NULL,1,'completed','{}','env','never','thr_worker_review','review')`).run(run.id);
+  h.harness.sdk.stub('threads.output', ({ threadId }: { threadId: string }) => ({
+    output: threadId === 'thr_worker_review'
+      ? 'Done.\n```aif-gate-result\n' + JSON.stringify({
+          schema_version: 1, gate: 'review', status: 'fail', blocking: true,
+          blockers: [{ id: 'R1', severity: 'error', summary: 'Fix bug' }],
+          affected_files: ['a.ts'], suggested_next: { command: '/aif-fix', reason: 'Fix R1' },
+        }) + '\n```'
+      : '',
+  }));
+  const workerSuggestions = await h.harness.behavior.callRpc('suggestions', { threadId: 'thr_worker_review' }) as { items: unknown[]; gate: { status: string } | null };
+  assert.equal(workerSuggestions.items.length, 0);
+  assert.equal(workerSuggestions.gate?.status, 'fail');
 });
