@@ -40,6 +40,7 @@ import { GATE_EVIDENCE_COMMAND, gateEvidenceCommandAvailable } from './gate-evid
 import { registerWorktreeProvider, WORKTREE_PROVIDER_ID } from './worktree-provider.ts';
 import { requiredPreparationComplete } from './project-preparation.ts';
 import { waitWorker } from './worker-wait.ts';
+import { isWorkspaceDriftReason } from './lib/handoff-recovery.ts';
 export { rpcContract } from './contract.ts';
 type DraftRoute = 'draft' | 'factory' | 'system';
 const handoffPreparing = 'Дождитесь подготовки Handoff и отправьте задачу ещё раз.';
@@ -220,9 +221,40 @@ export default async function plugin(bb: BbPluginApi) {
         if(!context.branch)throw new Error('Ветка Run не определена.');
         const base=reviewer.read<string>(run,'execution','base');
         if(run.candidate && !base)throw new Error('Нет сохранённого снимка Run.');
-        const accepted=run.candidate && base ? {runId:run.id,base,candidate:run.candidate,proof:await reviewer.commitProof(run,bb)} : undefined;
+        const accepted=run.candidate && base && run.candidate!==base ? {runId:run.id,base,candidate:run.candidate,proof:await reviewer.commitProof(run,bb)} : undefined;
         return (await host.call('checkpointGroup',{root,docs,branch:context.branch,accepted},{hostId})).sha;
       }};
+  }
+  async function resumeRun(run: HandoffRun, comment: string, options?: { afterRecoveryFix?: boolean }) {
+    const recovery = handoff.recovery(run);
+    if (
+      recovery &&
+      !recovery.attemptId &&
+      ['implementing', 'verify', 'review'].includes(run.phase) &&
+      run.planVersion &&
+      !reviewer.read(run, 'execution', 'rework') &&
+      isWorkspaceDriftReason(recovery.reason, options)
+    ) {
+      const context = improveContext(run);
+      const currentPlan = await context.read();
+      if (currentPlan.version !== run.planVersion) {
+        throw new Error('Сохранённый комплект плана изменён вне Run. Верните сохранённую редакцию плана перед возобновлением.');
+      }
+      const fresh = await host.call(
+        'captureCandidate',
+        {
+          root: context.root,
+          runId: run.id,
+          git: context.settings.git,
+          branch: context.branch,
+          exclude: currentPlan.documents.map(d => d.path),
+        },
+        { hostId: run.hostId },
+      );
+      handoff.resume(run, comment, { snapshot: fresh.id, head: fresh.head });
+      return;
+    }
+    handoff.resume(run, comment);
   }
   type RecoveryFixRecord = {
     threadId: string;
@@ -262,7 +294,11 @@ export default async function plugin(bb: BbPluginApi) {
             const completed = evs.find(e => e.type === 'turn/completed');
             if (completed?.type === 'turn/completed') {
               if (completed.data.status === 'completed') {
-                handoff.resume(run, fix.resumeComment);
+                try {
+                  await resumeRun(run, fix.resumeComment, { afterRecoveryFix: true });
+                } catch (e) {
+                  saveRecoveryFix(run, { ...fix, state: 'failed', error: errMessage(e) });
+                }
                 bb.rpc.experimental_invalidate([threadTag(threadId)]);
                 // Immediately advance / sweep on next tick.
               } else {
@@ -1677,7 +1713,7 @@ export default async function plugin(bb: BbPluginApi) {
     outcomeAction:input=>serial('handoff:'+input.threadId,async()=>{
       const run=handoff.latest(input.threadId);
       if(!run||run.id!==input.runId||run.revision!==input.revision||run.stopping)throw new Error('Состояние Run изменилось.');
-      if (input.action==='restart' && handoff.recovery(run)) handoff.resume(run,input.comment);
+      if (input.action==='restart' && handoff.recovery(run)) await resumeRun(run,input.comment);
       else await reviewer.owner(run,improveContext(run),input.action,input.comment,()=>entry.reactivate(run));
       bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
       return handoff.get(run.id);

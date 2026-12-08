@@ -17,6 +17,18 @@ export type RecoveryGuidance = {
 };
 
 const DIRTY_FILE_RE = /Перед группой нужно разобрать изменения:\s*(.+?)\s*$/;
+const WORKSPACE_DRIFT_RE = /Рабочая копия изменилась после приёмки группы\.|План или кандидат изменился перед Verify\.|План или файлы кандидата изменились после проверки\.|Кандидат изменился после проверки\.|Рабочая копия изменилась перед коммитом\./;
+const RECOVERY_FIX_REBASELINE_RE = /неподтверждённые изменения|Перед группой нужно разобрать изменения:|Рабочая копия изменилась после приёмки группы\.|План или кандидат изменился перед Verify\.|План или файлы кандидата изменились после проверки\.|Кандидат изменился после проверки\.|Рабочая копия изменилась перед коммитом\./i;
+
+/** Returns true when a paused Handoff Run failed due to workspace/HEAD drift and can safely re-sync its baseline on explicit owner resume. */
+export function isWorkspaceDriftReason(
+  reason: string | null | undefined,
+  options?: { afterRecoveryFix?: boolean },
+): boolean {
+  const text = (reason ?? '').trim();
+  if (!text) return false;
+  return options?.afterRecoveryFix ? RECOVERY_FIX_REBASELINE_RE.test(text) : WORKSPACE_DRIFT_RE.test(text);
+}
 
 /** Build context-aware Russian recovery guidance and one-click actions (agent auto-fix + auto-resume, instant retry, or comment fill) for a paused Handoff Run. */
 export function handoffRecoveryGuidance(
@@ -81,6 +93,29 @@ export function handoffRecoveryGuidance(
           mode: 'agent_fix',
           instruction: 'Сохрани все незакоммиченные изменения в git stash (git stash push -u -m "handoff: save working tree") и убедись, что git status --short пуст.',
           destructive: true,
+        },
+      ],
+    };
+  }
+
+  if (WORKSPACE_DRIFT_RE.test(text)) {
+    return {
+      hint: 'Состояние рабочей папки или Git HEAD изменилось после прошлого снимка (например, после коммита или ручной правки). Можно принять текущее состояние как новую базу и продолжить Handoff без остановки:',
+      placeholder: 'Или введите комментарий и нажмите «Возобновить после разбора»',
+      options: [
+        {
+          id: 'resync-workspace',
+          label: 'Принять текущее состояние и продолжить',
+          comment: 'Принять текущее состояние рабочей папки как новую базу и продолжить Handoff.',
+          mode: 'instant_resume',
+          recommended: true,
+        },
+        {
+          id: 'commit-before-resync',
+          label: 'Сначала закоммитить правки',
+          comment: 'Агент проверил git status и зафиксировал незакоммиченные правки, можно продолжать.',
+          mode: 'agent_fix',
+          instruction: 'Проверь git status --short. Если есть незакоммиченные правки, зафиксируй их отдельным коммитом (git add -A && git commit с понятным сообщением) и убедись, что git status --short пуст. Если рабочая папка уже чистая, просто подтверди это через git status --short.',
         },
       ],
     };

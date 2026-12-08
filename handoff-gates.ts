@@ -175,16 +175,17 @@ export class GateLedger {
       .get(run.id,run.candidate,run.planVersion,role,round) as GateAttempt|undefined;
   }
   async commitProof(run:HandoffRun,bb:BbPluginApi){
+    const afterRowid=this.read<number>(run,'execution','proof_after_rowid')??0;
     const rows=this.db.prepare(`SELECT a.threadId,a.turnId,a.candidate,v.value FROM handoff_attempts a
       LEFT JOIN handoff_versions v ON v.runId=a.runId AND v.kind='task_result' AND v.version=a.id
-      WHERE a.runId=? AND a.role='coder' AND a.threadId IS NOT NULL AND a.turnId IS NOT NULL AND
+      WHERE a.runId=? AND a.rowid>? AND a.role='coder' AND a.threadId IS NOT NULL AND a.turnId IS NOT NULL AND
         ((a.state='completed' AND v.value IS NOT NULL) OR
          (a.state='failed' AND a.environmentId=? AND EXISTS (
            SELECT 1 FROM handoff_attempts retry JOIN handoff_versions result ON result.runId=retry.runId
              AND result.kind='task_result' AND result.version=retry.id
            WHERE retry.runId=a.runId AND retry.taskId=a.taskId AND retry.role='coder'
              AND retry.state='completed' AND retry.rowid>a.rowid)))
-      ORDER BY a.rowid`).all(run.id,run.environmentId) as {threadId:string;turnId:string;candidate:string|null;value:string|null}[];
+      ORDER BY a.rowid`).all(run.id,afterRowid,run.environmentId) as {threadId:string;turnId:string;candidate:string|null;value:string|null}[];
     const proof:Proof=[];
     for(const row of rows){
       const receipt=row.value?JSON.parse(row.value):null;

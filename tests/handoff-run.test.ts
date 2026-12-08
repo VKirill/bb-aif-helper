@@ -829,3 +829,206 @@ test('P1-A5: waiting workspace reservation does not churn revision on identical 
     { phase: 'planning' }, undefined, { checkout: '/shared', artifact: '/shared/P2.md', exists: false });
   assert.equal(r2.revision, 2, 'identical waiting reason must not increment revision');
 });
+
+test('workspace drift after group acceptance re-baselines cleanly on owner resume and keeps commitProof/commitCandidate valid', async t => {
+  const { createHash } = await import('node:crypto');
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtemp, readFile, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { captureCandidate, commitCandidate } = await import('../handoff-candidate.ts');
+  const { checkpointGroup } = await import('../handoff-checkpoint.ts');
+  const { GateLedger } = await import('../handoff-gates.ts');
+  const { resolveSettings } = await import('../handoff-settings.ts');
+  const { handoffRecoveryGuidance, isWorkspaceDriftReason } = await import('../lib/handoff-recovery.ts');
+
+  const root = await mkdtemp(join(tmpdir(), 'handoff-rebaseline-'));
+  const storage = await mkdtemp(join(tmpdir(), 'handoff-rebaseline-vault-'));
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+    await rm(storage, { recursive: true, force: true });
+  });
+  const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-b', 'main');
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  const planText = [
+    '# Plan',
+    '',
+    '## Tasks',
+    '',
+    '- [x] Task 1: First task. Files: `task1.txt`.',
+    '  Verification: `echo ok`',
+    '- [ ] Task 2: Second task. Files: `task2.txt`.',
+    '  Verification: `echo ok`',
+    '- [ ] Task 3: Third task. Files: `task3.txt`.',
+    '  Verification: `echo ok`',
+    '',
+  ].join('\n');
+  await writeFile(join(root, 'base.txt'), 'init\n');
+  await writeFile(join(root, 'plan.md'), planText);
+  git('add', 'base.txt', 'plan.md');
+  git('commit', '-qm', 'init');
+  const head0 = git('rev-parse', 'HEAD');
+
+  const readManifestFromDisk = async () => {
+    const text = await readFile(join(root, 'plan.md'), 'utf8');
+    const version = createHash('sha256').update(text).digest('hex');
+    return {
+      entry: 'plan.md',
+      format: 'aif-plan/1.0.0:test',
+      version,
+      documents: [{ path: 'plan.md', text }],
+      tasks: [
+        { id: 1, title: 'First task', done: true, phase: 1, kind: 'code' as const, dependsOn: [], files: ['task1.txt'], source: 'plan.md', detail: 'Verification: `echo ok`' },
+        { id: 2, title: 'Second task', done: false, phase: 1, kind: 'code' as const, dependsOn: [1], files: ['task2.txt'], source: 'plan.md', detail: 'Verification: `echo ok`' },
+        { id: 3, title: 'Third task', done: false, phase: 1, kind: 'code' as const, dependsOn: [1], files: ['task3.txt'], source: 'plan.md', detail: 'Verification: `echo ok`' },
+      ],
+      verification: 'echo ok',
+    };
+  };
+  const manifest = await readManifestFromDisk();
+
+  const h = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat'], experimental_hostEntry: true,
+    experimental_callHostRpc: async ({ method, input }) => {
+      if (method === 'loadManifest') return readManifestFromDisk();
+      if (method === 'captureCandidate') return captureCandidate(input as Parameters<typeof captureCandidate>[0], storage);
+      if (method === 'checkpointGroup') return checkpointGroup(input as Parameters<typeof checkpointGroup>[0], storage);
+      if (method === 'commitCandidate') return commitCandidate(input as Parameters<typeof commitCandidate>[0], storage);
+      return {};
+    },
+  });
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  h.harness.sdk.stub('threads.get', () => makeThreadResponse({ id: origin.threadId, projectId: origin.projectId, environmentId: origin.environmentId, status: 'idle' }));
+  h.harness.sdk.stub('environments.get', () => ({ id: origin.environmentId, hostId: origin.hostId, projectId: origin.projectId, path: root, status: 'ready', lifecycle: { phase: 'active' } }));
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const run0 = store.start({
+    ...origin,
+    settings: resolveSettings({ providerId: 'codex', model: 'm', reasoningLevel: null }, { git: true, parallel: 2 }),
+  });
+  const s0 = await captureCandidate({ root, runId: run0.id, git: true, branch: 'main', exclude: ['plan.md'] }, storage);
+
+  // Task 1 wrote task1.txt and was accepted at s1.
+  await writeFile(join(root, 'task1.txt'), 'from-task-1\n');
+  const s1 = await captureCandidate({ root, runId: run0.id, git: true, branch: 'main', exclude: ['plan.md'] }, storage);
+
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'plan',?,?)").run(run0.id, manifest.version, JSON.stringify(manifest));
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'planning','packet',?)").run(run0.id, JSON.stringify({
+    destination: {
+      checkout: root, artifact: join(root, 'plan.md'), exists: false, entry: 'plan.md',
+      plan: 'plan.md', plans: '.', branch: 'main', base: head0, prepared: true, layout: 'classic',
+    },
+    options: { runId: run0.id, mode: 'full', slug: 'rebaseline-test', git: true, createBranch: false, baseBranch: 'main', prefix: '', sourceBranch: 'main' },
+    brief: {
+      slug: 'rebaseline-test', goal: 'test', constraints: [], criteria: ['ok'], outOfScope: [],
+      decisions: [], references: [], facts: [], proposals: [], unknowns: [], research: null, reconciliation: false,
+    },
+  }));
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','base',?)").run(run0.id, JSON.stringify(s0.id));
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','group',?)").run(run0.id, JSON.stringify({
+    ids: [1], sha: head0, root, snapshot: s0.id, sequential: false, reason: null,
+  }));
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}'),(?,'2','{}'),(?,'3','{}')").run(run0.id, run0.id, run0.id);
+  store.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,planVersion,candidate,state,requested,environmentId,resume,threadId,turnId,message)
+    VALUES ('coder-1',?,'coder','1',1,?,?,'completed','{}','env','never','thr-c1','turn-c1','task 1')`).run(run0.id, manifest.version, s0.id);
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'task_result','coder-1',?)").run(run0.id, JSON.stringify({
+    startSnapshot: s0.id, candidate: s1.id, checked: [{ seq: 1, command: 'echo ok', cwd: root, exitCode: 0, outputRef: 'thr-c1#msg=1', report: null }],
+  }));
+  const implRun = store.transition(
+    { runId: run0.id, phase: run0.phase, revision: run0.revision, eventId: 'impl', decision: 'implementing', basis: 'test' },
+    { phase: 'implementing', base: head0, planVersion: manifest.version, acceptedVersion: manifest.version, candidate: s1.id, taskId: '1', reason: null },
+    undefined,
+    { checkout: root, artifact: join(root, 'plan.md'), exists: false },
+  );
+
+  // Recovery/owner commits Task 1 + an unrelated file on main -> HEAD advances to head1, tree is clean.
+  await writeFile(join(root, 'unrelated.txt'), 'owner-committed\n');
+  git('add', '-A');
+  git('commit', '-qm', 'chore: commit pending changes');
+  const head1 = git('rev-parse', 'HEAD');
+  assert.notEqual(head1, head0);
+
+  // Silent tamper detection MUST still reject checkpointGroup with stale accepted snapshot.
+  await assert.rejects(
+    () => checkpointGroup({
+      root, docs: manifest.documents, branch: 'main',
+      accepted: { runId: implRun.id, base: s0.id, candidate: s1.id, proof: [{ before: s0.id, after: s1.id, snapshot: s0.id }] },
+    }, storage),
+    /Рабочая копия изменилась после приёмки группы\./,
+  );
+
+  // Pause on workspace drift and verify guidance UX + helper classification.
+  store.pause(implRun, new Error('Рабочая копия изменилась после приёмки группы.'));
+  const paused = store.get(implRun.id);
+  assert.equal(isWorkspaceDriftReason(paused.reason), true);
+  assert.equal(isWorkspaceDriftReason('Перед группой нужно разобрать неподтверждённые изменения.'), false);
+  assert.equal(isWorkspaceDriftReason('Перед группой нужно разобрать неподтверждённые изменения.', { afterRecoveryFix: true }), true);
+  const guidance = handoffRecoveryGuidance(paused.reason, 'implementing', '1', { isRecovery: true });
+  assert.equal(guidance.options[0].id, 'resync-workspace');
+  assert.equal(guidance.options[0].mode, 'instant_resume');
+  assert.equal(guidance.options[0].recommended, true);
+
+  // Owner clicks resume (even via the generic restart action) -> re-baselines onto head1 cleanly without stopping the Run!
+  const resumed = await h.harness.behavior.callRpc('outcomeAction', {
+    threadId: origin.threadId,
+    runId: paused.id,
+    revision: paused.revision,
+    action: 'restart',
+    comment: 'Повторить шаг и проверки',
+  }) as { revision: number; base: string; candidate: string; reason: string | null; phase: string };
+  assert.equal(resumed.phase, 'implementing');
+  assert.equal(resumed.reason, null);
+  assert.equal(resumed.base, head1);
+  assert.equal(store.recovery(store.get(paused.id)), null);
+
+  const ledger = new GateLedger(store);
+  const newBase = ledger.read<string>(store.get(paused.id), 'execution', 'base');
+  assert.equal(newBase, resumed.candidate);
+  assert.notEqual(newBase, s0.id);
+  assert.deepEqual(await ledger.commitProof(store.get(paused.id), h.bb), []);
+
+  // Next parallel group checkpoint (with accepted omitted because candidate === base) succeeds at head1!
+  const ck = await checkpointGroup({ root, docs: manifest.documents, branch: 'main' }, storage);
+  assert.equal(ck.sha, head1);
+
+  // Task 2 executes on top of head1 and commits cleanly via commitCandidate using only post-rebaseline proof.
+  await writeFile(join(root, 'task2.txt'), 'from-task-2\n');
+  const s2 = await captureCandidate({ root, runId: paused.id, git: true, branch: 'main', exclude: ['plan.md'] }, storage);
+  store.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,planVersion,candidate,state,requested,environmentId,resume,threadId,turnId,message)
+    VALUES ('coder-2',?,'coder','2',1,?,?,'completed','{}','env','never','thr-c2','turn-c2','task 2')`).run(paused.id, manifest.version, newBase);
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'task_result','coder-2',?)").run(paused.id, JSON.stringify({
+    startSnapshot: newBase, candidate: s2.id, checked: [{ seq: 2, command: 'echo ok', cwd: root, exitCode: 0, outputRef: 'thr-c2#msg=2', report: null }],
+  }));
+  h.harness.sdk.stub('threads.events.list', () => []);
+  const proofAfterRebase = await ledger.commitProof(store.get(paused.id), h.bb);
+  assert.equal(proofAfterRebase.length, 1);
+  const committed = await commitCandidate({
+    root, runId: paused.id, branch: 'main', base: newBase!, candidate: s2.id, proof: proofAfterRebase,
+  }, storage);
+  assert.equal(committed.status, 'committed');
+  assert.equal(git('rev-parse', 'HEAD^'), head1);
+  assert.equal(git('show', 'HEAD:task2.txt'), 'from-task-2');
+
+  // Re-baseline during review phase transitions back to verify (never skips verification), and refuses mutated plan files.
+  const reviewRun = store.transition(
+    { runId: paused.id, phase: 'implementing', revision: store.get(paused.id).revision, eventId: 'to-rev', decision: 'review', basis: 'test' },
+    { phase: 'review', candidate: s2.id, verifyRound: 1, reviewRound: 1, reason: null },
+  );
+  store.pause(reviewRun, new Error('Кандидат изменился после проверки.'));
+  const pausedReview = store.get(paused.id);
+  await writeFile(join(root, 'plan.md'), planText + '\n<!-- mutated -->\n');
+  await assert.rejects(
+    () => h.harness.behavior.callRpc('outcomeAction', {
+      threadId: origin.threadId, runId: pausedReview.id, revision: pausedReview.revision, action: 'restart', comment: 'resume',
+    }),
+    /комплект плана изменён вне Run/,
+  );
+  await writeFile(join(root, 'plan.md'), planText);
+  const reviewResumed = await h.harness.behavior.callRpc('outcomeAction', {
+    threadId: origin.threadId, runId: pausedReview.id, revision: pausedReview.revision, action: 'restart', comment: 'resume',
+  }) as { phase: string; verifyRound: number };
+  assert.equal(reviewResumed.phase, 'verify');
+  assert.equal(reviewResumed.verifyRound, 1);
+});

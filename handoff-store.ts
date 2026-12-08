@@ -46,6 +46,7 @@ export class HandoffAttemptError extends Error {
   }
 }
 type Recovery = {attemptId?:string; inCheckout?:boolean; reason:string};
+export type WorkspaceRebaseline = { snapshot: string; head: string | null };
 
 export class HandoffStore {
   constructor(readonly db: Database, private log: BbPluginApi['log']) {}
@@ -80,10 +81,31 @@ export class HandoffStore {
     }).immediate();
   }
 
-  resume(run:HandoffRun,comment:string) {
+  resume(run:HandoffRun,comment:string,rebaseline?:WorkspaceRebaseline) {
     const recovery=this.recovery(run);
     if(!recovery || !comment.trim() || run.stopping)throw new Error('Для возобновления нужен актуальный остановленный этап и комментарий.');
     this.db.transaction(()=>{
+      if(rebaseline && !recovery.attemptId){
+        const maxRowid=(this.db.prepare('SELECT COALESCE(MAX(rowid), 0) AS maxRowid FROM handoff_attempts WHERE runId=?').get(run.id) as {maxRowid:number}).maxRowid;
+        this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','base',?)").run(run.id,JSON.stringify(rebaseline.snapshot));
+        this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','proof_after_rowid',?)").run(run.id,JSON.stringify(maxRowid));
+        const groupRow=this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='execution' AND version='group'").get(run.id) as {value:string}|undefined;
+        if(groupRow){
+          const group=JSON.parse(groupRow.value) as Record<string,unknown>;
+          group.snapshot=rebaseline.snapshot;
+          if(rebaseline.head)group.sha=rebaseline.head;
+          this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','group',?)").run(run.id,JSON.stringify(group));
+        }
+        const changes:RunChanges={
+          ...(rebaseline.head?{base:rebaseline.head}:{}),
+          ...(run.candidate!==null?{candidate:rebaseline.snapshot}:{}),
+          reason:null,
+          ...(run.phase==='review'?{phase:'verify',verifyRound:Math.max(1,run.verifyRound)}:{}),
+        };
+        this.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'resume-'+run.revision,decision:'rebaseline_resume',basis:comment},changes);
+        this.db.prepare("UPDATE handoff_attempts SET reason=NULL WHERE runId=? AND state='reserved' AND reason IS NOT NULL").run(run.id);
+        return;
+      }
       const previous=recovery.attemptId && this.db.prepare("SELECT * FROM handoff_attempts WHERE runId=? AND id=? AND state IN ('failed','completed')").get(run.id,recovery.attemptId) as
         {id:string;role:AttemptSpec['role'];round:number;state:string;taskId:string|null;requested:string;environmentId:string;message:string}|undefined;
       if(recovery.attemptId && !previous)throw new Error('Попытка уже изменилась.');
