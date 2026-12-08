@@ -1,10 +1,8 @@
-import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { DelegationChoice, DelegationRole, DelegationState } from './delegation.ts';
 import {
   DEFAULT_PROJECT_GIT,
   parseStoredProfile,
-  resolveEffectiveSettings,
   resolveRoleForStage,
   type HandoffProfile,
   type HandoffRoleKey,
@@ -44,7 +42,6 @@ import type { HwaProjectConfig } from './lib/handoff-core/seam/host-contract.ts'
 import type { HandoffThreadBridgeView } from './lib/handoff-core/seam/thread-bridge.ts';
 import { looksLikeFullPlanUpdate } from './lib/handoff-core/shared/attachments.ts';
 import { resolveTaskPermissions } from './lib/handoff-core/shared/stateMachine.ts';
-import type { TaskEvent } from './lib/handoff-core/shared/types.ts';
 
 export const ACTIVE_PIPELINE_STATUSES = [
   'planning',

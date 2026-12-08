@@ -1,13 +1,13 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash, randomUUID } from 'node:crypto';
-import { frozenPluginMigrations, legacyMigrations } from './legacy-migrations.ts';
+import { frozenPluginMigrations } from './legacy-migrations.ts';
 import { z } from 'zod';
 import { hostContract, hostSignals, rpcContract, workspaceProbeSchema, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type HandoffModeView, type WorkflowModeView, type WorkspaceProbe } from './contract.ts';
 import { CHECKER_ROLES, DELEGATION_ROLES, checkerToggleSchema, delegationDefaultsSchema, modelSpec } from './model.ts';
 import { sameWorkspaceDir } from './workspace-path.ts';
 import { childModel, type ChildModel } from './child-model.ts';
 import type { CheckerRole, CheckerToggle, DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from './delegation.ts';
-import { PLUGIN_SKILLS, cleanRpcObject, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, delegationStateSchema, type CardRequest, type ChipScoringState, type HandoffRunView, type Snapshot, type Phase, type Suggestions } from './model.ts';
+import { PLUGIN_SKILLS, cleanRpcObject, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, type CardRequest, type ChipScoringState, type HandoffRunView, type Snapshot, type Phase, type Suggestions } from './model.ts';
 import { actionPrompt, workflowActions, commitNavigationDeferred } from './workflow.ts';
 import { applyRan, applySkipped, RUN_CONFIRMED_STEPS } from './readiness.ts';
 import { analyzeReply, contextCandidates, nextStepItems, withTopic, rulesSyncCommand } from './suggestions.ts';
@@ -35,7 +35,6 @@ import {
   isGitInherited,
   resolveEffectiveSettings,
   resolveRoleForStage,
-  settingsSchema,
   type HandoffProfile,
   type HandoffRoleKey,
   type HandoffSelection,
@@ -78,7 +77,7 @@ import {
 import { applyTaskAction } from './lib/handoff-core/data/taskTransitions.ts';
 import { getProjectBinding } from './lib/handoff-core/seam/bindings.ts';
 import { listCallsForTask } from './lib/handoff-core/seam/call-journal.ts';
-import { startHandoffCore, type HandoffCoreHandle, type HandoffCoreSdk } from './lib/handoff-core/seam/engine.ts';
+import { startHandoffCore, type HandoffCoreHandle } from './lib/handoff-core/seam/engine.ts';
 import { writeHandoffLog } from './lib/handoff-core/seam/log-sink.ts';
 import { resolveTaskAction } from './lib/handoff-core/shared/stateMachine.ts';
 import type { TaskEvent } from './lib/handoff-core/shared/types.ts';

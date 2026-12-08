@@ -6,7 +6,6 @@ import { snapshot } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
 import { rpcContract } from '../contract.ts';
 import { DEFAULT_HANDOFF_SETTINGS, DEFAULT_PROJECT_GIT } from '../handoff-settings.ts';
-import type { PluginComposerApi } from '@get-bb/plugin-sdk/app';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
 for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle', 'CustomEvent', 'Event', 'NodeFilter', 'HTMLInputElement']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });

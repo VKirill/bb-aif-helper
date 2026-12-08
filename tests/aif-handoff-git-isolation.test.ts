@@ -15,7 +15,6 @@ import {
   getBranchIsolationMetadata,
   setHandoffHostClient,
   type BranchIsolationErrorWithMetadata,
-  type HandoffHostClient,
 } from "../lib/handoff-core/seam/host-client.ts";
 import { getProjectConfig } from "../lib/handoff-core/seam/host-config.ts";
 import { existsSync as hostExistsSync, readFileSync as hostReadFileSync } from "../lib/handoff-core/seam/host-fs.ts";
