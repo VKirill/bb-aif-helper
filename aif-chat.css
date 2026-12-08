@@ -366,3 +366,48 @@
 
 .aif-button-icon { width: 14px; height: 14px; flex: none; }
 [data-aif-hidden-handoff="true"] { display: none !important; }
+
+/* ProviderModelPicker inside AI Factory settings:
+   1. Guard against WebKit/iOS Safari inflating icon wrappers with `min-w-max` to 300px
+      when a custom provider SVG omits explicit width/height attributes.
+   2. Render the picker trigger as a crisp, left-aligned select control with trailing chevron. */
+.aif-model-picker {
+  min-width: 0;
+  max-width: 100%;
+}
+.aif-model-picker > button[aria-haspopup] {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  height: auto;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--muted, var(--background)) 55%, transparent);
+  text-align: left;
+  overflow: hidden;
+}
+.aif-model-picker > button[aria-haspopup]:hover:not(:disabled) {
+  background: var(--muted, var(--background));
+}
+.aif-model-picker > button[aria-haspopup] [aria-hidden="true"] {
+  min-width: 0;
+  min-height: 0;
+}
+.aif-model-picker > button[aria-haspopup] [aria-hidden="true"] > svg {
+  width: 16px;
+  height: 16px;
+  max-width: 100%;
+  max-height: 100%;
+}
+.aif-model-picker > button[aria-haspopup] > [data-icon="ChevronDown"] {
+  margin-inline-start: auto;
+}
+.aif-model-picker-inline > button[aria-haspopup] {
+  width: fit-content;
+  min-height: 32px;
+  padding: 4px 8px;
+}

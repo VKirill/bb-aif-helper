@@ -1135,10 +1135,12 @@ function PlannerRow({ threadId, target, environmentId, hostId = null, busy, prov
       <Icon name="ChevronRight" className={cn('size-4 shrink-0 text-muted-foreground transition-transform duration-200', editing && 'rotate-90')} />
     </button>
     {editing && <>
-      {pick && <div className="flex min-w-0 flex-col gap-1">
+      {pick && <div className="flex min-w-0 flex-col gap-1.5">
         <span className="text-xs text-muted-foreground">Провайдер и модель</span>
-        <ProviderModelPicker value={pick} onChange={setPick} disabled={locked} align="start"
-          routing={pickerRouting(environmentId, hostId)} className="max-w-full" />
+        <div className="aif-model-picker">
+          <ProviderModelPicker value={pick} onChange={setPick} disabled={locked} align="start"
+            routing={pickerRouting(environmentId, hostId)} className="max-w-full" />
+        </div>
       </div>}
       {saveError && <Callout tone="error" role="alert">{saveError}</Callout>}
       <div className="flex flex-wrap gap-2">
@@ -1212,10 +1214,12 @@ function ModelChoice({ role, saved, providerName, environmentId, hostId = null, 
           className={cn('h-8 cursor-pointer rounded-md px-3 text-sm font-medium transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50',
             mode === m ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground')}>{m === 'self' ? text.selfLabel ?? 'Этот агент' : 'Другая модель'}</button>)}
       </div>
-      {mode === 'bb' && pick && <div className="flex min-w-0 flex-col gap-1">
+      {mode === 'bb' && pick && <div className="flex min-w-0 flex-col gap-1.5">
         <span className="text-xs text-muted-foreground">Провайдер и модель</span>
-        <ProviderModelPicker value={pick} onChange={setPick} disabled={locked} align="start"
-          routing={pickerRouting(environmentId, hostId)} className="max-w-full" />
+        <div className="aif-model-picker">
+          <ProviderModelPicker value={pick} onChange={setPick} disabled={locked} align="start"
+            routing={pickerRouting(environmentId, hostId)} className="max-w-full" />
+        </div>
       </div>}
       <div className="flex flex-wrap gap-2">
         <Hint text={busy ? 'Дождитесь, пока агент закончит текущую работу' : 'Сохранить выбор в проекте'}><Button type="button" size="sm" disabled={locked || busy || !dirty} onClick={() => void save()}>{saving ? 'Сохраняю…' : 'Сохранить'}</Button></Hint>
@@ -1298,38 +1302,41 @@ function StageModelRow({
         <Icon name="ChevronRight" className={cn('size-4 shrink-0 text-muted-foreground transition-transform duration-200', open && 'rotate-90')} />
       </button>
       {open && (
-        <div className="flex min-w-0 flex-col gap-1 pb-1">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs text-muted-foreground">Провайдер и модель</span>
+        <div className="flex min-w-0 flex-col gap-1.5 pb-1">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+            <span className="whitespace-nowrap text-xs text-muted-foreground">Провайдер и модель</span>
             {clearable && value && (
               <button
                 type="button"
                 disabled={disabled}
+                title={emptyLabel ? `Сбросить: ${emptyLabel}` : 'Сбросить по умолчанию'}
                 onClick={() => onChange(null)}
-                className="cursor-pointer text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline disabled:pointer-events-none disabled:opacity-50"
+                className="shrink-0 whitespace-nowrap cursor-pointer text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline disabled:pointer-events-none disabled:opacity-50"
               >
-                Сбросить ({emptyLabel ?? 'по умолчанию'})
+                Сбросить
               </button>
             )}
           </div>
-          <ProviderModelPicker
-            className="max-w-full"
-            align="start"
-            disabled={disabled}
-            value={value ? {
-              providerId: value.providerId,
-              model: value.model,
-              reasoningLevel: value.reasoningLevel as PickerValue['reasoningLevel'],
-              ...(value.serviceTier ? { serviceTier: value.serviceTier } : {}),
-            } : pickerSeed}
-            routing={pickerRouting(environmentId, hostId)}
-            onChange={pick => onChange({
-              providerId: pick.providerId,
-              model: pick.model,
-              reasoningLevel: pick.reasoningLevel ?? null,
-              ...(pick.serviceTier ? { serviceTier: pick.serviceTier } : {}),
-            })}
-          />
+          <div className="aif-model-picker">
+            <ProviderModelPicker
+              className="max-w-full"
+              align="start"
+              disabled={disabled}
+              value={value ? {
+                providerId: value.providerId,
+                model: value.model,
+                reasoningLevel: value.reasoningLevel as PickerValue['reasoningLevel'],
+                ...(value.serviceTier ? { serviceTier: value.serviceTier } : {}),
+              } : pickerSeed}
+              routing={pickerRouting(environmentId, hostId)}
+              onChange={pick => onChange({
+                providerId: pick.providerId,
+                model: pick.model,
+                reasoningLevel: pick.reasoningLevel ?? null,
+                ...(pick.serviceTier ? { serviceTier: pick.serviceTier } : {}),
+              })}
+            />
+          </div>
         </div>
       )}
     </div>
@@ -1380,16 +1387,18 @@ function ResearchControls({value, environmentId, thread = false, change}: {
     {value.explore && <>
       {!thread && <div className="flex min-h-8 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1.5">
         <span className="text-xs text-muted-foreground">Модель исследования</span>
-        <ProviderModelPicker
-          className="max-w-full"
-          align="start"
-          value={current ? { providerId: current.providerId, model: current.model, reasoningLevel: current.reasoningLevel as PickerValue['reasoningLevel'], ...(current.serviceTier ? { serviceTier: current.serviceTier } : {}) } : pickerSeed}
-          routing={environmentId ? { kind: 'environment', environmentId } : undefined}
-          onChange={pick => {
-            setError('');
-            change({ exploreModel: { providerId: pick.providerId, model: pick.model, reasoningLevel: pick.reasoningLevel ?? null, ...(pick.serviceTier ? { serviceTier: pick.serviceTier } : {}) } });
-          }}
-        />
+        <div className="aif-model-picker aif-model-picker-inline">
+          <ProviderModelPicker
+            className="max-w-full"
+            align="start"
+            value={current ? { providerId: current.providerId, model: current.model, reasoningLevel: current.reasoningLevel as PickerValue['reasoningLevel'], ...(current.serviceTier ? { serviceTier: current.serviceTier } : {}) } : pickerSeed}
+            routing={environmentId ? { kind: 'environment', environmentId } : undefined}
+            onChange={pick => {
+              setError('');
+              change({ exploreModel: { providerId: pick.providerId, model: pick.model, reasoningLevel: pick.reasoningLevel ?? null, ...(pick.serviceTier ? { serviceTier: pick.serviceTier } : {}) } });
+            }}
+          />
+        </div>
       </div>}
       {error && <Callout tone="error" role="alert">{error}</Callout>}
       <div className="flex min-w-0 flex-col py-1">
