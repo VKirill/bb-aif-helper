@@ -193,12 +193,15 @@ export class HandoffInput {
       try { await threads.stop({ threadId }); } catch {}
       thread = await threads.get({ threadId });
     }
-    if (!settledStatus(thread.status) || !settledStatus(thread.runtime.displayStatus)) return;
     if (m.runId) {
-      this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE runId=? AND role='grilling' AND state='sent'").run(m.runId);
+      this.db.prepare("UPDATE handoff_attempts SET state='cancelled' WHERE runId=? AND role='grilling' AND state IN ('reserved','sent','uncertain')").run(m.runId);
       await this.runtime.sweep();
-      if (!['stopped','done','verified'].includes(this.store.get(m.runId).phase)) return;
     }
+    const displaySettled = settledStatus(thread.runtime.displayStatus)
+      || thread.runtime.displayStatus === 'waiting-for-host'
+      || thread.runtime.displayStatus === 'provisioning';
+    if (!settledStatus(thread.status) || !displaySettled) return;
+    if (m.runId && !['stopped','done','verified'].includes(this.store.get(m.runId).phase)) return;
     this.save(threadId, { ...m, mode: 'off', planner: null, reason: null, localAif: m.mode === 'stopping' ? m.toAif : null });
   }
 
@@ -213,6 +216,7 @@ export class HandoffInput {
 
   private abandonMissingThread(threadId: string, m: Mode) {
     if (m.runId) {
+      this.db.prepare("UPDATE handoff_attempts SET state='cancelled', reason=NULL WHERE runId=? AND role='grilling' AND state IN ('reserved','sent','uncertain')").run(m.runId);
       const run = this.store.get(m.runId);
       if (run.phase !== 'done' && run.phase !== 'verified' && run.phase !== 'stopped' && !run.stopping) {
         this.store.transition({ runId: run.id, eventId: 'missing-thread-' + run.revision, phase: run.phase, revision: run.revision,
@@ -229,34 +233,80 @@ export class HandoffInput {
     try {
       if (m.mode === 'pending_if_busy' || m.mode === 'arming') {
         if (!(await this.busy(threadId))) {
-          const ctx = await this.prepare(threadId);
-          await this.arm(threadId,{...m,...ctx,planner:ctx.settings.explore ? ctx.settings.exploreModel : ctx.settings.planner});
+          try {
+            const ctx = await this.prepare(threadId);
+            await this.arm(threadId,{...m,...ctx,planner:ctx.settings.explore ? ctx.settings.exploreModel : ctx.settings.planner});
+          } catch (prepareError) {
+            if (isThreadNotFound(prepareError)) throw prepareError;
+            const reason = prepareError instanceof Error ? prepareError.message : String(prepareError);
+            if (m.reason !== reason) {
+              this.save(threadId, { ...m, reason });
+              this.bb.rpc.experimental_invalidate([threadTag(threadId)]);
+            }
+            throw prepareError;
+          }
         }
         return;
       }
-      if (m.mode === 'stopping' || (m.runId && ['done','verified'].includes(this.store.get(m.runId).phase))) {
+      if (m.mode === 'stopping' || (m.runId && ['done','verified','stopped'].includes(this.store.get(m.runId).phase))) {
         await this.finish(threadId, m); return;
       }
       if (m.runId) {
         const current = this.store.get(m.runId);
         if (current.phase !== 'grilling' && !(current.phase === 'planning' && current.question)) return;
       }
+      let hasNewEvents = true;
       if (m.readThrough !== undefined) {
         const probe = await this.bb.sdk.threads.events.list({ threadId, afterSeq: String(m.readThrough), order: 'asc', limit: '1' });
-        if (!probe.length) return;
+        hasNewEvents = probe.length > 0;
       }
-      const rows: Rows = [];
-      let afterSeq = String(m.since);
-      for (;;) {
-        const page = await this.bb.sdk.threads.events.list({ threadId, afterSeq, order: 'asc', limit: '100',
-          types: ['client/turn/requested','turn/input/accepted','item/completed','turn/completed','system/userQuestion/lifecycle','system/interaction/lifecycle'] });
-        rows.push(...page);
-        if (page.length < 100) break;
-        const cursor = String(page.at(-1)!.seq);
-        if (cursor === afterSeq) throw new Error('BB не вернул следующую страницу журнала интервью.');
-        afterSeq = cursor;
+      if (hasNewEvents) {
+        const rows: Rows = [];
+        let afterSeq = String(m.since);
+        for (;;) {
+          const page = await this.bb.sdk.threads.events.list({ threadId, afterSeq, order: 'asc', limit: '100',
+            types: ['client/turn/requested','turn/input/accepted','item/completed','turn/completed','system/userQuestion/lifecycle','system/interaction/lifecycle'] });
+          rows.push(...page);
+          if (page.length < 100) break;
+          const cursor = String(page.at(-1)!.seq);
+          if (cursor === afterSeq) throw new Error('BB не вернул следующую страницу журнала интервью.');
+          afterSeq = cursor;
+        }
+        if (rows.length) this.db.transaction(() => this.consume(threadId, m, rows)).immediate();
       }
-      if (rows.length) this.db.transaction(() => this.consume(threadId, m, rows)).immediate();
+      // If a grilling turn settled to error (or stayed idle >15s without emitting turn/completed), unblock grilling instead of hanging forever.
+      if (m.runId) {
+        const current = this.store.get(m.runId);
+        if (current.phase === 'grilling' && !current.stopping) {
+          const sent = this.db.prepare("SELECT id,turnId FROM handoff_attempts WHERE runId=? AND role='grilling' AND state='sent' ORDER BY rowid DESC LIMIT 1")
+            .get(m.runId) as { id: string; turnId: string | null } | undefined;
+          if (sent) {
+            const t = await this.bb.sdk.threads.get({ threadId });
+            let interrupted = t.status === 'error';
+            if (!interrupted && t.status === 'idle' && !t.queuedMessageCount) {
+              try {
+                const latest = (await this.bb.sdk.threads.events.list({ threadId, order: 'desc', limit: '1' }))[0];
+                const ts = (latest as { createdAt?: unknown } | undefined)?.createdAt;
+                if (typeof ts === 'number' && ts > 0 && Date.now() - ts >= 15_000) interrupted = true;
+              } catch {}
+            }
+            if (interrupted) {
+              this.db.transaction(() => {
+                this.db.prepare("UPDATE handoff_attempts SET state='interrupted', reason=? WHERE id=? AND state='sent'")
+                  .run('Интервью прервано.', sent.id);
+                const latestRun = this.store.get(m.runId!);
+                if (latestRun.phase === 'grilling' && latestRun.reason !== 'Интервью прервано.') {
+                  this.store.transition(
+                    { runId: latestRun.id, phase: latestRun.phase, revision: latestRun.revision, eventId: 'grilling-interrupted-' + sent.id, decision: 'grilling_interrupted', basis: 'Интервью прервано.' },
+                    { reason: 'Интервью прервано.' },
+                  );
+                }
+              }).immediate();
+              this.bb.rpc.experimental_invalidate([threadTag(threadId)]);
+            }
+          }
+        }
+      }
     } catch (error) {
       if (isThreadNotFound(error)) {
         this.abandonMissingThread(threadId, m);
@@ -277,7 +327,7 @@ export class HandoffInput {
         if (!request || request.data.initiator !== 'user' || request.data.retryOfRequestId || request.data.senderThreadId ||
           (request.data.systemMessageKind && request.data.systemMessageKind !== 'unlabeled')) continue;
         if (m.fromDraft && !m.systemDraft && !m.runId && !request.data.input.some(p=>p.type === 'text' && p.mentions?.some(({resource})=>
-          resource.kind === 'plugin' && resource.pluginId === 'aif-chat' && resource.itemId === 'handoff:draft/' + m.activation))) continue;
+          resource.kind === 'plugin' && resource.pluginId === 'aif-chat' && (resource.itemId === 'handoff:draft/' + m.activation || resource.itemId === 'handoff:' + threadId + '/' + m.activation)))) continue;
         const text = request.data.input.flatMap(p => {
           if (p.type !== 'text' || p.visibility === 'agent-only') return [];
           let visible = p.text;

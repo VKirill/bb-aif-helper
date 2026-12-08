@@ -2,7 +2,7 @@ import type { Manifest } from './handoff-plan-model.ts';
 import { documentSchema, reportBlock } from './handoff-plan-model.ts';
 import type { HandoffRun } from './model.ts';
 import { prepareGroup,reserveGroup,type GroupContext } from './handoff-execution.ts';
-import type { HandoffStore } from './handoff-store.ts';
+import { HandoffAttemptError, type HandoffStore } from './handoff-store.ts';
 
 type Docs = Manifest['documents'];
 export type ReadyAction = 'start_implementation'|'request_replanning'|'fast_fix';
@@ -107,10 +107,23 @@ export class HandoffReady {
     }
     if(p.version!==m.version)throw new Error('Действие относится к другой версии плана.');
     if(!p.after){
+      if(p.attemptId!=='local'){
+        const att=this.db.prepare('SELECT state,reason FROM handoff_attempts WHERE id=?').get(p.attemptId) as {state:string;reason:string|null}|undefined;
+        if(!att || att.state==='cancelled'){
+          this.db.prepare("DELETE FROM handoff_versions WHERE runId=? AND kind='ready' AND version='pending'").run(run.id);
+          return;
+        }
+        if(att.state==='failed')throw new HandoffAttemptError(p.attemptId,att.reason ?? 'Попытка правки плана не завершилась.');
+      }
       const row=this.db.prepare('SELECT value FROM handoff_results WHERE attemptId=?').get(p.attemptId) as {value:string}|undefined;
       if(!row)return;
-      if(p.role==='formatter')p.after=[{...m.documents[0],text:formattedPlan(m.documents[0].text,row.value)!},...m.documents.slice(1)];
-      else {
+      if(p.role==='formatter'){
+        let formatted: string | null;
+        try { formatted=formattedPlan(m.documents[0].text,row.value); }
+        catch (error) { throw new HandoffAttemptError(p.attemptId,error); }
+        if(!formatted)throw new HandoffAttemptError(p.attemptId,'Форматтер не вернул корректный чеклист плана.');
+        p.after=[{...m.documents[0],text:formatted},...m.documents.slice(1)];
+      } else {
         try {
           const docs=documentSchema.array().parse(reportBlock('handoff-documents',row.value));
           if(docs.length!==m.documents.length || m.documents.some((old,i)=>docs[i].path!==old.path ||
@@ -126,6 +139,11 @@ export class HandoffReady {
     let updated: Manifest;
     try { updated=await c.write(m,p.after); }
     catch (error) {
+      if (p.role==='formatter' && p.attemptId!=='local') {
+        const { after: _discard, ...pendingWithoutAfter } = p;
+        this.put(run,'ready','pending',pendingWithoutAfter);
+        throw new HandoffAttemptError(p.attemptId,error);
+      }
       if (p.role!=='fast_fix' || !(error instanceof Error) || !error.message.includes('Ошибка проверки предложенной редакции:')) throw error;
       this.rejectFix(run,error); return;
     }

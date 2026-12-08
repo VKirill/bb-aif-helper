@@ -10,9 +10,9 @@ import { filesOverlap } from './parallel-plan.ts';
 import { checkCommandsInMarkdown, checksByPhase, matchCommandEvidence, matchesCheckCommand, sameWorkspaceDir, shellArg, splitPostPushChecks, taskCheckCommands } from './handoff-commands.ts';
 import { checkCommands, compactBrief, handoffWorkerHeader, selectFixModel, skillPrefix } from './handoff-settings.ts';
 import type { HandoffRun } from './model.ts';
-import type { AttemptSpec,HandoffStore } from './handoff-store.ts';
+import { HandoffAttemptError, type AttemptSpec, type HandoffStore } from './handoff-store.ts';
 
-export type GateAttempt = {id:string;state:string;threadId:string;turnId:string;value:string|null;requested:string;reportedModel:string|null;role:string;message:string};
+export type GateAttempt = {id:string;state:string;reason?:string|null;threadId:string;turnId:string;value:string|null;requested:string;reportedModel:string|null;role:string;message:string};
 type Fact={seq:number;command:string;output:string;exit:number;cwd?:string};
 const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
 export const normalizeSha=(value:string)=>{
@@ -106,7 +106,7 @@ export function verifyOutcome(text:string,attempt:Pick<GateAttempt,'id'> & {mess
   };
   if(!docs||docs.exit!==0||!m.documents.every(matchedDoc))return retry('Нет подтверждения чтения всех документов Run.');
   const commands=[...new Set(criteria.flatMap(c=>c.commands))].filter(command=>!matchesCheckCommand(command,checksum)&&!matchesCheckCommand(command,nodeChecksum));
-  if(!commands.length)return retry('План не задаёт команд для независимой проверки обязательных критериев.');
+  if(!commands.length)return {decision:'manual',reason:'План не задаёт команд для независимой проверки обязательных критериев.'} as const;
   const recorded=new Map(commands.map(command=>[command,latest(command)]));
   const root = facts.find(f => f.cwd)?.cwd;
   const observed=criteria.map(c=>{
@@ -170,9 +170,9 @@ export class GateLedger {
   move(run:HandoffRun,decision:string,basis:string,changes:Parameters<HandoffStore['transition']>[1],effect?:AttemptSpec){
     return this.store.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:decision+'-'+run.revision,decision,basis},changes,effect);
   }
-  attempt(run:HandoffRun,role:string,round:number){
-    return this.db.prepare(`SELECT a.*,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.candidate=? AND a.planVersion=? AND a.role=? AND a.round=? AND a.state<>'cancelled' AND a.rowid>COALESCE((SELECT MAX(c.rowid) FROM handoff_attempts c WHERE c.runId=a.runId AND c.role='coder'),0) ORDER BY a.rowid DESC LIMIT 1`)
-      .get(run.id,run.candidate,run.planVersion,role,round) as GateAttempt|undefined;
+  attempt(run:HandoffRun,role:string,round:number,afterRowid=0){
+    return this.db.prepare(`SELECT a.rowid,a.*,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.candidate=? AND a.planVersion=? AND a.role=? AND a.round=? AND a.state<>'cancelled' AND a.rowid>MAX(COALESCE((SELECT MAX(c.rowid) FROM handoff_attempts c WHERE c.runId=a.runId AND c.role='coder'),0),?) ORDER BY a.rowid DESC LIMIT 1`)
+      .get(run.id,run.candidate,run.planVersion,role,round,afterRowid) as (GateAttempt & { rowid: number })|undefined;
   }
   async commitProof(run:HandoffRun,bb:BbPluginApi){
     const afterRowid=this.read<number>(run,'execution','proof_after_rowid')??0;
@@ -330,7 +330,8 @@ export class HandoffVerify extends GateLedger {
       ].join('\n');
       this.move(run,'start_verify',String(run.verifyRound),{reason:null},{role:'verify',round:run.verifyRound,taskId:run.taskId,selection:c.settings.verifier,message});return;
     }
-    const facts=a.state==='completed'?await gateFacts(this.bb,a,c.root):[];
+    if(a.state==='failed')throw new HandoffAttemptError(a.id,(a as { reason?: string | null }).reason ?? 'Verify не завершил работу.');
+    const facts=await gateFacts(this.bb,a,c.root);
     const result=verifyOutcome(a.value??'',a,run,m,criteria,facts);
     await this.material(run,c);
     this.db.transaction(()=>{

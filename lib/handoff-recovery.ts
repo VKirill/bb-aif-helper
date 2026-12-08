@@ -27,7 +27,7 @@ export type GrillingQuickAction = {
 export function handoffGrillingQuickActions(reason: string | null | undefined): GrillingQuickAction[] {
   const text = (reason ?? '').trim();
   if (!text) return [];
-  if (/handoff-brief|Продолжи интервью/i.test(text)) {
+  if (/handoff-brief|Продолжи интервью|Интервью прервано/i.test(text)) {
     return [
       {
         id: 'finish-brief',
@@ -61,8 +61,8 @@ export function handoffGrillingQuickActions(reason: string | null | undefined): 
 }
 
 const DIRTY_FILE_RE = /Перед группой нужно разобрать изменения:\s*(.+?)\s*$/;
-const WORKSPACE_DRIFT_RE = /Рабочая копия изменилась после приёмки группы\.|План или кандидат изменился перед Verify\.|План или файлы кандидата изменились после проверки\.|Кандидат изменился после проверки\.|Рабочая копия изменилась перед коммитом\./;
-const RECOVERY_FIX_REBASELINE_RE = /неподтверждённые изменения|Перед группой нужно разобрать изменения:|Рабочая копия изменилась после приёмки группы\.|План или кандидат изменился перед Verify\.|План или файлы кандидата изменились после проверки\.|Кандидат изменился после проверки\.|Рабочая копия изменилась перед коммитом\./i;
+const WORKSPACE_DRIFT_RE = /Рабочая копия изменилась после приёмки группы\.|План или кандидат изменился перед Verify\.|План или файлы кандидата изменились после проверки\.|Кандидат изменился после проверки\.|Кандидат изменился во время проверки|Рабочая копия изменилась перед коммитом\./;
+const RECOVERY_FIX_REBASELINE_RE = /неподтверждённые изменения|Перед группой нужно разобрать изменения:|Рабочая копия изменилась после приёмки группы\.|План или кандидат изменился перед Verify\.|План или файлы кандидата изменились после проверки\.|Кандидат изменился после проверки\.|Кандидат изменился во время проверки|Рабочая копия изменилась перед коммитом\./i;
 
 /** Returns true when a paused Handoff Run failed due to workspace/HEAD drift and can safely re-sync its baseline on explicit owner resume. */
 export function isWorkspaceDriftReason(

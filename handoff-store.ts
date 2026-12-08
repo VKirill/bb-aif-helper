@@ -96,6 +96,14 @@ export class HandoffStore {
           if(rebaseline.head)group.sha=rebaseline.head;
           this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','group',?)").run(run.id,JSON.stringify(group));
         }
+        const resultRows=this.db.prepare("SELECT version,value FROM handoff_versions WHERE runId=? AND kind='task_result'").all(run.id) as Array<{version:string;value:string}>;
+        for(const r of resultRows){
+          const receipt=JSON.parse(r.value) as Record<string,unknown>;
+          if(!receipt.checked && receipt.candidate){
+            delete receipt.candidate;
+            this.db.prepare("UPDATE handoff_versions SET value=? WHERE runId=? AND kind='task_result' AND version=?").run(JSON.stringify(receipt),run.id,r.version);
+          }
+        }
         const changes:RunChanges={
           ...(rebaseline.head?{base:rebaseline.head}:{}),
           ...(run.candidate!==null?{candidate:rebaseline.snapshot}:{}),
@@ -125,12 +133,10 @@ export class HandoffStore {
           '\nПредыдущая попытка: '+recovery.reason+'\nКомментарий владельца: '+comment+
           (recovery.inCheckout?'\nИсправь результат в текущей основной рабочей папке Run. Перенос в неё уже завершён.':'')
       }:undefined);
-      if(!previous){
-        this.db.prepare("UPDATE handoff_attempts SET reason=NULL WHERE runId=? AND state='reserved' AND reason IS NOT NULL").run(run.id);
-        return;
-      }
+      this.db.prepare("UPDATE handoff_attempts SET reason=NULL WHERE runId=? AND state='reserved' AND reason IS NOT NULL").run(run.id);
+      if(!previous)return;
       const {id}=this.db.prepare("SELECT id FROM handoff_attempts WHERE runId=? ORDER BY rowid DESC LIMIT 1").get(run.id) as {id:string};
-      this.db.prepare("UPDATE handoff_versions SET value=json_set(value,'$.attemptId',?) WHERE runId=? AND kind='ready' AND version='pending' AND json_extract(value,'$.attemptId')=?")
+      this.db.prepare("UPDATE handoff_versions SET value=json_remove(json_set(value,'$.attemptId',?),'$.after') WHERE runId=? AND kind='ready' AND version='pending' AND json_extract(value,'$.attemptId')=?")
         .run(id,next.id,previous.id);
       if(recovery.inCheckout){
         const prevResult=this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='task_result' AND version=?").get(run.id,previous.id) as {value:string}|undefined;

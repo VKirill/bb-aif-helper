@@ -128,7 +128,8 @@ export class HandoffResults {
     const rework=this.artifact<Rework>(run,'execution','rework');
     if(rework){
       const task=m.tasks.find(t=>String(t.id)===run.taskId);
-      const coder=attempts.find(a=>a.role==='coder' && a.taskId===run.taskId);
+      const coder=attempts.find(a=>a.role==='coder' && a.taskId===run.taskId && a.state!=='cancelled');
+      if(coder?.state==='failed')throw new HandoffAttemptError(coder.id,'Кодер не завершил исправление.');
       if(!task||coder?.state!=='completed')throw new Error('Ожидается отчёт кодера об исправлении.');
       await this.finish(run,m,task,coder,{...group,ids:[task.id],snapshot:rework.candidate},c,attempts,rework);return;
     }
@@ -142,8 +143,12 @@ export class HandoffResults {
         return;
       }
       const coder=attempts.find(a=>a.taskId===String(id)&&a.role==='coder');
-      if(coder?.state==='failed' && coder.turnId)throw new HandoffAttemptError(coder.id,'Кодер не завершил задачу.');
-      if(!coder||['cancelled','failed'].includes(coder.state))continue;
+      if(coder?.state==='failed'){
+        const isSequentialFallback=!coder.turnId && !!this.artifact(run,'worker_copy',coder.id) && !!this.artifact(run,'execution','sequential');
+        if(!isSequentialFallback)throw new HandoffAttemptError(coder.id,'Кодер не завершил задачу.');
+        continue;
+      }
+      if(!coder||coder.state==='cancelled')continue;
       if(coder.state!=='completed')throw new Error('Не подтверждено завершение кодера '+id);
       const current=run.taskId===String(id)?run:this.store.transition(this.event(run,'select_task',String(id)),{taskId:String(id),reason:null});
       await this.finish(current,m,task,coder,group,c,attempts);return;
@@ -190,7 +195,7 @@ export class HandoffResults {
       const delta=await c.diff(run.candidate??group.snapshot,receipt.candidate);
       if(!delta.files.length && !(rework && receipt.candidate===rework.candidate && await this.warningOnly(run,m,c,rework)))
         throw new HandoffAttemptError(coder.id,'Task '+t.id+' не содержит изменений.',!!receipt.applied);
-      const check=attempts.find(a=>a.role==='task_check'&&a.taskId===String(t.id)&&a.rowid>coder.rowid);
+      const check=attempts.find(a=>a.role==='task_check'&&a.taskId===String(t.id)&&a.rowid>coder.rowid&&a.state!=='cancelled');
       if(!check){
         if(!c.settings.coder)throw new Error('Не выбрана модель кодера.');
         this.store.transition(this.event(run,'local_check',coder.id),{reason:null},{role:'task_check',taskId:String(t.id),round:1,
@@ -214,12 +219,17 @@ export class HandoffResults {
       if(facts.length!==commands.length)throw new HandoffAttemptError(check.id,'Task '+t.id+': не все команды подтверждены журналом BB.');
       const output=this.db.prepare('SELECT value FROM handoff_results WHERE attemptId=?').get(check.id) as {value:string};
       const file=output.value.trimEnd().match(/(?:^|\n)HANDOFF_REPORT ([^\n]+)$/)?.[1];
-      if(file && c.report){const report=await c.report(file);for(const fact of facts)fact.report=report;}
+      if(file && c.report){
+        let report: Awaited<ReturnType<NonNullable<ResultContext['report']>>>;
+        try { report=await c.report(file); }
+        catch (error) { throw new HandoffAttemptError(check.id, error); }
+        for(const fact of facts)fact.report=report;
+      }
       receipt.checked=facts;record();
     }
     const failed=receipt.checked.find(f=>f.exitCode!==0);
     if(failed){
-      const check=attempts.find(a=>a.role==='task_check'&&a.taskId===String(t.id)&&a.rowid>coder.rowid);
+      const check=attempts.find(a=>a.role==='task_check'&&a.taskId===String(t.id)&&a.rowid>coder.rowid&&a.state!=='cancelled');
       const checkOut=check?(this.db.prepare('SELECT value FROM handoff_results WHERE attemptId=?').get(check.id) as {value:string}|undefined)?.value??'':'';
       if(this.scheduleTaskAutoFix(run,m,t,coder,receipt,c,commands,failed,checkOut,rework))return;
       const history=this.taskFixHistory(run,t.id,m.version,rework?.candidate??null);

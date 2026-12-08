@@ -261,8 +261,11 @@ export default async function plugin(bb: BbPluginApi) {
     label: string;
     resumeComment: string;
     state: 'running' | 'failed';
+    startedAt?: number;
     error?: string | null;
   };
+  const RECOVERY_FIX_STALL_MS = 15 * 60_000;
+  const RECOVERY_FIX_IDLE_GRACE_MS = 15_000;
   const readRecoveryFix = (run: HandoffRun): RecoveryFixRecord | null => {
     const row = db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='recovery_fix' AND version=?")
       .get(run.id, String(run.revision)) as { value: string } | undefined;
@@ -272,6 +275,13 @@ export default async function plugin(bb: BbPluginApi) {
   const saveRecoveryFix = (run: HandoffRun, record: RecoveryFixRecord) => {
     db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'recovery_fix',?,?)")
       .run(run.id, String(run.revision), JSON.stringify(record));
+  };
+  const stopRunningRecoveryFix = async (run: HandoffRun | null, reason: string) => {
+    if (!run) return;
+    const fix = readRecoveryFix(run);
+    if (fix?.state !== 'running') return;
+    try { await bb.sdk.threads.stop({ threadId: fix.threadId }); } catch {}
+    saveRecoveryFix(run, { ...fix, state: 'failed', error: reason });
   };
   const refreshEntry = (threadId: string) => serial('handoff:' + threadId, async () => {
     await entry.refresh(threadId);
@@ -305,6 +315,21 @@ export default async function plugin(bb: BbPluginApi) {
                 saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Исправление было прервано. Проверьте тред агента или возобновите вручную.' });
                 bb.rpc.experimental_invalidate([threadTag(threadId)]);
               }
+            } else {
+              const latestEv = (await bb.sdk.threads.events.list({ threadId: child.id, order: 'desc', limit: '1' }).catch(() => []))[0];
+              const baseline = (latestEv as { createdAt?: number } | undefined)?.createdAt ?? fix.startedAt ?? child.createdAt ?? 0;
+              if (baseline > 0 && Date.now() - baseline >= RECOVERY_FIX_IDLE_GRACE_MS) {
+                saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Агент исправления завершился без подтверждения turn/completed. Проверьте его тред или повторите вручную.' });
+                bb.rpc.experimental_invalidate([threadTag(threadId)]);
+              }
+            }
+          } else {
+            const latestEv = (await bb.sdk.threads.events.list({ threadId: child.id, order: 'desc', limit: '1' }).catch(() => []))[0];
+            const lastAt = (latestEv as { createdAt?: number } | undefined)?.createdAt ?? fix.startedAt ?? child.createdAt ?? 0;
+            if (lastAt > 0 && Date.now() - lastAt > RECOVERY_FIX_STALL_MS) {
+              try { await bb.sdk.threads.stop({ threadId: child.id }); } catch {}
+              saveRecoveryFix(run, { ...fix, state: 'failed', error: `Агент исправления не проявляет активности дольше ${Math.round(RECOVERY_FIX_STALL_MS / 60_000)} мин и был остановлен.` });
+              bb.rpc.experimental_invalidate([threadTag(threadId)]);
             }
           }
         } catch (error) {
@@ -328,41 +353,59 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.background.service('handoff-input', { async start(signal) {
     while (!signal.aborted) {
-      for (const { threadId } of entry.pendingThreads()) {
-        try { await refreshEntry(threadId); } catch (error) { bb.log.warn(`handoff reconcile failed thread=${threadId}: ${errMessage(error)}`); }
+      try {
+        for (const { threadId } of entry.pendingThreads()) {
+          try { await refreshEntry(threadId); } catch (error) { bb.log.warn(`handoff reconcile failed thread=${threadId}: ${errMessage(error)}`); }
+        }
+      } catch (error) {
+        bb.log.warn(`handoff-input poll failed: ${errMessage(error)}`);
       }
       await wait(2000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
     }
   } });
   bb.background.service('handoff-cleanup',{async start(signal){
     while(!signal.aborted){
-      const ended=db.prepare(`SELECT r.value FROM handoff_runs r WHERE active=0 AND NOT EXISTS
-        (SELECT 1 FROM handoff_versions v WHERE v.runId=r.id AND v.kind='cleanup' AND v.version=CAST(json_extract(r.value,'$.revision') AS TEXT))`).all() as {value:string}[];
-      for(const row of ended){
-        if(signal.aborted)break;
-        const run=JSON.parse(row.value) as HandoffRun;
-        try {
-          await serial('handoff:'+run.threadId,async()=>{
-            if(handoff.get(run.id).revision!==run.revision)return;
-            const workers=db.prepare(`SELECT DISTINCT a.threadId FROM handoff_attempts a WHERE a.runId=? AND a.threadId IS NOT NULL AND
-              EXISTS (SELECT 1 FROM handoff_versions v JOIN handoff_attempts w ON w.id=v.version
-                WHERE v.runId=a.runId AND v.kind='worker_copy' AND w.environmentId=a.environmentId)
-              AND a.environmentId<>? AND EXISTS (SELECT 1 FROM handoff_versions r JOIN handoff_attempts w ON w.id=r.version
-                WHERE r.runId=a.runId AND r.kind='task_result' AND w.environmentId=a.environmentId AND json_extract(r.value,'$.applied')=1)`).all(run.id,run.environmentId) as {threadId:string}[];
-            for(const {threadId} of workers){
-              const thread=await bb.sdk.threads.get({threadId});
-              if(thread.parentThreadId===run.threadId && thread.projectId===run.projectId && !thread.archivedAt && !thread.deletedAt)
-                await bb.sdk.threads.archive({threadId});
-            }
-            // Done still supports owner-requested changes against the accepted snapshot.
-            if(run.phase!=='done'){
-              const env=await bb.sdk.environments.get({environmentId:run.environmentId});
-              if(env.hostId!==run.hostId || env.projectId!==run.projectId || !env.path)throw new Error('Недоступна исходная рабочая папка.');
-              await host.call('releaseCandidateFiles',{root:env.path,runId:run.id},{hostId:run.hostId});
-            }
-            reviewer.save(run,'cleanup',String(run.revision),true);
-          });
-        } catch(e){bb.log.warn('Handoff cleanup '+run.id+': '+errMessage(e));}
+      try {
+        const ended=db.prepare(`SELECT r.value FROM handoff_runs r WHERE active=0 AND NOT EXISTS
+          (SELECT 1 FROM handoff_versions v WHERE v.runId=r.id AND v.kind='cleanup' AND v.version=CAST(json_extract(r.value,'$.revision') AS TEXT))`).all() as {value:string}[];
+        for(const row of ended){
+          if(signal.aborted)break;
+          let run: HandoffRun;
+          try { run=JSON.parse(row.value) as HandoffRun; }
+          catch (e) { bb.log.warn('Handoff cleanup malformed run: '+errMessage(e)); continue; }
+          try {
+            await serial('handoff:'+run.threadId,async()=>{
+              if(handoff.get(run.id).revision!==run.revision)return;
+              const workers=db.prepare(`SELECT DISTINCT a.threadId FROM handoff_attempts a WHERE a.runId=? AND a.threadId IS NOT NULL AND
+                EXISTS (SELECT 1 FROM handoff_versions v JOIN handoff_attempts w ON w.id=v.version
+                  WHERE v.runId=a.runId AND v.kind='worker_copy' AND w.environmentId=a.environmentId)
+                AND a.environmentId<>?`).all(run.id,run.environmentId) as {threadId:string}[];
+              for(const {threadId} of workers){
+                try {
+                  const thread=await bb.sdk.threads.get({threadId});
+                  if(thread.parentThreadId===run.threadId && thread.projectId===run.projectId && !thread.archivedAt && !thread.deletedAt)
+                    await bb.sdk.threads.archive({threadId});
+                } catch (workerErr) {
+                  if (!isThreadNotFound(workerErr)) throw workerErr;
+                }
+              }
+              // Done still supports owner-requested changes against the accepted snapshot.
+              if(run.phase!=='done'){
+                try {
+                  const env=await bb.sdk.environments.get({environmentId:run.environmentId});
+                  if(env.hostId===run.hostId && env.projectId===run.projectId && env.path) {
+                    await host.call('releaseCandidateFiles',{root:env.path,runId:run.id},{hostId:run.hostId});
+                  }
+                } catch (envErr) {
+                  if (!isThreadNotFound(envErr)) throw envErr;
+                }
+              }
+              reviewer.save(run,'cleanup',String(run.revision),true);
+            });
+          } catch(e){bb.log.warn('Handoff cleanup '+run.id+': '+errMessage(e));}
+        }
+      } catch (e) {
+        bb.log.warn('Handoff cleanup poll failed: '+errMessage(e));
       }
       await wait(60000,undefined,{signal}).catch(error=>{if(!signal.aborted)throw error;});
     }
@@ -417,10 +460,23 @@ export default async function plugin(bb: BbPluginApi) {
   }
   bb.events.on('experimental_thread.events', async ({ thread }) => {
     setBounded(threadSectionIds, thread.id, thread.sectionId ?? null);
-    if (thread.status !== 'pending' && thread.deletedAt === null && draftByThread.get(thread.id))
-      await serial('handoff:'+thread.id,()=>activateDraft(thread.id,!!thread.environmentId && ['active','idle'].includes(thread.status))).catch(()=>{});
-    if (entry.view(thread.id).mode !== 'off') await refreshEntry(thread.id);
-    if (thread.parentThreadId && entry.view(thread.parentThreadId).mode === 'active') await refreshEntry(thread.parentThreadId);
+    if (thread.status !== 'pending' && thread.deletedAt === null) {
+      const boundDraft = draftByThread.get(thread.id) as DraftBinding | undefined;
+      if (boundDraft) {
+        if (thread.status === 'error' && boundDraft.admitted && !boundDraft.error && !entry.view(thread.id).activation && !handoff.latest(thread.id)) {
+          db.prepare('UPDATE handoff_drafts SET error=? WHERE id=?').run('Не удалось запустить новый тред Handoff.', boundDraft.id);
+          bb.rpc.experimental_invalidate([threadTag(thread.id)]);
+        } else {
+          await serial('handoff:'+thread.id,()=>activateDraft(thread.id,!!thread.environmentId && ['active','idle'].includes(thread.status))).catch(()=>{});
+        }
+      }
+    }
+    if (entry.view(thread.id).mode !== 'off') {
+      await refreshEntry(thread.id).catch(err => bb.log.warn(`handoff event refresh failed thread=${thread.id}: ${errMessage(err)}`));
+    }
+    if (thread.parentThreadId && entry.view(thread.parentThreadId).mode === 'active') {
+      await refreshEntry(thread.parentThreadId).catch(err => bb.log.warn(`handoff parent event refresh failed thread=${thread.parentThreadId}: ${errMessage(err)}`));
+    }
   });
   const AIF_SYSTEM_INSTRUCTIONS = 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.\n\n' + aifModeInstructions() + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.';
   const HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS = 'В этом треде активен режим Handoff. На первом сообщении один раз вызови инструмент handoff_start и следуй полученным инструкциям текущего этапа Handoff. При ошибке сообщи её владельцу и остановись. Ответ владельца на открытый вопрос продолжает текущий этап.';
@@ -1699,6 +1755,7 @@ export default async function plugin(bb: BbPluginApi) {
         label: input.label,
         resumeComment: input.resumeComment,
         state: 'running',
+        startedAt: Date.now(),
       });
       bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
       return { threadId: child.id };
@@ -1713,7 +1770,10 @@ export default async function plugin(bb: BbPluginApi) {
     outcomeAction:input=>serial('handoff:'+input.threadId,async()=>{
       const run=handoff.latest(input.threadId);
       if(!run||run.id!==input.runId||run.revision!==input.revision||run.stopping)throw new Error('Состояние Run изменилось.');
-      if (input.action==='restart' && handoff.recovery(run)) await resumeRun(run,input.comment);
+      if (input.action==='restart' && handoff.recovery(run)) {
+        await stopRunningRecoveryFix(run, 'Остановлено из-за ручного возобновления Run.');
+        await resumeRun(run,input.comment);
+      }
       else await reviewer.owner(run,improveContext(run),input.action,input.comment,()=>entry.reactivate(run));
       bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
       return handoff.get(run.id);
@@ -1801,6 +1861,7 @@ export default async function plugin(bb: BbPluginApi) {
     stopHandoff: ({ threadId, toAif, armedActivation, remember }) => serial('handoff:' + threadId, async () => {
       const current = entry.view(threadId);
       if (armedActivation && (current.mode !== 'armed' || current.activation !== armedActivation)) return current;
+      await stopRunningRecoveryFix(handoff.latest(threadId), 'Остановлено владельцем.');
       const result = await entry.stop(threadId, toAif);
       const resolved = await resolveWorkflowScope({ threadId }).catch(() => null);
       if (resolved) {
@@ -1822,7 +1883,11 @@ export default async function plugin(bb: BbPluginApi) {
       for (const {threadId} of entry.pendingThreads(projectId)) {
         const mode = entry.view(threadId);
         if (mode.mode !== 'armed' || (input.scope === 'task' && threadId !== input.threadId)) continue;
-        await serial('handoff:' + threadId, () => entry.updateResearch(threadId,mode.activation!));
+        try {
+          await serial('handoff:' + threadId, () => entry.updateResearch(threadId,mode.activation!));
+        } catch (error) {
+          bb.log.warn(`handoff updateResearch failed thread=${threadId}: ${errMessage(error)}`);
+        }
       }
       return result;
     },

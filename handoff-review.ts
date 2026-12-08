@@ -522,7 +522,8 @@ export class HandoffReview extends GateLedger{
     if(wants && prepared.task){
       if(!c.settings.check)result={outcome:'validator tool boundary not enforced by this runtime'};
       else {
-        const a=this.attempt(run,'check',run.reviewRound);
+        const reviewRow=(this.db.prepare('SELECT rowid FROM handoff_attempts WHERE id=?').get(key) as {rowid:number}|undefined)?.rowid ?? 0;
+        const a=this.attempt(run,'check',run.reviewRound,reviewRow);
         if(a?.state==='failed')throw new HandoffAttemptError(a.id,'Перепроверка прервана.');
         if(a && a.state!=='completed')return null;
         let feedback='';

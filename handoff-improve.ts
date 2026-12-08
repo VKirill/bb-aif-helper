@@ -220,10 +220,14 @@ export class HandoffImprove {
       this.send(run,c,current,r,false); return;
     }
     if (r.status==='choice' || r.status==='closed') return;
-    const row=this.db.prepare('SELECT a.id,a.state,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.role=? AND a.round=? AND a.planVersion=? ORDER BY a.rowid DESC LIMIT 1')
+    const row=this.db.prepare("SELECT a.id,a.state,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.role=? AND a.round=? AND a.planVersion=? AND a.state<>'cancelled' ORDER BY a.rowid DESC LIMIT 1")
       .get(run.id,r.status,n,r.version) as {id:string;state:string;value:string}|undefined;
-    if(row?.state==='failed')throw new HandoffAttemptError(row.id,'Проверка плана прервана.');
-    if (row?.state!=='completed' || !row.value) return;
+    if(!row){
+      this.send(run,c,current,r,r.status==='peer');
+      return;
+    }
+    if(row.state==='failed')throw new HandoffAttemptError(row.id,'Проверка плана прервана.');
+    if (row.state!=='completed' || !row.value) return;
     try {
       if (r.status==='improve') {
         const out=result.parse(reportBlock('handoff-improve',row.value));
@@ -251,7 +255,7 @@ export class HandoffImprove {
           }
         }
       }
+      this.offer(run,c,current,r);
     } catch (error) { throw new HandoffAttemptError(row.id,error); }
-    this.offer(run,c,current,r);
   }
 }

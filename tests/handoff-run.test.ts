@@ -162,6 +162,7 @@ test('BB transport reconciles a lost spawn reply, binds the accepted turn and st
       assert.equal(input.threadId, 'child');
       sends++;
       request('two', input.input[0].text, input.model, 'low');
+      thread = makeThreadResponse({ ...thread, status: 'active', runtime: { displayStatus: 'active' } });
       return { ok: true, delivery: 'sent' };
     });
     sdk.stub('threads.childSummary', () => ({ nonDeletedChildCount: Number(childVisible) }));
@@ -171,7 +172,7 @@ test('BB transport reconciles a lost spawn reply, binds the accepted turn and st
     sdk.stub('threads.queuedMessages.list', () => []);
     sdk.stub('threads.stop', () => {
       stops++;
-      thread = makeThreadResponse({ ...thread, status: stops === 1 ? 'stopping' : 'idle', runtime: { displayStatus: stops === 1 ? 'stopping' : 'idle' } });
+      thread = makeThreadResponse({ ...thread, status: stops <= 2 ? 'stopping' : 'idle', runtime: { displayStatus: stops <= 2 ? 'stopping' : 'idle' } });
       return { ok: true };
     });
   }
@@ -1257,4 +1258,130 @@ test('task_check failure auto-fixes with L1 -> L2 escalation, passes report & hi
   const guidance = handoffRecoveryGuidance('Task 7: код выхода 2 · thr_x#msg=13 (авто-фикс 2/2 не устранил ошибку: FAIL)', 'implementing', '7', { isRecovery: true });
   assert.equal(guidance.options[0].id, 'retry-task-fix');
   assert.equal(guidance.options[0].mode, 'instant_resume');
+});
+
+test('stall watchdog uses latest event createdAt (ignoring lastReadAt updatedAt), stops stalled worker, fails attempt and pauses Run', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb, 60_000, 100);
+  const run = store.start(origin);
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run.id, effect.taskId);
+  store.transition({ runId: run.id, eventId: 'coder-start', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'coder' }, {}, effect);
+  const attempt = runtime.attempts(run.id)[0];
+  const msg = (store.db.prepare('SELECT message FROM handoff_attempts WHERE id=?').get(attempt.id) as { message: string }).message;
+
+  // Simulate user opening the hung worker thread: updatedAt is NOW, while last real turn event is 20 min old!
+  const twentyMinAgo = Date.now() - 20 * 60_000;
+  let workerThread = makeThreadResponse({
+    id: 'stalled-coder',
+    providerId: 'codex',
+    projectId: origin.projectId,
+    parentThreadId: origin.threadId,
+    environmentId: origin.environmentId,
+    status: 'active',
+    updatedAt: Date.now(),
+  });
+  let stoppedCalls = 0;
+  h.harness.sdk.stub('threads.spawn', () => workerThread);
+  h.harness.sdk.stub('threads.get', () => workerThread);
+  h.harness.sdk.stub('threads.stop', () => {
+    stoppedCalls++;
+    workerThread = makeThreadResponse({ ...workerThread, status: 'idle', runtime: { displayStatus: 'idle' } });
+    return { ok: true };
+  });
+  h.harness.sdk.stub('threads.events.list', (req: { order?: string; limit?: string }) => {
+    const evs = [
+      { seq: 1, createdAt: twentyMinAgo, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'req-1', input: [{ type: 'text', text: msg }], execution: { model: effect.selection.model, reasoningLevel: effect.selection.reasoningLevel } } },
+      { seq: 2, createdAt: twentyMinAgo + 500, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'turn-1' }, data: { clientRequestId: 'req-1', providerThreadId: 'sess-1' } },
+    ];
+    return req.order === 'desc' ? [evs[evs.length - 1]] : evs;
+  });
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+
+  await runtime.sweep(); // dispatch
+  await runtime.sweep(); // reconcile -> detects stall via event.createdAt, stops thread, marks failed, pauses Run
+
+  assert.equal(stoppedCalls, 1, 'stalled worker thread MUST be stopped via threads.stop');
+  const updated = runtime.attempts(run.id)[0];
+  assert.equal(updated.state, 'failed');
+  assert.match(updated.reason ?? '', /не проявляет активности/);
+  const paused = store.get(run.id);
+  const recovery = store.recovery(paused);
+  assert.ok(recovery, 'Run must pause with recovery after stalled worker is stopped');
+  assert.equal(recovery?.attemptId, updated.id);
+});
+
+test('runtime handles idle/error without turn/completed, stale recordResult cancellation, and error-status stop without deadlocking', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb, 60_000, 50, 0);
+
+  // Case 1: Worker hits status='error' without turn/completed -> fails attempt and pauses Run immediately.
+  const run1 = store.start(origin);
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run1.id, effect.taskId);
+  store.transition({ runId: run1.id, eventId: 'd1', phase: run1.phase, revision: run1.revision, decision: 'dispatch', basis: 'coder' }, {}, effect);
+  const a1 = runtime.attempts(run1.id)[0];
+  const m1 = (store.db.prepare('SELECT message FROM handoff_attempts WHERE id=?').get(a1.id) as { message: string }).message;
+  const errThread = makeThreadResponse({ id: 'err-coder', providerId: 'codex', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'error', runtime: { displayStatus: 'error' } });
+  h.harness.sdk.stub('threads.spawn', () => errThread);
+  h.harness.sdk.stub('threads.get', () => errThread);
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'r1', input: [{ type: 'text', text: m1 }], execution: { model: effect.selection.model, reasoningLevel: effect.selection.reasoningLevel } } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 't1' }, data: { clientRequestId: 'r1', providerThreadId: 's1' } },
+  ]);
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  await runtime.sweep();
+  await runtime.sweep();
+  assert.equal(runtime.attempts(run1.id)[0].state, 'failed');
+  assert.ok(store.recovery(store.get(run1.id)), 'worker error without turn/completed must pause Run');
+
+  // Case 2: Stopping a Run with a worker in status='error' transitions to phase='stopped' cleanly.
+  const run2 = store.start({ ...origin, threadId: 'parent-2', messageId: 'msg-2' });
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run2.id, effect.taskId);
+  store.transition({ runId: run2.id, eventId: 'd2', phase: run2.phase, revision: run2.revision, decision: 'dispatch', basis: 'coder' }, {}, effect);
+  const a2 = runtime.attempts(run2.id)[0];
+  const m2 = (store.db.prepare('SELECT message FROM handoff_attempts WHERE id=?').get(a2.id) as { message: string }).message;
+  const errStopThread = makeThreadResponse({ id: 'err-stop', providerId: 'codex', projectId: origin.projectId, parentThreadId: 'parent-2', environmentId: origin.environmentId, status: 'error', runtime: { displayStatus: 'error' } });
+  store.db.prepare("UPDATE handoff_attempts SET state='sent', threadId=? WHERE id=?").run('err-stop', a2.id);
+  h.harness.sdk.stub('threads.get', () => errStopThread);
+  h.harness.sdk.stub('threads.stop', () => ({ ok: true }));
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'r2', input: [{ type: 'text', text: m2 }], execution: { model: effect.selection.model, reasoningLevel: effect.selection.reasoningLevel } } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 't2' }, data: { clientRequestId: 'r2', providerThreadId: 's2' } },
+  ]);
+  await runtime.stop(run2.id);
+  assert.equal(store.get(run2.id).phase, 'stopped');
+  assert.equal(runtime.attempts(run2.id)[0].state, 'cancelled');
+
+  // Case 3: Stale recordResult (candidate changed while worker ran) cancels attempt instead of deadlocking state='sent'.
+  const run3 = store.start({ ...origin, threadId: 'parent-3', messageId: 'msg-3' });
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run3.id, effect.taskId);
+  store.transition({ runId: run3.id, eventId: 'd3', phase: run3.phase, revision: run3.revision, decision: 'dispatch', basis: 'coder' }, { candidate: 'cand-old' }, effect);
+  const a3 = runtime.attempts(run3.id)[0];
+  const m3 = (store.db.prepare('SELECT message FROM handoff_attempts WHERE id=?').get(a3.id) as { message: string }).message;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent', threadId=? WHERE id=?").run('stale-worker', a3.id);
+  store.transition({ runId: run3.id, eventId: 'rebase', phase: run3.phase, revision: store.get(run3.id).revision, decision: 'rebaseline', basis: 'new' }, { candidate: 'cand-new' });
+  const staleThread = makeThreadResponse({ id: 'stale-worker', providerId: 'codex', projectId: origin.projectId, parentThreadId: 'parent-3', environmentId: origin.environmentId, status: 'idle', runtime: { displayStatus: 'idle' } });
+  h.harness.sdk.stub('threads.get', () => staleThread);
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'r3', input: [{ type: 'text', text: m3 }], execution: { model: effect.selection.model, reasoningLevel: effect.selection.reasoningLevel } } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 't3' }, data: { clientRequestId: 'r3', providerThreadId: 's3' } },
+    { seq: 3, type: 'item/completed', scope: { kind: 'turn', turnId: 't3' }, data: { item: { type: 'agentMessage', text: 'stale output' } } },
+    { seq: 4, type: 'turn/completed', scope: { kind: 'turn', turnId: 't3' }, data: { status: 'completed' } },
+  ]);
+  await runtime.sweep();
+  assert.equal(runtime.attempts(run3.id)[0].state, 'cancelled');
+
+  // Case 4: Stopping a Run with a lingering active grilling attempt cancels grilling and reaches phase='stopped'.
+  const run4 = store.start({ ...origin, threadId: 'parent-4', messageId: 'msg-4' });
+  store.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,round,state,environmentId,resume,threadId,requested,message)
+    VALUES ('grill-1',?,'grilling',1,'sent',?,'resume_if_available',?,?,?)`).run(run4.id, origin.environmentId, 'parent-4', JSON.stringify(effect.selection), 'hi');
+  await runtime.stop(run4.id);
+  assert.equal(store.get(run4.id).phase, 'stopped');
+  const grillState = (store.db.prepare("SELECT state FROM handoff_attempts WHERE id='grill-1'").get() as { state: string }).state;
+  assert.equal(grillState, 'cancelled');
 });

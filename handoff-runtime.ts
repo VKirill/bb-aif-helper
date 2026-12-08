@@ -18,6 +18,9 @@ type Attempt = {
 };
 const active = "state IN ('reserved','sent','uncertain')";
 const spawnRejected = 'BB отклонил запуск исполнителя до выдачи задания.';
+const isSettledStatus = (status: string | null | undefined) => status === 'idle' || status === 'error';
+const isInFlightStatus = (status: string | null | undefined) =>
+  status === 'active' || status === 'starting' || status === 'pending' || status === 'stopping';
 
 function isWorktreeSpawnRejected(error: unknown) {
   if (!(error instanceof Error) || error.name !== 'BbHttpError' || !('status' in error) || !('code' in error)) return false;
@@ -49,7 +52,7 @@ const textMatches = (parts: readonly { type: string; text?: string }[], message:
 
 function evidence(rows: Events, message: string) {
   const requests = rows.filter(row => row.type === 'client/turn/requested' && textMatches(row.data.input, message));
-  if (requests.length > 1) throw new EvidenceError('В истории несколько отправок одного задания.');
+  if (requests.length > 1) throw new PermanentAttemptError('В истории несколько отправок одного задания.');
   const request = requests[0];
   if (request?.type !== 'client/turn/requested') return null;
   const accepted = rows.find(row => row.type === 'turn/input/accepted' && row.data.clientRequestId === request.data.requestId);
@@ -67,9 +70,10 @@ function evidence(rows: Events, message: string) {
 }
 
 export class HandoffRuntime {
-  private static readonly AUTO_RETRY_ROLES = new Set<AttemptSpec['role']>(['review', 'tests', 'security', 'check', 'task_check', 'improve', 'peer']);
+  private static readonly AUTO_RETRY_ROLES = new Set<AttemptSpec['role']>(['verify', 'review', 'tests', 'security', 'check', 'task_check', 'improve', 'peer']);
   private running: Promise<void> | null = null;
   private uncertainSince = new Map<string, number>();
+  private stopSince = new Map<string, number>();
   private retryDueAt = new Map<string, number>();
   constructor(
     private store: HandoffStore,
@@ -92,7 +96,11 @@ export class HandoffRuntime {
 
   async serve(signal: AbortSignal) {
     while (!signal.aborted) {
-      await this.sweep();
+      try {
+        await this.sweep();
+      } catch (error) {
+        this.bb.log.warn(`handoff runtime sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
       await delay(1500, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
     }
   }
@@ -107,20 +115,31 @@ export class HandoffRuntime {
     const attempts = this.db.prepare('SELECT * FROM handoff_attempts WHERE role<>\'grilling\' AND ' + active + ' ORDER BY rowid').all() as Attempt[];
     for (const attempt of attempts) {
       const before = this.attemptState(attempt.id);
+      const beforeRun = this.store.get(attempt.runId);
       try { await this.reconcile(attempt); }
       catch (error) {
-        if (!(error instanceof EvidenceError)) this.bb.log.warn(`handoff attempt=${attempt.id} error=${error instanceof Error ? error.message : String(error)}`);
-        this.note(attempt, error instanceof EvidenceError ? error.message : 'Не удалось сверить исполнителя с BB.');
+        if (error instanceof PermanentAttemptError) {
+          this.failAttempt(attempt, this.store.get(attempt.runId), error.message, { allowAutoRetry: false });
+        } else {
+          if (!(error instanceof EvidenceError)) this.bb.log.warn(`handoff attempt=${attempt.id} error=${error instanceof Error ? error.message : String(error)}`);
+          this.note(attempt, error instanceof EvidenceError ? error.message : 'Не удалось сверить исполнителя с BB.');
+        }
       }
-      if (before !== this.attemptState(attempt.id)) changed.add(this.store.get(attempt.runId).threadId);
+      const afterRun = this.store.get(attempt.runId);
+      if (before !== this.attemptState(attempt.id) || beforeRun.revision !== afterRun.revision) changed.add(afterRun.threadId);
     }
     const stopping = this.db.prepare("SELECT id FROM handoff_runs WHERE active=1 AND json_extract(value,'$.stopping')=1").all() as { id: string }[];
     for (const { id } of stopping) {
-      if (this.db.prepare('SELECT 1 FROM handoff_attempts WHERE runId=? AND ' + active).get(id)) continue;
-      const run = this.store.get(id);
-      changed.add(run.threadId);
-      this.store.transition({ runId: id, phase: run.phase, revision: run.revision, eventId: 'stopped-' + run.revision,
-        decision: 'stopped', basis: 'BB подтвердил остановку исполнителей.' }, { phase: 'stopped', stopping: false, reason: null });
+      try {
+        this.db.prepare("UPDATE handoff_attempts SET state='cancelled', reason=NULL WHERE runId=? AND role='grilling' AND " + active).run(id);
+        if (this.db.prepare('SELECT 1 FROM handoff_attempts WHERE runId=? AND ' + active).get(id)) continue;
+        const run = this.store.get(id);
+        changed.add(run.threadId);
+        this.store.transition({ runId: id, phase: run.phase, revision: run.revision, eventId: 'stopped-' + run.revision,
+          decision: 'stopped', basis: 'BB подтвердил остановку исполнителей.' }, { phase: 'stopped', stopping: false, reason: null });
+      } catch (error) {
+        this.bb.log.warn(`handoff finalize stop run=${id} error=${error instanceof Error ? error.message : String(error)}`);
+      }
     }
     if (changed.size) this.bb.rpc.experimental_invalidate([...changed].map(threadTag));
   }
@@ -131,9 +150,73 @@ export class HandoffRuntime {
 
   stop(runId: string) {
     const run = this.store.get(runId);
-    if (!run.stopping && run.phase !== 'stopped') this.store.transition({ runId, phase: run.phase, revision: run.revision,
-      eventId: 'stop-' + run.revision, decision: 'stop', basis: 'Команда владельца.' }, { stopping: true, reason: 'Ожидается остановка исполнителей.' });
+    if (!run.stopping && run.phase !== 'stopped') {
+      this.store.transition({ runId, phase: run.phase, revision: run.revision,
+        eventId: 'stop-' + run.revision, decision: 'stop', basis: 'Команда владельца.' }, { stopping: true, reason: 'Ожидается остановка исполнителей.' });
+      this.bb.rpc.experimental_invalidate([threadTag(run.threadId)]);
+    }
     return this.sweep();
+  }
+
+  private async tryStopThread(threadId: string) {
+    try { await this.threads.stop({ threadId }); } catch {}
+  }
+
+  private async lastActivityAt(t: Thread, rows: Events): Promise<number | null> {
+    let latestCreatedAt = 0;
+    for (const row of rows) {
+      const ts = (row as { createdAt?: unknown }).createdAt;
+      if (typeof ts === 'number' && ts > latestCreatedAt) latestCreatedAt = ts;
+    }
+    try {
+      const latest = await this.threads.events.list({ threadId: t.id, order: 'desc', limit: '1' });
+      const ts = (latest[0] as { createdAt?: unknown } | undefined)?.createdAt;
+      if (typeof ts === 'number' && ts > latestCreatedAt) latestCreatedAt = ts;
+    } catch { /* fall back to history rows or thread timestamp */ }
+    if (latestCreatedAt > 0) return latestCreatedAt;
+    return typeof t.updatedAt === 'number' && t.updatedAt > 0 ? t.updatedAt : null;
+  }
+
+  private failAttempt(a: Attempt, run: HandoffRun, reason: string, options: { allowAutoRetry: boolean }) {
+    this.uncertainSince.delete(a.id);
+    this.stopSince.delete(a.id);
+    this.retryDueAt.delete(a.id);
+    let scheduledRetry: { id: string; attemptNo: number } | null = null;
+    this.db.transaction(() => {
+      const updated = this.db.prepare("UPDATE handoff_attempts SET state='failed', reason=? WHERE id=? AND " + active).run(reason, a.id);
+      if (!updated.changes) return;
+      const latestRun = this.store.get(run.id);
+      const canAutoRetry = options.allowAutoRetry
+        && !latestRun.stopping
+        && !this.store.recovery(latestRun)
+        && HandoffRuntime.AUTO_RETRY_ROLES.has(a.role)
+        && this.autoRetryLimit > 0;
+      if (canAutoRetry) {
+        const failedCount = (this.db.prepare(
+          "SELECT COUNT(*) AS n FROM handoff_attempts WHERE runId=? AND role=? AND round=? AND COALESCE(taskId,'')=COALESCE(?,'') AND state='failed'",
+        ).get(a.runId, a.role, a.round, a.taskId) as { n: number }).n;
+        if (failedCount <= this.autoRetryLimit) {
+          const cleanMessage = a.message.replace(/^\/plan /, '').replace(/\n<!-- handoff-attempt:[\w-]+ -->$/, '');
+          this.store.transition(
+            { runId: latestRun.id, phase: latestRun.phase, revision: latestRun.revision, eventId: 'auto-retry-' + latestRun.revision, decision: 'auto_retry', basis: `${a.role} ${a.id} (${failedCount}/${this.autoRetryLimit}): ${reason}` },
+            { reason: null },
+            { role: a.role, round: a.round, taskId: a.taskId, selection: JSON.parse(a.requested), resume: 'never', environmentId: a.environmentId, message: cleanMessage },
+          );
+          const created = this.db.prepare('SELECT id FROM handoff_attempts WHERE runId=? ORDER BY rowid DESC LIMIT 1').get(latestRun.id) as { id: string } | undefined;
+          if (created) scheduledRetry = { id: created.id, attemptNo: failedCount };
+          return;
+        }
+      }
+      this.store.pause(latestRun, new HandoffAttemptError(a.id, reason));
+    }).immediate();
+    if (scheduledRetry) {
+      const retry = scheduledRetry as { id: string; attemptNo: number };
+      const delayMs = this.autoRetryBackoffMs * retry.attemptNo;
+      if (delayMs > 0) this.retryDueAt.set(retry.id, Date.now() + delayMs);
+      this.bb.log.warn(`handoff auto-retry role=${a.role} attempt=${a.id} -> ${retry.id} (${retry.attemptNo}/${this.autoRetryLimit}) delayMs=${delayMs}`);
+    } else {
+      this.bb.log.warn(`handoff paused attempt=${a.id} role=${a.role} reason=${reason}`);
+    }
   }
 
   private note(a: Attempt, reason: string) {
@@ -151,7 +234,7 @@ export class HandoffRuntime {
       rows.push(...page);
       if (page.length < 100) return rows;
       const last = String(page.at(-1)!.seq);
-      if (last === afterSeq) throw new EvidenceError('BB не вернул следующую страницу журнала.');
+      if (last === afterSeq) throw new PermanentAttemptError('BB не вернул следующую страницу журнала.');
       afterSeq = last;
     }
   }
@@ -178,13 +261,20 @@ export class HandoffRuntime {
     return t.parentThreadId === run.threadId && t.projectId === run.projectId && t.environmentId === a.environmentId;
   }
 
-  private async target(a: Attempt, run: HandoffRun) {
+  private async target(a: Attempt, run: HandoffRun, expectedProviderId?: string) {
     if (a.resume !== 'resume_if_available' || !['planner','improve','coder','task_check'].includes(a.role)) return null;
     const previous = this.db.prepare(`SELECT threadId FROM handoff_attempts WHERE runId=? AND taskId IS ? AND role=? AND environmentId=?
       AND state='completed' AND sessionId IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(run.id, a.taskId,a.role==='task_check'?'coder':a.role,a.environmentId) as { threadId: string } | undefined;
     if (!previous) return null;
-    const t = await this.threads.get({ threadId: previous.threadId });
+    let t: Thread;
+    try {
+      t = await this.threads.get({ threadId: previous.threadId });
+    } catch (error) {
+      if (isMissingThreadError(error)) return null;
+      throw error;
+    }
     if (!this.ownsThread(t, a, run) || t.archivedAt || t.deletedAt || t.status === 'error') return null;
+    if (expectedProviderId && t.providerId !== expectedProviderId) return null;
     if (t.status !== 'idle' || t.queuedMessageCount) throw new EvidenceError('Сессия ещё занята.');
     return t;
   }
@@ -258,10 +348,11 @@ export class HandoffRuntime {
   private async dispatch(a: Attempt, run: HandoffRun) {
     if (this.db.prepare("SELECT 1 FROM handoff_attempts WHERE runId=? AND id<>? AND (state='uncertain' OR (state='sent' AND reason IS NOT NULL))").get(run.id, a.id)) return;
     const selection = JSON.parse(a.requested) as Selection;
-    const target = await this.target(a, run);
-    if (!selection.model || !selection.providerId || (target && target.providerId !== selection.providerId)) {
-      throw new EvidenceError('Выбор модели недоступен для этой попытки.');
+    if (!selection.model || !selection.providerId) {
+      this.failAttempt(a, run, 'Выбор модели недоступен для этой попытки.', { allowAutoRetry: false });
+      return;
     }
+    const target = await this.target(a, run, selection.providerId);
     if (this.store.get(run.id).stopping) return;
     // Commit the uncertain boundary before crossing the process boundary, including the resume destination.
     if (!this.db.prepare("UPDATE handoff_attempts SET state='uncertain', threadId=?, reason=NULL WHERE id=? AND state='reserved' AND reason IS NOT ?")
@@ -357,18 +448,24 @@ export class HandoffRuntime {
         // Reconcile the reserved copy by its recorded inputs and first request.
         if (!thread.environmentId) return;
         if(!await this.matchesCopy(thread.environmentId,run,copy)) {
-          this.sequential(a);
-          throw new EvidenceError('BB не подтвердил общую базу и рабочую копию кодера.');
+          await this.tryStopThread(thread.id);
+          this.sequential(a, 'BB не подтвердил общую базу и рабочую копию кодера.');
+          this.failAttempt(a, run, 'BB не подтвердил общую базу и рабочую копию кодера.', { allowAutoRetry: false });
+          return;
         }
         a.environmentId=thread.environmentId;
       }
-      if (!this.ownsThread(thread, a, run)) throw new EvidenceError('BB вернул исполнителя в другой среде.');
+      if (!this.ownsThread(thread, a, run)) {
+        await this.tryStopThread(thread.id);
+        this.failAttempt(a, run, 'BB вернул исполнителя в другой среде.', { allowAutoRetry: false });
+        return;
+      }
       a.threadId = thread.id;
     }
     const finalThreadId = target?.id ?? a.threadId;
     this.db.prepare("UPDATE handoff_attempts SET state='sent', threadId=?, environmentId=?, reason=NULL WHERE id=? AND state='uncertain'").run(finalThreadId,a.environmentId,a.id);
     if (finalThreadId && this.store.get(run.id).stopping) {
-      await this.threads.stop({ threadId: finalThreadId }).catch(() => {});
+      await this.tryStopThread(finalThreadId);
     }
   }
 
@@ -382,7 +479,7 @@ export class HandoffRuntime {
         throw error;
       }
       if ((t as { deletedAt?: unknown }).deletedAt) throw new ThreadDeletedError('Тред исполнителя был удалён.');
-      if (!this.ownsThread(t, a, run)) throw new EvidenceError('Родитель или среда треда изменились.');
+      if (!this.ownsThread(t, a, run)) throw new PermanentAttemptError('Родитель или среда треда изменились.');
       return t;
     }
     const copy=this.workerCopy(a);
@@ -414,7 +511,7 @@ export class HandoffRuntime {
         if (children.length < 100) break;
       }
     }
-    if (matches.length > 1) throw new EvidenceError('Несколько тредов содержат маркер попытки.');
+    if (matches.length > 1) throw new PermanentAttemptError('Несколько тредов содержат маркер попытки.');
     return matches[0] ?? null;
   }
 
@@ -444,14 +541,12 @@ export class HandoffRuntime {
         this.db.prepare("UPDATE handoff_attempts SET state='cancelled', reason=NULL WHERE id=?").run(a.id);
         return;
       }
-      this.db.transaction(() => {
-        this.db.prepare("UPDATE handoff_attempts SET state='failed', reason=? WHERE id=? AND state IN ('sent','uncertain')").run(error.message, a.id);
-        if (a.role !== 'verify') this.store.pause(this.store.get(run.id), new HandoffAttemptError(a.id, error.message));
-      }).immediate();
+      this.failAttempt(a, latestRun, error.message, { allowAutoRetry: false });
       return;
     }
     if (!t) {
-      if (this.store.get(run.id).stopping && a.state === 'uncertain' && !a.threadId) {
+      const latestRun = this.store.get(run.id);
+      if (latestRun.stopping && a.state === 'uncertain' && !a.threadId) {
         const since = this.uncertainSince.get(a.id) ?? Date.now();
         this.uncertainSince.set(a.id, since);
         if (Date.now() - since >= this.uncertainStopTimeoutMs) {
@@ -459,10 +554,17 @@ export class HandoffRuntime {
           this.db.prepare("UPDATE handoff_attempts SET state='cancelled', reason=NULL WHERE id=? AND state='uncertain' AND threadId IS NULL").run(a.id);
           return;
         }
+      } else if (!latestRun.stopping && a.state === 'uncertain') {
+        const since = this.uncertainSince.get(a.id) ?? Date.now();
+        this.uncertainSince.set(a.id, since);
+        const uncertainTimeoutMs = Math.max(this.uncertainStopTimeoutMs * 2, 100);
+        if (Date.now() - since >= uncertainTimeoutMs) {
+          this.failAttempt(a, latestRun, 'Исход запуска не подтверждён журналом BB.', { allowAutoRetry: true });
+          return;
+        }
       }
       throw new EvidenceError('Исход запуска не подтверждён журналом BB.');
     }
-    this.uncertainSince.delete(a.id);
     const rows=await this.history(t.id);
     const trace=evidence(rows,a.message);
     if(a.role==='task_check' && trace && !trace.output && trace.status==='completed' && rows.some(r=>r.type==='item/completed'&&r.scope.kind==='turn'&&r.scope.turnId===trace.turnId&&r.data.item.type==='commandExecution'))
@@ -484,71 +586,82 @@ export class HandoffRuntime {
       const foreignTurnActive = !!trace && (!!trace.status || !trace.latest);
       const queuedOnly = !trace && owned.length > 0;
       if (!foreignTurnActive && !queuedOnly) {
-        await this.threads.stop({ threadId: t.id });
+        await this.tryStopThread(t.id);
         const stopped = await this.threads.get({ threadId: t.id });
-        if (stopped.runtime.displayStatus !== 'idle' || stopped.status !== 'idle') throw new EvidenceError('BB ещё не подтвердил остановку.');
+        if (!isSettledStatus(stopped.status) || !isSettledStatus(stopped.runtime.displayStatus)) {
+          const since = this.stopSince.get(a.id) ?? Date.now();
+          this.stopSince.set(a.id, since);
+          if (Date.now() - since < this.uncertainStopTimeoutMs) throw new EvidenceError('BB ещё не подтвердил остановку.');
+          this.bb.log.warn(`handoff force-cancelled unsettled worker thread=${t.id} status=${stopped.status}/${stopped.runtime.displayStatus}`);
+        }
       }
       if ((await this.threads.queuedMessages.list({ threadId: t.id })).some(item => textMatches(item.content, a.message))) throw new EvidenceError('Задание остаётся в очереди.');
+      this.uncertainSince.delete(a.id);
+      this.stopSince.delete(a.id);
       this.db.prepare("UPDATE handoff_attempts SET state='cancelled',threadId=?,reason=NULL WHERE id=?").run(t.id, a.id);
       return;
     }
-    if (!trace) throw new EvidenceError(owned.length ? 'Задание ожидает в очереди BB.' : 'В журнале ещё нет подтверждённой заявки.');
+    if (!trace) {
+      if (!owned.length && isSettledStatus(t.status)) {
+        const since = this.uncertainSince.get(a.id) ?? Date.now();
+        this.uncertainSince.set(a.id, since);
+        if (Date.now() - since >= this.uncertainStopTimeoutMs) {
+          this.failAttempt(a, this.store.get(run.id), 'В журнале не подтверждена отправка задания.', { allowAutoRetry: true });
+          return;
+        }
+      }
+      throw new EvidenceError(owned.length ? 'Задание ожидает в очереди BB.' : 'В журнале ещё нет подтверждённой заявки.');
+    }
+    this.uncertainSince.delete(a.id);
+    this.stopSince.delete(a.id);
     const selected = JSON.parse(a.requested) as Selection;
     const mismatch = selected.providerId !== t.providerId || (trace.execution && (selected.model !== trace.execution.model ||
       (selected.reasoningLevel !== null && selected.reasoningLevel !== trace.execution.reasoning))) || (trace.fallback && trace.fallback.to !== selected.model);
-    const stalled = !trace.status && t.status === 'active' && typeof t.updatedAt === 'number' && t.updatedAt > 0
-      && this.stallTimeoutMs > 0 && Date.now() - t.updatedAt > this.stallTimeoutMs;
+    const inFlight = !trace.status && isInFlightStatus(t.status);
+    const activityAt = inFlight && this.stallTimeoutMs > 0 ? await this.lastActivityAt(t, rows) : null;
+    const stalled = inFlight && this.stallTimeoutMs > 0 && activityAt !== null && Date.now() - activityAt > this.stallTimeoutMs;
+    const emptyOutput = trace.status === 'completed' && !trace.output?.trim();
+    const endedWithoutCompletion = !trace.status && !owned.length && isSettledStatus(t.status);
     const reason = mismatch ? 'Отправленный выбор модели или reasoning расходится со снимком роли.' :
       trace.status && trace.status !== 'completed' ? 'Попытка прервана. Требуется возобновление.' :
-      trace.status === 'completed' && !trace.output ? 'Завершённый turn не содержит отчёта.' :
-      !trace.status && t.status === 'idle' && !owned.length ? 'BB ожидает. Завершение этой попытки не подтверждено.' :
-      stalled ? `Исполнитель не проявляет активности дольше ${Math.round(this.stallTimeoutMs / 60_000)} мин. Остановите или перезапустите Run.` : null;
+      emptyOutput ? 'Завершённый turn не содержит отчёта.' :
+      endedWithoutCompletion ? (t.status === 'error' ? 'Исполнитель завершился с ошибкой без отчёта.' : 'BB ожидает. Завершение этой попытки не подтверждено.') :
+      stalled ? `Исполнитель не проявляет активности дольше ${Math.round(this.stallTimeoutMs / 60_000)} мин. Попытка остановлена.` : null;
     this.db.prepare(`UPDATE handoff_attempts SET state='sent',threadId=?,environmentId=?,turnId=?,requestId=?,sessionId=?,effective=?,reportedModel=?,fallback=?,reason=? WHERE id=?`)
       .run(t.id,a.environmentId, trace.turnId, trace.requestId, trace.sessionId, trace.execution ? JSON.stringify({ ...trace.execution, providerId: t.providerId }) : null,
         trace.fallback?.to ?? null, trace.fallback ? JSON.stringify(trace.fallback) : null, reason, a.id);
-    if(reason && trace.turnId && trace.status){
-      let scheduledRetry: { id: string; attemptNo: number } | null = null;
-      this.db.transaction(()=>{
-        this.db.prepare("UPDATE handoff_attempts SET state='failed' WHERE id=? AND state='sent'").run(a.id);
-        const latestRun = this.store.get(run.id);
-        const canAutoRetry = !mismatch
-          && !latestRun.stopping
-          && !this.store.recovery(latestRun)
-          && HandoffRuntime.AUTO_RETRY_ROLES.has(a.role)
-          && this.autoRetryLimit > 0;
-        if (canAutoRetry) {
-          const failedCount = (this.db.prepare(
-            "SELECT COUNT(*) AS n FROM handoff_attempts WHERE runId=? AND role=? AND round=? AND COALESCE(taskId,'')=COALESCE(?,'') AND state='failed'",
-          ).get(a.runId, a.role, a.round, a.taskId) as { n: number }).n;
-          if (failedCount <= this.autoRetryLimit) {
-            const cleanMessage = a.message.replace(/^\/plan /, '').replace(/\n<!-- handoff-attempt:[\w-]+ -->$/, '');
-            this.store.transition(
-              { runId: latestRun.id, phase: latestRun.phase, revision: latestRun.revision, eventId: 'auto-retry-' + latestRun.revision, decision: 'auto_retry', basis: `${a.role} ${a.id} (${failedCount}/${this.autoRetryLimit}): ${reason}` },
-              { reason: null },
-              { role: a.role, round: a.round, taskId: a.taskId, selection: JSON.parse(a.requested), resume: 'never', environmentId: a.environmentId, message: cleanMessage },
-            );
-            const created = this.db.prepare('SELECT id FROM handoff_attempts WHERE runId=? ORDER BY rowid DESC LIMIT 1').get(latestRun.id) as { id: string } | undefined;
-            if (created) scheduledRetry = { id: created.id, attemptNo: failedCount };
+    if (reason) {
+      if ((mismatch || stalled) && trace.latest && !trace.status && isInFlightStatus(t.status)) {
+        await this.tryStopThread(t.id);
+        let afterStop: Thread = t;
+        try { afterStop = await this.threads.get({ threadId: t.id }); } catch {}
+        if (!isSettledStatus(afterStop.status)) {
+          const since = this.stopSince.get(a.id) ?? Date.now();
+          this.stopSince.set(a.id, since);
+          if (Date.now() - since < this.uncertainStopTimeoutMs) {
+            if (reason !== a.reason) this.bb.log.warn(`handoff stopping attempt=${a.id} role=${a.role} reason=${reason}`);
             return;
           }
+          this.bb.log.warn(`handoff force-failing unsettled attempt=${a.id} thread=${t.id} status=${afterStop.status}`);
         }
-        if(a.role!=='verify')this.store.pause(latestRun,new HandoffAttemptError(a.id,reason));
-      }).immediate();
-      if (scheduledRetry) {
-        const retry = scheduledRetry as { id: string; attemptNo: number };
-        const delayMs = this.autoRetryBackoffMs * retry.attemptNo;
-        if (delayMs > 0) this.retryDueAt.set(retry.id, Date.now() + delayMs);
-        this.bb.log.warn(`handoff auto-retry role=${a.role} attempt=${a.id} -> ${retry.id} (${retry.attemptNo}/${this.autoRetryLimit}) delayMs=${delayMs}`);
       }
+      this.failAttempt(a, this.store.get(run.id), reason, { allowAutoRetry: !mismatch });
       return;
     }
-    if (reason) {
-      if (reason !== a.reason) this.bb.log.warn(`handoff paused attempt=${a.id}`);
-      if (mismatch && trace.latest && trace.turnId && !trace.status && t.status === 'active') await this.threads.stop({ threadId: t.id });
-      return;
+    if (trace.status === 'completed' && trace.output?.trim()) {
+      try {
+        this.store.recordResult({ ...a, attemptId: a.id }, trace.output);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message === 'Попытка устарела.') {
+          this.db.prepare("UPDATE handoff_attempts SET state='cancelled', reason=? WHERE id=? AND state='sent'").run(message, a.id);
+          return;
+        }
+        this.failAttempt(a, this.store.get(run.id), message, { allowAutoRetry: false });
+      }
     }
-    if (trace.status === 'completed' && trace.output) this.store.recordResult({ ...a, attemptId: a.id }, trace.output);
   }
 }
 class EvidenceError extends Error {}
+class PermanentAttemptError extends Error {}
 class ThreadDeletedError extends Error {}

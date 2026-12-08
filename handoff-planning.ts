@@ -68,7 +68,13 @@ export class HandoffPlanning {
     if (!run || run.stopping || !['grilling','planning'].includes(run.phase) || run.planVersion) return;
     const row = this.db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as { value: string };
     const settings = parseStoredSettings(JSON.parse(row.value));
-    if (!settings.planner) return;
+    if (!settings.planner) {
+      if (run.phase === 'planning' && !this.store.recovery(run)) {
+        this.store.pause(this.store.get(run.id), new Error('Не выбрана модель планировщика.'));
+        this.bb.rpc.experimental_invalidate([threadTag(threadId)]);
+      }
+      return;
+    }
     try {
       if (run.phase === 'grilling') await this.interview(run,settings);
       else if (!settings.explore && !this.value(run,'planning','packet')) {
@@ -78,9 +84,13 @@ export class HandoffPlanning {
         await this.preparePlan(run,settings,brief);
       } else await this.plan(run,settings);
     } catch (e) {
+      const latest = this.store.get(run.id);
       const reason = e instanceof Error ? e.message : 'Не удалось подготовить план.';
-      if (run.revision === this.store.get(run.id).revision && run.reason !== reason)
+      if (latest.phase === 'planning') {
+        if (!this.store.recovery(latest)) this.store.pause(latest, e);
+      } else if (run.revision === latest.revision && run.reason !== reason) {
         this.store.transition(this.event(run,'planning_wait',reason),{ reason });
+      }
     }
     if (run.revision !== this.store.get(run.id).revision) this.bb.rpc.experimental_invalidate([threadTag(threadId)]);
   }
@@ -112,10 +122,14 @@ export class HandoffPlanning {
     if (run.question) return;
     const p = this.value<Packet>(run,'planning','packet');
     if (!p) throw new Error('Пакет планирования Run не найден.');
-    const attempt = this.db.prepare("SELECT a.id,a.state,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.role='planner' ORDER BY a.rowid DESC LIMIT 1")
-      .get(run.id) as { id: string; state: string; value: string | null } | undefined;
+    const attempt = this.db.prepare("SELECT a.id,a.state,a.reason,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.role='planner' AND a.state<>'cancelled' ORDER BY a.rowid DESC LIMIT 1")
+      .get(run.id) as { id: string; state: string; reason: string | null; value: string | null } | undefined;
     let feedback = '';
     if (attempt) {
+      if (attempt.state === 'failed') {
+        this.store.pause(this.store.get(run.id), new HandoffAttemptError(attempt.id, attempt.reason ?? 'Планировщик не завершил работу.'));
+        return;
+      }
       if (attempt.state !== 'completed' || !attempt.value) return;
       const savedAnswer = this.value<string>(run,'answer',attempt.id);
       if (savedAnswer) feedback = 'Owner answered the planning question: ' + savedAnswer;
@@ -152,7 +166,7 @@ export class HandoffPlanning {
             "SELECT COUNT(*) AS n FROM handoff_attempts a WHERE a.runId=? AND a.role='planner' AND a.state='completed' AND a.rowid>? AND NOT EXISTS (SELECT 1 FROM handoff_versions v WHERE v.runId=a.runId AND v.kind='question_after' AND v.version=a.id)",
           ).get(run.id, afterRow) as { n: number }).n;
           if (failures >= 3) {
-            this.store.pause(run, new HandoffAttemptError(attempt.id, `Планировщик не смог подготовить валидный план за ${failures} попытки: ${e instanceof Error ? e.message : String(e)}`));
+            this.store.pause(this.store.get(run.id), new HandoffAttemptError(attempt.id, `Планировщик не смог подготовить валидный план за ${failures} попытки: ${e instanceof Error ? e.message : String(e)}`));
             return;
           }
         }
