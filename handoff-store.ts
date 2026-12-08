@@ -81,28 +81,50 @@ export class HandoffStore {
     }).immediate();
   }
 
-  resume(run:HandoffRun,comment:string,rebaseline?:WorkspaceRebaseline) {
+  resume(run:HandoffRun,comment:string,rebaseline?:WorkspaceRebaseline,overrideSelection?:Selection) {
     const recovery=this.recovery(run);
     if(!recovery || !comment.trim() || run.stopping)throw new Error('Для возобновления нужен актуальный остановленный этап и комментарий.');
     this.db.transaction(()=>{
       if(rebaseline && !recovery.attemptId){
         const maxRowid=(this.db.prepare('SELECT COALESCE(MAX(rowid), 0) AS maxRowid FROM handoff_attempts WHERE runId=?').get(run.id) as {maxRowid:number}).maxRowid;
-        this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','base',?)").run(run.id,JSON.stringify(rebaseline.snapshot));
-        this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','proof_after_rowid',?)").run(run.id,JSON.stringify(maxRowid));
+        const headChanged=Boolean(rebaseline.head && rebaseline.head!==run.base);
+        const currentBaseRow=this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='execution' AND version='base'").get(run.id) as {value:string}|undefined;
+        const hasReviewBase=!!this.db.prepare("SELECT 1 FROM handoff_versions WHERE runId=? AND kind='execution' AND version='review_base'").get(run.id);
+        if(headChanged){
+          // Preserve original pre-Run baseline for Verify/Review diff so Review never sees an empty diff after a mid-Run commit.
+          const hasCompletedCode=!!this.db.prepare("SELECT 1 FROM handoff_attempts WHERE runId=? AND role='coder' AND state='completed' LIMIT 1").get(run.id);
+          if(currentBaseRow && !hasReviewBase && hasCompletedCode){
+            this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','review_base',?)").run(run.id,currentBaseRow.value);
+          }
+          this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','base',?)").run(run.id,JSON.stringify(rebaseline.snapshot));
+          this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','proof_after_rowid',?)").run(run.id,JSON.stringify(maxRowid));
+        }
+        this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','gate_after_rowid',?)").run(run.id,JSON.stringify(maxRowid));
         const groupRow=this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='execution' AND version='group'").get(run.id) as {value:string}|undefined;
-        if(groupRow){
+        if(groupRow && (headChanged || run.phase==='implementing')){
           const group=JSON.parse(groupRow.value) as Record<string,unknown>;
           group.snapshot=rebaseline.snapshot;
           if(rebaseline.head)group.sha=rebaseline.head;
           this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','group',?)").run(run.id,JSON.stringify(group));
         }
+        const reworkRow=this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='execution' AND version='rework'").get(run.id) as {value:string}|undefined;
+        if(reworkRow){
+          const rework=JSON.parse(reworkRow.value) as Record<string,unknown>;
+          rework.candidate=rebaseline.snapshot;
+          this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','rework',?)").run(run.id,JSON.stringify(rework));
+        }
+        // Invalidate checked/candidate on unfinished task_result receipts (and cancel their old task_check) so Task N re-verifies against the new snapshot.
         const resultRows=this.db.prepare("SELECT version,value FROM handoff_versions WHERE runId=? AND kind='task_result'").all(run.id) as Array<{version:string;value:string}>;
         for(const r of resultRows){
           const receipt=JSON.parse(r.value) as Record<string,unknown>;
-          if(!receipt.checked && receipt.candidate){
+          if(!receipt.writeIntent && (receipt.candidate || receipt.checked)){
             delete receipt.candidate;
+            delete receipt.checked;
             this.db.prepare("UPDATE handoff_versions SET value=? WHERE runId=? AND kind='task_result' AND version=?").run(JSON.stringify(receipt),run.id,r.version);
           }
+        }
+        if(run.phase==='implementing'){
+          this.db.prepare("UPDATE handoff_attempts SET state='cancelled', reason='Снимок обновлён при возобновлении.' WHERE runId=? AND role='task_check' AND state='completed' AND rowid<=?").run(run.id,maxRowid);
         }
         const changes:RunChanges={
           ...(rebaseline.head?{base:rebaseline.head}:{}),
@@ -126,21 +148,29 @@ export class HandoffStore {
         this.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'resume-'+run.revision,decision:'resume_phase',basis:comment},{reason:null});
         return;
       }
+      const prevResultRow=previous?this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='task_result' AND version=?").get(run.id,previous.id) as {value:string}|undefined:undefined;
+      const prevReceipt=prevResultRow?(JSON.parse(prevResultRow.value) as {applied?:boolean;inCheckoutFix?:boolean;startSnapshot?:string;candidate?:string}):null;
+      const inCheckout=Boolean(recovery.inCheckout || prevReceipt?.applied || prevReceipt?.inCheckoutFix);
+      const nextSelection=overrideSelection ?? (previous ? JSON.parse(previous.requested) as Selection : undefined);
       const next=this.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'resume-'+run.revision,decision:'resume_phase',basis:comment},{reason:null},previous?{
-        role:previous.role,round:previous.round,taskId:previous.taskId,selection:JSON.parse(previous.requested),resume:'never',
-        environmentId:recovery.inCheckout?run.environmentId:previous.environmentId,
+        role:previous.role,round:previous.round,taskId:previous.taskId,selection:nextSelection!,resume:'never',
+        environmentId:inCheckout?run.environmentId:previous.environmentId,
         message:previous.message.replace(/^\/plan /,'').replace(/\n<!-- handoff-attempt:[\w-]+ -->$/,'')+
           '\nПредыдущая попытка: '+recovery.reason+'\nКомментарий владельца: '+comment+
-          (recovery.inCheckout?'\nИсправь результат в текущей основной рабочей папке Run. Перенос в неё уже завершён.':'')
+          (inCheckout?'\nИсправь результат в текущей основной рабочей папке Run. Перенос в неё уже завершён.':'')
       }:undefined);
-      this.db.prepare("UPDATE handoff_attempts SET reason=NULL WHERE runId=? AND state='reserved' AND reason IS NOT NULL").run(run.id);
+      if(overrideSelection){
+        this.db.prepare("UPDATE handoff_attempts SET requested=?, reason=NULL WHERE runId=? AND state='reserved' AND reason IS NOT NULL")
+          .run(JSON.stringify(overrideSelection), run.id);
+      } else {
+        this.db.prepare("UPDATE handoff_attempts SET reason=NULL WHERE runId=? AND state='reserved' AND reason IS NOT NULL").run(run.id);
+      }
       if(!previous)return;
       const {id}=this.db.prepare("SELECT id FROM handoff_attempts WHERE runId=? ORDER BY rowid DESC LIMIT 1").get(run.id) as {id:string};
       this.db.prepare("UPDATE handoff_versions SET value=json_remove(json_set(value,'$.attemptId',?),'$.after') WHERE runId=? AND kind='ready' AND version='pending' AND json_extract(value,'$.attemptId')=?")
         .run(id,next.id,previous.id);
-      if(recovery.inCheckout){
-        const prevResult=this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='task_result' AND version=?").get(run.id,previous.id) as {value:string}|undefined;
-        const prevCandidate=prevResult?(JSON.parse(prevResult.value) as {candidate?:string}).candidate:undefined;
+      if(inCheckout){
+        const prevCandidate=prevReceipt?.candidate ?? prevReceipt?.startSnapshot;
         this.db.prepare("INSERT INTO handoff_versions VALUES (?,'task_result',?,?)").run(
           run.id,id,JSON.stringify({applied:true,...(prevCandidate?{startSnapshot:prevCandidate,inCheckoutFix:true}:{})}),
         );

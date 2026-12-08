@@ -3652,14 +3652,35 @@ function HandoffRunCard() {
                   <span className="inline-block size-1.5 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" aria-hidden="true" />
                   Агент выполняет: {outcome.recoveryFix.label}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => navigate.toThread(outcome.recoveryFix!.threadId, { split: true })}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-card px-2 py-0.5 text-xs text-foreground hover:bg-muted"
-                >
-                  <span>Открыть тред</span>
-                  <Icon name="ExternalLink" className="size-3 text-muted-foreground" aria-hidden="true" />
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => navigate.toThread(outcome.recoveryFix!.threadId, { split: true })}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-card px-2 py-0.5 text-xs text-foreground hover:bg-muted"
+                  >
+                    <span>Открыть тред</span>
+                    <Icon name="ExternalLink" className="size-3 text-muted-foreground" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={fixingRecovery}
+                    onClick={async () => {
+                      if (fixingRecovery) return;
+                      setFixingRecovery(true);
+                      setError('');
+                      try {
+                        await rpc.call('cancelHandoffRecoveryFix', { threadId, runId: current.id, revision: current.revision });
+                      } catch (e) {
+                        setError(e instanceof Error ? e.message : String(e));
+                      } finally {
+                        setFixingRecovery(false);
+                      }
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-destructive/40 bg-card px-2 py-0.5 text-xs text-destructive hover:bg-destructive/10 disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    Остановить агента
+                  </button>
+                </div>
               </div>
               <p className="m-0 text-xs text-muted-foreground">
                 После завершения Handoff автоматически продолжит работу с текущего этапа.
@@ -3774,8 +3795,11 @@ function HandoffRunCard() {
           <div className="flex flex-wrap items-center gap-1.5">
             {(current.phase==='done'?['approve_done','request_changes'] as const:outcome?.manualReview?['restart','approve_done'] as const:['restart'] as const).map(action=>
               <Button key={action} size="sm" variant={(action==='approve_done' && current.phase==='done') || (action==='restart' && !!outcomeComment.trim()) ? 'default' : 'outline'} disabled={fixingRecovery || (action!=='approve_done'&&!outcomeComment.trim())} onClick={async()=>{
+                if (fixingRecovery) return;
+                setFixingRecovery(true);
                 try{await rpc.call('outcomeAction',{threadId,runId:current.id,revision:current.revision,action,comment:outcomeComment});setOutcomeComment('');setConfirmDestructiveId(null);setError('');}
                 catch(e){setError(e instanceof Error?e.message:String(e));}
+                finally{setFixingRecovery(false);}
               }}>{{approve_done:current.phase==='review'?'Принять без доработки':'Подтвердить результат',request_changes:'Запросить изменения',restart:'Возобновить после разбора'}[action]}</Button>)}
             {current.phase === 'done' && (
               <Button
@@ -3830,11 +3854,14 @@ function HandoffRunCard() {
         <Input aria-label="Результат действия владельца" value={coordinatorComment} onChange={event=>setCoordinatorComment(event.target.value)} />
         <div className="flex flex-wrap items-center gap-1.5">
         {(outcome.coordinatorTask.canWaive?[false,true]:[false]).map(waived=>
-          <Button key={String(waived)} size="sm" variant="outline" disabled={!coordinatorComment.trim()} onClick={async()=>{
+          <Button key={String(waived)} size="sm" variant="outline" disabled={fixingRecovery || !coordinatorComment.trim()} onClick={async()=>{
+            if (fixingRecovery) return;
+            setFixingRecovery(true);
             try{
               await rpc.call('coordinatorAction',{threadId,runId:current.id,revision:current.revision,taskId:outcome.coordinatorTask!.id,result:coordinatorComment,waived});
               setCoordinatorComment('');setError('');
             }catch(e){setError(e instanceof Error?e.message:String(e));}
+            finally{setFixingRecovery(false);}
           }}>{waived?'Продолжить без коммита':'Подтвердить выполненное действие'}</Button>)}
         </div>
         {error && <span role="alert">{error}</span>}
@@ -3843,9 +3870,12 @@ function HandoffRunCard() {
         <Input aria-label="Комментарий к плану" value={readyComment} onChange={event=>setReadyComment(event.target.value)} />
         <div className="flex flex-wrap items-center gap-1.5">
         {([['start_implementation','Начать реализацию'],['request_replanning','Вернуть на планирование'],['fast_fix','Исправить план']] as const).map(([action,label])=>
-          <Button key={action} size="sm" variant="outline" disabled={action!=='start_implementation' && !readyComment.trim()} onClick={async()=>{
+          <Button key={action} size="sm" variant="outline" disabled={fixingRecovery || (action!=='start_implementation' && !readyComment.trim())} onClick={async()=>{
+            if (fixingRecovery) return;
+            setFixingRecovery(true);
             try { await rpc.call('readyAction',{threadId,runId:current.id,revision:current.revision,action,comment:readyComment}); setReadyComment('');setError(''); }
             catch(e){setError(e instanceof Error?e.message:String(e));}
+            finally{setFixingRecovery(false);}
           }}>{label}</Button>)}
         </div>
         {error && <span role="alert">{error}</span>}
@@ -3853,9 +3883,12 @@ function HandoffRunCard() {
       {current.phase === 'improving' && current.question && <div className="flex flex-col gap-1.5">
         <Input aria-label="ID поправок" value={ids} onChange={event => setIds(event.target.value)} />
         <div className="flex flex-wrap items-center gap-1.5">
-        {(['Все','Выбранные ID','Ничего'] as const).map(label => <Button key={label} size="sm" variant="outline" disabled={label==='Выбранные ID' && !ids.trim()} onClick={async () => {
+        {(['Все','Выбранные ID','Ничего'] as const).map(label => <Button key={label} size="sm" variant="outline" disabled={fixingRecovery || (label==='Выбранные ID' && !ids.trim())} onClick={async () => {
+          if (fixingRecovery) return;
+          setFixingRecovery(true);
           try { await rpc.call('chooseImprovements',{threadId,runId:current.id,revision:current.revision,ids:label==='Все'?'all':label==='Ничего'?[]:ids.trim().split(/[,\s]+/)}); setError(''); }
           catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+          finally { setFixingRecovery(false); }
         }}>{label}</Button>)}
         </div>
         {error && <span role="alert">{error}</span>}

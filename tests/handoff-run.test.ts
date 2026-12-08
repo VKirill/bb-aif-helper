@@ -5,9 +5,10 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin, { legacyMigrations } from '../server.ts';
-import { HandoffStore, handoffMigration } from '../handoff-store.ts';
+import { HandoffAttemptError, HandoffStore, handoffMigration } from '../handoff-store.ts';
 import { HandoffRuntime } from '../handoff-runtime.ts';
 import { handoffWorkspace } from '../host.ts';
+import { isWorkspaceDriftReason } from '../lib/handoff-recovery.ts';
 import { snapshot } from './fixtures.ts';
 
 const origin = { threadId: 'owner', projectId: 'project', hostId: 'host', environmentId: 'env', request: '  Второй\nвариант. ',
@@ -1384,4 +1385,189 @@ test('runtime handles idle/error without turn/completed, stale recordResult canc
   assert.equal(store.get(run4.id).phase, 'stopped');
   const grillState = (store.db.prepare("SELECT state FROM handoff_attempts WHERE id='grill-1'").get() as { state: string }).state;
   assert.equal(grillState, 'cancelled');
+});
+
+test('Wave 1 audit fixes: retryOfRequestId chains, brief idle grace, stopSince persistence, inCheckoutFix resume, Review drift regex, and GateLedger.fix L1->L2 seeding', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb, 60_000, 30, 0);
+
+  // 1) BB provider-retry chain (retryOfRequestId) succeeds instead of failing with "несколько отправок".
+  const run1 = store.start(origin);
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run1.id, effect.taskId);
+  store.transition({ runId: run1.id, eventId: 'd1', phase: run1.phase, revision: run1.revision, decision: 'dispatch', basis: 'coder' }, {}, effect);
+  const a1 = runtime.attempts(run1.id)[0];
+  const m1 = (store.db.prepare('SELECT message FROM handoff_attempts WHERE id=?').get(a1.id) as { message: string }).message;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent', threadId='bb-retry-worker' WHERE id=?").run(a1.id);
+  const retryThread = makeThreadResponse({ id: 'bb-retry-worker', providerId: 'codex', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'idle', runtime: { displayStatus: 'idle' } });
+  h.harness.sdk.stub('threads.get', () => retryThread);
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'req-1', input: [{ type: 'text', text: m1 }], execution: { model: effect.selection.model, reasoningLevel: effect.selection.reasoningLevel } } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 't-1' }, data: { clientRequestId: 'req-1', providerThreadId: 's-1' } },
+    { seq: 3, type: 'turn/completed', scope: { kind: 'turn', turnId: 't-1' }, data: { status: 'failed' } },
+    { seq: 4, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'req-2', retryOfRequestId: 'req-1', input: [{ type: 'text', text: m1 }], execution: { model: effect.selection.model, reasoningLevel: effect.selection.reasoningLevel } } },
+    { seq: 5, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 't-2' }, data: { clientRequestId: 'req-2', providerThreadId: 's-1' } },
+    { seq: 6, type: 'item/completed', scope: { kind: 'turn', turnId: 't-2' }, data: { item: { type: 'agentMessage', text: 'retried ok' } } },
+    { seq: 7, type: 'turn/completed', scope: { kind: 'turn', turnId: 't-2' }, data: { status: 'completed' } },
+  ]);
+  await runtime.sweep();
+  assert.equal(runtime.attempts(run1.id)[0].state, 'completed');
+
+  // 2) Brief idle before turn/input/accepted does NOT fail on the first sweep.
+  const run2 = store.start({ ...origin, threadId: 'parent-w1-2', messageId: 'msg-w1-2' });
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run2.id, effect.taskId);
+  store.transition({ runId: run2.id, eventId: 'd2', phase: run2.phase, revision: run2.revision, decision: 'dispatch', basis: 'coder' }, {}, effect);
+  const a2 = runtime.attempts(run2.id)[0];
+  const m2 = (store.db.prepare('SELECT message FROM handoff_attempts WHERE id=?').get(a2.id) as { message: string }).message;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent', threadId='brief-idle' WHERE id=?").run(a2.id);
+  const idleThread = makeThreadResponse({ id: 'brief-idle', providerId: 'codex', projectId: origin.projectId, parentThreadId: 'parent-w1-2', environmentId: origin.environmentId, status: 'idle', runtime: { displayStatus: 'idle' } });
+  h.harness.sdk.stub('threads.get', () => idleThread);
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'req-idle', input: [{ type: 'text', text: m2 }], execution: { model: effect.selection.model, reasoningLevel: effect.selection.reasoningLevel } } },
+  ]);
+  await runtime.sweep();
+  assert.equal(runtime.attempts(run2.id)[0].state, 'sent', 'brief idle before turn/input/accepted must wait for grace window');
+  assert.equal(store.recovery(store.get(run2.id)), null);
+
+  // 3) Unsettled stalled worker does NOT reset stopSince; after grace window it pauses visibly without duplicate spawn.
+  const run3 = store.start({ ...origin, threadId: 'parent-w1-3', messageId: 'msg-w1-3' });
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run3.id, effect.taskId);
+  store.transition({ runId: run3.id, eventId: 'd3', phase: run3.phase, revision: run3.revision, decision: 'dispatch', basis: 'coder' }, {}, effect);
+  const a3 = runtime.attempts(run3.id)[0];
+  const m3 = (store.db.prepare('SELECT message FROM handoff_attempts WHERE id=?').get(a3.id) as { message: string }).message;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent', threadId='stuck-active' WHERE id=?").run(a3.id);
+  const stuckThread = makeThreadResponse({ id: 'stuck-active', providerId: 'codex', projectId: origin.projectId, parentThreadId: 'parent-w1-3', environmentId: origin.environmentId, status: 'active', runtime: { displayStatus: 'active' } });
+  const oldTs = Date.now() - 20 * 60_000;
+  h.harness.sdk.stub('threads.get', () => stuckThread);
+  h.harness.sdk.stub('threads.stop', () => ({ ok: true })); // thread remains active
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, createdAt: oldTs, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'req-s', input: [{ type: 'text', text: m3 }], execution: { model: effect.selection.model, reasoningLevel: effect.selection.reasoningLevel } } },
+    { seq: 2, createdAt: oldTs + 100, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 't-s' }, data: { clientRequestId: 'req-s', providerThreadId: 's-s' } },
+  ]);
+  await runtime.sweep(); // records stopSince
+  assert.equal(store.recovery(store.get(run3.id)), null);
+  await new Promise(r => setTimeout(r, 45));
+  await runtime.sweep(); // stopSince persisted (>30ms) -> pauses Run visibly without spawning duplicate
+  assert.ok(store.recovery(store.get(run3.id)), 'unsettled stop must pause Run after stopSince timeout');
+  assert.equal(runtime.attempts(run3.id).length, 1, 'must NOT spawn duplicate while worker is still active');
+
+  // 4) Parallel inCheckoutFix crash preserves applied+inCheckoutFix receipt on Resume AND supports overrideSelection.
+  const run4 = store.start({ ...origin, threadId: 'parent-w1-4', messageId: 'msg-w1-4' });
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run4.id, effect.taskId);
+  store.transition({ runId: run4.id, eventId: 'd4', phase: run4.phase, revision: run4.revision, decision: 'dispatch', basis: 'coder' }, {}, effect);
+  const a4 = runtime.attempts(run4.id)[0];
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'task_result',?,?)").run(run4.id, a4.id, JSON.stringify({ applied: true, startSnapshot: 'snap-1', inCheckoutFix: true }));
+  store.db.prepare("UPDATE handoff_attempts SET state='failed', reason='crash' WHERE id=?").run(a4.id);
+  store.pause(store.get(run4.id), new HandoffAttemptError(a4.id, 'crash'));
+  const overrideModel = { providerId: 'claude-code', model: 'claude-opus-5-5', reasoningLevel: 'high' };
+  store.resume(store.get(run4.id), 'Поправил модель', undefined, overrideModel);
+  const resumedA4 = runtime.attempts(run4.id).at(-1)!;
+  assert.deepEqual(JSON.parse(resumedA4.requested), overrideModel, 'overrideSelection must replace previous rejected model');
+  const resumedReceiptRow = store.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='task_result' AND version=?").get(run4.id, resumedA4.id) as { value: string } | undefined;
+  assert.ok(resumedReceiptRow, 'resumed inCheckoutFix attempt must retain task_result receipt');
+  const resumedReceipt = JSON.parse(resumedReceiptRow.value) as { applied?: boolean; inCheckoutFix?: boolean };
+  assert.equal(resumedReceipt.applied, true);
+  assert.equal(resumedReceipt.inCheckoutFix, true);
+
+  // 5) Review/HEAD drift error strings are classified as workspace drift.
+  for (const driftMsg of [
+    'Версия изменилась во время Review.',
+    'Кандидат изменился после Review.',
+    'Файл изменился после Review: src/app.ts',
+    'HEAD изменился после Review.',
+    'Ветка Run изменилась.',
+    'Кандидат изменился во время проверки Task 1.',
+  ]) {
+    assert.equal(isWorkspaceDriftReason(driftMsg), true, `expected drift classification for: ${driftMsg}`);
+  }
+});
+
+test('Wave 1 P0-1, P0-2, P1-1 & Variant 1: rebaseline keeps review_base/base and invalidates stale gates, cleanup preserves unapplied worktrees, main-checkout children auto-archive, and thread.deleted releases reservations', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  const archived: string[] = [];
+  const threads = new Map<string, ReturnType<typeof makeThreadResponse>>();
+  h.harness.sdk.stub('threads.get', ({ threadId }: { threadId: string }) => {
+    const found = threads.get(threadId);
+    if (!found) throw Object.assign(new Error('Not Found'), { status: 404 });
+    return found;
+  });
+  h.harness.sdk.stub('threads.archive', ({ threadId }: { threadId: string }) => {
+    archived.push(threadId);
+    const cur = threads.get(threadId);
+    if (cur) threads.set(threadId, { ...cur, archivedAt: Date.now() });
+    return { ok: true };
+  });
+  h.harness.sdk.stub('threads.stop', () => ({ ok: true }));
+  h.harness.sdk.stub('threads.events.list', () => []);
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  h.harness.sdk.stub('environments.get', ({ environmentId }: { environmentId: string }) => ({ id: environmentId, projectId: origin.projectId, hostId: origin.hostId, path: '/tmp/fake-workspace' }));
+  h.harness.sdk.stub('host.invoke', () => ({ ok: true }));
+
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+
+  // P0-2: rebaseline during review with unchanged HEAD keeps execution/base & sets execution/gate_after_rowid;
+  // when HEAD changes after completed code, execution/review_base freezes the original pre-Run snapshot.
+  const runRb = store.start({ ...origin, threadId: 'parent-rb', messageId: 'msg-rb' });
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(runRb.id);
+  store.db.prepare("INSERT INTO handoff_attempts (id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,message,reason) VALUES ('att-rb-c',?,'coder','1',1,'completed','{}',?,'never','thr-rb-c','msg',null)").run(runRb.id, origin.environmentId);
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'execution','base',?)").run(runRb.id, JSON.stringify('snap-base-0'));
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'execution','proof_after_rowid','10')").run(runRb.id);
+  store.transition({ runId: runRb.id, eventId: 'rb-rev', phase: runRb.phase, revision: runRb.revision, decision: 'review', basis: 'test' }, { phase: 'review', base: 'sha-head-1', candidate: 'snap-cand-1' });
+  store.pause(store.get(runRb.id), new Error('Версия изменилась во время Review.'));
+  store.resume(store.get(runRb.id), 'Принять текущее состояние', { head: 'sha-head-1', snapshot: 'snap-cand-2' });
+  const baseUnchanged = JSON.parse((store.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='execution' AND version='base'").get(runRb.id) as { value: string }).value) as string;
+  const gateAfterRow = store.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='execution' AND version='gate_after_rowid'").get(runRb.id) as { value: string } | undefined;
+  assert.equal(baseUnchanged, 'snap-base-0', 'rebaseline with unchanged HEAD must NOT overwrite execution/base snapshot with candidate');
+  assert.ok(gateAfterRow && Number(gateAfterRow.value) >= 1, 'rebaseline must record execution/gate_after_rowid');
+  assert.equal(store.get(runRb.id).candidate, 'snap-cand-2');
+  assert.equal(store.get(runRb.id).phase, 'verify', 'rebaseline from review must route back through verify');
+  // Now test headChanged rebaseline: execution/review_base freezes snap-base-0 while execution/base advances to snap-cand-3.
+  store.pause(store.get(runRb.id), new Error('HEAD изменился после Review.'));
+  store.resume(store.get(runRb.id), 'Принять новый коммит', { head: 'sha-head-2', snapshot: 'snap-cand-3' });
+  const baseAfterHead = JSON.parse((store.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='execution' AND version='base'").get(runRb.id) as { value: string }).value) as string;
+  const reviewBaseAfter = JSON.parse((store.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='execution' AND version='review_base'").get(runRb.id) as { value: string }).value) as string;
+  assert.equal(baseAfterHead, 'snap-cand-3', 'rebaseline with changed HEAD updates commit base');
+  assert.equal(reviewBaseAfter, 'snap-base-0', 'execution/review_base must preserve original pre-Run snapshot for Review diff');
+
+  // P0-1 + Variant 1: cleanup archives applied worktree + completed main-checkout child, NEVER unapplied worktree.
+  const runStop = store.start({ ...origin, threadId: 'parent-stop', messageId: 'msg-stop' });
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}'),(?,'2','{}')").run(runStop.id, runStop.id);
+  store.db.prepare(`INSERT INTO handoff_attempts (id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,message,reason) VALUES
+    ('att-unapplied',?,'coder','1',1,'cancelled','{}','env-wt-1','never','thr-wt-unapplied','msg','stopped'),
+    ('att-applied',?,'coder','2',1,'completed','{}','env-wt-2','never','thr-wt-applied','msg',null),
+    ('att-main-verify',?,'verify',null,1,'completed','{}',?,'never','thr-main-verify','msg',null)`).run(runStop.id, runStop.id, runStop.id, origin.environmentId);
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'worker_copy','att-unapplied','true'),(?,'worker_copy','att-applied','true')").run(runStop.id, runStop.id);
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'task_result','att-applied',?)").run(runStop.id, JSON.stringify({ applied: true }));
+  store.transition({ runId: runStop.id, eventId: 'stop-end', phase: runStop.phase, revision: runStop.revision, decision: 'stopped', basis: 'test' }, { phase: 'stopped', stopping: false });
+  for (const [id, envId] of [['thr-wt-unapplied', 'env-wt-1'], ['thr-wt-applied', 'env-wt-2'], ['thr-main-verify', origin.environmentId]] as const) {
+    threads.set(id, makeThreadResponse({ id, providerId: 'codex', projectId: origin.projectId, parentThreadId: 'parent-stop', environmentId: envId, status: 'idle', runtime: { displayStatus: 'idle' } }));
+  }
+  const cleanupSvc = h.harness.behavior.runService('handoff-cleanup');
+  await new Promise(r => setTimeout(r, 30));
+  cleanupSvc.controller.abort();
+  await cleanupSvc.done;
+  assert.equal(archived.includes('thr-wt-unapplied'), false, 'P0-1: unapplied worker_copy worktree thread must NEVER be archived');
+  assert.equal(archived.includes('thr-wt-applied'), true, 'applied worktree thread should be archived');
+  assert.equal(archived.includes('thr-main-verify'), true, 'Variant 1: main-checkout child thread should be archived');
+
+  // P1-1: thread.deleted abandons active Run and releases workspace reservations.
+  const runDel = store.start({ ...origin, threadId: 'parent-del', messageId: 'msg-del' });
+  store.transition(
+    { runId: runDel.id, eventId: 'del-impl', phase: runDel.phase, revision: runDel.revision, decision: 'implementing', basis: 'test' },
+    { phase: 'implementing' },
+    undefined,
+    { checkout: '/tmp/fake-workspace', artifact: '/tmp/fake-workspace/plan.md', exists: false },
+  );
+  const beforeRes = store.db.prepare('SELECT count(*) as c FROM handoff_reservations WHERE runId=?').get(runDel.id) as { c: number };
+  assert.equal(beforeRes.c, 2, 'implementing Run holds checkout + artifact reservations');
+  await h.harness.behavior.emitThreadEvent('thread.deleted', { thread: makeThreadResponse({ id: 'parent-del' }) });
+  const deletedRun = store.get(runDel.id);
+  assert.equal(deletedRun.phase, 'stopped', 'deleted owner thread must stop active Run');
+  const remainingRes = store.db.prepare('SELECT count(*) as c FROM handoff_reservations WHERE runId=?').get(runDel.id) as { c: number };
+  assert.equal(remainingRes.c, 0, 'deleted owner thread must release workspace reservations');
 });

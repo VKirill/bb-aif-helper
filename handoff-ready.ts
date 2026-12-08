@@ -23,7 +23,8 @@ export function formattedPlan(doc:string,reply?:string): string | null {
   if (!body.trim()) return doc;
   const taskIndent=body.match(/^([ \t]*)[-*] \[[ xX]\] Task \d+:/m)?.[1];
   const converted=body.replace(plain,(line,marker:string,content:string)=>taskIndent===undefined
-    || (marker.slice(0,-1)===taskIndent && /^Task \d+:/.test(content)) ? marker+' [ ] '+content:line);
+    || (marker.slice(0,-1)===taskIndent && /^Task \d+:/.test(content)) ? marker.replace(/\*$/, '-')+' [ ] '+content:line)
+    .replace(/^([ \t]*)\* \[([ xX])\] (Task \d+:)/gm,'$1- [$2] $3');
   if (checked.test(body)) return before+converted+after;
   if (reply===undefined) return null;
   const stripped=reply.trim().replace(/^(\x60{3,})(?:md|markdown)?\s*\n([\s\S]*)\n\1$/,'$2');

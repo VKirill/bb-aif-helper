@@ -187,9 +187,12 @@ export class HandoffInput {
           decision: 'stop', basis: 'Команда владельца.' }, { stopping: true, reason: 'Ожидается остановка исполнителей.' });
       }
     }
-    const terminal = m.runId && ['done','verified'].includes(this.store.get(m.runId).phase);
+    const terminal = m.runId && ['done','verified','stopped'].includes(this.store.get(m.runId).phase);
+    const hasActiveGrilling = Boolean(m.runId && this.db.prepare(
+      "SELECT 1 FROM handoff_attempts WHERE runId=? AND role='grilling' AND state IN ('reserved','sent','uncertain') LIMIT 1",
+    ).get(m.runId));
     let thread = await threads.get({ threadId });
-    if (!terminal && !settledStatus(thread.status)) {
+    if (!terminal && hasActiveGrilling && !settledStatus(thread.status)) {
       try { await threads.stop({ threadId }); } catch {}
       thread = await threads.get({ threadId });
     }
@@ -200,7 +203,7 @@ export class HandoffInput {
     const displaySettled = settledStatus(thread.runtime.displayStatus)
       || thread.runtime.displayStatus === 'waiting-for-host'
       || thread.runtime.displayStatus === 'provisioning';
-    if (!settledStatus(thread.status) || !displaySettled) return;
+    if (hasActiveGrilling && (!settledStatus(thread.status) || !displaySettled)) return;
     if (m.runId && !['stopped','done','verified'].includes(this.store.get(m.runId).phase)) return;
     this.save(threadId, { ...m, mode: 'off', planner: null, reason: null, localAif: m.mode === 'stopping' ? m.toAif : null });
   }
@@ -212,6 +215,27 @@ export class HandoffInput {
   }
   pendingThreads(projectId?: string) {
     return this.db.prepare("SELECT threadId FROM handoff_modes WHERE json_extract(mode,'$.mode') <> 'off' AND (? IS NULL OR json_extract(mode,'$.projectId')=?)").all(projectId ?? null,projectId ?? null) as { threadId: string }[];
+  }
+
+  abandon(threadId: string) {
+    const m = this.read(threadId);
+    const activeRun = this.store.latest(threadId);
+    const runActive = !!activeRun && !['done', 'verified', 'stopped'].includes(activeRun.phase);
+    if ((!m || m.mode === 'off') && !runActive) return false;
+    if (m && m.mode !== 'off') {
+      this.abandonMissingThread(threadId, m.runId ? m : { ...m, runId: runActive ? activeRun!.id : null });
+      return true;
+    }
+    if (activeRun && runActive) {
+      this.db.prepare("UPDATE handoff_attempts SET state='cancelled', reason=NULL WHERE runId=? AND role='grilling' AND state IN ('reserved','sent','uncertain')").run(activeRun.id);
+      if (!activeRun.stopping) {
+        this.store.transition({ runId: activeRun.id, eventId: 'missing-thread-' + activeRun.revision, phase: activeRun.phase, revision: activeRun.revision,
+          decision: 'stop', basis: 'Исходный тред удалён.' }, { stopping: true, reason: 'Исходный тред удалён.' });
+      }
+      this.bb.log.info(`handoff abandoned missing thread=${threadId} run=${activeRun.id}`);
+      return true;
+    }
+    return false;
   }
 
   private abandonMissingThread(threadId: string, m: Mode) {
@@ -318,16 +342,27 @@ export class HandoffInput {
 
   private consume(threadId: string, m: Mode, rows: Rows) {
     const turns = new Set<string>();
+    const acceptedRequests = new Set<string>();
     const requests = new Map(rows.filter(r => r.type === 'client/turn/requested').map(r => [r.data.requestId,r]));
     const original = JSON.stringify(m);
     for (const row of rows) {
       if (row.seq <= m.since) continue;
       if (row.type === 'turn/input/accepted' && row.scope.kind === 'turn') {
         const request = requests.get(row.data.clientRequestId);
-        if (!request || request.data.initiator !== 'user' || request.data.retryOfRequestId || request.data.senderThreadId ||
+        if (!request || request.data.initiator !== 'user' || request.data.senderThreadId ||
           (request.data.systemMessageKind && request.data.systemMessageKind !== 'unlabeled')) continue;
+        if (request.data.retryOfRequestId) {
+          if (m.runId && acceptedRequests.has(request.data.retryOfRequestId)) {
+            acceptedRequests.add(request.data.requestId);
+            turns.add(row.scope.turnId);
+            this.db.prepare("UPDATE handoff_attempts SET turnId=?, requestId=?, state='sent', reason=NULL WHERE runId=? AND role='grilling' AND requestId=?")
+              .run(row.scope.turnId, request.data.requestId, m.runId, request.data.retryOfRequestId);
+          }
+          continue;
+        }
         if (m.fromDraft && !m.systemDraft && !m.runId && !request.data.input.some(p=>p.type === 'text' && p.mentions?.some(({resource})=>
           resource.kind === 'plugin' && resource.pluginId === 'aif-chat' && (resource.itemId === 'handoff:draft/' + m.activation || resource.itemId === 'handoff:' + threadId + '/' + m.activation)))) continue;
+        acceptedRequests.add(request.data.requestId);
         const text = request.data.input.flatMap(p => {
           if (p.type !== 'text' || p.visibility === 'agent-only') return [];
           let visible = p.text;

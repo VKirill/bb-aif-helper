@@ -173,14 +173,18 @@ export class HandoffResults {
     const missing=criteria.find(criterion=>!criterion.commands.length);
     if(!receipt.checked&&missing)throw new Error('В плане отсутствует исполняемая команда проверки Task '+missing.task.id);
     const commands=[...new Set(criteria.flatMap(criterion=>criterion.commands))];
-    if(group.ids.length>1&&!receipt.applied){
+    if(group.ids.length>1&&!receipt.applied&&coder.environmentId!==run.environmentId){
       const recover=!!receipt.patch;
-      if(!receipt.patch){
-        const env=await this.bb.sdk.environments.get({environmentId:coder.environmentId});
-        if(!env.path||env.projectId!==run.projectId||env.hostId!==run.hostId)throw new Error('Недоступна рабочая копия Task '+t.id);
-        receipt.patch=(await c.patch(env.path,coder.id,group.sha!,m)).id;record();
+      try {
+        if(!receipt.patch){
+          const env=await this.bb.sdk.environments.get({environmentId:coder.environmentId});
+          if(!env.path||env.projectId!==run.projectId||env.hostId!==run.hostId)throw new Error('Недоступна рабочая копия Task '+t.id);
+          receipt.patch=(await c.patch(env.path,coder.id,group.sha!,m)).id;record();
+        }
+        await c.apply(receipt.patch,recover);receipt.applied=true;record();
+      } catch (error) {
+        throw new HandoffAttemptError(coder.id, error, !!receipt.applied);
       }
-      await c.apply(receipt.patch,recover);receipt.applied=true;record();
     }
     if(!group.snapshot)throw new Error('Нет исходного снимка группы для проверки изменений.');
     if(!receipt.checked){
@@ -198,7 +202,8 @@ export class HandoffResults {
       const check=attempts.find(a=>a.role==='task_check'&&a.taskId===String(t.id)&&a.rowid>coder.rowid&&a.state!=='cancelled');
       if(!check){
         if(!c.settings.coder)throw new Error('Не выбрана модель кодера.');
-        this.store.transition(this.event(run,'local_check',coder.id),{reason:null},{role:'task_check',taskId:String(t.id),round:1,
+        const checkRound=attempts.filter(a=>a.role==='task_check'&&a.taskId===String(t.id)).length+1;
+        this.store.transition(this.event(run,'local_check',coder.id),{reason:null},{role:'task_check',taskId:String(t.id),round:checkRound,
           selection:c.settings.coder,resume:'resume_if_available',message:[
             `Verify the result of Task ${t.id} in ${c.root}. Read-only check: preserve code and plan files.`,
             ...handoffWorkerHeader(run.id, c.root, { readOnly: true }),
@@ -259,8 +264,15 @@ export class HandoffResults {
   }
   private taskFixHistory(run:HandoffRun,taskId:number,planVersion:string,reworkCandidate:string|null):TaskFixHistory{
     const saved=this.artifact<TaskFixHistory>(run,'task_fix',String(taskId));
-    if(saved && saved.planVersion===planVersion && saved.reworkCandidate===reworkCandidate)return saved;
-    return {planVersion,reworkCandidate,attempts:[]};
+    if(!saved || saved.planVersion!==planVersion || saved.reworkCandidate!==reworkCandidate) {
+      return {planVersion,reworkCandidate,attempts:[]};
+    }
+    // Exclude runtime-crashed/cancelled attempts so infrastructure failures never burn fixLimit or trigger premature escalation.
+    const validAttempts=saved.attempts.filter(entry => {
+      const row=this.db.prepare('SELECT state FROM handoff_attempts WHERE id=?').get(entry.attemptId) as {state:string}|undefined;
+      return !row || row.state==='completed';
+    });
+    return {planVersion,reworkCandidate,attempts:validAttempts};
   }
   private scheduleTaskAutoFix(
     run:HandoffRun,

@@ -171,8 +171,10 @@ export class GateLedger {
     return this.store.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:decision+'-'+run.revision,decision,basis},changes,effect);
   }
   attempt(run:HandoffRun,role:string,round:number,afterRowid=0){
+    const gateAfter=this.read<number>(run,'execution','gate_after_rowid')??0;
+    const minRowid=Math.max(afterRowid,gateAfter);
     return this.db.prepare(`SELECT a.rowid,a.*,r.value FROM handoff_attempts a LEFT JOIN handoff_results r ON r.attemptId=a.id WHERE a.runId=? AND a.candidate=? AND a.planVersion=? AND a.role=? AND a.round=? AND a.state<>'cancelled' AND a.rowid>MAX(COALESCE((SELECT MAX(c.rowid) FROM handoff_attempts c WHERE c.runId=a.runId AND c.role='coder'),0),?) ORDER BY a.rowid DESC LIMIT 1`)
-      .get(run.id,run.candidate,run.planVersion,role,round,afterRowid) as (GateAttempt & { rowid: number })|undefined;
+      .get(run.id,run.candidate,run.planVersion,role,round,minRowid) as (GateAttempt & { rowid: number })|undefined;
   }
   async commitProof(run:HandoffRun,bb:BbPluginApi){
     const afterRowid=this.read<number>(run,'execution','proof_after_rowid')??0;
@@ -212,9 +214,10 @@ export class GateLedger {
   async material(run:HandoffRun,c:ResultContext){
     const m=await c.read();
     if(m.version!==run.planVersion||await c.capture(m)!==run.candidate)throw new Error('План или файлы кандидата изменились после проверки.');
-    const base=this.read<string>(run,'execution','base');
-    if(!base||!run.candidate)throw new Error('Нет сохранённого снимка Run.');
-    return {m,delta:await c.diff(base,run.candidate),base};
+    const commitBase=this.read<string>(run,'execution','base');
+    const reviewBase=this.read<string>(run,'execution','review_base') ?? commitBase;
+    if(!commitBase||!reviewBase||!run.candidate)throw new Error('Нет сохранённого снимка Run.');
+    return {m,delta:await c.diff(reviewBase,run.candidate),base:commitBase,reviewBase};
   }
   fix(run:HandoffRun,c:ResultContext,m:Manifest,source:'verify'|'review'|'owner',reason:string,taskIds=reworkTaskIds(m,[])){
     const tasks=m.tasks.filter(t=>t.kind==='code'&&taskIds?.includes(t.id));
@@ -252,6 +255,21 @@ export class GateLedger {
           '4) If a finding cannot be satisfied inside this workspace (e.g. requires an external push/deploy or contradicts an earlier decision), state so EXPLICITLY in your final report — do NOT silently skip it or claim "already done".',
           '5) In your final report, explicitly list which finding IDs were resolved and which remain unresolved (with reasons).',
         ].join('\n')});
+      const created=this.db.prepare("SELECT id FROM handoff_attempts WHERE runId=? AND role='coder' ORDER BY rowid DESC LIMIT 1").get(run.id) as {id:string}|undefined;
+      if(created){
+        this.save(run,'task_fix',taskId,{
+          planVersion:m.version,
+          reworkCandidate:run.candidate!,
+          attempts:[{
+            attemptId:created.id,
+            tier:fixPick.tier,
+            model:fixPick.selection.model,
+            command:source+' rework',
+            exitCode:1,
+            summary:reason.slice(0,400),
+          }],
+        });
+      }
     }).immediate();
   }
 }

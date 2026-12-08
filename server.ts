@@ -225,6 +225,46 @@ export default async function plugin(bb: BbPluginApi) {
         return (await host.call('checkpointGroup',{root,docs,branch:context.branch,accepted},{hostId})).sha;
       }};
   }
+  const ROLE_SETTING_KEYS = new Set<string>([
+    'planner', 'coder', 'verifier', 'reviewer',
+    'exploreModel', 'improveModel', 'peerModel',
+    'fixerModel', 'fixerStrongModel',
+    'checkModel', 'testsModel', 'securityModel',
+  ]);
+  const roleSettingKey = (role: string): keyof Settings | null => {
+    switch (role) {
+      case 'planner': case 'formatter': case 'fast_fix': return 'planner';
+      case 'coder': case 'task_check': return 'coder';
+      case 'verify': return 'verifier';
+      case 'review': return 'reviewer';
+      case 'improve': return 'improveModel';
+      case 'peer': return 'peerModel';
+      case 'check': return 'checkModel';
+      case 'tests': return 'testsModel';
+      case 'security': return 'securityModel';
+      default: return null;
+    }
+  };
+  async function resolveRetrySelection(run: HandoffRun): Promise<Parameters<HandoffStore['resume']>[3]> {
+    const recovery = handoff.recovery(run);
+    if (!recovery) return undefined;
+    const targetAttempt = recovery.attemptId
+      ? db.prepare('SELECT role, requested FROM handoff_attempts WHERE runId=? AND id=?').get(run.id, recovery.attemptId) as { role: string; requested: string } | undefined
+      : db.prepare("SELECT role, requested FROM handoff_attempts WHERE runId=? AND state='reserved' AND reason IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(run.id) as { role: string; requested: string } | undefined;
+    if (!targetAttempt) return undefined;
+    const key = roleSettingKey(targetAttempt.role);
+    if (!key) return undefined;
+    try {
+      const latestSettings = (await handoffSettings({ threadId: run.threadId }, 'task')).effective;
+      const fresh = latestSettings[key];
+      const parsed = roleSelection.safeParse(fresh);
+      if (parsed.success && JSON.stringify(parsed.data) !== targetAttempt.requested) {
+        db.prepare(`UPDATE handoff_settings SET value=json_set(value,'$.${key}',json(?)) WHERE runId=?`).run(JSON.stringify(parsed.data), run.id);
+        return parsed.data;
+      }
+    } catch {}
+    return undefined;
+  }
   async function resumeRun(run: HandoffRun, comment: string, options?: { afterRecoveryFix?: boolean }) {
     const recovery = handoff.recovery(run);
     if (
@@ -232,7 +272,6 @@ export default async function plugin(bb: BbPluginApi) {
       !recovery.attemptId &&
       ['implementing', 'verify', 'review'].includes(run.phase) &&
       run.planVersion &&
-      !reviewer.read(run, 'execution', 'rework') &&
       isWorkspaceDriftReason(recovery.reason, options)
     ) {
       const context = improveContext(run);
@@ -254,7 +293,8 @@ export default async function plugin(bb: BbPluginApi) {
       handoff.resume(run, comment, { snapshot: fresh.id, head: fresh.head });
       return;
     }
-    handoff.resume(run, comment);
+    const overrideSelection = await resolveRetrySelection(run);
+    handoff.resume(run, comment, undefined, overrideSelection);
   }
   type RecoveryFixRecord = {
     threadId: string;
@@ -262,6 +302,7 @@ export default async function plugin(bb: BbPluginApi) {
     resumeComment: string;
     state: 'running' | 'failed';
     startedAt?: number;
+    marker?: string;
     error?: string | null;
   };
   const RECOVERY_FIX_STALL_MS = 15 * 60_000;
@@ -283,6 +324,41 @@ export default async function plugin(bb: BbPluginApi) {
     try { await bb.sdk.threads.stop({ threadId: fix.threadId }); } catch {}
     saveRecoveryFix(run, { ...fix, state: 'failed', error: reason });
   };
+  const archiveFinishedChildThreads = async (run: HandoffRun) => {
+    const recoveryAttemptId = handoff.recovery(run)?.attemptId ?? null;
+    const rows = db.prepare(`SELECT a.id, a.role, a.taskId, a.state, a.threadId, a.rowid
+      FROM handoff_attempts a
+      WHERE a.runId=? AND a.threadId IS NOT NULL AND a.threadId<>? AND a.role<>'grilling'
+        AND a.environmentId=? AND a.state IN ('completed','failed','cancelled')
+        AND NOT EXISTS (SELECT 1 FROM handoff_versions v WHERE v.runId=a.runId AND v.kind='archived_child' AND v.version=a.threadId)
+        AND NOT EXISTS (SELECT 1 FROM handoff_attempts active WHERE active.runId=a.runId AND active.threadId=a.threadId AND active.state IN ('reserved','sent','uncertain'))
+      ORDER BY a.rowid`).all(run.id, run.threadId, run.environmentId) as Array<{ id: string; role: string; taskId: string | null; state: string; threadId: string; rowid: number }>;
+    if (!rows.length) return;
+    const seen = new Set<string>();
+    for (const row of rows) {
+      if (seen.has(row.threadId)) continue;
+      if (recoveryAttemptId && row.id === recoveryAttemptId) continue;
+      const isReusableRoleStillNeeded =
+        (row.role === 'planner' && row.state === 'completed' && !run.planVersion) ||
+        (row.role === 'improve' && row.state === 'completed' && run.phase === 'improving') ||
+        (row.role === 'coder' && row.state === 'completed' && run.phase === 'implementing' && row.taskId !== null && !db.prepare(
+          "SELECT 1 FROM handoff_attempts tc WHERE tc.runId=? AND tc.role='task_check' AND tc.taskId=? AND tc.rowid>? AND tc.state='completed' LIMIT 1",
+        ).get(run.id, row.taskId, row.rowid));
+      if (isReusableRoleStillNeeded) continue;
+      seen.add(row.threadId);
+      try {
+        const child = await bb.sdk.threads.get({ threadId: row.threadId });
+        if (child.parentThreadId === run.threadId && child.projectId === run.projectId && !child.archivedAt && !child.deletedAt && (child.status === 'idle' || child.status === 'error')) {
+          await bb.sdk.threads.archive({ threadId: row.threadId });
+        }
+        db.prepare("INSERT OR IGNORE INTO handoff_versions VALUES (?,'archived_child',?,'true')").run(run.id, row.threadId);
+      } catch (err) {
+        if (isThreadNotFound(err)) {
+          db.prepare("INSERT OR IGNORE INTO handoff_versions VALUES (?,'archived_child',?,'true')").run(run.id, row.threadId);
+        }
+      }
+    }
+  };
   const refreshEntry = (threadId: string) => serial('handoff:' + threadId, async () => {
     await entry.refresh(threadId);
     if (entry.view(threadId).mode !== 'active') return;
@@ -300,8 +376,17 @@ export default async function plugin(bb: BbPluginApi) {
             saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Агент исправления завершился с ошибкой. Откройте его тред или повторите вручную.' });
             bb.rpc.experimental_invalidate([threadTag(threadId)]);
           } else if (child.status === 'idle' && child.runtime.displayStatus === 'idle' && child.queuedMessageCount === 0) {
-            const evs = await bb.sdk.threads.events.list({ threadId: child.id, order: 'desc', limit: '20', types: ['turn/completed'] });
-            const completed = evs.find(e => e.type === 'turn/completed');
+            const evs = await bb.sdk.threads.events.list({ threadId: child.id, order: 'asc', limit: '100', types: ['client/turn/requested', 'turn/input/accepted', 'turn/completed'] });
+            const hasRequestEvents = evs.some(e => e.type === 'client/turn/requested');
+            let ownedTurnId: string | null = null;
+            if (fix.marker && hasRequestEvents) {
+              const req = evs.find(e => e.type === 'client/turn/requested' && e.data.input.some(p => p.type === 'text' && p.text.includes(fix.marker!)));
+              if (req?.type === 'client/turn/requested') {
+                const acc = evs.find(e => e.type === 'turn/input/accepted' && e.data.clientRequestId === req.data.requestId);
+                if (acc?.scope.kind === 'turn') ownedTurnId = acc.scope.turnId;
+              }
+            }
+            const completed = evs.filter(e => e.type === 'turn/completed' && (!(fix.marker && hasRequestEvents) || (ownedTurnId !== null && e.scope.kind === 'turn' && e.scope.turnId === ownedTurnId))).at(-1);
             if (completed?.type === 'turn/completed') {
               if (completed.data.status === 'completed') {
                 try {
@@ -348,7 +433,9 @@ export default async function plugin(bb: BbPluginApi) {
       catch (e) {
         handoff.pause(handoff.get(run.id),e);
       }
-      if (run.revision !== handoff.get(run.id).revision) bb.rpc.experimental_invalidate([threadTag(threadId)]);
+      const afterAdvance = handoff.get(run.id);
+      if (run.revision !== afterAdvance.revision) bb.rpc.experimental_invalidate([threadTag(threadId)]);
+      await archiveFinishedChildThreads(afterAdvance).catch(() => {});
     } else await planning.advance(threadId);
   });
   bb.background.service('handoff-input', { async start(signal) {
@@ -376,11 +463,17 @@ export default async function plugin(bb: BbPluginApi) {
           try {
             await serial('handoff:'+run.threadId,async()=>{
               if(handoff.get(run.id).revision!==run.revision)return;
-              const workers=db.prepare(`SELECT DISTINCT a.threadId FROM handoff_attempts a WHERE a.runId=? AND a.threadId IS NOT NULL AND
+              // Worktree copies: strictly archive ONLY when patch transfer was confirmed (applied=1),
+              // so unapplied worktree edits are NEVER deleted by BB's workspace retirement grace window.
+              // Main-checkout child threads share run.environmentId so archiving them never deletes files.
+              const appliedWorktreeWorkers=db.prepare(`SELECT DISTINCT a.threadId FROM handoff_attempts a WHERE a.runId=? AND a.threadId IS NOT NULL AND
                 EXISTS (SELECT 1 FROM handoff_versions v JOIN handoff_attempts w ON w.id=v.version
                   WHERE v.runId=a.runId AND v.kind='worker_copy' AND w.environmentId=a.environmentId)
-                AND a.environmentId<>?`).all(run.id,run.environmentId) as {threadId:string}[];
-              for(const {threadId} of workers){
+                AND a.environmentId<>? AND EXISTS (SELECT 1 FROM handoff_versions r JOIN handoff_attempts w ON w.id=r.version
+                  WHERE r.runId=a.runId AND r.kind='task_result' AND w.environmentId=a.environmentId AND json_extract(r.value,'$.applied')=1)`).all(run.id,run.environmentId) as {threadId:string}[];
+              const mainCheckoutWorkers=db.prepare(`SELECT DISTINCT a.threadId FROM handoff_attempts a WHERE a.runId=? AND a.threadId IS NOT NULL AND a.threadId<>? AND a.role<>'grilling' AND a.environmentId=?`).all(run.id,run.threadId,run.environmentId) as {threadId:string}[];
+              const workers=[...new Set([...appliedWorktreeWorkers.map(w=>w.threadId), ...mainCheckoutWorkers.map(w=>w.threadId)])];
+              for(const threadId of workers){
                 try {
                   const thread=await bb.sdk.threads.get({threadId});
                   if(thread.parentThreadId===run.threadId && thread.projectId===run.projectId && !thread.archivedAt && !thread.deletedAt)
@@ -390,17 +483,21 @@ export default async function plugin(bb: BbPluginApi) {
                 }
               }
               // Done still supports owner-requested changes against the accepted snapshot.
+              let filesReleased = run.phase === 'done';
               if(run.phase!=='done'){
                 try {
                   const env=await bb.sdk.environments.get({environmentId:run.environmentId});
-                  if(env.hostId===run.hostId && env.projectId===run.projectId && env.path) {
-                    await host.call('releaseCandidateFiles',{root:env.path,runId:run.id},{hostId:run.hostId});
+                  if(env.hostId!==run.hostId || env.projectId!==run.projectId || !env.path) {
+                    throw new Error('Недоступна исходная рабочая папка.');
                   }
+                  await host.call('releaseCandidateFiles',{root:env.path,runId:run.id},{hostId:run.hostId});
+                  filesReleased = true;
                 } catch (envErr) {
-                  if (!isThreadNotFound(envErr)) throw envErr;
+                  if (isThreadNotFound(envErr)) filesReleased = true;
+                  else throw envErr;
                 }
               }
-              reviewer.save(run,'cleanup',String(run.revision),true);
+              if (filesReleased) reviewer.save(run,'cleanup',String(run.revision),true);
             });
           } catch(e){bb.log.warn('Handoff cleanup '+run.id+': '+errMessage(e));}
         }
@@ -1285,7 +1382,7 @@ export default async function plugin(bb: BbPluginApi) {
         (!pick.reasoningLevel || model.supportedReasoningEfforts.some(r => r.reasoningEffort === pick.reasoningLevel));
       return available ? [] : [roleNames[role] + ' — выбранная модель или уровень рассуждения недоступны в этой среде.'];
     });
-    return { effective, offerResearch, overrides, inheritedVerify, inheritedGit, gitInherited, issues, locked: !!run && run.phase !== 'grilling', started: !!run };
+    return { effective, offerResearch, overrides, inheritedVerify, inheritedGit, gitInherited, issues, locked: !!run && run.phase !== 'grilling' && !handoff.recovery(run), started: !!run };
   }
 
   async function saveHandoffSettings(input: WorkflowScopeInput & { scope: Scope; patch: Profile; inherit?: keyof Settings; inheritKeys?: (keyof Settings)[] }) {
@@ -1295,11 +1392,23 @@ export default async function plugin(bb: BbPluginApi) {
     db.transaction(() => {
       const run = target.threadId ? handoff.latest(target.threadId) : null;
       if (run && scope === 'task' && !['stopped','done','verified'].includes(run.phase)) {
-        if (run.phase !== 'grilling' || input.inherit || input.inheritKeys?.length || Object.keys(input.patch).length !== 1 || !input.patch.planMode)
-          throw new Error('В текущем Run режим плана можно изменить только до планирования.');
-        db.prepare("UPDATE handoff_settings SET value=json_set(value,'$.planMode',?) WHERE runId=?").run(input.patch.planMode, run.id);
-        handoff.transition({ runId: run.id, phase: run.phase, revision: run.revision, eventId: randomUUID(), decision: 'plan_mode', basis: input.patch.planMode }, {});
-        return;
+        const keys = Object.keys(input.patch);
+        const canEditPlanMode = run.phase === 'grilling' && !input.inherit && !input.inheritKeys?.length && keys.length === 1 && !!input.patch.planMode;
+        const canEditPausedRoles = !!handoff.recovery(run) && !input.inherit && !input.inheritKeys?.length && keys.length > 0 && keys.every(k => ROLE_SETTING_KEYS.has(k));
+        if (canEditPlanMode) {
+          db.prepare("UPDATE handoff_settings SET value=json_set(value,'$.planMode',?) WHERE runId=?").run(input.patch.planMode, run.id);
+          handoff.transition({ runId: run.id, phase: run.phase, revision: run.revision, eventId: randomUUID(), decision: 'plan_mode', basis: input.patch.planMode! }, {});
+          return;
+        }
+        if (canEditPausedRoles) {
+          const row = db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as { value: string } | undefined;
+          if (row) {
+            const nextSettings = { ...JSON.parse(row.value), ...input.patch };
+            db.prepare('UPDATE handoff_settings SET value=? WHERE runId=?').run(JSON.stringify(nextSettings), run.id);
+          }
+          return;
+        }
+        throw new Error('В текущем Run режим плана можно изменить только до планирования.');
       }
       const updated = { ...readProfile(scope, owner), ...input.patch };
       if (input.inherit) delete updated[input.inherit];
@@ -1726,6 +1835,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (!selection?.providerId || !selection.model) {
         throw new Error('Не выбрана модель для агента исправления. Проверьте раздел «Исполнители».');
       }
+      const marker = `<!-- handoff-recovery-fix:${randomUUID()} -->`;
       const prompt = [
         'В рабочей папке этого проекта Handoff встал на паузу со следующей ошибкой:',
         recovery.reason,
@@ -1737,6 +1847,7 @@ export default async function plugin(bb: BbPluginApi) {
         '- Выполни ТОЛЬКО указанное действие в рабочей папке проекта.',
         '- После выполнения проверь результат командой (например `git status --short` или `git rev-parse --verify HEAD`), чтобы убедиться, что причина паузы устранена.',
         '- Не изменяй код задач плана и не запускай планирование/реализацию — после твоего ответа Handoff продолжит работу автоматически.',
+        marker,
       ].join('\n');
       const child = await bb.sdk.threads.spawn({
         projectId: run.projectId,
@@ -1756,9 +1867,19 @@ export default async function plugin(bb: BbPluginApi) {
         resumeComment: input.resumeComment,
         state: 'running',
         startedAt: Date.now(),
+        marker,
       });
       bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
       return { threadId: child.id };
+    }),
+    cancelHandoffRecoveryFix: input => serial('handoff:' + input.threadId, async () => {
+      const run = handoff.latest(input.threadId);
+      if (!run || run.id !== input.runId || run.revision !== input.revision || run.stopping) {
+        throw new Error('Состояние Run изменилось.');
+      }
+      await stopRunningRecoveryFix(run, 'Агент исправления остановлен владельцем.');
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return { ok: true as const };
     }),
     coordinatorAction:input=>serial('handoff:'+input.threadId,async()=>{
       const run=handoff.latest(input.threadId);
@@ -1925,7 +2046,10 @@ export default async function plugin(bb: BbPluginApi) {
     planDocument: input => saveCompletedPlan(input.threadId, input.text),
     suggestions: async input => (await suggested(input.threadId)).view,
     delegation: async input => {
-      const appliedDefaults = await autoApplyDefaults(input);
+      const hasActiveRun = input.threadId
+        ? Boolean(handoff.latest(input.threadId) && !['stopped', 'done', 'verified'].includes(handoff.latest(input.threadId)!.phase))
+        : false;
+      const appliedDefaults = hasActiveRun ? null : await autoApplyDefaults(input);
       return { ...await delegationView(input), appliedDefaults };
     },
     setDelegation: input => serial(`delegation:${input.threadId ?? input.projectId ?? ''}`, () => setDelegation(input, input.choice, input.role)),
@@ -2695,6 +2819,10 @@ export default async function plugin(bb: BbPluginApi) {
   bb.events.on('thread.deleted', async ({ thread }) => {
     // A later hook can discard the pending thread after our preflight succeeded.
     if (thread.status === 'pending') db.prepare('UPDATE handoff_drafts SET threadId=NULL WHERE threadId=? AND admitted=0').run(thread.id);
+    await serial('handoff:' + thread.id, async () => {
+      await stopRunningRecoveryFix(handoff.latest(thread.id), 'Исходный тред удалён.');
+      if (entry.abandon(thread.id)) await runtime.sweep();
+    }).catch(err => bb.log.warn(`handoff abandon on delete failed thread=${thread.id}: ${errMessage(err)}`));
     historyEpochs.delete(thread.id);
     threadEnvironments.delete(thread.id);
     threadSectionIds.delete(thread.id);
