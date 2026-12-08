@@ -4,7 +4,7 @@ import { type Group, type GroupContext, type Task,prepareGroup,reserveGroup,waiv
 import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
 import type { Manifest } from './handoff-plan-model.ts';
-import { checkCommandsInMarkdown, checksByPhase, matchCommandEvidence, matchesCheckCommand, sameWorkspaceDir, splitPostPushChecks, taskCheckCommands } from './handoff-commands.ts';
+import { checkCommandsInMarkdown, checksByPhase, matchCommandEvidence, matchesCheckCommand, sameWorkspaceDir, splitChainedCheckCommands, splitPostPushChecks, taskCheckCommands, unwrapShellCommand } from './handoff-commands.ts';
 import {gateFacts,verifyCriteria,verifyOutcome,type GateAttempt} from './handoff-gates.ts';
 import { handoffWorkerHeader, selectFixModel, skillPrefix } from './handoff-settings.ts';
 import { compactReviewDiff, diffStatSummary, reviewVerdict, type ReviewPacket, type SavedReview } from './handoff-review.ts';
@@ -14,9 +14,16 @@ type Evidence={seq:number;command:string;cwd:string;exitCode:number;outputRef:st
 export type Rework={source:'verify'|'review'|'owner';candidate:string;reason:string;verify:number;review:number;taskIds?:number[]};
 type CoordinatorReceipt={result:string;candidate:string;planVersion:string;waived:boolean};
 type Receipt={startSnapshot?:string;patch?:string;applied?:boolean;checked?:Evidence[];writeIntent?:boolean;candidate?:string;inCheckoutFix?:boolean;allowNoChanges?:boolean};
-const READ_ONLY_VERIFICATION_TASK_RE=/\bread-only\b|сквозн\p{L}*\s+проверк|сравнен\p{L}*\s+с\s+эталон|golden[\s_-]*snapshot|smoke[\s_-]*test|e2e[\s_-]*check|verification[\s_-]*only|только\s+проверк/iu;
-const READ_ONLY_INSPECT_CMD_RE=/^(?:git[ \t]+(?:status|diff|log|rev-parse|branch)\b|ls\b|pwd\b)/;
-function isReadOnlyVerificationTask(t:Task):boolean{
+const CODE_AUTHORING_TITLE_RE=/(?:^|[\s(:—–-])(?:add|create|write|implement|build|update|edit|modify|refactor|fix|migrate|move|rename|remove|delete|extract|introduce|port|wire|enable|support|добав\p{L}*|созда\p{L}*|напис\p{L}*|напиш\p{L}*|реализ\p{L}*|обнов\p{L}*|измен\p{L}*|исправ\p{L}*|перенес\p{L}*|удал\p{L}*|вынес\p{L}*|внедр\p{L}*|подключ\p{L}*|перевед\p{L}*|перестро\p{L}*|доработ\p{L}*|покры\p{L}*|покро\p{L}*)(?=$|[\s):.,—–-])/iu;
+const READ_ONLY_VERIFICATION_TASK_RE=/\bread-only\b|verification[\s_-]*only|только\s+проверк|сквозн\p{L}*\s+проверк|сравнен\p{L}*\s+с\s+эталон|(?:^|[\s(:—–-])(?:run|execute|verify|re-?run|check|прогн\p{L}*|запуст\p{L}*|провест\p{L}*|выполн\p{L}*|провер\p{L}*)\s+(?:the\s+)?(?:existing\s+|существующ\p{L}*\s+)?(?:smoke|e2e|end-to-end|golden|regression)\b/iu;
+const SHELL_META_RE=/[|&;><`\n\r]|\$\(/;
+const PURE_INSPECT_SEGMENT_RE=/^(?:git[ \t]+(?:status|diff|log|rev-parse)(?:[ \t]+[^\n]+)?|git[ \t]+branch(?:[ \t]+(?:--show-current|--list|-a|--all|-r|--remotes|-v|-vv))*|ls(?:[ \t]+[^\n]+)?|pwd)$/;
+function isPureReadOnlyInspectSegment(segment:string):boolean{
+  const trimmed=segment.trim();
+  return Boolean(trimmed) && !SHELL_META_RE.test(trimmed) && PURE_INSPECT_SEGMENT_RE.test(trimmed);
+}
+export function isReadOnlyVerificationTask(t:Pick<Task,'title'|'detail'>):boolean{
+  if(CODE_AUTHORING_TITLE_RE.test(t.title))return false;
   return READ_ONLY_VERIFICATION_TASK_RE.test(t.title+'\n'+t.detail);
 }
 type TaskFixRecord={attemptId:string;fixNo:number;tier:'L1'|'L2';model:string;failedCommand:string;exitCode:number;outputRef:string;summary:string};
@@ -96,10 +103,22 @@ export class HandoffResults {
           if(item.type!=='commandExecution'||typeof item.exitCode!=='number'||item.approvalStatus||!['completed','failed'].includes(item.status))continue;
           const exitCode=item.exitCode;
           const inRoot=!item.cwd||sameWorkspaceDir(item.cwd,root);
-          const isRequired=inRoot && commands.some(cmd=>matchesCheckCommand(item.command,cmd,root)||Boolean(matchCommandEvidence([{seq:row.seq,command:item.command,exit:exitCode,cwd:item.cwd??root}],cmd,root)));
-          if(isRequired){
+          const body=unwrapShellCommand(item.command,root);
+          const segments=splitChainedCheckCommands(body)??[body];
+          let hasRequired=false;
+          let mayMutate=false;
+          for(const seg of segments){
+            const segRequired=inRoot && commands.some(cmd=>matchesCheckCommand(seg,cmd,root));
+            if(segRequired){
+              hasRequired=true;
+            } else if(!isPureReadOnlyInspectSegment(seg)){
+              mayMutate=true;
+              break;
+            }
+          }
+          if(!mayMutate && hasRequired){
             recorded.push({seq:row.seq,command:item.command,exit:exitCode});
-          } else if(!READ_ONLY_INSPECT_CMD_RE.test(item.command.trim())){
+          } else if(mayMutate){
             lastMutationSeq=Math.max(lastMutationSeq,row.seq);
           }
         }

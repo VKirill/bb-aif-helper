@@ -654,15 +654,15 @@ export class HandoffRuntime {
         if (!isSettledStatus(stopped.status) || !isSettledStatus(stopped.runtime.displayStatus)) {
           const since = this.stopSince.get(a.id) ?? Date.now();
           this.stopSince.set(a.id, since);
-          // Only allow settling if host is unreachable (waiting-for-host/provisioning) after timeout;
-          // NEVER silently release workspace locks while a live worker is still actively running.
+          // NEVER mark an unsettled worker cancelled or release workspace reservations —
+          // even when the host is unreachable (waiting-for-host / provisioning), the worker's
+          // stop state on that host is unknown until connectivity returns and BB settles it.
           const unreachableHost = stopped.runtime.displayStatus === 'waiting-for-host' || stopped.runtime.displayStatus === 'provisioning';
-          if (!unreachableHost || Date.now() - since < this.uncertainStopTimeoutMs) {
-            throw new EvidenceError(Date.now() - since >= this.uncertainStopTimeoutMs
-              ? 'BB не подтвердил остановку активного исполнителя — рабочая папка остаётся защищённой.'
-              : 'BB ещё не подтвердил остановку.');
-          }
-          this.bb.log.warn(`handoff cancelled worker on unreachable host thread=${t.id} status=${stopped.status}/${stopped.runtime.displayStatus}`);
+          throw new EvidenceError(Date.now() - since >= this.uncertainStopTimeoutMs
+            ? (unreachableHost
+              ? 'Потеряна связь с хостом — остановка исполнителя не подтверждена; рабочая папка остаётся защищённой до восстановления связи.'
+              : 'BB не подтвердил остановку активного исполнителя — рабочая папка остаётся защищённой.')
+            : 'BB ещё не подтвердил остановку.');
         }
       }
       if ((await this.threads.queuedMessages.list({ threadId: t.id })).some(item => textMatches(item.content, a.message))) throw new EvidenceError('Задание остаётся в очереди.');

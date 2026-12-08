@@ -228,6 +228,11 @@ function unwrapCdToRoot(command: string, root: string): string | null {
   return dir && sameWorkspaceDir(dir, root) ? match[4].trim() : null;
 }
 
+export function unwrapShellCommand(actual: string, root?: string): string {
+  const unwrapped = unwrapShellPayload(actual) ?? actual;
+  return ((root ? unwrapCdToRoot(unwrapped, root) : null) ?? unwrapped).trim();
+}
+
 function unwrapShellPayload(actual: string): string | null {
   const posix = /^(?:(?:\/bin\/|\/usr\/bin\/)?(?:ba|z)?sh) -(?:lc|c) (.+)$/s.exec(actual);
   if (posix) {

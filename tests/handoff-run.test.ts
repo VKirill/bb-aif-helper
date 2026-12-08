@@ -12,7 +12,7 @@ import { ACCEPT_NO_CHANGES_COMMENT, handoffRecoveryGuidance, isAcceptNoChangesCo
 import { extractRequestedPlanRef, slugifyPlanTitle } from '../handoff-plan-model.ts';
 import { resolveExistingPlan } from '../handoff-plan.ts';
 import { matchCommandEvidence, matchesCheckCommand } from '../handoff-commands.ts';
-import { HandoffResults } from '../handoff-results.ts';
+import { HandoffResults, isReadOnlyVerificationTask } from '../handoff-results.ts';
 import { snapshot } from './fixtures.ts';
 
 const origin = { threadId: 'owner', projectId: 'project', hostId: 'host', environmentId: 'env', request: '  Второй\nвариант. ',
@@ -1731,4 +1731,140 @@ test('Handoff 4-point reliability: existing-plan adoption + slugify, 0-diff veri
   ]);
   await results.advance(store.get(runEv.id), { ...ctx, diff: async () => ({ files: [], diff: '' }) });
   assert.equal(curManifest.tasks[1].done, true, 'read-only verification Task 2 with 0 repo diff and passing evidence must complete without false pause');
+});
+
+test('PR #7 review P1s: waiting-for-host Stop preserves lock until reconnect, compound git status && mutator invalidates coder evidence, and Add smoke tests vs Run existing smoke tests', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb, 60_000, 30, 0);
+
+  // P1 #1: Manual Stop while host is unreachable (status: active, displayStatus: waiting-for-host) must NOT falsely cancel or stop Run.
+  const runHost = store.start({ ...origin, threadId: 'parent-wfh', messageId: 'msg-wfh' });
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(runHost.id);
+  store.transition(
+    { runId: runHost.id, eventId: 'wfh-d', phase: runHost.phase, revision: runHost.revision, decision: 'implementing', basis: 'coder' },
+    { phase: 'implementing' },
+    { ...effect, taskId: '1' },
+    { checkout: '/tmp/wfh-ws', artifact: '/tmp/wfh-ws/plan.md', exists: false },
+  );
+  const aHost = runtime.attempts(runHost.id)[0];
+  const mHost = (store.db.prepare('SELECT message FROM handoff_attempts WHERE id=?').get(aHost.id) as { message: string }).message;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent', threadId='thr-wfh' WHERE id=?").run(aHost.id);
+  let hostState: { status: 'active' | 'idle'; displayStatus: 'waiting-for-host' | 'idle' } = { status: 'active', displayStatus: 'waiting-for-host' };
+  h.harness.sdk.stub('threads.get', () => makeThreadResponse({ id: 'thr-wfh', providerId: 'codex', projectId: origin.projectId, parentThreadId: 'parent-wfh', environmentId: origin.environmentId, status: hostState.status, runtime: { displayStatus: hostState.displayStatus } }));
+  h.harness.sdk.stub('threads.stop', () => ({ ok: true }));
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'req-wfh', input: [{ type: 'text', text: mHost }], execution: { model: effect.selection.model, reasoningLevel: effect.selection.reasoningLevel } } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 't-wfh' }, data: { clientRequestId: 'req-wfh', providerThreadId: 's-wfh' } },
+  ]);
+  await runtime.stop(runHost.id);
+  await new Promise(r => setTimeout(r, 45));
+  await runtime.sweep();
+  assert.equal(runtime.attempts(runHost.id)[0].state, 'sent', 'unsettled waiting-for-host worker must stay sent');
+  assert.match(runtime.attempts(runHost.id)[0].reason ?? '', /Потеряна связь с хостом/);
+  assert.equal(store.get(runHost.id).phase, 'implementing', 'Run must NOT claim stopped while host is unreachable');
+  assert.equal(store.get(runHost.id).stopping, true);
+  assert.equal((store.db.prepare('SELECT count(*) as c FROM handoff_reservations WHERE runId=?').get(runHost.id) as { c: number }).c, 2, 'workspace reservations must remain protected');
+  // Once host reconnects and settles thread to idle, Stop completes cleanly.
+  hostState = { status: 'idle', displayStatus: 'idle' };
+  await runtime.sweep();
+  assert.equal(runtime.attempts(runHost.id)[0].state, 'cancelled');
+  assert.equal(store.get(runHost.id).phase, 'stopped');
+  assert.equal((store.db.prepare('SELECT count(*) as c FROM handoff_reservations WHERE runId=?').get(runHost.id) as { c: number }).c, 0);
+
+  // P1 #2: Compound command `git status --short && npm run format:write` after pytest invalidates coder evidence -> MUST spawn task_check.
+  const dir = await mkdtemp(join(tmpdir(), 'aif-pr7-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const results = new HandoffResults(store, h.bb);
+  const makeManifest = (taskTitle: string, taskDetail: string) => ({
+    entry: '.ai-factory/plans/p.md',
+    format: 'adopted/1.0.0',
+    version: 'v-pr7-' + taskTitle.slice(0, 8),
+    documents: [{ path: '.ai-factory/plans/p.md', text: `## Tasks\n- [ ] Task 1: ${taskTitle}\n` }],
+    tasks: [{ id: 1, title: taskTitle, done: false, files: ['src/export.ts'], dependsOn: [] as number[], phase: 1, kind: 'code' as 'code' | 'commit' | 'deploy', source: '.ai-factory/plans/p.md', detail: taskDetail }],
+    verification: '- Verification: `uv run pytest`',
+  });
+
+  const mMut = makeManifest('Format export module', 'Format and test.\nVerification: `uv run pytest`');
+  const runMut = store.start({ ...origin, threadId: 'parent-mut', messageId: 'msg-mut' });
+  store.transition(
+    { runId: runMut.id, eventId: 'mut-i', phase: runMut.phase, revision: runMut.revision, decision: 'impl', basis: 'test' },
+    { phase: 'implementing', planVersion: mMut.version, taskId: '1' },
+    undefined,
+    { checkout: dir, artifact: join(dir, '.ai-factory/plans/p.md'), exists: false },
+  );
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'plan',?,?)").run(runMut.id, mMut.version, JSON.stringify(mMut));
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'execution','group',?)").run(runMut.id, JSON.stringify({ ids: [1], sha: null, root: dir, snapshot: 'snap-0', sequential: true, reason: null }));
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(runMut.id);
+  store.db.prepare(`INSERT INTO handoff_attempts (id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,turnId,message) VALUES
+    ('c-mut-1',?,'coder','1',1,'completed','{}',?,'never','thr-mut-1','turn-mut-1','msg')`).run(runMut.id, origin.environmentId);
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'item/completed', scope: { kind: 'turn', turnId: 'turn-mut-1' }, data: { item: { type: 'commandExecution', command: 'uv run pytest', exitCode: 0, status: 'completed', cwd: dir } } },
+    { seq: 2, type: 'item/completed', scope: { kind: 'turn', turnId: 'turn-mut-1' }, data: { item: { type: 'commandExecution', command: 'git status --short && npm run format:write', exitCode: 0, status: 'completed', cwd: dir } } },
+  ]);
+  await results.advance(store.get(runMut.id), {
+    root: dir, settings: { coder: effect.selection, git: false, fixLimit: 0, parallel: 1 } as any, brief: {},
+    read: async () => mMut, write: async (m, docs) => ({ ...m, documents: docs }), capture: async () => 'snap-1',
+    diff: async () => ({ files: ['src/export.ts'], diff: '+fmt' }), patch: async () => ({ id: 'p' }), apply: async () => ({}),
+  });
+  const spawnedChecks = store.db.prepare("SELECT count(*) as c FROM handoff_attempts WHERE runId=? AND role='task_check'").get(runMut.id) as { c: number };
+  assert.equal(spawnedChecks.c, 1, 'compound git status && format:write after pytest MUST invalidate stale evidence and spawn task_check');
+
+  // P1 #3: "Add smoke tests for the new export endpoint" MUST reject 0-diff, while "Run existing smoke tests for the export endpoint" accepts 0-diff with passing evidence.
+  assert.equal(isReadOnlyVerificationTask({ title: 'Add smoke tests for the new export endpoint', detail: 'Add smoke tests and run `uv run pytest`' }), false);
+  assert.equal(isReadOnlyVerificationTask({ title: 'Run existing smoke tests for the export endpoint', detail: 'Run existing smoke tests: `uv run pytest`' }), true);
+
+  const mAddSmoke = makeManifest('Add smoke tests for the new export endpoint', 'Add smoke tests for export.\nVerification: `uv run pytest`');
+  const runAddSmoke = store.start({ ...origin, threadId: 'parent-add-smoke', messageId: 'msg-add-smoke' });
+  store.transition(
+    { runId: runAddSmoke.id, eventId: 'as-i', phase: runAddSmoke.phase, revision: runAddSmoke.revision, decision: 'impl', basis: 'test' },
+    { phase: 'implementing', planVersion: mAddSmoke.version, taskId: '1' },
+    undefined,
+    { checkout: dir + '/a', artifact: dir + '/a/p.md', exists: false },
+  );
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'plan',?,?)").run(runAddSmoke.id, mAddSmoke.version, JSON.stringify(mAddSmoke));
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'execution','group',?)").run(runAddSmoke.id, JSON.stringify({ ids: [1], sha: null, root: dir, snapshot: 'snap-0', sequential: true, reason: null }));
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(runAddSmoke.id);
+  store.db.prepare(`INSERT INTO handoff_attempts (id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,turnId,message) VALUES
+    ('c-as-1',?,'coder','1',1,'completed','{}',?,'never','thr-as-1','turn-as-1','msg')`).run(runAddSmoke.id, origin.environmentId);
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'item/completed', scope: { kind: 'turn', turnId: 'turn-as-1' }, data: { item: { type: 'commandExecution', command: 'uv run pytest', exitCode: 0, status: 'completed', cwd: dir } } },
+  ]);
+  await assert.rejects(
+    results.advance(store.get(runAddSmoke.id), {
+      root: dir, settings: { coder: effect.selection, git: false, fixLimit: 0, parallel: 1 } as any, brief: {},
+      read: async () => mAddSmoke, write: async (m, docs) => ({ ...m, documents: docs }), capture: async () => 'snap-0',
+      diff: async () => ({ files: [], diff: '' }), patch: async () => ({ id: 'p' }), apply: async () => ({}),
+    }),
+    /не содержит изменений/,
+    'Add smoke tests with 0 diff MUST fail even when existing pytest passes',
+  );
+
+  let mRunSmoke = makeManifest('Run existing smoke tests for the export endpoint', 'Run existing smoke tests.\nVerification: `uv run pytest`');
+  const runExecSmoke = store.start({ ...origin, threadId: 'parent-run-smoke', messageId: 'msg-run-smoke' });
+  store.transition(
+    { runId: runExecSmoke.id, eventId: 'rs-i', phase: runExecSmoke.phase, revision: runExecSmoke.revision, decision: 'impl', basis: 'test' },
+    { phase: 'implementing', planVersion: mRunSmoke.version, taskId: '1' },
+    undefined,
+    { checkout: dir + '/b', artifact: dir + '/b/p.md', exists: false },
+  );
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'plan',?,?)").run(runExecSmoke.id, mRunSmoke.version, JSON.stringify(mRunSmoke));
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'execution','group',?)").run(runExecSmoke.id, JSON.stringify({ ids: [1], sha: null, root: dir, snapshot: 'snap-0', sequential: true, reason: null }));
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(runExecSmoke.id);
+  store.db.prepare(`INSERT INTO handoff_attempts (id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,turnId,message) VALUES
+    ('c-rs-1',?,'coder','1',1,'completed','{}',?,'never','thr-rs-1','turn-rs-1','msg')`).run(runExecSmoke.id, origin.environmentId);
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'item/completed', scope: { kind: 'turn', turnId: 'turn-rs-1' }, data: { item: { type: 'commandExecution', command: 'uv run pytest', exitCode: 0, status: 'completed', cwd: dir } } },
+  ]);
+  await results.advance(store.get(runExecSmoke.id), {
+    root: dir, settings: { coder: effect.selection, git: false, fixLimit: 0, parallel: 1 } as any, brief: {},
+    read: async () => mRunSmoke,
+    write: async (m, docs) => { mRunSmoke = { ...m, version: m.version + '-done', documents: docs, tasks: m.tasks.map(t => ({ ...t, done: true })) }; return mRunSmoke; },
+    capture: async () => 'snap-0',
+    diff: async () => ({ files: [], diff: '' }), patch: async () => ({ id: 'p' }), apply: async () => ({}),
+  });
+  assert.equal(mRunSmoke.tasks[0].done, true, 'Run existing smoke tests with 0 diff and passing pytest should complete cleanly');
 });
