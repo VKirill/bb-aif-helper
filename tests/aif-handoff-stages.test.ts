@@ -144,8 +144,9 @@ function createTempGitRepo(rootDir: string): string {
   runGit(repoDir, ["config", "user.name", "Test User"]);
   runGit(repoDir, ["config", "user.email", "test@example.com"]);
   runGit(repoDir, ["config", "commit.gpgsign", "false"]);
+  fs.writeFileSync(path.join(repoDir, ".gitignore"), ".ai-factory/\n", "utf8");
   fs.writeFileSync(path.join(repoDir, "README.md"), "# Test Repo\n", "utf8");
-  runGit(repoDir, ["add", "README.md"]);
+  runGit(repoDir, ["add", ".gitignore", "README.md"]);
   runGit(repoDir, ["commit", "-m", "initial commit", "--no-verify"]);
   return repoDir;
 }

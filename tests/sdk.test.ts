@@ -25,9 +25,11 @@ test('production code and tests use only the public SDK and declared libraries',
   });
   // The scanner walks the checkout, including installed agent skills and local tooling.
   // Also exclude the unreachable upstream dynamic module loader in vendored runtime/registry.ts.
-  assert.deepEqual(result.violations.filter((v) =>
-    !/^\.(claude|ai-factory|gitnexus)\//.test(v.file)
-    && !/^\.codex[\\/]skills[\\/]/.test(v.file)
-    && !(v.file === 'lib/handoff-core/runtime/registry.ts' && v.reason === 'dynamic-specifier' && v.specifier === 'moduleSpecifier')), []);
+  assert.deepEqual(result.violations.filter((v) => {
+    const normalizedFile = v.file.replaceAll('\\', '/');
+    return !/^\.(claude|ai-factory|gitnexus)\//.test(normalizedFile)
+      && !/^\.codex\/skills\//.test(normalizedFile)
+      && !(normalizedFile === 'lib/handoff-core/runtime/registry.ts' && v.reason === 'dynamic-specifier' && v.specifier === 'moduleSpecifier');
+  }), []);
   assert.deepEqual(result.privateDependencies, []);
 });
