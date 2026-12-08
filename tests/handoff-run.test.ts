@@ -1032,3 +1032,34 @@ test('workspace drift after group acceptance re-baselines cleanly on owner resum
   assert.equal(reviewResumed.phase, 'verify');
   assert.equal(reviewResumed.verifyRound, 1);
 });
+
+test('grillingContainsQuestion detects questions inside Markdown blockquotes while ignoring code fences and handoff-brief', async () => {
+  const { grillingContainsQuestion } = await import('../confirmation.ts');
+  const { handoffGrillingQuickActions } = await import('../lib/handoff-recovery.ts');
+
+  // Blockquoted interview questions (exact pattern produced by Gemini/Claude in grilling).
+  const quoted = [
+    'Чтобы я понял, передавать ли задачу дальше по цепочке Handoff, уточните два момента.',
+    '',
+    '> **1. Маршрут работы.** Продолжаем идти по цепочке Handoff на основе готового плана?',
+    '> **2. Условия.** Оставляем без изменений все договорённости?',
+  ].join('\n');
+  assert.equal(grillingContainsQuestion(quoted), true);
+
+  // Code fence or inline code with ? is NOT a question.
+  assert.equal(grillingContainsQuestion('Проверил код:\n```ts\nconst x = a ? 1 : 2;\n```\nГотово.'), false);
+  assert.equal(grillingContainsQuestion('Проверил параметр `foo?bar` и завершил.'), false);
+
+  // Message containing handoff-brief ends the interview even if it has ?.
+  assert.equal(grillingContainsQuestion('Всё ясно?\n```handoff-brief\n{"slug":"x"}\n```'), false);
+
+  // Quick-action buttons for grilling stalls.
+  const missingBrief = handoffGrillingQuickActions('Интервью завершилось без вопроса и итогового блока handoff-brief. Отправьте «Продолжи интервью» в этом чате.');
+  assert.deepEqual(missingBrief.map(a => a.id), ['finish-brief', 'continue-interview']);
+  assert.equal(missingBrief[0].recommended, true);
+  assert.equal(missingBrief[1].prompt, 'Продолжи интервью');
+
+  const quoteErr = handoffGrillingQuickActions('Цитата сводки не подтверждена журналом исходного треда.');
+  assert.deepEqual(quoteErr.map(a => a.id), ['fix-brief', 'continue-interview']);
+  assert.deepEqual(handoffGrillingQuickActions('Рабочая папка или план заняты другим Run.'), []);
+});

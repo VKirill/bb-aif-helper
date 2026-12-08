@@ -2,7 +2,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import type { handoffModeView, HandoffDraft } from './contract.ts';
-import { confirmationProse, pendingConfirmation } from './confirmation.ts';
+import { grillingContainsQuestion, pendingConfirmation } from './confirmation.ts';
 import { threadTag } from './live-updates.ts';
 import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRuntime } from './handoff-runtime.ts';
@@ -311,7 +311,7 @@ export class HandoffInput {
       } else if (m.runId && row.scope.kind === 'turn' && turns.has(row.scope.turnId)) {
         if (row.type === 'item/completed' && row.data.item.type === 'agentMessage' && !row.data.item.parentToolCallId) {
           const text = row.data.item.text;
-          this.record(m.runId, threadId, row.seq, 'planner', text, confirmationProse(text).includes('?') && !text.includes('```handoff-brief') ? text : null,row.scope.turnId);
+          this.record(m.runId, threadId, row.seq, 'planner', text, grillingContainsQuestion(text) ? text : null,row.scope.turnId);
         } else if (row.type === 'system/userQuestion/lifecycle' || row.type === 'system/interaction/lifecycle') {
           const q = row.type === 'system/userQuestion/lifecycle' ? row.data : row.data.interaction;
           if (q.payload.kind !== 'user_question') continue;

@@ -8,7 +8,7 @@ import { rpcContract, type ChipScoringInput, type ChipScoringView, type Delegati
 import { CHECKER_ROLES, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
 import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessHelp, type SkippableStepId } from './readiness.ts';
 import { parseReplyGate } from './gate.ts';
-import { handoffRecoveryGuidance } from './lib/handoff-recovery.ts';
+import { handoffGrillingQuickActions, handoffRecoveryGuidance } from './lib/handoff-recovery.ts';
 import { checkHelp, rowActions, supplementaryChecks, toolHelp } from './check-actions.ts';
 import { updateInVersionDetails, VERSION_TTL } from './versions.ts';
 import { contextSetupInDetails } from './workflow.ts';
@@ -3493,6 +3493,52 @@ function HandoffRunCard() {
       {activityHint && <p className="m-0 text-xs text-muted-foreground">{activityHint}</p>}
       {current.taskId && !activityHint?.includes(`задача ${current.taskId}`) && <small className="text-xs font-medium text-muted-foreground">Задача {current.taskId}</small>}
       {current.reason && !(['done', 'verified'].includes(current.phase) && outcome?.summary?.startsWith(current.reason)) && <span className="break-words text-xs text-muted-foreground">{current.reason}</span>}
+      {current.phase === 'grilling' && !current.question && !outcome?.manual && (() => {
+        const quickActions = handoffGrillingQuickActions(current.reason);
+        if (!quickActions.length) return null;
+        return (
+          <div role="group" aria-label="Быстрые ответы для интервью" className="flex flex-wrap items-center gap-1.5">
+            {quickActions.map(action => (
+              <button
+                key={action.id}
+                type="button"
+                disabled={fixingRecovery}
+                onClick={async () => {
+                  if (fixingRecovery) return;
+                  setFixingRecovery(true);
+                  setError('');
+                  const savedDraft = composer.draft.text || composer.draft.mentions.length
+                    ? { text: composer.draft.text, mentions: composer.draft.mentions }
+                    : null;
+                  try {
+                    flushSync(() => composer.replace({ text: action.prompt, mentions: [] }));
+                    await composer.submit({ experimental_mode: 'queue-if-active' });
+                  } catch (e) {
+                    setError(e instanceof Error ? e.message : String(e));
+                  } finally {
+                    if (savedDraft) composer.replace(savedDraft);
+                    setFixingRecovery(false);
+                  }
+                }}
+                className={cn(
+                  'inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-left text-xs transition-colors disabled:pointer-events-none disabled:opacity-50',
+                  action.recommended
+                    ? 'border-primary/45 bg-card font-medium text-foreground hover:bg-primary/10'
+                    : 'border-border/80 bg-card text-foreground hover:bg-muted',
+                )}
+              >
+                <span className="truncate">{action.label}</span>
+                {action.recommended && (
+                  <span className="shrink-0 rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                    Рекомендуемый
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        );
+      })()}
+      {current.phase === 'grilling' && !current.question && !outcome?.manual && error && <Callout tone="error" role="alert">{error}</Callout>}
       {current.question && (
         current.phase === 'grilling'
           ? <span className="text-xs text-muted-foreground">Ответьте на вопросы исследования выше, чтобы перейти к планированию.</span>

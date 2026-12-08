@@ -16,6 +16,50 @@ export type RecoveryGuidance = {
   options: RecoveryOption[];
 };
 
+export type GrillingQuickAction = {
+  id: string;
+  label: string;
+  prompt: string;
+  recommended?: boolean;
+};
+
+/** One-click chat replies when Handoff grilling stops without a valid question or handoff-brief block. */
+export function handoffGrillingQuickActions(reason: string | null | undefined): GrillingQuickAction[] {
+  const text = (reason ?? '').trim();
+  if (!text) return [];
+  if (/handoff-brief|Продолжи интервью/i.test(text)) {
+    return [
+      {
+        id: 'finish-brief',
+        label: 'Завершить интервью и к плану',
+        prompt: 'Заверши интервью и выведи итоговый блок handoff-brief с JSON, чтобы перейти к планированию.',
+        recommended: true,
+      },
+      {
+        id: 'continue-interview',
+        label: 'Продолжить интервью',
+        prompt: 'Продолжи интервью',
+      },
+    ];
+  }
+  if (/цитат|сводк|slug|criteria|Required/i.test(text)) {
+    return [
+      {
+        id: 'fix-brief',
+        label: 'Пересобрать handoff-brief',
+        prompt: `Исправь ошибку сводки («${text}») и выведи корректный итоговый блок handoff-brief с JSON.`,
+        recommended: true,
+      },
+      {
+        id: 'continue-interview',
+        label: 'Продолжить интервью',
+        prompt: 'Продолжи интервью',
+      },
+    ];
+  }
+  return [];
+}
+
 const DIRTY_FILE_RE = /Перед группой нужно разобрать изменения:\s*(.+?)\s*$/;
 const WORKSPACE_DRIFT_RE = /Рабочая копия изменилась после приёмки группы\.|План или кандидат изменился перед Verify\.|План или файлы кандидата изменились после проверки\.|Кандидат изменился после проверки\.|Рабочая копия изменилась перед коммитом\./;
 const RECOVERY_FIX_REBASELINE_RE = /неподтверждённые изменения|Перед группой нужно разобрать изменения:|Рабочая копия изменилась после приёмки группы\.|План или кандидат изменился перед Verify\.|План или файлы кандидата изменились после проверки\.|Кандидат изменился после проверки\.|Рабочая копия изменилась перед коммитом\./i;

@@ -19,6 +19,28 @@ export function confirmationProse(text: string): string {
     .replace(/(`+)[\s\S]*?\1/g, '').replace(/«[^»]*»|“[^”]*”|"[^"\n]*"/g, '')
     .replace(/[*_]/g, '').toLowerCase().replace(/ё/g, 'е').slice(-16000);
 }
+
+/** True when a Handoff grilling reply asks a follow-up question (including Markdown blockquotes) without ending the interview with a handoff-brief block. */
+export function grillingContainsQuestion(text: string): boolean {
+  if (text.includes('```handoff-brief')) return false;
+  let fence: { character: string; length: number } | null = null;
+  const prose: string[] = [];
+  for (const line of text.slice(0, 1024 * 1024).split('\n')) {
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fence) {
+      if (marker && marker[1][0] === fence.character && marker[1].length >= fence.length && !line.slice(marker[0].length).trim()) fence = null;
+      continue;
+    }
+    if (marker) { fence = { character: marker[1][0], length: marker[1].length }; continue; }
+    if (/^(?: {4}|\t)|^\s*::aif-chat\{/.test(line)) continue;
+    prose.push(line.replace(/^\s*(?:>\s*)+/, ''));
+  }
+  return prose.join('\n')
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+    .replace(/(`+)[\s\S]*?\1/g, '')
+    .replace(/«[^»]*»|“[^”]*”|"[^"\n]*"/g, '')
+    .includes('?');
+}
 const applyQuestion = (value: string) => /(?:^|[.!?\n])\s*(?:применить|применяем|применим|внести|вносим)[^.!?\n]{0,200}(?:diff|дифф|изменени|улучшени|правк|все)[^.!?\n]{0,200}\?/u.test(value)
   || /(?:^|[.!?\n])\s*подтвердите\s+применение[^.!?\n]{0,200}(?:diff|изменени|улучшени|правк)/u.test(value)
   || /(?:^|[.!?\n])\s*(?:(?:shall|should|can) i |do you want me to )?apply[^.!?\n]{0,200}(?:diff|changes|improvements|all)[^.!?\n]{0,200}\?/u.test(value);

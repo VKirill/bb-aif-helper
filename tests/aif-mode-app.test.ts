@@ -1394,3 +1394,58 @@ test('NewThreadSetupCard offers install for existing unconfigured project and bo
     assert.equal(hiddenSlot.queryByRole('region', { name: 'Установка AI Factory' }), null);
   } finally { hiddenSlot.lifecycle.unmount(); }
 });
+
+test('HandoffRunCard shows 1-click quick-action buttons when grilling finishes without question/handoff-brief and preserves composer draft', async () => {
+  const { createElement, useLayoutEffect } = await import('react');
+  const { useComposer } = await import('@get-bb/plugin-sdk/app');
+  const banner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
+  const seenPrompts: string[] = [];
+  function CaptureWrapper() {
+    const c = useComposer();
+    useLayoutEffect(() => {
+      if (c.text && c.text !== 'мой черновик') seenPrompts.push(c.text);
+    }, [c.text]);
+    return createElement(banner.component, {});
+  }
+  const slot = renderSlot({ component: CaptureWrapper }, {}, {
+    pluginId: 'aif-chat',
+    composer: {
+      scope: { kind: 'thread', threadId: 'thr_grill_stall' },
+      text: 'мой черновик',
+    },
+    rpc: {
+      aifMode: () => modeView(false),
+      handoffMode: () => ({
+        mode: 'active', activation: 'act_g', reason: null, planner: null, previous: null, localAif: null,
+        research: { explore: true, grilling: true, exploreModel: null, offered: false, environmentId: 'env_1' },
+      }),
+      handoffStatus: () => ({
+        id: 'run_g', threadId: 'thr_grill_stall', projectId: 'proj_test', environmentId: 'env_1', hostId: 'h1',
+        phase: 'grilling', revision: 2, active: true, stopping: false, request: 'фича',
+        question: null,
+        reason: 'Интервью завершилось без вопроса и итогового блока handoff-brief. Отправьте «Продолжи интервью» в этом чате.',
+        taskId: null, planVersion: null, candidate: null,
+        verifyRound: 0, verifyLimit: 3, reviewRound: 0, reviewLimit: 3,
+      }),
+      handoffOutcome: () => ({ manual: false, summary: null, sources: [] }),
+      handoffAttempts: () => [],
+    },
+  });
+  try {
+    const group = await slot.findByRole('group', { name: 'Быстрые ответы для интервью' });
+    const finishBtn = within(group).getByRole('button', { name: /Завершить интервью и к плану.*Рекомендуемый/ });
+    const continueBtn = within(group).getByRole('button', { name: 'Продолжить интервью' });
+    assert.ok(finishBtn);
+    assert.ok(continueBtn);
+
+    fireEvent.click(continueBtn);
+    await waitFor(() => assert.equal(slot.inspection.composer.submits.length, 1));
+    assert.equal(seenPrompts[0], 'Продолжи интервью');
+    assert.equal(slot.inspection.composer.draft.text, 'мой черновик');
+
+    fireEvent.click(finishBtn);
+    await waitFor(() => assert.equal(slot.inspection.composer.submits.length, 2));
+    assert.match(seenPrompts[1] ?? '', /handoff-brief/);
+    assert.equal(slot.inspection.composer.draft.text, 'мой черновик');
+  } finally { slot.lifecycle.unmount(); }
+});
