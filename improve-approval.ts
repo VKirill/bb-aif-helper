@@ -1,7 +1,28 @@
-import { improveArguments } from './handoff-improve.ts';
 import type { HistoryRow } from './check-history.ts';
 import type { Snapshot } from './model.ts';
 import { asksToApplyPlanChanges } from './confirmation.ts';
+
+/** Parse initial `@target` and flags (`+peer`, `+check`, `--no-check`, `--list`) from `/aif-improve` arguments. */
+export function improveArguments(input: string) {
+  const pattern = /^(?:"([^"]+)"|'([^']+)'|(@(?:"[^"]+"|'[^']+'|[^\s]+)|\S+))(?:\s+|$)/;
+  let rest = input.trim(), target = '', peer = false, check = false, list = false;
+  const args: string[] = [];
+  while (rest) {
+    const m = rest.match(pattern);
+    if (!m) break;
+    const token = m[1] ?? m[2] ?? m[3];
+    if (token.startsWith('@') && !target) { target = token.slice(1).replace(/^["']|["']$/g,''); args.push(m[0].trim()); }
+    else if (['+peer','+check','--no-check','--list'].includes(token) && m[3] === token) {
+      if (token === '+peer') peer = true;
+      else { args.push(token); if (token === '+check') check = true; if (token === '--list') list = true; }
+    } else break;
+    rest = rest.slice(m[0].length);
+  }
+  if (list) return { list,peer:false,target,args:'--list' };
+  if (check && peer) throw new Error('Выберите +peer или +check для текущего Improve.');
+  if (peer && !args.includes('--no-check')) args.push('--no-check');
+  return { list,peer,target,args:[...args,rest].filter(Boolean).join(' ') };
+}
 
 export const IMPROVE_APPROVAL = 'apply-improvements';
 export function pendingImproveProposal(rows: HistoryRow[], output: string | null, target: Snapshot['target']) {

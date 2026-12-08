@@ -16,10 +16,22 @@
     "paths": {
       "@/*": [
         "./*"
+      ],
+      "@aif/shared": [
+        "./lib/handoff-core/shared/index.ts"
+      ],
+      "@aif/shared/server": [
+        "./lib/handoff-core/shared/server.ts"
+      ],
+      "@aif/data": [
+        "./lib/handoff-core/data/index.ts"
+      ],
+      "@aif/runtime": [
+        "./lib/handoff-core/runtime/index.ts"
       ]
     },
     "noEmit": true,
-    "skipLibCheck": false
+    "skipLibCheck": true
   },
   "include": [
     "*.ts",

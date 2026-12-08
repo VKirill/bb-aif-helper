@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { pendingImproveProposal } from '../improve-approval.ts';
+import { improveArguments, pendingImproveProposal } from '../improve-approval.ts';
 import { asksToApplyPlanChanges, pendingConfirmation } from '../confirmation.ts';
 import type { HistoryRow } from '../check-history.ts';
 import { snapshot } from './fixtures.ts';
@@ -31,4 +31,12 @@ test('apply-all never derives from another skill, another plan, examples, an old
     assert.equal(pendingImproveProposal(rows, question, target), null);
   }
   assert.equal(pendingImproveProposal([request(1), reply(2, question)], question, null), null);
+});
+
+test('peer is an option only in the initial argument group', () => {
+  assert.equal(improveArguments('@path +peer исправить').args, '@path --no-check исправить');
+  assert.equal(improveArguments('@path текст +peer').peer, false);
+  assert.equal(improveArguments('"+peer"').peer, false);
+  assert.throws(() => improveArguments('+peer @path +check'), /Выберите/);
+  assert.equal(improveArguments('+peer +check --list').args, '--list');
 });

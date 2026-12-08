@@ -1,0 +1,1160 @@
+import { randomUUID } from 'node:crypto';
+import type Database from 'better-sqlite3';
+import type { DelegationChoice, DelegationRole, DelegationState } from './delegation.ts';
+import {
+  DEFAULT_PROJECT_GIT,
+  parseStoredProfile,
+  resolveEffectiveSettings,
+  resolveRoleForStage,
+  type HandoffProfile,
+  type HandoffRoleKey,
+  type HandoffSettings,
+  type ProjectGit,
+} from './handoff-settings.ts';
+import {
+  cleanRpcObject,
+  type AifHandoffCoreStatus,
+  type DirtyFileEntry,
+  type HandoffBlockGateBlocker,
+  type HandoffBlockInfo,
+  type HandoffErrorCategory,
+  type HandoffFailedStage,
+  type HandoffManualReviewInfo,
+  type HandoffPermittedAction,
+  type HandoffRecoveryFixKind,
+  type HandoffRecoveryFixView,
+  type HandoffRunView,
+  type HandoffUiStatus,
+  type HandoffWorkerChip,
+} from './model.ts';
+import { executeSubagentQuery } from './lib/handoff-core/agent/subagentQuery.ts';
+import { normalizeMarkdownFence } from './lib/handoff-core/agent/subagents/planChecker.ts';
+import {
+  clearTaskActiveRuntimeSelection,
+  clearTaskRuntimeLimitSnapshot,
+  findTaskById,
+  persistTaskPlanForTask,
+  type HydratedTaskRow,
+} from './lib/handoff-core/data/index.ts';
+import { createRuntimeWorkflowSpec } from './lib/handoff-core/runtime/workflowSpec.ts';
+import { normalizeBindingRootKey, type PathFlavor } from './lib/handoff-core/seam/bindings.ts';
+import { listCallsForTask, type HandoffBlockInfo as RuntimeCallBlockInfo, type RuntimeCallRecord } from './lib/handoff-core/seam/call-journal.ts';
+import { assertCurrentBranch, getGitStatus } from './lib/handoff-core/seam/host-git.ts';
+import type { HwaProjectConfig } from './lib/handoff-core/seam/host-contract.ts';
+import type { HandoffThreadBridgeView } from './lib/handoff-core/seam/thread-bridge.ts';
+import { looksLikeFullPlanUpdate } from './lib/handoff-core/shared/attachments.ts';
+import { resolveTaskPermissions } from './lib/handoff-core/shared/stateMachine.ts';
+import type { TaskEvent } from './lib/handoff-core/shared/types.ts';
+
+export const ACTIVE_PIPELINE_STATUSES = [
+  'planning',
+  'improve',
+  'plan_ready',
+  'implementing',
+  'verify',
+  'review',
+  'blocked_external',
+] as const;
+
+export const DELEGATION_TO_HANDOFF_ROLE: Partial<Record<DelegationRole, HandoffRoleKey>> = {
+  implement: 'coder',
+  verify: 'verifier',
+  review: 'reviewer',
+  research: 'exploreModel',
+};
+
+export interface RecoveryFixRow {
+  id: string;
+  task_id: string;
+  parent_thread_id: string;
+  fix_kind: HandoffRecoveryFixKind;
+  target_paths_json: string;
+  child_thread_id: string | null;
+  state: 'running' | 'completed' | 'failed' | 'cancelled';
+  error_text: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PendingDelegationSyncRow {
+  host_id: string;
+  root_key: string;
+  root_path: string;
+  payload_json: string;
+  updated_at: string;
+}
+
+export type PendingDelegationPayload = Partial<Record<DelegationRole, DelegationChoice>>;
+
+function detectFlavor(rawPath: string): PathFlavor {
+  return /^[A-Za-z]:([\\/]|$)/.test(rawPath) || /^(\\\\|\/\/)[^\\/]+[\\/]+[^\\/]+/.test(rawPath)
+    ? 'win32'
+    : 'posix';
+}
+
+export function canonicalCheckoutKey(rawPath: string): string {
+  return normalizeBindingRootKey(rawPath, detectFlavor(rawPath));
+}
+
+/** Create server-side Handoff profile, sync, recovery-fix, and revision tables if absent. */
+export function ensureHandoffServerTables(db: Database.Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS aifh_profiles (
+      scope TEXT NOT NULL,
+      scope_key TEXT NOT NULL,
+      profile_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (scope, scope_key)
+    );
+    CREATE TABLE IF NOT EXISTS aifh_pending_delegation_sync (
+      host_id TEXT NOT NULL,
+      root_key TEXT NOT NULL,
+      root_path TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (host_id, root_key)
+    );
+    CREATE TABLE IF NOT EXISTS aifh_recovery_fixes (
+      id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL,
+      parent_thread_id TEXT NOT NULL,
+      fix_kind TEXT NOT NULL,
+      target_paths_json TEXT NOT NULL,
+      child_thread_id TEXT,
+      state TEXT NOT NULL,
+      error_text TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_aifh_recovery_fixes_task
+      ON aifh_recovery_fixes (task_id, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_aifh_recovery_fixes_child
+      ON aifh_recovery_fixes (child_thread_id, state);
+    CREATE TABLE IF NOT EXISTS aifh_task_revisions (
+      task_id TEXT PRIMARY KEY,
+      revision INTEGER NOT NULL DEFAULT 0,
+      state_sig TEXT NOT NULL DEFAULT ''
+    );
+  `);
+}
+
+function tableExists(db: Database.Database, name: string): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+}
+
+/**
+ * Read a stored Handoff profile from `aifh_profiles`, falling back to legacy `handoff_profiles`
+ * when no row exists in `aifh_profiles` yet.
+ */
+export function readStoredProfile(
+  db: Database.Database,
+  scope: 'global' | 'project' | 'task',
+  scopeKeys: readonly string[],
+): HandoffProfile {
+  ensureHandoffServerTables(db);
+  for (const key of scopeKeys) {
+    const row = db
+      .prepare('SELECT profile_json FROM aifh_profiles WHERE scope = ? AND scope_key = ?')
+      .get(scope, key) as { profile_json: string } | undefined;
+    if (row) {
+      try {
+        return parseStoredProfile(JSON.parse(row.profile_json));
+      } catch {
+        return {};
+      }
+    }
+  }
+
+  if (scope !== 'task' && tableExists(db, 'handoff_profiles')) {
+    for (const key of scopeKeys) {
+      const legacy = db
+        .prepare('SELECT value FROM handoff_profiles WHERE scope = ? AND owner = ?')
+        .get(scope, key) as { value: string } | undefined;
+      if (legacy) {
+        try {
+          return parseStoredProfile(JSON.parse(legacy.value));
+        } catch {
+          return {};
+        }
+      }
+    }
+  }
+
+  return {};
+}
+
+export function writeStoredProfile(
+  db: Database.Database,
+  scope: 'global' | 'project' | 'task',
+  scopeKey: string,
+  profile: HandoffProfile,
+  nowIso = new Date().toISOString(),
+): void {
+  ensureHandoffServerTables(db);
+  const cleaned = cleanRpcObject(profile);
+  db.prepare(`
+    INSERT INTO aifh_profiles (scope, scope_key, profile_json, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(scope, scope_key) DO UPDATE SET
+      profile_json = excluded.profile_json,
+      updated_at = excluded.updated_at
+  `).run(scope, scopeKey, JSON.stringify(cleaned), nowIso);
+}
+
+/** Delete a pre-task profile once promoted to a concrete task id. */
+export function promotePreTaskProfile(
+  db: Database.Database,
+  preTaskKey: string,
+  taskId: string,
+): HandoffProfile {
+  const existingTask = db
+    .prepare('SELECT profile_json FROM aifh_profiles WHERE scope = ? AND scope_key = ?')
+    .get('task', taskId) as { profile_json: string } | undefined;
+  if (existingTask) {
+    try {
+      return parseStoredProfile(JSON.parse(existingTask.profile_json));
+    } catch {
+      return {};
+    }
+  }
+  const preTaskRow = db
+    .prepare('SELECT profile_json FROM aifh_profiles WHERE scope = ? AND scope_key = ?')
+    .get('task', preTaskKey) as { profile_json: string } | undefined;
+  if (!preTaskRow) return {};
+  const parsed = (() => {
+    try {
+      return parseStoredProfile(JSON.parse(preTaskRow.profile_json));
+    } catch {
+      return {};
+    }
+  })();
+  writeStoredProfile(db, 'task', taskId, parsed);
+  db.prepare('DELETE FROM aifh_profiles WHERE scope = ? AND scope_key = ?').run('task', preTaskKey);
+  return parsed;
+}
+
+/**
+ * Strip modified role keys from `task.roleOverrides` on paused tasks (and pre-task grilling threads)
+ * of the given BB project so a project-level / delegation role update immediately takes effect on resume.
+ */
+export function clearPausedTaskRoleOverridesForProject(
+  db: Database.Database,
+  bbProjectId: string,
+  roleKeys: readonly HandoffRoleKey[],
+): string[] {
+  if (roleKeys.length === 0) return [];
+  ensureHandoffServerTables(db);
+  const touchedThreadIds = new Set<string>();
+
+  const taskRows = db.prepare(`
+    SELECT t.id AS task_id, i.parent_thread_id AS parent_thread_id
+    FROM tasks t
+    JOIN aifh_project_bindings b ON b.project_id = t.project_id
+    LEFT JOIN aifh_thread_intake i ON i.task_id = t.id
+    WHERE (b.bb_project_id = ? OR b.project_id = ?)
+      AND (
+        t.status IN ('blocked_external', 'plan_ready')
+        OR (t.status = 'review' AND t.manual_review_required = 1)
+      )
+  `).all(bbProjectId, bbProjectId) as Array<{ task_id: string; parent_thread_id: string | null }>;
+
+  for (const row of taskRows) {
+    const profile = readStoredProfile(db, 'task', [row.task_id]);
+    let changed = false;
+    const next: Record<string, unknown> = { ...profile };
+    for (const key of roleKeys) {
+      if (Object.hasOwn(next, key)) {
+        delete next[key];
+        changed = true;
+      }
+    }
+    if (changed) {
+      writeStoredProfile(db, 'task', row.task_id, next as HandoffProfile);
+    }
+    clearTaskActiveRuntimeSelection(row.task_id);
+    clearTaskRuntimeLimitSnapshot(row.task_id);
+    if (row.parent_thread_id) touchedThreadIds.add(row.parent_thread_id);
+  }
+
+  const bridgeRows = db.prepare(`
+    SELECT parent_thread_id, activation
+    FROM aifh_thread_bridge_state
+    WHERE (bb_project_id = ? OR project_id = ?)
+      AND state IN ('armed', 'grilling')
+  `).all(bbProjectId, bbProjectId) as Array<{ parent_thread_id: string; activation: string }>;
+
+  for (const bridge of bridgeRows) {
+    const preKey = `thread:${bridge.parent_thread_id}:${bridge.activation}`;
+    const profile = readStoredProfile(db, 'task', [preKey]);
+    let changed = false;
+    const next: Record<string, unknown> = { ...profile };
+    for (const key of roleKeys) {
+      if (Object.hasOwn(next, key)) {
+        delete next[key];
+        changed = true;
+      }
+    }
+    if (changed) {
+      writeStoredProfile(db, 'task', preKey, next as HandoffProfile);
+    }
+    touchedThreadIds.add(bridge.parent_thread_id);
+  }
+
+  return [...touchedThreadIds];
+}
+
+/**
+ * Returns `true` when any non-terminal, non-stopped Handoff Run is currently active
+ * on the given `(hostId, rootPath)` checkout or a task worktree under it.
+ */
+export function hasActiveHandoffRunOnCheckout(
+  db: Database.Database,
+  hostId: string,
+  rootPath: string,
+): boolean {
+  if (!hostId || !rootPath) return false;
+  if (!tableExists(db, 'tasks') || !tableExists(db, 'aifh_project_bindings')) return false;
+
+  const targetKey = canonicalCheckoutKey(rootPath);
+  const placeholders = ACTIVE_PIPELINE_STATUSES.map(() => '?').join(', ');
+  const rows = db.prepare(`
+    SELECT t.id AS task_id, t.worktree_path AS worktree_path, b.root_path AS root_path
+    FROM tasks t
+    JOIN aifh_project_bindings b ON b.project_id = t.project_id
+    WHERE b.host_id = ?
+      AND t.status IN (${placeholders})
+      AND NOT EXISTS (
+        SELECT 1 FROM aifh_thread_intake i
+        WHERE i.task_id = t.id AND i.state = 'stopped'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM aifh_thread_bridge_state s
+        JOIN aifh_thread_intake i2 ON i2.id = s.active_intake_id
+        WHERE i2.task_id = t.id AND s.state = 'stopped'
+      )
+  `).all(hostId, ...ACTIVE_PIPELINE_STATUSES) as Array<{
+    task_id: string;
+    worktree_path: string | null;
+    root_path: string;
+  }>;
+
+  return rows.some(row =>
+    canonicalCheckoutKey(row.root_path) === targetKey
+    || (row.worktree_path ? canonicalCheckoutKey(row.worktree_path) === targetKey : false),
+  );
+}
+
+export function readPendingDelegationSync(
+  db: Database.Database,
+  hostId: string,
+  rootPath: string,
+): PendingDelegationPayload {
+  ensureHandoffServerTables(db);
+  const rootKey = canonicalCheckoutKey(rootPath);
+  const row = db
+    .prepare('SELECT payload_json FROM aifh_pending_delegation_sync WHERE host_id = ? AND root_key = ?')
+    .get(hostId, rootKey) as { payload_json: string } | undefined;
+  if (!row) return {};
+  try {
+    const parsed = JSON.parse(row.payload_json) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as PendingDelegationPayload)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function upsertPendingDelegationSync(
+  db: Database.Database,
+  hostId: string,
+  rootPath: string,
+  updates: PendingDelegationPayload,
+  nowIso = new Date().toISOString(),
+): void {
+  ensureHandoffServerTables(db);
+  const rootKey = canonicalCheckoutKey(rootPath);
+  const existing = readPendingDelegationSync(db, hostId, rootPath);
+  const merged: PendingDelegationPayload = { ...existing, ...updates };
+  db.prepare(`
+    INSERT INTO aifh_pending_delegation_sync (host_id, root_key, root_path, payload_json, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(host_id, root_key) DO UPDATE SET
+      root_path = excluded.root_path,
+      payload_json = excluded.payload_json,
+      updated_at = excluded.updated_at
+  `).run(hostId, rootKey, rootPath, JSON.stringify(merged), nowIso);
+}
+
+export function overlayDelegationPendingSync(
+  state: DelegationState,
+  pending: PendingDelegationPayload,
+): DelegationState {
+  if (!pending || Object.keys(pending).length === 0) return state;
+  return {
+    ...state,
+    ...(pending.implement ? { choice: pending.implement } : {}),
+    ...(pending.research ? { research: pending.research } : {}),
+    ...(pending.research2 ? { research2: pending.research2 } : {}),
+    ...(pending.research3 ? { research3: pending.research3 } : {}),
+    ...(pending.verify ? { verify: pending.verify } : {}),
+    ...(pending.review ? { review: pending.review } : {}),
+  };
+}
+
+export function readTaskRevision(db: Database.Database, task: HydratedTaskRow): number {
+  ensureHandoffServerTables(db);
+  const stateSig = `${task.status}:${task.updatedAt}:${task.paused ? 1 : 0}:${task.manualReviewRequired ? 1 : 0}`;
+  const existing = db
+    .prepare('SELECT revision, state_sig FROM aifh_task_revisions WHERE task_id = ?')
+    .get(task.id) as { revision: number; state_sig: string } | undefined;
+  if (!existing) {
+    db.prepare('INSERT INTO aifh_task_revisions (task_id, revision, state_sig) VALUES (?, 0, ?)').run(task.id, stateSig);
+    return 0;
+  }
+  if (existing.state_sig !== stateSig) {
+    const next = existing.revision + 1;
+    db.prepare('UPDATE aifh_task_revisions SET revision = ?, state_sig = ? WHERE task_id = ?').run(next, stateSig, task.id);
+    return next;
+  }
+  return existing.revision;
+}
+
+export function projectConfigToHandoffLayer(cfg: HwaProjectConfig | null | undefined): HandoffProfile {
+  if (!cfg) return {};
+  const out: HandoffProfile = {
+    git: cfg.git.enabled,
+    baseBranch: cfg.git.base_branch,
+    branchPrefix: cfg.git.branch_prefix,
+    createBranches: cfg.git.create_branches,
+    commitMode: cfg.git.skip_push_after_commit ? 'commit' : 'none',
+  };
+  if (cfg.task_defaults.autoMode !== null) out.autoMode = cfg.task_defaults.autoMode;
+  if (cfg.task_defaults.plannerMode !== null) out.planMode = cfg.task_defaults.plannerMode;
+  if (cfg.task_defaults.skipReview !== null) out.skipReview = cfg.task_defaults.skipReview;
+  if (cfg.task_defaults.useSubagents !== null) out.useSubagents = cfg.task_defaults.useSubagents;
+  if (cfg.task_defaults.planTests !== null) out.planTests = cfg.task_defaults.planTests;
+  if (cfg.task_defaults.maxReviewIterations !== null) {
+    out.maxReviewIterations = cfg.task_defaults.maxReviewIterations;
+  }
+  return out;
+}
+
+export function projectConfigToInheritedGit(cfg: HwaProjectConfig | null | undefined): ProjectGit {
+  if (!cfg) return DEFAULT_PROJECT_GIT;
+  return {
+    git: cfg.git.enabled,
+    baseBranch: cfg.git.base_branch,
+    branchPrefix: cfg.git.branch_prefix,
+    createBranches: cfg.git.create_branches,
+    commitMode: cfg.git.skip_push_after_commit ? 'commit' : 'none',
+  };
+}
+
+export function countPlanChecklist(planText: string | null | undefined): { completed: number; total: number } | null {
+  if (!planText) return null;
+  let total = 0;
+  let completed = 0;
+  for (const line of planText.split('\n')) {
+    const match = /^\s*[-*]\s+\[([ xX~!])\]\s+/.exec(line);
+    if (!match) continue;
+    total += 1;
+    if (match[1]?.toLowerCase() === 'x') completed += 1;
+  }
+  return total > 0 ? { completed, total } : null;
+}
+
+function stageForBlockedStatus(
+  blockedFromStatus: AifHandoffCoreStatus,
+  latestCall: RuntimeCallRecord | undefined,
+): HandoffFailedStage {
+  if (latestCall) {
+    switch (latestCall.workflowKind) {
+      case 'planner': return 'planner';
+      case 'improver': return 'improver';
+      case 'plan-checker': return 'plan-checker';
+      case 'implementer':
+      case 'implementer_checklist_sync':
+        return 'implementer';
+      case 'verifier': return 'verifier';
+      case 'verify-fix': return 'verify-fix';
+      case 'reviewer': return 'reviewer';
+      case 'review-security':
+      case 'security-sidecar':
+        return 'security-sidecar';
+      case 'review-gate': return 'review-gate';
+      case 'fast-fix': return 'fast-fix';
+      default: break;
+    }
+  }
+  switch (blockedFromStatus) {
+    case 'planning': return 'planner';
+    case 'improve': return 'improver';
+    case 'plan_ready': return 'plan-checker';
+    case 'implementing': return 'implementer';
+    case 'verify': return 'verifier';
+    case 'review': return 'reviewer';
+    default: return 'implementer';
+  }
+}
+
+function workflowKindForFailedStage(stage: HandoffFailedStage): string {
+  return stage === 'security-sidecar' ? 'review-security' : stage;
+}
+
+function parseBranchIsolationKind(reason: string): HandoffErrorCategory | null {
+  const match = /^Branch isolation failure \(([^)]+)\):/.exec(reason);
+  if (!match) return null;
+  const kind = match[1];
+  switch (kind) {
+    case 'dirty_worktree': return 'dirty_worktree';
+    case 'branch_drift': return 'branch_drift';
+    case 'branch_missing': return 'branch_missing';
+    case 'base_branch_unavailable': return 'base_branch_unavailable';
+    case 'base_update_failed': return 'base_update_failed';
+    case 'checkout_failed':
+    case 'create_failed':
+    case 'invalid_branch_name':
+    case 'worktree_create_failed':
+    case 'worktree_path_collision':
+      return 'git_checkout_or_create_failed';
+    case 'git_disabled_with_persisted_branch':
+    case 'not_a_repo_with_persisted_branch':
+      return 'git_repo_invalid';
+    default:
+      return 'git_checkout_or_create_failed';
+  }
+}
+
+function mapCallBlockCategory(block: RuntimeCallBlockInfo): HandoffErrorCategory {
+  const code = block.adapterCode ?? '';
+  if (code === 'bb_spawn_rejected' || code === 'bb_turn_rejected_environment_provider_rejected') {
+    return 'spawn_rejected';
+  }
+  if (code === 'bb_thread_deleted') return 'worker_deleted';
+  if (code.includes('stall') || code === 'first_activity_timeout') return 'worker_stalled';
+  switch (block.category) {
+    case 'rate_limit':
+    case 'auth':
+    case 'permission':
+    case 'timeout':
+    case 'stream':
+    case 'transport':
+    case 'model_not_found':
+    case 'context_length':
+    case 'content_filter':
+      return block.category;
+    default:
+      return 'unknown';
+  }
+}
+
+const GIT_BLOCK_CATEGORIES = new Set<HandoffErrorCategory>([
+  'dirty_worktree',
+  'branch_drift',
+  'branch_missing',
+  'base_branch_unavailable',
+  'base_update_failed',
+  'git_checkout_or_create_failed',
+  'git_repo_invalid',
+]);
+
+export async function buildHandoffBlockInfo(input: {
+  task: HydratedTaskRow;
+  calls: RuntimeCallRecord[];
+  effective: HandoffSettings;
+  projectRoot: string | null;
+  baseBranch: string;
+}): Promise<HandoffBlockInfo> {
+  const { task, calls, effective, projectRoot, baseBranch } = input;
+  const blockedFromStatus: AifHandoffCoreStatus = task.blockedFromStatus ?? 'implementing';
+  const failedCalls = calls.filter(c => c.state === 'failed');
+  const latestCall = failedCalls.at(-1) ?? calls.at(-1);
+  const failedStage = stageForBlockedStatus(blockedFromStatus, latestCall);
+  const stageResolution = resolveRoleForStage(
+    effective,
+    workflowKindForFailedStage(failedStage),
+    Math.max(1, latestCall?.iteration ?? 1),
+    { reworkRequested: Boolean(task.reworkRequested) },
+  );
+  const blockedReason = task.blockedReason ?? 'Выполнение поставлено на паузу.';
+
+  let errorCategory: HandoffErrorCategory = 'unknown';
+  let parsedCallBlock: RuntimeCallBlockInfo | null = null;
+  if (latestCall?.blockInfoJson) {
+    try {
+      parsedCallBlock = JSON.parse(latestCall.blockInfoJson) as RuntimeCallBlockInfo;
+    } catch {
+      parsedCallBlock = null;
+    }
+  }
+
+  const branchKind = parseBranchIsolationKind(blockedReason);
+  if (branchKind) {
+    errorCategory = branchKind;
+  } else if (blockedReason.startsWith('Verify stage returned a blocking gate result')) {
+    errorCategory = 'verify_blocking_gate';
+  } else if (blockedReason.startsWith('Verify stage did not return a valid final aif-gate-result')) {
+    errorCategory = 'verify_invalid_gate';
+  } else if (
+    blockedReason.startsWith('Verify remediation failed') ||
+    blockedReason.startsWith('Verification failed after remediation')
+  ) {
+    errorCategory = 'verify_remediation_failed';
+  } else if (
+    blockedReason.includes('without producing a non-empty plan') ||
+    blockedReason.includes('No plan was generated')
+  ) {
+    errorCategory = 'plan_missing_or_invalid';
+  } else if (blockedReason.startsWith('Coordinator pre-start runtime gate:')) {
+    errorCategory = 'rate_limit';
+  } else if (parsedCallBlock) {
+    errorCategory = mapCallBlockCategory(parsedCallBlock);
+  }
+
+  let dirtyFiles: DirtyFileEntry[] = [];
+  let branch: { expected: string; actual: string | null } | null = null;
+  const gitRoot = task.worktreePath ?? projectRoot;
+  if (GIT_BLOCK_CATEGORIES.has(errorCategory) && gitRoot) {
+    try {
+      const gitStatus = await getGitStatus(gitRoot);
+      dirtyFiles = gitStatus.dirtyFiles;
+      branch = {
+        expected: task.branchName ?? baseBranch,
+        actual: gitStatus.branch,
+      };
+    } catch {
+      branch = task.branchName ? { expected: task.branchName, actual: null } : null;
+    }
+  } else if (GIT_BLOCK_CATEGORIES.has(errorCategory) && task.branchName) {
+    branch = { expected: task.branchName, actual: null };
+  }
+
+  const gateBlockers: HandoffBlockGateBlocker[] = [];
+  if (errorCategory === 'verify_blocking_gate' && task.reviewComments) {
+    const gateFence = /```aif-gate-result\s*\n([\s\S]*?)```/.exec(task.reviewComments);
+    if (gateFence) {
+      try {
+        const parsedGate = JSON.parse(gateFence[1]!.trim()) as { blockers?: unknown[] };
+        if (Array.isArray(parsedGate.blockers)) {
+          for (const item of parsedGate.blockers) {
+            if (!item || typeof item !== 'object') continue;
+            const rec = item as Record<string, unknown>;
+            if (typeof rec.id === 'string' && typeof rec.summary === 'string') {
+              gateBlockers.push({
+                id: rec.id,
+                severity: rec.severity === 'warning' ? 'warning' : 'error',
+                file: typeof rec.file === 'string' ? rec.file : null,
+                summary: rec.summary,
+              });
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed gate fence in comments
+      }
+    }
+  }
+
+  return cleanRpcObject({
+    errorCategory,
+    blockedFromStatus,
+    failedStage,
+    failedRole: stageResolution.role,
+    blockedReason,
+    retryAfter: task.retryAfter ?? null,
+    retryCount: task.retryCount ?? 0,
+    canRetry: Boolean(task.blockedFromStatus),
+    canSwitchModel: !GIT_BLOCK_CATEGORIES.has(errorCategory),
+    dirtyFiles,
+    branch,
+    hungCommand: null,
+    gateBlockers,
+  });
+}
+
+function mapCallsToWorkerChips(
+  calls: RuntimeCallRecord[],
+  effective: HandoffSettings,
+  reworkRequested: boolean,
+): { activeWorkers: HandoffWorkerChip[]; completedSources: HandoffWorkerChip[] } {
+  const activeWorkers: HandoffWorkerChip[] = [];
+  const completedSources: HandoffWorkerChip[] = [];
+
+  for (const call of calls) {
+    const role = resolveRoleForStage(effective, call.workflowKind, call.iteration, {
+      reworkRequested,
+    }).role;
+    let state: HandoffWorkerChip['state'];
+    if (call.state === 'prepared' || call.state === 'dispatch_unknown') state = 'reserved';
+    else if (call.state === 'running' || call.state === 'stop_pending' || call.state === 'uncertain') state = 'sent';
+    else if (call.state === 'completed') state = 'completed';
+    else if (call.state === 'cancelled') state = 'cancelled';
+    else state = 'failed';
+
+    let reason: string | null = null;
+    if (call.state === 'failed' && call.blockInfoJson) {
+      try {
+        const parsed = JSON.parse(call.blockInfoJson) as { message?: unknown };
+        if (typeof parsed.message === 'string') reason = parsed.message;
+      } catch {
+        reason = null;
+      }
+    }
+
+    const chip: HandoffWorkerChip = cleanRpcObject({
+      attemptId: call.callId,
+      stage: call.workflowKind,
+      role,
+      threadId: call.bbThreadId ?? null,
+      state,
+      modelLabel: call.model ? `${call.providerId} · ${call.model}` : call.providerId,
+      taskLabel: call.logicalSlot || null,
+      round: call.iteration ?? null,
+      reason,
+    });
+
+    if (state === 'reserved' || state === 'sent') {
+      activeWorkers.push(chip);
+    } else {
+      completedSources.push(chip);
+    }
+  }
+
+  return { activeWorkers, completedSources };
+}
+
+export function getActiveRecoveryFixForTask(
+  db: Database.Database,
+  taskId: string,
+): HandoffRecoveryFixView | null {
+  ensureHandoffServerTables(db);
+  const row = db
+    .prepare(
+      "SELECT * FROM aifh_recovery_fixes WHERE task_id = ? AND state IN ('running', 'failed') ORDER BY updated_at DESC LIMIT 1",
+    )
+    .get(taskId) as RecoveryFixRow | undefined;
+  if (!row) return null;
+  const labelMap: Record<HandoffRecoveryFixKind, string> = {
+    commit_dirty: 'Фиксация изменений',
+    stash_dirty: 'Перенос в git stash',
+    discard_dirty: 'Откат изменений',
+    restore_branch: 'Восстановление ветки',
+    repair_git_head: 'Восстановление Git',
+  };
+  return cleanRpcObject({
+    threadId: row.child_thread_id ?? '',
+    fixKind: row.fix_kind,
+    label: labelMap[row.fix_kind] ?? row.fix_kind,
+    state: row.state === 'failed' ? 'failed' : 'running',
+    error: row.error_text ?? null,
+  });
+}
+
+export function computePermittedActionsForTask(task: HydratedTaskRow): HandoffPermittedAction[] {
+  const useHumanContext =
+    task.status === 'review' && task.manualReviewRequired && task.executionOwner === 'human';
+  const perms = resolveTaskPermissions(
+    {
+      status: task.status,
+      autoMode: task.autoMode,
+      executionOwner: task.executionOwner,
+      assignees: [],
+      blockedFromStatus: task.blockedFromStatus,
+      skipReview: task.skipReview,
+      runPostVerify: task.runPostVerify,
+    },
+    useHumanContext
+      ? {
+          participantsModeEnabled: true,
+          actor: { kind: 'participant', id: 'owner', displayNameSnapshot: 'Owner' },
+          participantRole: 'admin',
+          participantActive: true,
+        }
+      : {
+          participantsModeEnabled: false,
+          actor: { kind: 'anonymous', id: null, displayNameSnapshot: 'Owner' },
+        },
+  );
+  const allowed = new Set<string>([
+    'start_ai',
+    'accept_existing_plan',
+    'start_implementation',
+    'request_replanning',
+    'fast_fix',
+    'complete_review',
+    'request_review_changes',
+    'approve_done',
+    'request_changes',
+    'retry_from_blocked',
+  ]);
+  return perms.permittedActions.filter((action): action is HandoffPermittedAction =>
+    allowed.has(action),
+  );
+}
+
+export async function buildHandoffRunView(input: {
+  db: Database.Database;
+  threadId: string;
+  bridgeView: HandoffThreadBridgeView;
+  effective: HandoffSettings;
+  questionText: string | null;
+}): Promise<HandoffRunView | null> {
+  const { db, threadId, bridgeView, effective, questionText } = input;
+
+  if (bridgeView.mode === 'off') return null;
+
+  if (!bridgeView.taskId) {
+    if (bridgeView.mode === 'armed') return null;
+
+    if (bridgeView.mode === 'error') {
+      const status: HandoffUiStatus = 'blocked_external';
+      return cleanRpcObject({
+        id: bridgeView.intakeId ?? `intake:${threadId}`,
+        threadId,
+        projectId: bridgeView.bbProjectId ?? '',
+        environmentId: bridgeView.environmentId ?? '',
+        hostId: bridgeView.hostId ?? '',
+        status,
+        revision: 0,
+        stopping: false,
+        autoMode: bridgeView.autoMode,
+        isFix: false,
+        plannerMode: bridgeView.plannerMode,
+        planPath: '.ai-factory/PLAN.md',
+        branchName: null,
+        reworkRequested: false,
+        runPlanImprove: effective.runPlanImprove,
+        runPostVerify: effective.runPostVerify,
+        skipReview: effective.skipReview,
+        exploreEnabled: bridgeView.explore,
+        checklistProgress: null,
+        reviewIterationCount: 0,
+        maxReviewIterations: effective.maxReviewIterations,
+        verifyFixAttempt: 0,
+        verifyMaxFixAttempts: effective.verifyMaxFixAttempts,
+        question: questionText,
+        grillingStallKind: bridgeView.grillingStallKind,
+        summary: null,
+        permittedActions: [],
+        block: {
+          errorCategory: bridgeView.route === 'invalid_explicit' || bridgeView.route === 'adopt'
+            ? 'plan_missing_or_invalid'
+            : 'grilling_interrupted',
+          blockedFromStatus: 'planning',
+          failedStage: bridgeView.explore ? 'grilling' : 'planner',
+          failedRole: bridgeView.explore ? 'exploreModel' : 'planner',
+          blockedReason: bridgeView.errorText ?? 'Ошибка запуска Handoff.',
+          retryAfter: null,
+          retryCount: 0,
+          canRetry: false,
+          canSwitchModel: false,
+          dirtyFiles: [],
+          branch: null,
+          hungCommand: null,
+          gateBlockers: [],
+        },
+        manualReview: null,
+        recoveryFix: null,
+        activeWorkers: [],
+        completedSources: [],
+      });
+    }
+
+    const uiStatus: HandoffUiStatus =
+      bridgeView.mode === 'stopped' ? 'stopped' : 'grilling';
+    return cleanRpcObject({
+      id: bridgeView.intakeId ?? `grilling:${threadId}`,
+      threadId,
+      projectId: bridgeView.bbProjectId ?? '',
+      environmentId: bridgeView.environmentId ?? '',
+      hostId: bridgeView.hostId ?? '',
+      status: uiStatus,
+      revision: 0,
+      stopping: bridgeView.mode === 'stopping',
+      autoMode: bridgeView.autoMode,
+      isFix: false,
+      plannerMode: bridgeView.plannerMode,
+      planPath: '.ai-factory/PLAN.md',
+      branchName: null,
+      reworkRequested: false,
+      runPlanImprove: effective.runPlanImprove,
+      runPostVerify: effective.runPostVerify,
+      skipReview: effective.skipReview,
+      exploreEnabled: bridgeView.explore,
+      checklistProgress: null,
+      reviewIterationCount: 0,
+      maxReviewIterations: effective.maxReviewIterations,
+      verifyFixAttempt: 0,
+      verifyMaxFixAttempts: effective.verifyMaxFixAttempts,
+      question: questionText,
+      grillingStallKind: bridgeView.grillingStallKind,
+      summary: null,
+      permittedActions: [],
+      block: null,
+      manualReview: null,
+      recoveryFix: null,
+      activeWorkers: [],
+      completedSources: [],
+    });
+  }
+
+  const task = findTaskById(bridgeView.taskId);
+  if (!task) return null;
+
+  const revision = readTaskRevision(db, task);
+  const calls = listCallsForTask(db, task.id);
+  const { activeWorkers, completedSources } = mapCallsToWorkerChips(
+    calls,
+    effective,
+    Boolean(task.reworkRequested),
+  );
+  const verifyFixAttempt = calls.filter(c => c.workflowKind === 'verify-fix').length;
+  const uiStatus: HandoffUiStatus =
+    bridgeView.mode === 'stopped' ? 'stopped' : task.status;
+
+  const block =
+    uiStatus === 'blocked_external'
+      ? await buildHandoffBlockInfo({
+          task,
+          calls,
+          effective,
+          projectRoot: bridgeView.rootPath,
+          baseBranch: effective.baseBranch,
+        })
+      : null;
+
+  let manualReview: HandoffManualReviewInfo | null = null;
+  if (uiStatus === 'review' && task.manualReviewRequired) {
+    const autoState = task.autoReviewState;
+    const handoffReason =
+      autoState?.iteration && autoState.iteration >= Math.max(1, task.maxReviewIterations ?? 3)
+        ? 'max_iterations'
+        : task.reviewIterationCount > 0 && (autoState?.findings.length ?? 0) > 0
+          ? 'new_blockers_after_rework'
+          : null;
+    manualReview = {
+      required: true,
+      handoffReason,
+      iteration: task.reviewIterationCount ?? 0,
+      maxIterations: Math.max(1, task.maxReviewIterations ?? 3),
+      blockingFindings: (autoState?.findings ?? []).map(f => ({
+        id: f.id,
+        source: f.source,
+        text: f.text,
+      })),
+    };
+  }
+
+  return cleanRpcObject({
+    id: task.id,
+    threadId,
+    projectId: bridgeView.bbProjectId ?? task.projectId,
+    environmentId: bridgeView.environmentId ?? '',
+    hostId: bridgeView.hostId ?? '',
+    status: uiStatus,
+    revision,
+    stopping: bridgeView.mode === 'stopping',
+    autoMode: Boolean(task.autoMode),
+    isFix: Boolean(task.isFix),
+    plannerMode: task.plannerMode === 'full' ? 'full' : 'fast',
+    planPath: task.planPath,
+    branchName: task.branchName ?? null,
+    reworkRequested: Boolean(task.reworkRequested),
+    runPlanImprove: Boolean(task.runPlanImprove),
+    runPostVerify: Boolean(task.runPostVerify),
+    skipReview: Boolean(task.skipReview),
+    exploreEnabled: bridgeView.explore,
+    checklistProgress: countPlanChecklist(task.plan),
+    reviewIterationCount: task.reviewIterationCount ?? 0,
+    maxReviewIterations: Math.max(1, task.maxReviewIterations ?? 3),
+    verifyFixAttempt,
+    verifyMaxFixAttempts: effective.verifyMaxFixAttempts,
+    question: questionText,
+    grillingStallKind: null,
+    summary: task.implementationLog ?? null,
+    permittedActions: uiStatus === 'stopped' ? [] : computePermittedActionsForTask(task),
+    block,
+    manualReview,
+    recoveryFix: getActiveRecoveryFixForTask(db, task.id),
+    activeWorkers,
+    completedSources,
+  });
+}
+
+function validateRelativeTargetPaths(
+  requested: readonly string[],
+  dirtyFiles: readonly DirtyFileEntry[],
+): string[] {
+  const dirtySet = new Set(dirtyFiles.map(f => f.path));
+  const rawList = requested.length > 0 ? requested : dirtyFiles.map(f => f.path);
+  const validated: string[] = [];
+
+  for (const item of rawList) {
+    const trimmed = item.trim();
+    if (
+      !trimmed ||
+      trimmed.startsWith('/') ||
+      trimmed.startsWith('\\') ||
+      /^[A-Za-z]:/.test(trimmed) ||
+      trimmed.split(/[\\/]+/).includes('..')
+    ) {
+      throw new Error(`Недопустимый относительный путь для восстановления: «${item}».`);
+    }
+    if (dirtySet.size > 0 && !dirtySet.has(trimmed)) {
+      throw new Error(`Файл «${trimmed}» отсутствует в списке незакоммиченных изменений задачи.`);
+    }
+    validated.push(trimmed);
+  }
+  return validated;
+}
+
+/**
+ * Construct a server-authoritative recovery prompt strictly from `fixKind` and
+ * server-verified `HandoffBlockInfo` (`dirtyFiles` / `branch.expected`), never from client text.
+ */
+export function buildSafeRecoveryFixPrompt(input: {
+  fixKind: HandoffRecoveryFixKind;
+  targetPaths: readonly string[];
+  block: HandoffBlockInfo;
+  fallbackBranch: string | null;
+}): { prompt: string; validatedPaths: string[] } {
+  const { fixKind, block, fallbackBranch } = input;
+  switch (fixKind) {
+    case 'commit_dirty': {
+      const validatedPaths = validateRelativeTargetPaths(input.targetPaths, block.dirtyFiles);
+      if (validatedPaths.length === 0) {
+        throw new Error('Нет незакоммиченных файлов для коммита.');
+      }
+      const list = validatedPaths.map(p => `- ${p}`).join('\n');
+      return {
+        validatedPaths,
+        prompt: [
+          'Выполни безопасную фиксацию незакоммиченных изменений в текущей рабочей копии.',
+          'Правила:',
+          '1) Не переключай ветку и не выполняй git push.',
+          '2) Добавь в индекс и закоммить ТОЛЬКО перечисленные файлы:',
+          list,
+          '3) Проверь `git status --short` и заверши работу.',
+        ].join('\n'),
+      };
+    }
+    case 'stash_dirty': {
+      const validatedPaths = validateRelativeTargetPaths(input.targetPaths, block.dirtyFiles);
+      if (validatedPaths.length === 0) {
+        throw new Error('Нет незакоммиченных файлов для переноса в git stash.');
+      }
+      const list = validatedPaths.map(p => `- ${p}`).join('\n');
+      return {
+        validatedPaths,
+        prompt: [
+          'Убери указанные незакоммиченные изменения в `git stash` без переключения ветки.',
+          'Файлы для stash:',
+          list,
+          'Используй `git stash push -u -m "aif-handoff recovery" -- <paths>` только для этих файлов и проверь `git status --short`.',
+        ].join('\n'),
+      };
+    }
+    case 'discard_dirty': {
+      const validatedPaths = validateRelativeTargetPaths(input.targetPaths, block.dirtyFiles);
+      if (validatedPaths.length === 0) {
+        throw new Error('Нет грязных файлов для отката.');
+      }
+      const list = validatedPaths.map(p => `- ${p}`).join('\n');
+      return {
+        validatedPaths,
+        prompt: [
+          'Откати незакоммиченные изменения ТОЛЬКО в перечисленных файлах без переключения ветки:',
+          list,
+          'Для отслеживаемых файлов используй `git restore --staged --worktree -- <path>`, для неотслеживаемых — удали только указанный файл. Не трогай другие файлы.',
+        ].join('\n'),
+      };
+    }
+    case 'restore_branch': {
+      const expectedBranch = block.branch?.expected ?? fallbackBranch;
+      if (!expectedBranch) {
+        throw new Error('Не известна ожидаемая ветка задачи для восстановления.');
+      }
+      return {
+        validatedPaths: [],
+        prompt: [
+          `Восстанови рабочее дерево на ожидаемую ветку задачи \`${expectedBranch}\`.`,
+          'Если локальная ветка существует — переключись на неё (`git checkout`). Если существует только на remote `origin` — создай локальную с трекингом.',
+          'Не теряй незакоммиченные изменения (при необходимости перенеси через `git stash` и примени обратно).',
+          `В конце проверь \`git branch --show-current\` — должна быть ветка \`${expectedBranch}\`.`,
+        ].join('\n'),
+      };
+    }
+    case 'repair_git_head':
+      return {
+        validatedPaths: [],
+        prompt: [
+          'Проверь состояние Git (`git status`, `git branch -a`, `git rev-parse --verify HEAD`).',
+          'Устрани проблему с detached HEAD / отсутствующей базовой веткой или незавершённой Git-операцией без потери пользовательских данных.',
+          'Убедись, что репозиторий находится на корректной ветке с валидным HEAD.',
+        ].join('\n'),
+      };
+    default: {
+      const _exhaustive: never = fixKind;
+      throw new Error(`Unsupported fixKind: ${String(_exhaustive)}`);
+    }
+  }
+}
+
+/** Native Fast Fix execution on a `plan_ready` task (`hwaAssertCurrentBranch` + `looksLikeFullPlanUpdate`). */
+export async function runNativeFastFix(input: {
+  task: HydratedTaskRow;
+  projectRoot: string;
+  comment: string;
+}): Promise<void> {
+  const { task, projectRoot, comment } = input;
+  const executionRoot = task.worktreePath ?? projectRoot;
+  if (task.branchName && !task.isFix) {
+    await assertCurrentBranch(executionRoot, task.branchName);
+  }
+
+  const currentPlan = task.plan ?? '';
+  const prompt = [
+    'Update the implementation plan below based on the owner feedback.',
+    'Return ONLY the FULL updated plan markdown (do not return partial diffs or explanations).',
+    'Keep existing checklist structure (`- [ ]` / `- [x]`) intact.',
+    '',
+    `Task title: ${task.title}`,
+    `Owner feedback: ${comment}`,
+    '',
+    'Current plan markdown:',
+    currentPlan,
+  ].join('\n');
+
+  const { resultText } = await executeSubagentQuery({
+    taskId: task.id,
+    projectRoot: executionRoot,
+    agentName: 'fast-fix',
+    prompt,
+    profileMode: 'plan',
+    workflowKind: 'fast-fix',
+    workflowSpec: createRuntimeWorkflowSpec({
+      workflowKind: 'fast-fix',
+      prompt,
+      sessionReusePolicy: 'new_session',
+    }),
+  });
+
+  if (task.branchName && !task.isFix) {
+    await assertCurrentBranch(executionRoot, task.branchName);
+  }
+
+  const normalized = normalizeMarkdownFence(resultText);
+  if (!normalized || !looksLikeFullPlanUpdate(currentPlan, normalized)) {
+    throw new Error('Fast Fix вернул неполный или некорректный план; текущий план сохранён.');
+  }
+
+  await persistTaskPlanForTask({
+    taskId: task.id,
+    planText: normalized,
+    projectRoot: executionRoot,
+    isFix: task.isFix,
+    planPath: task.planPath ?? undefined,
+    updatedAt: new Date().toISOString(),
+  });
+}

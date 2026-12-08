@@ -1,0 +1,78 @@
+--- a/packages/runtime/src/index.ts
++++ b/lib/handoff-core/runtime/index.ts
+@@ -189,16 +189,6 @@
+  * rule in the repo root prevents deep imports like
+  * `@aif/runtime/src/adapters/...` outside of `packages/runtime/**`.
+  */
+-export type {
+-  ClaudeRuntimeAdapterLogger,
+-  CreateClaudeRuntimeAdapterOptions,
+-} from "./adapters/claude/index.js";
+-
+-export type {
+-  CodexRuntimeAdapterLogger,
+-  CreateCodexRuntimeAdapterOptions,
+-} from "./adapters/codex/index.js";
+-
+ export {
+   CODEX_SUBAGENT_STRATEGIES,
+   CODEX_SUBAGENT_STRATEGY_OPTION,
+@@ -206,58 +196,3 @@
+   resolveCodexSubagentStrategy,
+   type CodexSubagentStrategy,
+ } from "./adapters/codex/subagentStrategy.js";
+-
+-export {
+-  buildCodexAuthFingerprint,
+-  classifyCodexSessionFileStatus,
+-  findCodexSessionFileInfoById,
+-  getCodexAuthIdentity,
+-  listCodexSessionFileInfos,
+-  listLatestCodexLimitSnapshots,
+-  normalizeCodexProjectPath,
+-  readCodexSessionEventsFromFile,
+-  readCodexSessionLimitSnapshotsFromAppend,
+-  readCodexSessionLimitSnapshotsFromFile,
+-  readCodexSessionMetaFromFile,
+-  readCodexSnapshotAccountFingerprint,
+-  readLatestCodexSessionLimitSnapshotFromFile,
+-  getLatestCodexModelLimitSnapshot,
+-  selectPreferredCodexLimitSnapshot,
+-  type CodexAuthIdentity,
+-  type CodexAppendLimitSnapshotsResult,
+-  type CodexIndexedFileState,
+-  type CodexSessionFileInfo,
+-  type CodexSessionFileStatus,
+-  type CodexSessionMeta,
+-} from "./adapters/codex/sessions.js";
+-export {
+-  ClaudeProviderFamily,
+-  resolveClaudeProviderAuth,
+-  resolveClaudeProviderIdentity,
+-  type ClaudeLocalSettingsIdentity,
+-  type ClaudeProviderFamily as ClaudeProviderFamilyType,
+-  type ClaudeProviderIdentity,
+-  type ResolveClaudeProviderIdentityInput,
+-} from "./adapters/claude/providerIdentity.js";
+-
+-export type {
+-  CreateOpenCodeRuntimeAdapterOptions,
+-  OpenCodeRuntimeAdapterLogger,
+-} from "./adapters/opencode/index.js";
+-
+-export type {
+-  CreateOpenRouterRuntimeAdapterOptions,
+-  OpenRouterAdapterLogger,
+-} from "./adapters/openrouter/index.js";
+-
+-export {
+-  createAntigravityRuntimeAdapter,
+-  type AntigravityRuntimeAdapterLogger,
+-  type CreateAntigravityRuntimeAdapterOptions,
+-} from "./adapters/antigravity/index.js";
+-
+-export {
+-  ANTIGRAVITY_MODELS,
+-  DEFAULT_ANTIGRAVITY_MODEL,
+-  LIGHT_ANTIGRAVITY_MODEL,
+-} from "./adapters/antigravity/models.js";

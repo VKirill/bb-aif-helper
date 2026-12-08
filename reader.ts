@@ -10,7 +10,6 @@ import { BUILD_FILES, DOCKER_FILES, readinessSteps, type ReadinessFacts } from '
 import { BASIC_PLAN_ROOTS, usesBasicWorkflow, isCompletedPlan } from './basic-workflow.ts';
 import { planVerification } from './plan-verification.ts';
 import { planSettings, supportsAif222 } from './aif222.ts';
-import { DEFAULT_PROJECT_GIT, projectGitSchema, type ProjectGit } from './handoff-settings.ts';
 
 const exec = promisify(execFile);
 const MAX_FILE = 1024 * 1024;
@@ -244,67 +243,33 @@ export async function findSkillInstall(read: Reader, meta: Record<string, any> |
   return null;
 }
 
-export async function installedHandoffSkill(read: Reader, name: string) {
-  const meta = await read.json('.ai-factory.json') ?? {};
-  const found = await findSkillInstall(read, meta, name);
-  return found ? { text: found.skill, rel: found.dir } : null;
-}
+const FALLBACK_SKILL_DIRS = ['.claude/skills', '.agents/skills', '.codex/skills', '.gemini/skills'];
 
-export async function handoffEntryFacts({ root, gitEnabled, baseBranch, inspectExplore = true }: { root: string; gitEnabled: boolean; baseBranch?: string; inspectExplore?: boolean }) {
-  const branch = gitEnabled ? (await git(root, ['branch','--show-current'])) || null : null;
-  let gitError: string | null = null;
-  if (gitEnabled) {
-    const headCommit = await git(root, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}']);
-    if (!headCommit) {
-      gitError = 'Текущий коммит Git (HEAD) отсутствует или повреждён в этом репозитории. Почините Git или отключите Git в настройках «Цикл Handoff».';
-    } else if (baseBranch) {
-      const baseCommit = await git(root, ['rev-parse', '--verify', '--end-of-options', `${baseBranch}^{commit}`]);
-      if (!baseCommit) {
-        gitError = `Базовая ветка Git «${baseBranch}» не найдена или повреждена в этом репозитории. Почините Git, укажите другую базовую ветку или отключите Git в настройках «Цикл Handoff».`;
-      }
-    }
-  }
-  let skill: string | null = null;
-  if (inspectExplore) {
-    const read = new Reader(await fs.realpath(root));
-    skill = (await installedHandoffSkill(read, 'aif-explore'))?.text ?? null;
-  }
-  return { explore: !!skill, grilling: !!skill?.includes('<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->'), branch, ...(gitError ? { gitError } : {}) };
-}
-
-export async function inheritedVerifyMode(root: string) {
-  const text = await new Reader(await fs.realpath(root)).read('.ai-factory/config.yaml');
-  const mode = text && parseYaml(text).workflow?.verify_mode;
-  return mode === 'strict' || mode === 'lenient' ? mode as 'strict' | 'lenient' : 'normal';
-}
-
-export async function inheritedGitOverrides(root: string): Promise<Partial<ProjectGit>> {
-  const text = await new Reader(await fs.realpath(root)).read('.ai-factory/config.yaml');
-  if (!text) return {};
-  let parsed: Record<string, any>;
+/** Locate an installed AI Factory SKILL.md inside the workspace checkout for cross-provider fallback. */
+export async function resolveSkillFile({ root, skill }: { root: string; skill: string }): Promise<{ path: string | null }> {
+  if (!/^aif(?:-[a-z0-9]+)*$/.test(skill)) return { path: null };
+  const checkout = await fs.realpath(root).catch(() => null);
+  if (!checkout) return { path: null };
+  const dirs = new Set<string>();
   try {
-    parsed = parseYaml(text);
-  } catch {
-    return {};
+    const raw = JSON.parse(await fs.readFile(path.join(checkout, '.ai-factory.json'), 'utf8')) as { agents?: Array<{ skillsDir?: unknown }> };
+    for (const agent of raw.agents ?? []) {
+      if (typeof agent?.skillsDir === 'string' && agent.skillsDir.trim()) dirs.add(agent.skillsDir.trim());
+    }
+  } catch { /* no .ai-factory.json or invalid JSON */ }
+  for (const d of FALLBACK_SKILL_DIRS) dirs.add(d);
+  for (const rawDir of dirs) {
+    const clean = rawDir.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!clean || clean.split('/').some(p => !p || p === '.' || p === '..' || p === '.git')) continue;
+    const candidate = path.join(checkout, clean, skill, 'SKILL.md');
+    try {
+      const real = await fs.realpath(candidate);
+      const rel = path.relative(checkout, real);
+      if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) continue;
+      if ((await fs.stat(real)).isFile()) return { path: `${clean}/${skill}/SKILL.md` };
+    } catch { /* missing */ }
   }
-  const raw = parsed.git;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const overrides: Partial<ProjectGit> = {};
-  if (typeof raw.enabled === 'boolean') overrides.git = raw.enabled;
-  const baseRaw = typeof raw.base_branch === 'string' ? raw.base_branch.trim() : '';
-  const baseParsed = baseRaw ? projectGitSchema.shape.baseBranch.safeParse(baseRaw) : null;
-  if (baseParsed?.success) overrides.baseBranch = baseParsed.data;
-  if (typeof raw.create_branches === 'boolean') overrides.createPlanBranch = raw.create_branches;
-  const prefixParsed = typeof raw.branch_prefix === 'string'
-    ? projectGitSchema.shape.branchPrefix.safeParse(raw.branch_prefix)
-    : null;
-  if (prefixParsed?.success) overrides.branchPrefix = prefixParsed.data;
-  if (typeof raw.skip_push_after_commit === 'boolean') overrides.skipPushPrompt = raw.skip_push_after_commit;
-  return overrides;
-}
-
-export async function inheritedGitConfig(root: string): Promise<ProjectGit> {
-  return projectGitSchema.parse({ ...DEFAULT_PROJECT_GIT, ...(await inheritedGitOverrides(root)) });
+  return { path: null };
 }
 
 const PROBE_IGNORED_ENTRIES = new Set([

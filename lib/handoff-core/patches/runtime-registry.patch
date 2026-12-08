@@ -1,0 +1,49 @@
+--- a/packages/runtime/src/registry.ts
++++ b/lib/handoff-core/runtime/registry.ts
+@@ -120,13 +120,13 @@
+    * returned unchanged. Failures in reading the config are swallowed (logged
+    * as WARN) because a language hint must never break `run()`.
+    */
+-  function applyLanguageDirective(input: RuntimeRunInput): RuntimeRunInput {
++  async function applyLanguageDirective(input: RuntimeRunInput): Promise<RuntimeRunInput> {
+     const projectRoot = input.projectRoot;
+     if (!projectRoot) return input;
+ 
+     let directive = "";
+     try {
+-      const cfg = getProjectConfig(projectRoot);
++      const cfg = await getProjectConfig(projectRoot);
+       directive = buildLanguageDirective({
+         artifacts: cfg.language.artifacts,
+         technicalTerms: cfg.language.technical_terms,
+@@ -246,7 +246,7 @@
+   }
+ 
+   async function wrappedRun(input: RuntimeRunInput): Promise<RuntimeRunResult> {
+-    const transformed = applyLanguageDirective(transformPrompt(input));
++    const transformed = await applyLanguageDirective(transformPrompt(input));
+     const validated = await applyModelEffortPolicy(adapter, transformed);
+     const result = await adapter.run(validated);
+     recordUsage(validated, result);
+@@ -261,7 +261,9 @@
+         `Runtime "${adapter.descriptor.id}" does not implement resume()`,
+       );
+     }
+-    const transformed = applyLanguageDirective(transformPrompt(input)) as RuntimeRunInput & {
++    const transformed = (await applyLanguageDirective(
++      transformPrompt(input),
++    )) as RuntimeRunInput & {
+       sessionId: string;
+     };
+     const validated = (await applyModelEffortPolicy(adapter, transformed)) as RuntimeRunInput & {
+@@ -278,7 +280,9 @@
+         `Runtime "${adapter.descriptor.id}" does not implement forkSession()`,
+       );
+     }
+-    const transformed = applyLanguageDirective(transformPrompt(input)) as RuntimeSessionForkInput;
++    const transformed = (await applyLanguageDirective(
++      transformPrompt(input),
++    )) as RuntimeSessionForkInput;
+     const validated = (await applyModelEffortPolicy(
+       adapter,
+       transformed,

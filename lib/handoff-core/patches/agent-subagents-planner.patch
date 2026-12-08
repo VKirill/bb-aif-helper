@@ -1,0 +1,116 @@
+--- a/packages/agent/src/subagents/planner.ts
++++ b/lib/handoff-core/agent/subagents/planner.ts
+@@ -1,5 +1,5 @@
+-import { existsSync, readFileSync } from "node:fs";
+-import { resolve } from "node:path";
++import { existsSync, readFileSync } from "../../seam/host-fs.js";
++import { resolve } from "../../seam/host-path.js";
+ import {
+   findProjectById,
+   findGitHubIssueByTaskId,
+@@ -47,20 +47,23 @@
+   return normalized.length > 0 ? normalized : null;
+ }
+ 
+-function normalizePlanPath(path: string | null | undefined, projectRoot: string): string {
+-  const defaultPlan = getProjectConfig(projectRoot).paths.plan;
++async function normalizePlanPath(
++  path: string | null | undefined,
++  projectRoot: string,
++): Promise<string> {
++  const defaultPlan = (await getProjectConfig(projectRoot)).paths.plan;
+   if (!path) return defaultPlan;
+   return path.trim().replace(/^@+/, "") || defaultPlan;
+ }
+ 
+-function readPlanFromDisk(
++async function readPlanFromDisk(
+   projectRoot: string,
+   resultText: string,
+   isFix: boolean,
+   customPlanPath?: string,
+-): string | null {
+-  const cfg = getProjectConfig(projectRoot);
+-  const normalizedPlanPath = normalizePlanPath(customPlanPath, projectRoot);
++): Promise<string | null> {
++  const cfg = await getProjectConfig(projectRoot);
++  const normalizedPlanPath = await normalizePlanPath(customPlanPath, projectRoot);
+   const canonicalPlanPath = resolve(projectRoot, isFix ? cfg.paths.fix_plan : normalizedPlanPath);
+   const candidatePaths = new Set<string>([canonicalPlanPath]);
+   const pathFromResult = extractPlanPathFromResult(resultText);
+@@ -80,8 +83,8 @@
+   }
+ 
+   for (const candidatePath of candidatePaths) {
+-    if (!existsSync(candidatePath)) continue;
+-    const content = readFileSync(candidatePath, "utf8").trim();
++    if (!(await existsSync(candidatePath))) continue;
++    const content = (await readFileSync(candidatePath, "utf8")).trim();
+     if (content.length > 0) return content;
+   }
+ 
+@@ -150,7 +153,7 @@
+   const commentsForPrompt = formatCommentsForPrompt(comments);
+ 
+   const plannerMode = task.plannerMode || "full";
+-  const planPath = normalizePlanPath(task.planPath, executionRoot);
++  const planPath = await normalizePlanPath(task.planPath, executionRoot);
+   const planDocs = task.planDocs ? "true" : "false";
+   const planTests = task.planTests ? "true" : "false";
+ 
+@@ -174,7 +177,7 @@
+   let preparedBranch: string | null = task.branchName ?? null;
+   if (!task.isFix && task.worktreePath) {
+     if (task.branchName) {
+-      restorePersistedBranch({
++      await restorePersistedBranch({
+         projectRoot: executionRoot,
+         taskId,
+         persistedBranchName: task.branchName,
+@@ -183,7 +186,7 @@
+       logActivity(taskId, "Agent", `Restored task worktree branch: ${task.branchName}`);
+     }
+   } else if (!task.isFix && task.branchName) {
+-    restorePersistedBranch({
++    await restorePersistedBranch({
+       projectRoot: executionRoot,
+       taskId,
+       persistedBranchName: task.branchName,
+@@ -198,9 +201,9 @@
+       Boolean(githubIssue) ||
+       (getEnv().AIF_TASK_WORKTREES_ENABLED &&
+         Boolean(project?.parallelEnabled) &&
+-        projectSupportsTaskWorktrees(projectRoot));
++        (await projectSupportsTaskWorktrees(projectRoot)));
+     if (shouldCreateWorktree) {
+-      const worktreeResult = ensureTaskWorktree({
++      const worktreeResult = await ensureTaskWorktree({
+         projectRoot,
+         taskId,
+         title: task.title,
+@@ -232,7 +235,7 @@
+         log.debug({ taskId, reason: worktreeResult.reason }, "Worktree creation skipped");
+       }
+     } else {
+-      const branchResult = ensureFeatureBranch({
++      const branchResult = await ensureFeatureBranch({
+         projectRoot: executionRoot,
+         taskId,
+         title: task.title,
+@@ -353,13 +356,13 @@
+   // belongs to the wrong HEAD. Surface as BranchIsolationError so the
+   // coordinator blocks the task instead of committing the drift.
+   if (preparedBranch) {
+-    assertCurrentBranch(executionRoot, preparedBranch);
++    await assertCurrentBranch(executionRoot, preparedBranch);
+   }
+ 
+-  const diskPlan = readPlanFromDisk(executionRoot, rawResult, !!task.isFix, planPath);
++  const diskPlan = await readPlanFromDisk(executionRoot, rawResult, !!task.isFix, planPath);
+   const resultText = diskPlan ?? normalizePlannerResult(rawResult);
+ 
+-  persistTaskPlanForTask({
++  await persistTaskPlanForTask({
+     taskId,
+     planText: resultText,
+     projectRoot: executionRoot,

@@ -1,0 +1,68 @@
+--- a/packages/shared/src/db.ts
++++ b/lib/handoff-core/shared/db.ts
+@@ -1,40 +1,21 @@
+-import { mkdirSync } from "fs";
+-import { dirname, resolve } from "path";
+ import Database from "better-sqlite3";
+ import { drizzle, BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
+ import * as schema from "./schema.js";
+ import { logger } from "./logger.js";
+-import { findMonorepoRootFromUrl } from "./monorepoRoot.js";
+ 
+ const log = logger("db");
+ 
+ let _db: BetterSQLite3Database<typeof schema> | null = null;
+-let _sqlite: Database.Database | null = null;
+ 
+-const MONOREPO_ROOT = findMonorepoRootFromUrl(import.meta.url);
+-
+-/** Resolve DB path relative to the monorepo root. */
+-function resolveDbPath(raw: string): string {
+-  if (raw === ":memory:" || raw.startsWith("/")) return raw;
+-  return resolve(MONOREPO_ROOT, raw);
++export function bindDb(sqlite: Database.Database): BetterSQLite3Database<typeof schema> {
++  ensureTables(sqlite);
++  _db = drizzle(sqlite, { schema });
++  return _db;
+ }
+ 
+-export function getDb(url?: string): BetterSQLite3Database<typeof schema> {
++export function getDb(_url?: string): BetterSQLite3Database<typeof schema> {
+   if (_db) return _db;
+-
+-  const dbPath = resolveDbPath(url ?? process.env.DATABASE_URL ?? "./data/aif.sqlite");
+-  mkdirSync(dirname(dbPath), { recursive: true });
+-  log.debug({ dbPath }, "Opening database connection");
+-
+-  _sqlite = new Database(dbPath);
+-  _sqlite.pragma("journal_mode = WAL");
+-  _sqlite.pragma("foreign_keys = ON");
+-  ensureTables(_sqlite);
+-
+-  _db = drizzle(_sqlite, { schema });
+-  log.info({ dbPath }, "Database connected");
+-
+-  return _db;
++  throw new Error("handoff-core: database is not bound");
+ }
+ 
+ /** Create tables if they don't exist. */
+@@ -1476,13 +1457,12 @@
+   log.debug("Created in-memory test database");
+ 
+   return db;
++}
++
++export function unbindDb(): void {
++  _db = null;
+ }
+ 
+ export function closeDb(): void {
+-  if (_sqlite) {
+-    _sqlite.close();
+-    _sqlite = null;
+-    _db = null;
+-    log.debug("Database connection closed");
+-  }
++  // BB owns the underlying SQLite connection; never close or unbind it here.
+ }

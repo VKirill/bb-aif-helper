@@ -1,0 +1,468 @@
+{
+  "upstreamRepo": "https://github.com/lee-to/aif-handoff",
+  "upstreamSha": "ef2170dc22ed2b1714ea92132094e80b81b8d0a4",
+  "files": {
+    "agent/autoQueueCommit.ts": {
+      "sourcePath": "packages/agent/src/autoQueueCommit.ts",
+      "class": "A",
+      "upstreamSha256": "c7def92c90f1ec0eb6f763e6e99821730111fa82e97c35d9e7fae4e6a849c0ed",
+      "patch": "agent-autoQueueCommit.patch"
+    },
+    "agent/autoReviewHandler.ts": {
+      "sourcePath": "packages/agent/src/autoReviewHandler.ts",
+      "class": "V",
+      "upstreamSha256": "c2ec75e371b5e96e2230d50d31f7f79824f7cbc6d0e7be166c6a2b4d08a519a5"
+    },
+    "agent/constants.ts": {
+      "sourcePath": "packages/agent/src/constants.ts",
+      "class": "V",
+      "upstreamSha256": "71e9cece4aee4f8dd3e76b16dbe52d5488d25f31838a9657097e7a8530e1b492"
+    },
+    "agent/coordinator.ts": {
+      "sourcePath": "packages/agent/src/coordinator.ts",
+      "class": "N",
+      "upstreamSha256": "c285bc5fc858676db9db720e7aec31c1228a155ae8ce6bb9643e088b5d8cc6af",
+      "patch": "agent-coordinator.patch"
+    },
+    "agent/errorClassifier.ts": {
+      "sourcePath": "packages/agent/src/errorClassifier.ts",
+      "class": "V",
+      "upstreamSha256": "643ce7345734e8128eb04e3c40fcf662f8f139620f006250b7291225c67de3f6"
+    },
+    "agent/gitBranch.ts": {
+      "sourcePath": "packages/agent/src/gitBranch.ts",
+      "class": "V",
+      "upstreamSha256": "42de155b2b102b32c2fccf393cc9789af9c6ad4c2db6130e374743ce6e4d7e21"
+    },
+    "agent/githubWorkflow.ts": {
+      "sourcePath": "packages/agent/src/githubWorkflow.ts",
+      "class": "R",
+      "upstreamSha256": "9be171cd3112c71df729e7693f0e77f3f1931c20847f950a884a75651d17a12f"
+    },
+    "agent/hooks.ts": {
+      "sourcePath": "packages/agent/src/hooks.ts",
+      "class": "V",
+      "upstreamSha256": "6d4123400195f6381c1a36d1ca561e33f19d888ae2615d0732fcdbb569e2c597"
+    },
+    "agent/notifier.ts": {
+      "sourcePath": "packages/agent/src/notifier.ts",
+      "class": "R",
+      "upstreamSha256": "7172520b9c87472f8b8947f745a4207fe8e080169f4cf3dec1ef8b2df9be6d0a"
+    },
+    "agent/planLayers.ts": {
+      "sourcePath": "packages/agent/src/planLayers.ts",
+      "class": "V",
+      "upstreamSha256": "504f46fc7e20dbd9f89921d8799f70718e274973cb033d84e15830e903a8f7bb"
+    },
+    "agent/pollScheduler.ts": {
+      "sourcePath": "packages/agent/src/pollScheduler.ts",
+      "class": "V",
+      "upstreamSha256": "370d2d691752128644251206e50b210b9e968bc75a27ce4f88aa259d352daa3f"
+    },
+    "agent/queryAudit.ts": {
+      "sourcePath": "packages/agent/src/queryAudit.ts",
+      "class": "V",
+      "upstreamSha256": "039f47e42a263f2c3aee0a9ae1ffc4e14a5a92cd8658eebe0a0d6c7d21fd3a0f"
+    },
+    "agent/reviewContract.ts": {
+      "sourcePath": "packages/agent/src/reviewContract.ts",
+      "class": "V",
+      "upstreamSha256": "1c41573f1a16baac2682d0bc0670e41d58d915dd000582bff7850b408db63705"
+    },
+    "agent/reviewGate.ts": {
+      "sourcePath": "packages/agent/src/reviewGate.ts",
+      "class": "V",
+      "upstreamSha256": "ff859653e922c84d2893d428adcbe142ba957d6fd125da875cf44b393f63607e"
+    },
+    "agent/stageAbort.ts": {
+      "sourcePath": "packages/agent/src/stageAbort.ts",
+      "class": "V",
+      "upstreamSha256": "53345b303ef9ff2aa3372a12b07e95eb5fe31a48e8bc7ea88570c5fea4daf52e"
+    },
+    "agent/stageErrorHandler.ts": {
+      "sourcePath": "packages/agent/src/stageErrorHandler.ts",
+      "class": "V",
+      "upstreamSha256": "4f86863e00667cef725f8a82c2f3bd7073f508a4d7b1dac33abb88a6e61648d1"
+    },
+    "agent/stderrCollector.ts": {
+      "sourcePath": "packages/agent/src/stderrCollector.ts",
+      "class": "V",
+      "upstreamSha256": "4e16b8698404173dbd4f9f906a13962df56f81ddc96043498821fc7c9c87f13b"
+    },
+    "agent/subagentQuery.ts": {
+      "sourcePath": "packages/agent/src/subagentQuery.ts",
+      "class": "V",
+      "upstreamSha256": "71c80add546e9f3e45d3dde89ab806bac771ca2905fdc11dcca9a96e8272b3f8"
+    },
+    "agent/subagents/implementer.ts": {
+      "sourcePath": "packages/agent/src/subagents/implementer.ts",
+      "class": "S",
+      "upstreamSha256": "cb4f1b2f8e4164490ab76f61e0d8c097c3317869f6027f416db31bb2b69d9fa8",
+      "patch": "agent-subagents-implementer.patch"
+    },
+    "agent/subagents/improver.ts": {
+      "sourcePath": "packages/agent/src/subagents/improver.ts",
+      "class": "S",
+      "upstreamSha256": "49b36ed653b82239f9e3921dad8a610555c6ce60056b5d383a07736f7dd84972",
+      "patch": "agent-subagents-improver.patch"
+    },
+    "agent/subagents/planChecker.ts": {
+      "sourcePath": "packages/agent/src/subagents/planChecker.ts",
+      "class": "A",
+      "upstreamSha256": "1e7bce504c7d2c27c9b282839af437f012bf73f9c7d185c8827f2a992699e921",
+      "patch": "agent-subagents-planChecker.patch"
+    },
+    "agent/subagents/planner.ts": {
+      "sourcePath": "packages/agent/src/subagents/planner.ts",
+      "class": "S",
+      "upstreamSha256": "216b4e85fb6e8c3b0e37d2e2e520a85d153c5f049cdd73ae32f6633b7dce0afb",
+      "patch": "agent-subagents-planner.patch"
+    },
+    "agent/subagents/reviewer.ts": {
+      "sourcePath": "packages/agent/src/subagents/reviewer.ts",
+      "class": "A",
+      "upstreamSha256": "9e330b0ed8bb4e91b6e1713269f06f45dd3360a2bee33953e44e246f680f7042",
+      "patch": "agent-subagents-reviewer.patch"
+    },
+    "agent/subagents/verifier.ts": {
+      "sourcePath": "packages/agent/src/subagents/verifier.ts",
+      "class": "A",
+      "upstreamSha256": "00838f2c25275901aa4f496536971a703dd7ad840d4c878d0282e12e5df251bd",
+      "patch": "agent-subagents-verifier.patch"
+    },
+    "agent/taskWatchdog.ts": {
+      "sourcePath": "packages/agent/src/taskWatchdog.ts",
+      "class": "V",
+      "upstreamSha256": "878f89d3a01149e01e83e59b81ca5765a57b3683e4789def8767d76d3a32927b"
+    },
+    "data/audit.ts": {
+      "sourcePath": "packages/data/src/audit.ts",
+      "class": "V",
+      "upstreamSha256": "739aaa2e5babc93d8535c9e56f832ded7f00346099dd299eb30e5e578b883b6e"
+    },
+    "data/authSessions.ts": {
+      "sourcePath": "packages/data/src/authSessions.ts",
+      "class": "V",
+      "upstreamSha256": "0cc9fe319fdba4b25ca2cfb21ef03a3c2966a39158b5527cc6aa92f705669cfb"
+    },
+    "data/github.ts": {
+      "sourcePath": "packages/data/src/github.ts",
+      "class": "A",
+      "upstreamSha256": "f3640b45a77a6a6cc87b677c447b9967a306088606400e285a13e323c983d4bc",
+      "patch": "data-github.patch"
+    },
+    "data/index.ts": {
+      "sourcePath": "packages/data/src/index.ts",
+      "class": "N",
+      "upstreamSha256": "de58a8690cfdb355fd420e9b193737ec19ffb5867907ca6c2c480b3dbe4a51e8",
+      "patch": "data-index.patch"
+    },
+    "data/normalizeBacklogPositions.ts": {
+      "sourcePath": "packages/data/src/normalizeBacklogPositions.ts",
+      "class": "V",
+      "upstreamSha256": "d6b35b0074316df32168e1d05706f00e8040651958bd093c2edd2caf007a95e7"
+    },
+    "data/participants.ts": {
+      "sourcePath": "packages/data/src/participants.ts",
+      "class": "V",
+      "upstreamSha256": "24df076846be9fd8bf9b62500c048d662143d90e69257f93f8100874210ed0a3"
+    },
+    "data/taskAttempts.ts": {
+      "sourcePath": "packages/data/src/taskAttempts.ts",
+      "class": "V",
+      "upstreamSha256": "594b6d9796ff1b282d414f780197676015d5ac5dcb5b5946035598b6814385ab"
+    },
+    "data/taskOwnership.ts": {
+      "sourcePath": "packages/data/src/taskOwnership.ts",
+      "class": "V",
+      "upstreamSha256": "f191dfecf84cba97a904c040c635d7f4f82dc0e1b07f537b0a64ceffe3b08f3c"
+    },
+    "data/taskTransitions.ts": {
+      "sourcePath": "packages/data/src/taskTransitions.ts",
+      "class": "V",
+      "upstreamSha256": "0120949abd47bc88f7f8043a2da382809b21a857ff1b64a571725f8a5a9e229f"
+    },
+    "runtime/adapters/codex/subagentStrategy.ts": {
+      "sourcePath": "packages/runtime/src/adapters/codex/subagentStrategy.ts",
+      "class": "V",
+      "upstreamSha256": "7783ee0bb4c4e121e0992e4f13a3a721e8d8604dcfaad9d7e274a6f77df000a2"
+    },
+    "runtime/bootstrap.ts": {
+      "sourcePath": "packages/runtime/src/bootstrap.ts",
+      "class": "R",
+      "upstreamSha256": "c91f5dc986d086a573b87f5c1eb1cb8d724e3745a3f366ef183947731c24e836"
+    },
+    "runtime/cache.ts": {
+      "sourcePath": "packages/runtime/src/cache.ts",
+      "class": "V",
+      "upstreamSha256": "4b5febfc7c5a91b2cc777e5fcf514115d00b374c6e8389b57c3f7b1e344d0774"
+    },
+    "runtime/capabilities.ts": {
+      "sourcePath": "packages/runtime/src/capabilities.ts",
+      "class": "V",
+      "upstreamSha256": "0055bbf2b521ae9ef7bcb3d849906a66ec3120c44f541dc2fbf711e6fcfdd537"
+    },
+    "runtime/errors.ts": {
+      "sourcePath": "packages/runtime/src/errors.ts",
+      "class": "V",
+      "upstreamSha256": "cfe0d4350a04f2df992513fb2b6374df7219bf46b5b644da9443771d6f3e5584"
+    },
+    "runtime/index.ts": {
+      "sourcePath": "packages/runtime/src/index.ts",
+      "class": "N",
+      "upstreamSha256": "e6e270b502649d862f98a3703666fac3cf61f6d0493edfa0bc6f21dd77383dbd",
+      "patch": "runtime-index.patch"
+    },
+    "runtime/languagePolicy.ts": {
+      "sourcePath": "packages/runtime/src/languagePolicy.ts",
+      "class": "V",
+      "upstreamSha256": "a8fe90c9dfdf381b8e4966de8a39978fabc7fa5a0444db352a4baf20ce994c4f"
+    },
+    "runtime/limitEvents.ts": {
+      "sourcePath": "packages/runtime/src/limitEvents.ts",
+      "class": "V",
+      "upstreamSha256": "fc23faa780be41e0a5b7015afd9bd033ca1771bc956aaa2f9428ea0d5e9e8bfb"
+    },
+    "runtime/limitState.ts": {
+      "sourcePath": "packages/runtime/src/limitState.ts",
+      "class": "V",
+      "upstreamSha256": "223c5f406aa8b88f42a3bc689792ce02d3fcc79384e9faff0eea7b32286db1e7"
+    },
+    "runtime/modelDiscovery.ts": {
+      "sourcePath": "packages/runtime/src/modelDiscovery.ts",
+      "class": "V",
+      "upstreamSha256": "0a2c832f20e76fb437ff5fb1a84e53d9afb6f893750af4577ab083fd75c1da29"
+    },
+    "runtime/modelEffort.ts": {
+      "sourcePath": "packages/runtime/src/modelEffort.ts",
+      "class": "V",
+      "upstreamSha256": "d993d21bdd5160f55bd411c2ea34ed164af3bf4433e560637677019aad73aa61"
+    },
+    "runtime/module.ts": {
+      "sourcePath": "packages/runtime/src/module.ts",
+      "class": "V",
+      "upstreamSha256": "75b8de57cf4ab1b3739a6cf19fe48a21eb7fa21bf7f0c3c62181965c24686716"
+    },
+    "runtime/openaiRateLimits.ts": {
+      "sourcePath": "packages/runtime/src/openaiRateLimits.ts",
+      "class": "V",
+      "upstreamSha256": "aea06d2aa7aee39274c2eb84fd6c9cdc773d0c3393e77a6c25d4575ac25af20d"
+    },
+    "runtime/projectInit.ts": {
+      "sourcePath": "packages/runtime/src/projectInit.ts",
+      "class": "V",
+      "upstreamSha256": "9c434d3db812cc9b29e843953f0c2a7646a17b7a10a8d298dc2f6fa81c95c3ee"
+    },
+    "runtime/promptPolicy.ts": {
+      "sourcePath": "packages/runtime/src/promptPolicy.ts",
+      "class": "V",
+      "upstreamSha256": "75501704fb836ad25c3eff5868e3b48de643473b982a9285300271324b6909f6"
+    },
+    "runtime/registry.ts": {
+      "sourcePath": "packages/runtime/src/registry.ts",
+      "class": "A",
+      "upstreamSha256": "4c21afa375d5efc0de7d8edcf0b8f8dab26a717fad8fbf657f828d01a125ba6a",
+      "patch": "runtime-registry.patch"
+    },
+    "runtime/resolution.ts": {
+      "sourcePath": "packages/runtime/src/resolution.ts",
+      "class": "V",
+      "upstreamSha256": "335d098620049da3e7b597d28249f63248220d3f3dce17421757f5963cc86e37"
+    },
+    "runtime/shellSafety.ts": {
+      "sourcePath": "packages/runtime/src/shellSafety.ts",
+      "class": "V",
+      "upstreamSha256": "07a9362e9866314771e34b85efdcf79080295fd18a5370fba0bcd34c34159ff3"
+    },
+    "runtime/timeouts.ts": {
+      "sourcePath": "packages/runtime/src/timeouts.ts",
+      "class": "V",
+      "upstreamSha256": "28e1111ef09964ec5984af12f4ded121f507740c350534246c6ed1eb8fc90ff5"
+    },
+    "runtime/toolEvents.ts": {
+      "sourcePath": "packages/runtime/src/toolEvents.ts",
+      "class": "V",
+      "upstreamSha256": "3b2462c55d4124f1e2da539d50b0d69c25d29508b28251dbff456f90404bbebe"
+    },
+    "runtime/trust.ts": {
+      "sourcePath": "packages/runtime/src/trust.ts",
+      "class": "V",
+      "upstreamSha256": "7ce32f7e2ab7fe5c663b617dbc7fdb26ef46782104163a2a034d94f091774d83"
+    },
+    "runtime/types.ts": {
+      "sourcePath": "packages/runtime/src/types.ts",
+      "class": "V",
+      "upstreamSha256": "e962df968fb1863627932f2491b55caebe2b8015cdbec318e97577e370021f15"
+    },
+    "runtime/usageSink.ts": {
+      "sourcePath": "packages/runtime/src/usageSink.ts",
+      "class": "V",
+      "upstreamSha256": "e3637a20d666e6bd5f87e95f65539c42362e93bfc3036efb51a5ab94f013923b"
+    },
+    "runtime/utils.ts": {
+      "sourcePath": "packages/runtime/src/utils.ts",
+      "class": "V",
+      "upstreamSha256": "de8a640acf565733c3eca496a8cfee09362930d20e70bc7ad90dbcf78a458a87"
+    },
+    "runtime/workflowSpec.ts": {
+      "sourcePath": "packages/runtime/src/workflowSpec.ts",
+      "class": "V",
+      "upstreamSha256": "ff751e8c6ca9343410783b9f475fe668d914e988a16aa37b4a35bc1e51bd6b5f"
+    },
+    "shared/attachments.ts": {
+      "sourcePath": "packages/shared/src/attachments.ts",
+      "class": "V",
+      "upstreamSha256": "e74a41ba1323922a1d6fd92543252a407948bd2af6a3b4b2e1c120a1cead3fdf"
+    },
+    "shared/browser.ts": {
+      "sourcePath": "packages/shared/src/browser.ts",
+      "class": "V",
+      "upstreamSha256": "8e7fe1f5af2b11257b942a2fab71d97713aa940e48864b3c181393b7328e5254"
+    },
+    "shared/commitWorkflow.ts": {
+      "sourcePath": "packages/shared/src/commitWorkflow.ts",
+      "class": "V",
+      "upstreamSha256": "50943f889c900712a9180c06126497607eecd98f20f95d51e9dd09585f5d8483"
+    },
+    "shared/constants.ts": {
+      "sourcePath": "packages/shared/src/constants.ts",
+      "class": "V",
+      "upstreamSha256": "8589592c8eb8d1b635fac8ccfc72f552f16f4dac1c862187fba26cc21245554e"
+    },
+    "shared/db.ts": {
+      "sourcePath": "packages/shared/src/db.ts",
+      "class": "N",
+      "upstreamSha256": "19164976f3ffef3c61800ecdea059744a1121a5ee2e5d0a28a753f6cd33433f7",
+      "patch": "shared-db.patch"
+    },
+    "shared/env.ts": {
+      "sourcePath": "packages/shared/src/env.ts",
+      "class": "N",
+      "upstreamSha256": "4597ae5bc731cd53d0e4460612370d77371f6f209048d01f7b07345fa93ca6e3",
+      "patch": "shared-env.patch"
+    },
+    "shared/gitIsolation.ts": {
+      "sourcePath": "packages/shared/src/gitIsolation.ts",
+      "class": "N",
+      "upstreamSha256": "c87c8215f5b07091b54b9818397fd91ed0d34b8694bac126d0ea00ca6c6270ec",
+      "patch": "shared-gitIsolation.patch"
+    },
+    "shared/index.ts": {
+      "sourcePath": "packages/shared/src/index.ts",
+      "class": "N",
+      "upstreamSha256": "fb711235ba5db1eb76da4e63c6a8da372de9465c79fd0286dd4def5f763c2e92",
+      "patch": "shared-index.patch"
+    },
+    "shared/internalBroadcast.ts": {
+      "sourcePath": "packages/shared/src/internalBroadcast.ts",
+      "class": "V",
+      "upstreamSha256": "c072d0053fde9d682b9e3aa3ac482f0c00839b7ccfdf0da0700bb8d6e6ab1518"
+    },
+    "shared/logger.ts": {
+      "sourcePath": "packages/shared/src/logger.ts",
+      "class": "R",
+      "upstreamSha256": "edb1f9c259ab949fc2e484cb6c3477509330f9f4c71d24f2addafbf965652e17"
+    },
+    "shared/mcpPort.ts": {
+      "sourcePath": "packages/shared/src/mcpPort.ts",
+      "class": "V",
+      "upstreamSha256": "44436ab1b71379885c98c605996a71dce5acb8291102557f198f4245af016f14"
+    },
+    "shared/monorepoRoot.ts": {
+      "sourcePath": "packages/shared/src/monorepoRoot.ts",
+      "class": "V",
+      "upstreamSha256": "7c4eaed99572cd2614a5414e71add9b0806e6d9f4af2d9a42c24d1d69f520b8c"
+    },
+    "shared/pathValidation.ts": {
+      "sourcePath": "packages/shared/src/pathValidation.ts",
+      "class": "V",
+      "upstreamSha256": "4a3c8704890a3ef6cc3898747640db45f829501f7a0aab3441d4b10235cc37b4"
+    },
+    "shared/planFile.ts": {
+      "sourcePath": "packages/shared/src/planFile.ts",
+      "class": "V",
+      "upstreamSha256": "eeef7bf0356bcdcea4ce0145adb5d8f5cf2f78a6f7bb9f4437d51f2e04eb10a1"
+    },
+    "shared/plannerDefaults.ts": {
+      "sourcePath": "packages/shared/src/plannerDefaults.ts",
+      "class": "V",
+      "upstreamSha256": "65e28e94c5f7b17b048f68397e446f8e3efbf88c5cc377cf99c54838c15bb6e3"
+    },
+    "shared/planPath.ts": {
+      "sourcePath": "packages/shared/src/planPath.ts",
+      "class": "V",
+      "upstreamSha256": "2c86b26c0e9a1c01c463377fcd05f5070f457b5b91b4bbb7b3a91f125dc6b496"
+    },
+    "shared/projectConfig.ts": {
+      "sourcePath": "packages/shared/src/projectConfig.ts",
+      "class": "V",
+      "upstreamSha256": "f4ed726a21349ec5cd06e9843ce5f16822b01f83acc5a53deca496ebc768d440"
+    },
+    "shared/projectInit.ts": {
+      "sourcePath": "packages/shared/src/projectInit.ts",
+      "class": "V",
+      "upstreamSha256": "1f97f49dc588d4daaadf3c48c40009c192e6451639e5022f4982bdb6c2b18cb2"
+    },
+    "shared/runtimeLimitUtils.ts": {
+      "sourcePath": "packages/shared/src/runtimeLimitUtils.ts",
+      "class": "V",
+      "upstreamSha256": "1e5e5dbd1f5102ecc04c4bc3912c4cfd79ef6af1ed58afb28c96173b7685703e"
+    },
+    "shared/schema.ts": {
+      "sourcePath": "packages/shared/src/schema.ts",
+      "class": "V",
+      "upstreamSha256": "df027eb6742b959ab2bdeb96f1a9b19e10bec2c4e728ddc9c8a44cb7cdb8955f"
+    },
+    "shared/server.ts": {
+      "sourcePath": "packages/shared/src/server.ts",
+      "class": "V",
+      "upstreamSha256": "01da4ed9c79025fb5e1796b24953fe95fecbd474ae9706e16b02b43cb9dd731f"
+    },
+    "shared/stateMachine.ts": {
+      "sourcePath": "packages/shared/src/stateMachine.ts",
+      "class": "V",
+      "upstreamSha256": "d03d67b6bb52a7d09ce0dc64ebf8d54b1a837c0ac66305e2ba7072a6ac2dad41"
+    },
+    "shared/swarm.ts": {
+      "sourcePath": "packages/shared/src/swarm.ts",
+      "class": "V",
+      "upstreamSha256": "1d7d21212c1b7a7a0b84f3ae87205a79485e636601ac174db358c3e5f4a9c0f6"
+    },
+    "shared/swarmSse.ts": {
+      "sourcePath": "packages/shared/src/swarmSse.ts",
+      "class": "V",
+      "upstreamSha256": "257ed2118b7028a7ee6e04f594115360a2b39eab28f789d27c2c716fb72a7bfa"
+    },
+    "shared/sync.ts": {
+      "sourcePath": "packages/shared/src/sync.ts",
+      "class": "V",
+      "upstreamSha256": "a6c1ea67dc2728c276336b887e962e61aee2998ebbceaf58941c9aad76b6cc3a"
+    },
+    "shared/taskPlan.ts": {
+      "sourcePath": "packages/shared/src/taskPlan.ts",
+      "class": "N",
+      "upstreamSha256": "0b92f5f546f3c9bcc83a8a2a8ff0bac88fb73896df5dcbf13c40219e0c598ff4",
+      "patch": "shared-taskPlan.patch"
+    },
+    "shared/taskUsage.ts": {
+      "sourcePath": "packages/shared/src/taskUsage.ts",
+      "class": "V",
+      "upstreamSha256": "52f76d8df900cc41be7b8e5c00240ff61ef0d4b9a78d869e80ec3913c00858c0"
+    },
+    "shared/telegram.ts": {
+      "sourcePath": "packages/shared/src/telegram.ts",
+      "class": "V",
+      "upstreamSha256": "54d5b6e8fec4389e8b8a55579176c1b19fb116c6f8d7f83477315d843aa08593"
+    },
+    "shared/types.ts": {
+      "sourcePath": "packages/shared/src/types.ts",
+      "class": "V",
+      "upstreamSha256": "e3c6384c53c4b603b466ae91c9b180b6440c5a21bf78679c88a09d446d1cd33e"
+    },
+    "shared/withTimeout.ts": {
+      "sourcePath": "packages/shared/src/withTimeout.ts",
+      "class": "V",
+      "upstreamSha256": "fd8df42bf05959acde3f987c4105d47f70bdb52deed6f0f9fb082f74b8a5b30e"
+    }
+  }
+}

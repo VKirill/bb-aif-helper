@@ -1,0 +1,97 @@
+--- a/packages/agent/src/subagents/improver.ts
++++ b/lib/handoff-core/agent/subagents/improver.ts
+@@ -1,5 +1,5 @@
+-import { existsSync, readFileSync } from "node:fs";
+-import { resolve } from "node:path";
++import { existsSync, readFileSync } from "../../seam/host-fs.js";
++import { resolve } from "../../seam/host-path.js";
+ import { findProjectById, findTaskById, persistTaskPlanForTask } from "@aif/data";
+ import { createRuntimeWorkflowSpec } from "@aif/runtime";
+ import { getProjectConfig, logger, looksLikeFullPlanUpdate } from "@aif/shared";
+@@ -9,21 +9,21 @@
+ 
+ const log = logger("improver");
+ 
+-function effectivePlanPath(
++async function effectivePlanPath(
+   task: { isFix: boolean; planPath: string },
+   projectRoot: string,
+-): string {
+-  const cfg = getProjectConfig(projectRoot);
++): Promise<string> {
++  const cfg = await getProjectConfig(projectRoot);
+   return task.isFix ? cfg.paths.fix_plan : task.planPath || cfg.paths.plan;
+ }
+ 
+-function readPlanFromDisk(
++async function readPlanFromDisk(
+   task: { isFix: boolean; planPath: string },
+   projectRoot: string,
+-): string | null {
+-  const path = resolve(projectRoot, effectivePlanPath(task, projectRoot));
+-  if (!existsSync(path)) return null;
+-  const content = readFileSync(path, "utf8").trim();
++): Promise<string | null> {
++  const path = resolve(projectRoot, await effectivePlanPath(task, projectRoot));
++  if (!(await existsSync(path))) return null;
++  const content = (await readFileSync(path, "utf8")).trim();
+   return content.length > 0 ? content : null;
+ }
+ 
+@@ -36,7 +36,7 @@
+   }
+ 
+   if (task.branchName && !task.isFix) {
+-    restorePersistedBranch({
++    await restorePersistedBranch({
+       projectRoot,
+       taskId,
+       persistedBranchName: task.branchName,
+@@ -44,14 +44,14 @@
+     logActivity(taskId, "Agent", `Restored feature branch: ${task.branchName}`);
+   }
+ 
+-  const currentPlan = readPlanFromDisk(task, projectRoot) ?? task.plan;
++  const currentPlan = (await readPlanFromDisk(task, projectRoot)) ?? task.plan;
+   if (!currentPlan || currentPlan.trim().length === 0) {
+     throw new Error("Improve stage requires a persisted plan");
+   }
+ 
+   const project = findProjectById(task.projectId);
+   const planCheckerBudget = project?.planCheckerMaxBudgetUsd ?? null;
+-  const planPath = effectivePlanPath(task, projectRoot);
++  const planPath = await effectivePlanPath(task, projectRoot);
+   const improveSlashCommand = `/aif-improve @${planPath}`;
+   const scopeConstraint = `IMPORTANT: Your working directory is ${projectRoot}
+ All file reads, searches, and plan updates must stay within this directory. Do NOT navigate to parent directories or other projects.`;
+@@ -92,10 +92,10 @@
+   });
+ 
+   if (task.branchName && !task.isFix) {
+-    assertCurrentBranch(projectRoot, task.branchName);
++    await assertCurrentBranch(projectRoot, task.branchName);
+   }
+ 
+-  const improvedPlan = readPlanFromDisk(task, projectRoot);
++  const improvedPlan = await readPlanFromDisk(task, projectRoot);
+   if (!improvedPlan) {
+     throw new Error("Improve stage did not leave a readable plan");
+   }
+@@ -110,7 +110,7 @@
+       },
+       "Improve stage produced a non-plan-like update; preserving previous plan",
+     );
+-    persistTaskPlanForTask({
++    await persistTaskPlanForTask({
+       taskId,
+       planText: currentPlan,
+       projectRoot,
+@@ -121,7 +121,7 @@
+     return;
+   }
+ 
+-  persistTaskPlanForTask({
++  await persistTaskPlanForTask({
+     taskId,
+     planText: improvedPlan,
+     projectRoot,

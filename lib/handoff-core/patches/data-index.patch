@@ -1,0 +1,72 @@
+--- a/packages/data/src/index.ts
++++ b/lib/handoff-core/data/index.ts
+@@ -1,4 +1,4 @@
+-import { guardTaskAttemptWrite, isTaskAttemptRecoveryEnabled } from "./taskAttempts.js";
++import { assertTaskAttemptCurrent, guardTaskAttemptWrite, isTaskAttemptRecoveryEnabled } from "./taskAttempts.js";
+ export {
+   isTaskAttemptRecoveryEnabled,
+   withTaskAttempt,
+@@ -1195,7 +1195,7 @@
+   };
+ }
+ 
+-export function createTask(input: {
++export async function createTask(input: {
+   projectId: string;
+   title: string;
+   description: string;
+@@ -1225,7 +1225,7 @@
+   tags?: string[];
+   scheduledAt?: string | null;
+   position?: number;
+-}): HydratedTaskRow | undefined {
++}): Promise<HydratedTaskRow | undefined> {
+   const db = getDb();
+   const id = crypto.randomUUID();
+   const now = new Date().toISOString();
+@@ -1241,7 +1241,7 @@
+   // for the task_defaults fallback. Sourced from `.ai-factory/config.yaml`.
+   const project = findProjectById(input.projectId);
+   const projectRoot = project?.rootPath ?? process.cwd();
+-  const cfg = getProjectConfig(projectRoot);
++  const cfg = await getProjectConfig(projectRoot);
+   const td = cfg.task_defaults;
+ 
+   // Resolve task flags: explicit input → project task_defaults → global default.
+@@ -2143,24 +2143,24 @@
+   return findProjectById(task.projectId);
+ }
+ 
+-export function persistTaskPlanForTask(input: {
++export async function persistTaskPlanForTask(input: {
+   taskId: string;
+   planText: string | null;
+   updatedAt?: string;
+   projectRoot?: string;
+   isFix?: boolean;
+   planPath?: string;
+-}): { updatedAt: string } {
+-  return guardTaskAttemptWrite(input.taskId, () => {
+-    return persistTaskPlan({
+-      db: getDb(),
+-      taskId: input.taskId,
+-      planText: input.planText,
+-      updatedAt: input.updatedAt,
+-      projectRoot: input.projectRoot,
+-      isFix: input.isFix,
+-      planPath: input.planPath,
+-    });
++}): Promise<{ updatedAt: string }> {
++  return persistTaskPlan({
++    db: getDb(),
++    taskId: input.taskId,
++    planText: input.planText,
++    updatedAt: input.updatedAt,
++    projectRoot: input.projectRoot,
++    isFix: input.isFix,
++    planPath: input.planPath,
++    beforeSync: () => assertTaskAttemptCurrent(input.taskId),
++    guardWrite: (write) => guardTaskAttemptWrite(input.taskId, write),
+   });
+ }
+ 

@@ -1,0 +1,64 @@
+--- a/packages/shared/src/taskPlan.ts
++++ b/lib/handoff-core/shared/taskPlan.ts
+@@ -1,7 +1,7 @@
+ import { eq } from "drizzle-orm";
+ import { getDb } from "./db.js";
+ import { projects, tasks } from "./schema.js";
+-import { syncPlanTextToCanonicalFile } from "./planFile.js";
++import { syncPlanTextToCanonicalFile } from "../seam/host-plan-file.js";
+ 
+ interface PersistTaskPlanInput {
+   db: ReturnType<typeof getDb>;
+@@ -11,9 +11,13 @@
+   projectRoot?: string;
+   isFix?: boolean;
+   planPath?: string;
++  beforeSync?: () => void;
++  guardWrite?: (write: () => { updatedAt: string }) => { updatedAt: string };
+ }
+ 
+-export function persistTaskPlan(input: PersistTaskPlanInput): { updatedAt: string } {
++export async function persistTaskPlan(input: PersistTaskPlanInput): Promise<{ updatedAt: string }> {
++  input.beforeSync?.();
++
+   let projectRoot = input.projectRoot;
+   let isFix = input.isFix;
+   let planPath = input.planPath;
+@@ -50,22 +54,26 @@
+     planPath = planPath ?? task.planPath;
+   }
+ 
+-  syncPlanTextToCanonicalFile({
++  await syncPlanTextToCanonicalFile({
+     projectRoot,
+     isFix,
+     planPath,
+     planText: input.planText,
+   });
+ 
+-  const updatedAt = input.updatedAt ?? new Date().toISOString();
+-  input.db
+-    .update(tasks)
+-    .set({
+-      plan: input.planText,
+-      updatedAt,
+-    })
+-    .where(eq(tasks.id, input.taskId))
+-    .run();
++  const write = (): { updatedAt: string } => {
++    const updatedAt = input.updatedAt ?? new Date().toISOString();
++    input.db
++      .update(tasks)
++      .set({
++        plan: input.planText,
++        updatedAt,
++      })
++      .where(eq(tasks.id, input.taskId))
++      .run();
+ 
+-  return { updatedAt };
++    return { updatedAt };
++  };
++
++  return input.guardWrite ? input.guardWrite(write) : write();
+ }

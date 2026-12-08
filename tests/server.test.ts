@@ -60,15 +60,6 @@ async function setup() {
 }
 function runInput(fingerprint = 'a'.repeat(64)) { return { threadId: 'thr_test', target: '.ai-factory/plans/demo.md', phase: 'plan', fingerprint, actionId: 'improve', requestId: randomUUID() }; }
 
-test('Handoff reads an empty thread without dispatching', async () => {
-  const h = await setup();
-  try {
-    assert.equal(await h.harness.behavior.callRpc('handoffStatus', { threadId: 'thr_test' }), null);
-    assert.equal(h.sends, 0);
-    assert.equal(h.collections, 0);
-  } finally { await h.harness.lifecycle.dispose(); }
-});
-
 test('Antigravity reply chips use project skills advertised for the active environment', async () => {
   const h = await setup();
   const f = await fixture();
@@ -1672,7 +1663,7 @@ test('plugin startup migrates cleanly on databases created by the PR #5 strict_r
   } finally { await h.harness.lifecycle.dispose(); }
 });
 
-test('P1-C1/C2/E2: readyAction/chooseImprovements guard stale state, readBrief enforces root containment, and owner keeps spawn-checker after grilling', async () => {
+test('P1-C2: readBrief enforces root containment', async () => {
   const { readBrief } = await import('../parallel-git.ts');
   const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
   const { homedir } = await import('node:os');
@@ -1685,16 +1676,4 @@ test('P1-C1/C2/E2: readyAction/chooseImprovements guard stale state, readBrief e
   } finally {
     await rm(outsideDir, { recursive: true, force: true });
   }
-
-  const h = await setup();
-  try {
-    await assert.rejects(
-      h.harness.behavior.callRpc('readyAction', { threadId: 'thr_test', runId: 'missing', revision: 1, action: 'start_implementation', comment: '' }),
-      /План уже изменился|Состояние Run изменилось/,
-    );
-    await assert.rejects(
-      h.harness.behavior.callRpc('chooseImprovements', { threadId: 'thr_test', runId: 'missing', revision: 1, ids: [] }),
-      /Устаревший выбор поправок/,
-    );
-  } finally { await h.harness.lifecycle.dispose(); }
 });

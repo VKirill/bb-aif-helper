@@ -1,0 +1,37 @@
+--- a/packages/data/src/github.ts
++++ b/lib/handoff-core/data/github.ts
+@@ -228,14 +228,22 @@
+   };
+ }
+ 
+-export function importGitHubIssueTask(input: ImportGitHubIssueInput): {
++export async function importGitHubIssueTask(input: ImportGitHubIssueInput): Promise<{
+   issue: GitHubIssueLink;
+   taskId: string;
+   created: boolean;
+-} {
++}> {
+   const db = getDb();
+   const now = new Date().toISOString();
+   const initialStatus = input.pullRequest ? "done" : "backlog";
++  const projectForConfig = db
++    .select({ rootPath: projects.rootPath })
++    .from(projects)
++    .where(eq(projects.id, input.projectId))
++    .get();
++  const prefetchedConfig = projectForConfig
++    ? await getProjectConfig(projectForConfig.rootPath)
++    : null;
+   let taskId = "";
+   let created = false;
+ 
+@@ -309,7 +317,8 @@
+       .from(tasks)
+       .where(eq(tasks.projectId, input.projectId))
+       .get()?.value;
+-    const config = getProjectConfig(project.rootPath);
++    const config = prefetchedConfig;
++    if (!config) throw new Error(`Project ${input.projectId} config not loaded`);
+     const planPath = generatePlanPath(`github-issue-${input.issueNumber}`, "full", {
+       plansDir: config.paths.plans,
+       defaultPlanPath: config.paths.plan,

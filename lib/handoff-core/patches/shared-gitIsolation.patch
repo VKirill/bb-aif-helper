@@ -1,0 +1,10 @@
+--- a/packages/shared/src/gitIsolation.ts
++++ b/lib/handoff-core/shared/gitIsolation.ts
+@@ -126,6 +126,7 @@
+     cwd,
+     encoding: "utf8",
+     stdio: ["ignore", "pipe", "pipe"],
++    timeout: 120_000,
+   };
+   try {
+     const stdout = execFileSync("git", args, options);

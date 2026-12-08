@@ -1,0 +1,106 @@
+--- a/packages/agent/src/subagents/implementer.ts
++++ b/lib/handoff-core/agent/subagents/implementer.ts
+@@ -1,5 +1,5 @@
+-import { existsSync, readFileSync } from "node:fs";
+-import { resolve } from "node:path";
++import { existsSync, readFileSync } from "../../seam/host-fs.js";
++import { resolve } from "../../seam/host-path.js";
+ import {
+   findProjectById,
+   findTaskById,
+@@ -75,23 +75,23 @@
+   );
+ }
+ 
+-function readCanonicalPlan(
++async function readCanonicalPlan(
+   task: { isFix: boolean; planPath: string },
+   projectRoot: string,
+-): string | null {
+-  const cfg = getProjectConfig(projectRoot);
++): Promise<string | null> {
++  const cfg = await getProjectConfig(projectRoot);
+   const preferredPath = resolve(
+     projectRoot,
+     task.isFix ? cfg.paths.fix_plan : task.planPath || cfg.paths.plan,
+   );
+-  if (existsSync(preferredPath)) {
+-    const content = readFileSync(preferredPath, "utf8").trim();
++  if (await existsSync(preferredPath)) {
++    const content = (await readFileSync(preferredPath, "utf8")).trim();
+     if (content.length > 0) return content;
+   }
+ 
+   const fallbackPath = resolve(projectRoot, task.isFix ? cfg.paths.plan : cfg.paths.fix_plan);
+-  if (existsSync(fallbackPath)) {
+-    const content = readFileSync(fallbackPath, "utf8").trim();
++  if (await existsSync(fallbackPath)) {
++    const content = (await readFileSync(fallbackPath, "utf8")).trim();
+     if (content.length > 0) return content;
+   }
+ 
+@@ -187,7 +187,7 @@
+   // release us to the current HEAD — `restorePersistedBranch` throws instead
+   // of the "skipped" shortcut `ensureFeatureBranch` uses.
+   if (task.branchName && !task.isFix) {
+-    restorePersistedBranch({
++    await restorePersistedBranch({
+       projectRoot,
+       taskId,
+       persistedBranchName: task.branchName,
+@@ -199,8 +199,8 @@
+   const implementerBudget = project?.implementerMaxBudgetUsd ?? null;
+   const useSubagents = task.useSubagents;
+   const executionName = useSubagents ? AGENT_NAME : "aif-implement";
+-  const cfg = getProjectConfig(projectRoot);
+-  const canonicalPlan = readCanonicalPlan(task, projectRoot);
++  const cfg = await getProjectConfig(projectRoot);
++  const canonicalPlan = await readCanonicalPlan(task, projectRoot);
+   const selectedPlan = canonicalPlan ?? task.plan;
+   const effectivePlanPath = task.isFix ? cfg.paths.fix_plan : task.planPath || cfg.paths.plan;
+   const planSection = `@${effectivePlanPath}`;
+@@ -236,7 +236,7 @@
+     const noOpResult =
+       "No pending tasks detected in plan (all tasks already completed). " +
+       "Implementer skipped coordinator execution.";
+-    persistTaskPlanForTask({
++    await persistTaskPlanForTask({
+       taskId,
+       planText: selectedPlan,
+       projectRoot,
+@@ -383,7 +383,7 @@
+   // Step 1.4), we MUST block before persisting plan/log — otherwise we
+   // attribute diffs from a different branch to this task.
+   if (task.branchName && !task.isFix) {
+-    assertCurrentBranch(projectRoot, task.branchName);
++    await assertCurrentBranch(projectRoot, task.branchName);
+   }
+ 
+   let finalResultText = resultText;
+@@ -392,7 +392,7 @@
+     throw new Error("Implementer blocked by permissions");
+   }
+ 
+-  let syncedPlan = readCanonicalPlan(task, projectRoot) ?? task.plan;
++  let syncedPlan = (await readCanonicalPlan(task, projectRoot)) ?? task.plan;
+   let checklistAutoSynced = false;
+   const checklistBeforeSync = getChecklistProgress(syncedPlan);
+ 
+@@ -422,7 +422,7 @@
+   // subagent. Even if the main implementer ended on the right HEAD, the sync
+   // pass can switch branches mid-flow. Re-assert before persisting plan/log.
+   if (task.branchName && !task.isFix) {
+-    assertCurrentBranch(projectRoot, task.branchName);
++    await assertCurrentBranch(projectRoot, task.branchName);
+   }
+ 
+   const checklistAfterSync = getChecklistProgress(syncedPlan);
+@@ -451,7 +451,7 @@
+ 
+   const nowIso = new Date().toISOString();
+   if (syncedPlan) {
+-    persistTaskPlanForTask({
++    await persistTaskPlanForTask({
+       taskId,
+       planText: syncedPlan,
+       projectRoot,

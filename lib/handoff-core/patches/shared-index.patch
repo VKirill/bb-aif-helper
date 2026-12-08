@@ -1,0 +1,67 @@
+--- a/packages/shared/src/index.ts
++++ b/lib/handoff-core/shared/index.ts
+@@ -218,16 +218,18 @@
+ export {
+   slugify,
+   generatePlanPath,
++  type GeneratePlanPathOptions,
++} from "./planPath.js";
++export {
+   getCanonicalPlanPath,
+   syncPlanTextToCanonicalFile,
+-} from "./planFile.js";
+-export type { GeneratePlanPathOptions } from "./planFile.js";
++} from "../seam/host-plan-file.js";
+ export { persistTaskPlan } from "./taskPlan.js";
+ 
+ // Path validation
+ export { validateProjectRootPath } from "./pathValidation.js";
+ 
+-// Git/worktree isolation utilities (Node-only)
++// Git/worktree isolation utilities (async server proxies -> host)
+ export {
+   BranchIsolationError,
+   assertCurrentBranch,
+@@ -240,6 +242,7 @@
+   ensureFeatureBranch,
+   ensureTaskWorktree,
+   getCurrentBranch,
++  getGitStatus,
+   getHeadCommitSha,
+   isBranchIsolationError,
+   isGitRepo,
+@@ -249,12 +252,14 @@
+   slugifyTitle,
+   validateBranchName,
+   workingTreeClean,
++  type DirtyFileEntry,
+   type EnsureFeatureBranchInput,
+   type EnsureFeatureBranchResult,
+   type EnsureTaskWorktreeInput,
+   type EnsureTaskWorktreeResult,
++  type HwaGitStatus,
+   type RestorePersistedBranchInput,
+-} from "./gitIsolation.js";
++} from "../seam/host-git.js";
+ 
+ export { buildCommitPrompt } from "./commitWorkflow.js";
+ 
+@@ -281,7 +286,7 @@
+   insertPlanAnnotation,
+ } from "./sync.js";
+ 
+-// Project config (config.yaml)
++// Project config (config.yaml via host proxy)
+ export {
+   getProjectConfig,
+   clearProjectConfigCache,
+@@ -290,7 +295,8 @@
+   type AifProjectWorkflow,
+   type AifProjectGit,
+   type AifProjectLanguage,
+-} from "./projectConfig.js";
++  type AifProjectTaskDefaults,
++} from "../seam/host-config.js";
+ 
+ // Telegram notifications
+ export {

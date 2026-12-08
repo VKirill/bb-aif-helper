@@ -1,19 +1,15 @@
-import { reviewHelper } from './handoff-review-helper.ts';
-import { releaseCandidateFiles,commitCandidate,saveTaskReport,captureCandidate,candidateDiff,preparePatch,applyPatch } from './handoff-candidate.ts';
-import { checkpointGroup } from './handoff-checkpoint.ts';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { handoffWorkspace, resolveSkillFile } from './handoff-workspace.ts';
-import { planDestination, resolveExistingPlan, preparePlanBranch, loadManifest, updatePlanBundle } from './handoff-plan.ts';
 import { experimental_defineHostEntry } from '@get-bb/plugin-sdk';
 import type { ExperimentalHostRpcContext, ExperimentalHostWatchEvent } from '@get-bb/plugin-sdk';
 import { hostContract, hostSignals } from './contract.ts';
-import { collectSnapshot, inheritedVerifyMode, inheritedGitOverrides, handoffEntryFacts, probeWorkspace } from './reader.ts';
+import { collectSnapshot, probeWorkspace, resolveSkillFile } from './reader.ts';
 import { readDelegation, writeDelegation } from './delegation.ts';
 import { savePlanDocument, markPlanVerified } from './plan-document.ts';
 import { WATCH_IGNORED, relevantChange } from './live-updates.ts';
 import { createWorktree, removeWorktree } from './worktree.ts';
 import { bringBack, headCommit, readBrief } from './parallel-git.ts';
+import { hwaHandlers } from './lib/handoff-core/seam/host-handlers.ts';
 
 type Subscription = { dispose(): Promise<void> };
 type HostContext = ExperimentalHostRpcContext<typeof hostSignals>;
@@ -71,8 +67,6 @@ const addSeparateWatches = async (root: string, context: HostContext) => {
   }
 };
 
-export { handoffWorkspace };
-
 export default experimental_defineHostEntry({
   contract: hostContract,
   experimental_signals: hostSignals,
@@ -83,7 +77,7 @@ export default experimental_defineHostEntry({
       return collectSnapshot(input, context.signal);
     },
     probeWorkspace: (input, context) => probeWorkspace(input.root, context.signal),
-    delegation: input => readDelegation(input.root),
+    delegation: input => readDelegation(input.root, { readOnly: input.readOnly }),
     setDelegation: input => writeDelegation(input.root, input.choice, input.role),
     savePlan: async (input, context) => {
       const result = await savePlanDocument(input);
@@ -92,16 +86,6 @@ export default experimental_defineHostEntry({
     },
     markPlanVerified: input => markPlanVerified(input),
     createWorktree: input => createWorktree(input),
-    planDestination, resolveExistingPlan, preparePlanBranch, loadManifest: input => loadManifest(input), updatePlanBundle,
-    commitCandidate:input=>commitCandidate(input),
-    reviewHelper,
-    saveTaskReport:input=>saveTaskReport(input),
-    releaseCandidateFiles:input=>releaseCandidateFiles(input),
-    captureCandidate:input=>captureCandidate(input),candidateDiff:input=>candidateDiff(input),
-    preparePatch:input=>preparePatch(input),applyPatch:input=>applyPatch(input),
-    checkpointGroup:input=>checkpointGroup(input), handoffEntryFacts,
-    handoffConfig: ({ root }) => inheritedVerifyMode(root),
-    handoffGitConfig: ({ root }) => inheritedGitOverrides(root),
     resolveSkillFile,
     removeWorktree: input => removeWorktree(input),
     headCommit: input => headCommit(input),
@@ -135,6 +119,7 @@ export default experimental_defineHostEntry({
       }
       return { ok: true as const };
     },
+    ...hwaHandlers,
   },
   dispose: async () => {
     const pending = [...watches.values()];

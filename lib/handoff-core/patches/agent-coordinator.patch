@@ -1,0 +1,471 @@
+--- a/packages/agent/src/coordinator.ts
++++ b/lib/handoff-core/agent/coordinator.ts
+@@ -35,7 +35,7 @@
+   type TaskFieldsPatch,
+   type TaskRow,
+ } from "@aif/data";
+-import { initProject, type RuntimeRegistry } from "@aif/runtime";
++import { initProject, RuntimeExecutionError, type RuntimeRegistry } from "@aif/runtime";
+ import {
+   logger,
+   getEnv,
+@@ -347,39 +347,41 @@
+   }
+ }
+ 
+-function resolveAutoQueueCommitPreparation(
++async function resolveAutoQueueCommitPreparation(
+   projectRoot: string,
+-): { status: "pending"; baseSha: string | null } | { status: "not_applicable"; baseSha: null } {
+-  return isGitRepo(projectRoot)
+-    ? { status: "pending", baseSha: getHeadCommitSha(projectRoot) }
++): Promise<{ status: "pending"; baseSha: string | null } | { status: "not_applicable"; baseSha: null }> {
++  return (await isGitRepo(projectRoot))
++    ? { status: "pending", baseSha: await getHeadCommitSha(projectRoot) }
+     : { status: "not_applicable", baseSha: null };
+ }
+ 
+-function projectRequiresSerialExecution(project: ProjectRow): boolean {
++async function projectRequiresSerialExecution(project: ProjectRow): Promise<boolean> {
+   const hasSharedBranchTask = hasActiveBranchBoundTasksForProject(project.id);
+   const taskWorktreesUnavailable =
+-    !env.AIF_TASK_WORKTREES_ENABLED || !projectSupportsTaskWorktrees(project.rootPath);
++    !env.AIF_TASK_WORKTREES_ENABLED || !(await projectSupportsTaskWorktrees(project.rootPath));
+   const usesSharedBranchIsolation =
+-    projectUsesSharedBranchIsolation(project.rootPath) && taskWorktreesUnavailable;
++    (await projectUsesSharedBranchIsolation(project.rootPath)) && taskWorktreesUnavailable;
+   const usesAutoQueueSharedGitWorktree =
+     AUTO_QUEUE_COMMIT_GATE_ENABLED &&
+     project.autoQueueMode &&
+-    isGitRepo(project.rootPath) &&
++    (await isGitRepo(project.rootPath)) &&
+     taskWorktreesUnavailable;
+ 
+   return hasSharedBranchTask || usesSharedBranchIsolation || usesAutoQueueSharedGitWorktree;
+ }
+ 
+-function scheduledTaskHasDirtyAutoQueueWorktree(
++async function scheduledTaskHasDirtyAutoQueueWorktree(
+   task: TaskRow,
+   project: ProjectRow | null | undefined,
+-): boolean {
++): Promise<boolean> {
+   if (!AUTO_QUEUE_COMMIT_GATE_ENABLED || !project?.autoQueueMode) {
+     return false;
+   }
+ 
+   const projectRoot = task.worktreePath ?? project.rootPath;
+-  const dirtyPreview = isGitRepo(projectRoot) ? describeDirtyWorkingTree(projectRoot) : null;
++  const dirtyPreview = (await isGitRepo(projectRoot))
++    ? await describeDirtyWorkingTree(projectRoot)
++    : null;
+   if (!dirtyPreview) {
+     return false;
+   }
+@@ -896,7 +898,7 @@
+  * as the human `start_ai` event). Clears `scheduledAt` atomically, records an
+  * activity-log entry, and broadcasts `task:scheduled_fired`.
+  */
+-export function processDueScheduledTasks(): number {
++export async function processDueScheduledTasks(): Promise<number> {
+   const nowIso = new Date().toISOString();
+   const due = listDueScheduledTasks(nowIso);
+   if (due.length === 0) {
+@@ -910,12 +912,12 @@
+   for (const task of due) {
+     try {
+       const project = findProjectById(task.projectId);
+-      if (scheduledTaskHasDirtyAutoQueueWorktree(task, project)) {
++      if (await scheduledTaskHasDirtyAutoQueueWorktree(task, project)) {
+         continue;
+       }
+       const autoQueueCommit =
+         AUTO_QUEUE_COMMIT_GATE_ENABLED && project?.autoQueueMode === true
+-          ? resolveAutoQueueCommitPreparation(task.worktreePath ?? project.rootPath)
++          ? await resolveAutoQueueCommitPreparation(task.worktreePath ?? project.rootPath)
+           : undefined;
+       // CAS-style claim: only proceed if the row is still backlog+unpaused
+       // at the moment of the write. Prevents racing with auto-queue or with
+@@ -947,6 +949,13 @@
+         "Scheduled task fired",
+       );
+     } catch (err) {
++      if (err instanceof RuntimeExecutionError && err.category === "transport") {
++        log.warn(
++          { projectId: task.projectId, taskId: task.id, error: err.message },
++          "Host unavailable during scheduled-task check, skipping project",
++        );
++        continue;
++      }
+       log.error({ taskId: task.id, err }, "Failed to fire scheduled task");
+     }
+   }
+@@ -971,7 +980,7 @@
+  * blocked_external). Terminal = done/verified. Backlog itself is the source
+  * pool and doesn't count.
+  */
+-export function processAutoQueueAdvance(): number {
++export async function processAutoQueueAdvance(): Promise<number> {
+   const projects = listAutoQueueProjects();
+   if (projects.length === 0) {
+     log.debug("No projects with auto-queue mode enabled");
+@@ -980,124 +989,138 @@
+ 
+   let advanced = 0;
+   for (const project of projects) {
+-    // Serialization predicate combines:
+-    //   - current config (`git.create_branches=true` on a real git repo), AND
+-    //   - task state (any in-flight task already has a persisted branchName).
+-    //
+-    // Config alone is not enough: an operator can toggle `create_branches=off`
+-    // mid-pipeline. Legacy branch-bound tasks without worktreePath still
+-    // switch HEAD in the shared root, so they force serial execution. Projects
+-    // that support task worktrees can keep the parallel pool open because the
+-    // planner provisions an isolated cwd before mutating files.
+-    const requiresSerialExecution = projectRequiresSerialExecution(project);
+-    if (project.parallelEnabled && requiresSerialExecution) {
+-      log.warn(
+-        { projectId: project.id, projectRoot: project.rootPath },
+-        "Auto-queue parallel pool disabled while tasks share one Git working tree",
+-      );
+-    }
+-    const limit =
+-      project.parallelEnabled && !requiresSerialExecution
+-        ? env.COORDINATOR_MAX_CONCURRENT_TASKS_PER_PROJECT
+-        : 1;
+-    let active = countActivePipelineTasksForProject(project.id);
+-
+-    if (active >= limit) {
+-      log.debug(
+-        { projectId: project.id, active, limit },
+-        "Auto-queue: project pipeline at capacity, skipping",
+-      );
+-      continue;
+-    }
+-
+-    if (AUTO_QUEUE_COMMIT_GATE_ENABLED && hasBlockingAutoQueueCommitForProject(project.id)) {
+-      log.warn(
+-        { projectId: project.id },
+-        "Auto-queue paused because a task has blocking commit state",
+-      );
+-      continue;
+-    }
+-
+-    // Dirty-worktree gate. Terminal statuses (done/verified) don't
+-    // guarantee the previous task's diff was committed — manual-review
+-    // pauses the pipeline with a clean-status but dirty repo. Advancing
+-    // the next task now would let its planner create a feature branch
+-    // on top of stale changes (or fail checkout outright). Pause
+-    // auto-queue advance for this project until the work tree is clean.
+-    if (
+-      isGitRepo(project.rootPath) &&
+-      (!env.AIF_TASK_WORKTREES_ENABLED || !projectSupportsTaskWorktrees(project.rootPath))
+-    ) {
+-      const dirty = describeDirtyWorkingTree(project.rootPath);
+-      if (dirty) {
++    try {
++      // Serialization predicate combines:
++      //   - current config (`git.create_branches=true` on a real git repo), AND
++      //   - task state (any in-flight task already has a persisted branchName).
++      //
++      // Config alone is not enough: an operator can toggle `create_branches=off`
++      // mid-pipeline. Legacy branch-bound tasks without worktreePath still
++      // switch HEAD in the shared root, so they force serial execution. Projects
++      // that support task worktrees can keep the parallel pool open because the
++      // planner provisions an isolated cwd before mutating files.
++      const requiresSerialExecution = await projectRequiresSerialExecution(project);
++      if (project.parallelEnabled && requiresSerialExecution) {
+         log.warn(
+-          { projectId: project.id, projectRoot: project.rootPath, dirtyPreview: dirty },
+-          "Auto-queue paused: work tree has uncommitted changes from previous task",
++          { projectId: project.id, projectRoot: project.rootPath },
++          "Auto-queue parallel pool disabled while tasks share one Git working tree",
+         );
+-        continue;
+       }
+-    }
++      const limit =
++        project.parallelEnabled && !requiresSerialExecution
++          ? env.COORDINATOR_MAX_CONCURRENT_TASKS_PER_PROJECT
++          : 1;
++      let active = countActivePipelineTasksForProject(project.id);
+ 
+-    // Fill the pool up to the limit in this single tick. Loop bound keeps it
+-    // cheap (limit is small, default 3) and avoids waiting another full poll
+-    // cycle to start the second/third task.
+-    while (active < limit) {
+-      const next = nextBacklogTaskByPosition(project.id);
+-      if (!next) {
++      if (active >= limit) {
+         log.debug(
+           { projectId: project.id, active, limit },
+-          "Auto-queue: no more backlog tasks ready to advance",
++          "Auto-queue: project pipeline at capacity, skipping",
+         );
+-        break;
++        continue;
+       }
+ 
+-      const nowIso = new Date().toISOString();
+-      try {
+-        // CAS-style claim: only proceed if the row is still backlog+unpaused.
+-        // If false, another pass (scheduler / parallel coordinator / human
+-        // start_ai click) won the race — re-read pool counters and continue.
+-        const autoQueueCommit = AUTO_QUEUE_COMMIT_GATE_ENABLED
+-          ? resolveAutoQueueCommitPreparation(next.worktreePath ?? project.rootPath)
+-          : undefined;
+-        if (!claimBacklogTaskForAdvance(next.id, autoQueueCommit)) {
+-          log.debug(
+-            { taskId: next.id, projectId: project.id },
+-            "Auto-queue: task no longer backlog/unpaused, skipped",
++      if (AUTO_QUEUE_COMMIT_GATE_ENABLED && hasBlockingAutoQueueCommitForProject(project.id)) {
++        log.warn(
++          { projectId: project.id },
++          "Auto-queue paused because a task has blocking commit state",
++        );
++        continue;
++      }
++
++      // Dirty-worktree gate. Terminal statuses (done/verified) don't
++      // guarantee the previous task's diff was committed — manual-review
++      // pauses the pipeline with a clean-status but dirty repo. Advancing
++      // the next task now would let its planner create a feature branch
++      // on top of stale changes (or fail checkout outright). Pause
++      // auto-queue advance for this project until the work tree is clean.
++      if (
++        (await isGitRepo(project.rootPath)) &&
++        (!env.AIF_TASK_WORKTREES_ENABLED || !(await projectSupportsTaskWorktrees(project.rootPath)))
++      ) {
++        const dirty = await describeDirtyWorkingTree(project.rootPath);
++        if (dirty) {
++          log.warn(
++            { projectId: project.id, projectRoot: project.rootPath, dirtyPreview: dirty },
++            "Auto-queue paused: work tree has uncommitted changes from previous task",
+           );
+-          active = countActivePipelineTasksForProject(project.id);
+           continue;
+         }
+-        // Mirror the broadcast that updateTaskStatus would have produced for
+-        // the backlog → planning transition (CAS write skips it).
+-        void notifyTaskBroadcast(next.id, "task:moved", {
+-          title: next.title,
+-          fromStatus: next.status,
+-          toStatus: "planning",
+-        });
+-        appendTaskActivityLog(
+-          next.id,
+-          `[${nowIso}] [auto-queue] Advanced by project auto-queue mode (pool ${active + 1}/${limit})`,
+-        );
+-        void notifyProjectBroadcast(project.id, "project:auto_queue_advanced", {
+-          taskId: next.id,
+-        });
+-        advanced += 1;
+-        active += 1;
+-        log.info(
+-          {
+-            projectId: project.id,
+-            taskId: next.id,
++      }
++
++      // Fill the pool up to the limit in this single tick. Loop bound keeps it
++      // cheap (limit is small, default 3) and avoids waiting another full poll
++      // cycle to start the second/third task.
++      while (active < limit) {
++        const next = nextBacklogTaskByPosition(project.id);
++        if (!next) {
++          log.debug(
++            { projectId: project.id, active, limit },
++            "Auto-queue: no more backlog tasks ready to advance",
++          );
++          break;
++        }
++
++        const nowIso = new Date().toISOString();
++        try {
++          // CAS-style claim: only proceed if the row is still backlog+unpaused.
++          // If false, another pass (scheduler / parallel coordinator / human
++          // start_ai click) won the race — re-read pool counters and continue.
++          const autoQueueCommit = AUTO_QUEUE_COMMIT_GATE_ENABLED
++            ? await resolveAutoQueueCommitPreparation(next.worktreePath ?? project.rootPath)
++            : undefined;
++          if (!claimBacklogTaskForAdvance(next.id, autoQueueCommit)) {
++            log.debug(
++              { taskId: next.id, projectId: project.id },
++              "Auto-queue: task no longer backlog/unpaused, skipped",
++            );
++            active = countActivePipelineTasksForProject(project.id);
++            continue;
++          }
++          // Mirror the broadcast that updateTaskStatus would have produced for
++          // the backlog → planning transition (CAS write skips it).
++          void notifyTaskBroadcast(next.id, "task:moved", {
+             title: next.title,
+-            position: next.position,
+-            poolDepth: `${active}/${limit}`,
+-          },
+-          "Auto-queue advanced next backlog task",
+-        );
+-      } catch (err) {
+-        log.error({ projectId: project.id, taskId: next.id, err }, "Auto-queue advance failed");
+-        // Bail out of this project's loop on error; try again next tick.
+-        break;
++            fromStatus: next.status,
++            toStatus: "planning",
++          });
++          appendTaskActivityLog(
++            next.id,
++            `[${nowIso}] [auto-queue] Advanced by project auto-queue mode (pool ${active + 1}/${limit})`,
++          );
++          void notifyProjectBroadcast(project.id, "project:auto_queue_advanced", {
++            taskId: next.id,
++          });
++          advanced += 1;
++          active += 1;
++          log.info(
++            {
++              projectId: project.id,
++              taskId: next.id,
++              title: next.title,
++              position: next.position,
++              poolDepth: `${active}/${limit}`,
++            },
++            "Auto-queue advanced next backlog task",
++          );
++        } catch (err) {
++          if (err instanceof RuntimeExecutionError && err.category === "transport") {
++            throw err;
++          }
++          log.error({ projectId: project.id, taskId: next.id, err }, "Auto-queue advance failed");
++          // Bail out of this project's loop on error; try again next tick.
++          break;
++        }
+       }
++    } catch (err) {
++      if (err instanceof RuntimeExecutionError && err.category === "transport") {
++        log.warn(
++          { projectId: project.id, error: err.message },
++          "Host unavailable during auto-queue advance, skipping project",
++        );
++        continue;
++      }
++      throw err;
+     }
+   }
+ 
+@@ -1136,16 +1159,16 @@
+   }
+ }
+ 
+-function projectAdmissionFilter(
++async function projectAdmissionFilter(
+   projectId: string,
+-): ((task: TaskRow, stage: StatusTransition) => boolean) | null {
++): Promise<((task: TaskRow, stage: StatusTransition) => boolean) | null> {
+   if (!isIsolatedProjectAdmissionEnabled()) return () => true;
+   const project = findProjectById(projectId);
+   const activeTasks = [...runningTasks.values()].filter((active) => active.projectId === projectId);
+   if (activeTasks.length === 0) return () => true;
+   if (
+     !project?.parallelEnabled ||
+-    !projectSupportsTaskWorktrees(project.rootPath) ||
++    !(await projectSupportsTaskWorktrees(project.rootPath)) ||
+     activeTasks.length >= env.COORDINATOR_MAX_CONCURRENT_TASKS_PER_PROJECT
+   )
+     return null;
+@@ -1186,17 +1209,17 @@
+   }
+ }
+ 
+-function canAdmitBusyProject(projectId: string): boolean {
++async function canAdmitBusyProject(projectId: string): Promise<boolean> {
+   if (!isIsolatedProjectAdmissionEnabled()) return false;
+   const project = findProjectById(projectId);
+   if (
+     !project?.parallelEnabled ||
+-    !projectSupportsTaskWorktrees(project.rootPath) ||
+-    projectRequiresSerialExecution(project)
++    !(await projectSupportsTaskWorktrees(project.rootPath)) ||
++    (await projectRequiresSerialExecution(project))
+   )
+     return false;
+   const candidateWindow = Math.min(env.COORDINATOR_MAX_CONCURRENT_TASKS_PER_PROJECT * 5, 50);
+-  const canRun = projectAdmissionFilter(projectId);
++  const canRun = await projectAdmissionFilter(projectId);
+   if (!canRun) return false;
+   return PIPELINE.some(
+     (stage) =>
+@@ -1262,9 +1285,9 @@
+ 
+   releaseDueBlockedTasks();
+   recoverStaleInProgressTasks();
+-  processDueScheduledTasks();
++  await processDueScheduledTasks();
+   await synchronizeGitHubProjects();
+-  processAutoQueueAdvance();
++  await processAutoQueueAdvance();
+ 
+   const maxProjectLanes = env.COORDINATOR_MAX_CONCURRENT_PROJECTS;
+   const globalMaxTasks = env.COORDINATOR_MAX_CONCURRENT_TASKS;
+@@ -1276,13 +1299,17 @@
+   // Legacy branch-bound tasks without worktreePath still mutate one shared
+   // projectRoot, so those projects stay serial until the legacy task drains.
+   const projectConcurrencyCache = new Map<string, { parallel: boolean; max: number }>();
+-  function resolveProjectConcurrency(projectId: string): { parallel: boolean; max: number } {
++  async function resolveProjectConcurrency(
++    projectId: string,
++  ): Promise<{ parallel: boolean; max: number }> {
+     let cached = projectConcurrencyCache.get(projectId);
+     if (cached === undefined) {
+       const project = findProjectById(projectId);
+       const configuredParallel = project?.parallelEnabled ?? false;
+       // Mirror processAutoQueueAdvance: config OR task-state forces serial.
+-      const requiresSerialExecution = project ? projectRequiresSerialExecution(project) : false;
++      const requiresSerialExecution = project
++        ? await projectRequiresSerialExecution(project)
++        : false;
+       cached = {
+         parallel: configuredParallel && !requiresSerialExecution,
+         max:
+@@ -1304,9 +1331,14 @@
+   // Exclude busy projects before the SQL limit so they cannot hide an idle lane.
+   // The isolated-admission rollout permits only work that can run in a distinct
+   // task worktree; shared checkouts preserve project-local stage order.
+-  const excludeProjectIds = options.overlapping
+-    ? stageSemaphore.activeProjectIds().filter((projectId) => !canAdmitBusyProject(projectId))
+-    : [];
++  const excludeProjectIds: string[] = [];
++  if (options.overlapping) {
++    for (const projectId of stageSemaphore.activeProjectIds()) {
++      if (!(await canAdmitBusyProject(projectId))) {
++        excludeProjectIds.push(projectId);
++      }
++    }
++  }
+   const projectIds = listCoordinatorActionableProjectIds(maxProjectLanes, { excludeProjectIds });
+   if (projectIds.length === 0) {
+     log.debug({ overlapping: options.overlapping }, "No actionable project lanes");
+@@ -1325,13 +1357,13 @@
+ 
+   async function processProjectLane(projectId: string): Promise<void> {
+     for (const stage of PIPELINE) {
+-      const concurrency = resolveProjectConcurrency(projectId);
++      const concurrency = await resolveProjectConcurrency(projectId);
+       const parallel = concurrency.parallel;
+       const projectMax = concurrency.max;
+       const stageKey = `${projectId}:${stage.label}`;
+ 
+       const candidateWindow = Math.min(Math.max(projectMax * 5, projectMax), 50);
+-      const canRun = projectAdmissionFilter(projectId);
++      const canRun = await projectAdmissionFilter(projectId);
+       const candidates = canRun
+         ? findRunnableProjectCandidates(
+             projectId,
+@@ -1432,7 +1464,7 @@
+ 
+             // Re-read isolation after waiting for capacity; queued candidates may have changed.
+             const currentTask = isIsolatedProjectAdmissionEnabled() ? findTaskById(task.id) : task;
+-            const canRunNow = projectAdmissionFilter(projectId);
++            const canRunNow = await projectAdmissionFilter(projectId);
+             if (!currentTask || !canRunNow || !canRunNow(currentTask, stage)) {
+               log.debug(
+                 { taskId: task.id, projectId, stage: stage.label },

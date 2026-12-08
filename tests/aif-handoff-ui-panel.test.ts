@@ -1,0 +1,1007 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import { JSDOM } from 'jsdom';
+import { rpcContract, type HandoffModeView } from '../contract.ts';
+import {
+  DEFAULT_HANDOFF_SETTINGS,
+  DEFAULT_PROJECT_GIT,
+  handoffSettingsViewSchema,
+  type HandoffSettingsView,
+} from '../handoff-settings.ts';
+import {
+  handoffBlockInfoSchema,
+  handoffRunViewSchema,
+  type HandoffBlockInfo,
+  type HandoffRunView,
+  type HandoffUiStatus,
+  type HandoffWorkerChip,
+} from '../model.ts';
+import { workflowActions } from '../workflow.ts';
+import { snapshot } from './fixtures.ts';
+
+const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
+for (const key of [
+  'window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node',
+  'MutationObserver', 'getComputedStyle', 'CustomEvent', 'Event', 'NodeFilter', 'HTMLInputElement',
+]) {
+  Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
+}
+Object.defineProperty(globalThis, 'requestAnimationFrame', {
+  configurable: true,
+  value: (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0),
+});
+Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+  configurable: true,
+  value: (id: number) => clearTimeout(id),
+});
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+registerHooks({
+  load(url, context, next) {
+    return url.endsWith('.css') ? { format: 'module', source: '', shortCircuit: true } : next(url, context);
+  },
+});
+
+const { loadPluginApp, renderSlot: baseRenderSlot } = await import('@get-bb/plugin-sdk/testing/app');
+const { fireEvent, waitFor, within } = await import('@testing-library/react');
+const app = await loadPluginApp(() => import('../app.tsx'));
+
+const runBanner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
+const workflowTab = app.tabs.find(t => t.id === 'workflow')!;
+
+function assertNoUndefinedDeep(value: unknown, pathLabel = 'input'): void {
+  assert.notEqual(value, undefined, `${pathLabel} must not be undefined`);
+  if (value === null || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => assertNoUndefinedDeep(item, `${pathLabel}[${index}]`));
+    return;
+  }
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    assert.notEqual(child, undefined, `${pathLabel}.${key} must not be undefined`);
+    assertNoUndefinedDeep(child, `${pathLabel}.${key}`);
+  }
+}
+
+function renderPanelSlot(
+  registration: any,
+  props: any,
+  options: Parameters<typeof baseRenderSlot>[2] = {},
+) {
+  const checkedInputs: Array<{ method: string; input: unknown }> = [];
+  const wrappedRpc: Record<string, (...args: any[]) => any> = {};
+  for (const [method, handler] of Object.entries(options.rpc ?? {})) {
+    if (typeof handler !== 'function') continue;
+    wrappedRpc[method] = (input: unknown, ...rest: unknown[]) => {
+      assertNoUndefinedDeep(input, `rpc.${method}.input`);
+      checkedInputs.push({ method, input });
+      return (handler as (...args: any[]) => any)(input, ...rest);
+    };
+  }
+  const slot = baseRenderSlot(registration, props, {
+    ...options,
+    experimental_rpcContract: rpcContract,
+    rpc: wrappedRpc,
+  });
+  return Object.assign(slot, { checkedInputs });
+}
+
+function assertAllRpcCallsClean(slot: ReturnType<typeof renderPanelSlot>) {
+  for (const call of slot.inspection.rpcCalls) {
+    assertNoUndefinedDeep(call.input, `rpcCalls.${call.method}.input`);
+  }
+}
+
+function makeMode(patch: Partial<HandoffModeView> = {}): HandoffModeView {
+  return {
+    mode: 'active',
+    activation: 'act_1',
+    interview: false,
+    research: null,
+    reason: null,
+    planner: null,
+    previous: null,
+    localAif: null,
+    ...patch,
+  };
+}
+
+function makeBlock(patch: Partial<HandoffBlockInfo> = {}): HandoffBlockInfo {
+  return handoffBlockInfoSchema.parse({
+    errorCategory: 'unknown',
+    blockedFromStatus: 'implementing',
+    failedStage: 'implementer',
+    failedRole: 'coder',
+    blockedReason: 'Выполнение остановлено для вмешательства пользователя.',
+    retryAfter: null,
+    retryCount: 1,
+    canRetry: true,
+    canSwitchModel: true,
+    dirtyFiles: [],
+    branch: null,
+    hungCommand: null,
+    gateBlockers: [],
+    ...patch,
+  });
+}
+
+function makeWorker(patch: Partial<HandoffWorkerChip> = {}): HandoffWorkerChip {
+  return {
+    attemptId: 'att_1',
+    stage: 'implementer',
+    role: 'coder',
+    threadId: 'thr_worker_1',
+    state: 'sent',
+    modelLabel: 'gpt-5.4',
+    taskLabel: null,
+    round: 1,
+    reason: null,
+    ...patch,
+  };
+}
+
+function makeRun(patch: Partial<HandoffRunView> = {}): HandoffRunView {
+  return handoffRunViewSchema.parse({
+    id: 'task_handoff_1',
+    threadId: 'thr_run',
+    projectId: 'proj_test',
+    environmentId: 'env_test',
+    hostId: 'host_test',
+    status: 'implementing',
+    revision: 3,
+    stopping: false,
+    autoMode: true,
+    isFix: false,
+    plannerMode: 'full',
+    planPath: '.ai-factory/plans/feature.md',
+    branchName: 'feature/task-1',
+    reworkRequested: false,
+    runPlanImprove: true,
+    runPostVerify: true,
+    skipReview: false,
+    exploreEnabled: true,
+    checklistProgress: { completed: 1, total: 3 },
+    reviewIterationCount: 1,
+    maxReviewIterations: 3,
+    verifyFixAttempt: 0,
+    verifyMaxFixAttempts: 2,
+    question: null,
+    grillingStallKind: null,
+    summary: null,
+    permittedActions: [],
+    block: null,
+    manualReview: null,
+    recoveryFix: null,
+    activeWorkers: [],
+    completedSources: [],
+    ...patch,
+  });
+}
+
+function makeSettingsView(patch: Partial<HandoffSettingsView> = {}): HandoffSettingsView {
+  return handoffSettingsViewSchema.parse({
+    effective: { ...DEFAULT_HANDOFF_SETTINGS },
+    overrides: {},
+    inheritedVerify: 'normal',
+    inheritedGit: { ...DEFAULT_PROJECT_GIT },
+    gitInherited: true,
+    issues: [],
+    permissions: {
+      canEditRoles: true,
+      canEditPlanMode: true,
+      canEditCycle: true,
+      lockReason: null,
+    },
+    ...patch,
+  });
+}
+
+function baseComposerRpc(
+  getRun: () => HandoffRunView | null,
+  getMode: () => HandoffModeView = () => makeMode(),
+  extra: Record<string, (...args: any[]) => any> = {},
+) {
+  return {
+    aifMode: () => ({ projectId: 'proj_test', on: false, configured: true }),
+    handoffMode: () => getMode(),
+    handoffStatus: () => getRun(),
+    ...extra,
+  };
+}
+
+test('HandoffRunCard stepper renders all 12 HandoffUiStatus states accurately and never marks Done on blocked_external', async () => {
+  const cases: Array<{
+    status: HandoffUiStatus;
+    mode?: HandoffModeView;
+    runPatch?: Partial<HandoffRunView>;
+    expectedActiveLabel: string | null;
+    expectedBadge: RegExp;
+    doneChecked: boolean;
+  }> = [
+    {
+      status: 'grilling',
+      runPatch: { question: 'Какую базу данных использовать?' },
+      expectedActiveLabel: 'Исследование',
+      expectedBadge: /^Ждёт ответа$/,
+      doneChecked: false,
+    },
+    { status: 'backlog', expectedActiveLabel: 'План', expectedBadge: /Запуск…/, doneChecked: false },
+    { status: 'planning', expectedActiveLabel: 'План', expectedBadge: /Работает в фоне/, doneChecked: false },
+    { status: 'improve', expectedActiveLabel: 'План', expectedBadge: /Работает в фоне/, doneChecked: false },
+    {
+      status: 'plan_ready',
+      runPatch: { autoMode: true },
+      expectedActiveLabel: 'План',
+      expectedBadge: /Работает в фоне/,
+      doneChecked: false,
+    },
+    {
+      status: 'plan_ready',
+      runPatch: { autoMode: false, permittedActions: ['start_implementation'] },
+      expectedActiveLabel: 'План',
+      expectedBadge: /План готов · ждёт решения/,
+      doneChecked: false,
+    },
+    { status: 'implementing', expectedActiveLabel: 'Код', expectedBadge: /Работает в фоне/, doneChecked: false },
+    { status: 'verify', expectedActiveLabel: 'Проверка', expectedBadge: /Работает в фоне/, doneChecked: false },
+    {
+      status: 'review',
+      runPatch: { reviewIterationCount: 2, manualReview: { required: false, handoffReason: null, iteration: 2, maxIterations: 3, blockingFindings: [] } },
+      expectedActiveLabel: 'Ревью',
+      expectedBadge: /^Работает в фоне · Review 2\/3$/,
+      doneChecked: false,
+    },
+    {
+      status: 'done',
+      runPatch: { permittedActions: ['approve_done', 'request_changes'], summary: 'Все задачи выполнены.' },
+      expectedActiveLabel: 'Готово',
+      expectedBadge: /^Готово$/,
+      doneChecked: false,
+    },
+    {
+      status: 'verified',
+      mode: makeMode({ mode: 'active' }),
+      runPatch: { summary: 'Подтверждено пользователем.' },
+      expectedActiveLabel: null,
+      expectedBadge: /^Подтверждено$/,
+      doneChecked: true,
+    },
+    {
+      status: 'blocked_external',
+      runPatch: {
+        permittedActions: ['retry_from_blocked'],
+        block: makeBlock({ errorCategory: 'timeout', blockedFromStatus: 'implementing', failedStage: 'implementer' }),
+      },
+      expectedActiveLabel: 'Код',
+      expectedBadge: /Пауза · нужно решение/,
+      doneChecked: false,
+    },
+    {
+      status: 'stopped',
+      mode: makeMode({ mode: 'stopped' }),
+      runPatch: { activeWorkers: [], completedSources: [makeWorker({ state: 'completed', stage: 'implementer' })] },
+      expectedActiveLabel: 'Код',
+      expectedBadge: /^Остановлен$/,
+      doneChecked: false,
+    },
+  ];
+
+  for (const tc of cases) {
+    const run = makeRun({ status: tc.status, ...(tc.runPatch ?? {}) });
+    const mode = tc.mode ?? makeMode();
+    const slot = renderPanelSlot(runBanner, {}, {
+      pluginId: 'aif-chat',
+      composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+      rpc: baseComposerRpc(() => run, () => mode),
+    });
+    try {
+      const card = within(await slot.findByRole('region', { name: 'Run Handoff' }));
+      const badges = await card.findAllByText(tc.expectedBadge);
+      assert.ok(badges.length >= 1, `expected badge for ${tc.status}`);
+      const stepper = await card.findByRole('list', { name: 'Этапы Handoff' });
+      const steps = within(stepper).getAllByRole('listitem');
+      const activeSteps = steps.filter(li => li.getAttribute('aria-current') === 'step');
+
+      if (tc.expectedActiveLabel === null) {
+        assert.equal(activeSteps.length, 0, `${tc.status} must not highlight a single active step`);
+        assert.ok(steps.every(li => li.textContent?.includes('✓')), `${tc.status} marks all steps complete`);
+      } else {
+        assert.equal(activeSteps.length, 1, `${tc.status} must have 1 active step`);
+        assert.ok(activeSteps[0].textContent?.includes(tc.expectedActiveLabel), `${tc.status} active step`);
+        assert.equal(activeSteps[0].textContent?.includes('✓'), false, `${tc.status} active step must not have checkmark`);
+      }
+
+      const doneStep = steps.find(li => li.textContent?.includes('Готово'))!;
+      assert.ok(doneStep, `Готово step present for ${tc.status}`);
+      assert.equal(doneStep.textContent?.includes('✓'), tc.doneChecked, `${tc.status} Готово checkmark`);
+
+      if (tc.status === 'blocked_external') {
+        const planStep = steps.find(li => li.textContent?.includes('План'))!;
+        assert.ok(planStep.textContent?.includes('✓'), 'steps before blockedFromStatus keep checkmark');
+      }
+      assertAllRpcCallsClean(slot);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  }
+});
+
+test('worker chips hide raw threadId in label, keep full title on button and truncate span, and navigate split', async () => {
+  const run = makeRun({
+    status: 'implementing',
+    activeWorkers: [
+      makeWorker({
+        attemptId: 'att_active',
+        stage: 'implementer',
+        role: 'coder',
+        threadId: 'thr_worker_impl_999',
+        modelLabel: 'gpt-5.4',
+        taskLabel: 'Task 2',
+        reason: 'выполняет правку',
+      }),
+    ],
+    completedSources: [
+      makeWorker({
+        attemptId: 'att_done',
+        stage: 'planner',
+        role: 'planner',
+        threadId: 'thr_worker_plan_888',
+        state: 'completed',
+        modelLabel: 'claude-opus-4-6',
+        taskLabel: null,
+        reason: null,
+      }),
+    ],
+  });
+
+  const slot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    rpc: baseComposerRpc(() => run),
+  });
+  try {
+    const activeBtn = await slot.findByRole('button', { name: /Код · Task 2 · gpt-5\.4/ });
+    assert.equal(activeBtn.textContent?.includes('thr_'), false, 'visible chip label must not show raw thr_');
+    assert.match(activeBtn.title, /thr_worker_impl_999/);
+    assert.match(activeBtn.title, /Код · Task 2 · gpt-5\.4/);
+    assert.match(activeBtn.title, /выполняет правку/);
+
+    const truncates = [...activeBtn.querySelectorAll('span.truncate')] as HTMLElement[];
+    assert.equal(truncates.length, 2);
+    assert.equal(truncates[0].title, 'Код · Task 2 · gpt-5.4');
+    assert.equal(truncates[1].title, 'выполняет правку');
+
+    fireEvent.click(activeBtn);
+    assert.deepEqual(slot.inspection.navigateCalls[0], {
+      method: 'toThread',
+      threadId: 'thr_worker_impl_999',
+      options: { split: true },
+    });
+
+    fireEvent.click(slot.getByText('Отчёты исполнителей · 1'));
+    const historyList = await slot.findByRole('list', { name: 'Хронология исполнителей' });
+    const doneBtn = within(historyList).getByRole('button', { name: /Планировщик · claude-opus-4-6/ });
+    assert.equal(doneBtn.textContent?.includes('thr_'), false, 'history chip must not show raw thr_');
+    assert.match(doneBtn.title, /thr_worker_plan_888/);
+    assert.match(doneBtn.title, /Планировщик · claude-opus-4-6/);
+    const doneTruncate = doneBtn.querySelector('span.truncate') as HTMLElement;
+    assert.ok(doneTruncate);
+    assert.equal(doneTruncate.title, 'Планировщик · claude-opus-4-6');
+
+    fireEvent.click(doneBtn);
+    assert.deepEqual(slot.inspection.navigateCalls[1], {
+      method: 'toThread',
+      threadId: 'thr_worker_plan_888',
+      options: { split: true },
+    });
+    assertAllRpcCallsClean(slot);
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+test('Typed Recovery dirty_worktree lists files with titles, runs commit_dirty immediately, and gates stash/discard behind 2-step confirmation', async () => {
+  const fixCalls: any[] = [];
+  const run = makeRun({
+    status: 'blocked_external',
+    permittedActions: ['retry_from_blocked'],
+    block: makeBlock({
+      errorCategory: 'dirty_worktree',
+      blockedFromStatus: 'implementing',
+      canSwitchModel: false,
+      dirtyFiles: [
+        { path: 'src/nested/deep/component.tsx', staged: false, unstaged: true, untracked: false },
+        { path: 'scratch.log', staged: false, unstaged: false, untracked: true },
+      ],
+    }),
+  });
+
+  const slot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    rpc: baseComposerRpc(() => run, () => makeMode(), {
+      handoffRecoveryFix: (input: any) => {
+        fixCalls.push(input);
+        return { ...run, recoveryFix: { threadId: 'thr_fix_1', fixKind: input.fixKind, label: 'Fix', state: 'running', error: null } };
+      },
+    }),
+  });
+  try {
+    const filesBox = await slot.findByLabelText('Изменённые файлы');
+    const fileSpans = [...filesBox.querySelectorAll('span.truncate')] as HTMLElement[];
+    assert.deepEqual(fileSpans.map(s => s.title), ['src/nested/deep/component.tsx', 'scratch.log']);
+    assert.equal((fileSpans[0].parentElement as HTMLElement).title, 'src/nested/deep/component.tsx (modified)');
+    assert.equal((fileSpans[1].parentElement as HTMLElement).title, 'scratch.log (untracked)');
+
+    const stashBtn = slot.getByRole('button', { name: 'Убрать в git stash' });
+    fireEvent.click(stashBtn);
+    assert.equal(fixCalls.length, 0, 'destructive stash requires confirmation');
+    await slot.findByRole('button', { name: 'Подтвердить: Убрать в git stash' });
+    fireEvent.click(slot.getByRole('button', { name: 'Отмена' }));
+    assert.equal(slot.queryByRole('button', { name: 'Подтвердить: Убрать в git stash' }), null);
+
+    fireEvent.click(slot.getByRole('button', { name: 'Убрать в git stash' }));
+    fireEvent.click(await slot.findByRole('button', { name: 'Подтвердить: Убрать в git stash' }));
+    await waitFor(() => assert.equal(fixCalls.length, 1));
+    assert.deepEqual(fixCalls[0], {
+      threadId: 'thr_run',
+      taskId: run.id,
+      revision: run.revision,
+      fixKind: 'stash_dirty',
+      targetPaths: ['src/nested/deep/component.tsx', 'scratch.log'],
+    });
+
+    fireEvent.click(slot.getByRole('button', { name: 'Откатить грязные файлы' }));
+    assert.equal(fixCalls.length, 1, 'destructive discard requires confirmation');
+    fireEvent.click(await slot.findByRole('button', { name: 'Подтвердить: Откатить грязные файлы' }));
+    await waitFor(() => assert.equal(fixCalls.length, 2));
+    assert.equal(fixCalls[1].fixKind, 'discard_dirty');
+
+    fireEvent.click(slot.getByRole('button', { name: 'Закоммитить изменения через агента' }));
+    await waitFor(() => assert.equal(fixCalls.length, 3));
+    assert.equal(fixCalls[2].fixKind, 'commit_dirty');
+    assert.deepEqual(fixCalls[2].targetPaths, ['src/nested/deep/component.tsx', 'scratch.log']);
+    assertAllRpcCallsClean(slot);
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+test('Typed Recovery rate_limit and model_not_found expose inline failedRole picker and save+retry flow', async () => {
+  const futureIso = new Date(Date.now() + 45_000).toISOString();
+  const rateLimitRun = makeRun({
+    status: 'blocked_external',
+    permittedActions: ['retry_from_blocked'],
+    block: makeBlock({
+      errorCategory: 'rate_limit',
+      blockedFromStatus: 'implementing',
+      failedStage: 'implementer',
+      failedRole: 'coder',
+      retryAfter: futureIso,
+      canSwitchModel: true,
+    }),
+  });
+  const taskEvents: any[] = [];
+  const rateSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    rpc: baseComposerRpc(() => rateLimitRun, () => makeMode(), {
+      handoffSettings: () => makeSettingsView(),
+      handoffTaskEvent: (input: any) => {
+        taskEvents.push(input);
+        return { ...rateLimitRun, status: 'implementing', block: null };
+      },
+    }),
+  });
+  try {
+    await rateSlot.findByText(/Автоповтор через \d+ с/);
+    const roleBtn = await rateSlot.findByRole('button', { name: 'Модель роли: Кодер' });
+    assert.equal(roleBtn.getAttribute('aria-expanded'), 'false');
+    fireEvent.click(rateSlot.getByRole('button', { name: 'Сменить модель роли (Кодер) и повторить' }));
+    assert.equal(roleBtn.getAttribute('aria-expanded'), 'true');
+    await rateSlot.findByTestId('bb-provider-model-picker');
+
+    fireEvent.click(rateSlot.getByRole('button', { name: 'Повторить сейчас' }));
+    await waitFor(() => assert.equal(taskEvents.length, 1));
+    assert.equal(taskEvents[0].event, 'retry_from_blocked');
+    assertAllRpcCallsClean(rateSlot);
+  } finally {
+    rateSlot.lifecycle.unmount();
+  }
+
+  const savedSettings: any[] = [];
+  const retryEvents: any[] = [];
+  const notFoundRun = makeRun({
+    status: 'blocked_external',
+    permittedActions: ['retry_from_blocked'],
+    block: makeBlock({
+      errorCategory: 'model_not_found',
+      blockedFromStatus: 'review',
+      failedStage: 'reviewer',
+      failedRole: 'reviewer',
+      retryAfter: null,
+      canSwitchModel: true,
+    }),
+  });
+  const notFoundSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    rpc: baseComposerRpc(() => notFoundRun, () => makeMode(), {
+      handoffSettings: () => makeSettingsView(),
+      setHandoffSettings: (input: any) => {
+        savedSettings.push(input);
+        return makeSettingsView();
+      },
+      handoffTaskEvent: (input: any) => {
+        retryEvents.push(input);
+        return { ...notFoundRun, status: 'review', block: null };
+      },
+    }),
+  });
+  try {
+    const reviewerBtn = await notFoundSlot.findByRole('button', { name: 'Модель роли: Проверяющий (Review)' });
+    assert.equal(reviewerBtn.getAttribute('aria-expanded'), 'true');
+    const picker = within(await notFoundSlot.findByTestId('bb-provider-model-picker'));
+    fireEvent.change(picker.getByLabelText('Provider ID'), { target: { value: 'codex' } });
+    fireEvent.change(picker.getByLabelText('Model'), { target: { value: 'gpt-5.4' } });
+    fireEvent.change(picker.getByLabelText('Reasoning level'), { target: { value: 'high' } });
+    fireEvent.click(picker.getByRole('button', { name: 'Apply execution selection' }));
+
+    fireEvent.click(notFoundSlot.getByRole('button', { name: 'Сохранить модель и повторить' }));
+    await waitFor(() => assert.equal(retryEvents.length, 1));
+    assert.deepEqual(savedSettings[0], {
+      threadId: 'thr_run',
+      scope: 'task',
+      patch: {
+        reviewer: {
+          providerId: 'codex',
+          model: 'gpt-5.4',
+          reasoningLevel: 'high',
+          serviceTier: null,
+        },
+      },
+    });
+    assert.equal(retryEvents[0].event, 'retry_from_blocked');
+    assertAllRpcCallsClean(notFoundSlot);
+  } finally {
+    notFoundSlot.lifecycle.unmount();
+  }
+});
+
+test('Typed Recovery renders branch_drift, worker_stalled hungCommand, and verify_blocking_gate blockers', async () => {
+  const fixCalls: any[] = [];
+  const branchRun = makeRun({
+    status: 'blocked_external',
+    permittedActions: ['retry_from_blocked'],
+    block: makeBlock({
+      errorCategory: 'branch_drift',
+      blockedFromStatus: 'implementing',
+      canSwitchModel: false,
+      branch: { expected: 'feature/task-1', actual: 'main' },
+      blockedReason: 'Текущая ветка не совпадает.',
+    }),
+  });
+  const branchSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    rpc: baseComposerRpc(() => branchRun, () => makeMode(), {
+      handoffRecoveryFix: (input: any) => {
+        fixCalls.push(input);
+        return branchRun;
+      },
+    }),
+  });
+  try {
+    await branchSlot.findByText(/Ожидалась ветка «feature\/task-1», текущая — «main»/);
+    fireEvent.click(branchSlot.getByRole('button', { name: 'Вернуть ветку «feature/task-1» через агента' }));
+    await waitFor(() => assert.equal(fixCalls.length, 1));
+    assert.equal(fixCalls[0].fixKind, 'restore_branch');
+    assert.deepEqual(fixCalls[0].targetPaths, []);
+    assertAllRpcCallsClean(branchSlot);
+  } finally {
+    branchSlot.lifecycle.unmount();
+  }
+
+  const stalledRun = makeRun({
+    status: 'blocked_external',
+    permittedActions: ['retry_from_blocked'],
+    block: makeBlock({
+      errorCategory: 'worker_stalled',
+      blockedFromStatus: 'implementing',
+      hungCommand: 'npm test -- --watch',
+      blockedReason: 'Тред не отвечает 10 минут.',
+    }),
+  });
+  const stalledSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    rpc: baseComposerRpc(() => stalledRun, () => makeMode(), {
+      handoffSettings: () => makeSettingsView(),
+    }),
+  });
+  try {
+    await stalledSlot.findByText('npm test -- --watch', { selector: 'code' });
+    assert.ok(stalledSlot.getAllByText(/Зависшая команда:/).length >= 1);
+    assertAllRpcCallsClean(stalledSlot);
+  } finally {
+    stalledSlot.lifecycle.unmount();
+  }
+
+  const gateEvents: any[] = [];
+  const gateRun = makeRun({
+    status: 'blocked_external',
+    permittedActions: ['retry_from_blocked'],
+    block: makeBlock({
+      errorCategory: 'verify_blocking_gate',
+      blockedFromStatus: 'verify',
+      failedStage: 'verifier',
+      failedRole: 'verifier',
+      gateBlockers: [
+        { id: 'B1', severity: 'error', file: 'server.ts', summary: 'Missing input validation' },
+      ],
+    }),
+  });
+  const gateSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    rpc: baseComposerRpc(() => gateRun, () => makeMode(), {
+      handoffSettings: () => makeSettingsView(),
+      handoffTaskEvent: (input: any) => {
+        gateEvents.push(input);
+        return gateRun;
+      },
+    }),
+  });
+  try {
+    await gateSlot.findByText('[B1]');
+    await gateSlot.findByText('server.ts');
+    await gateSlot.findByText(/: Missing input validation/);
+    fireEvent.change(gateSlot.getByLabelText('Комментарий к восстановлению'), { target: { value: 'Исправь валидацию' } });
+    fireEvent.click(gateSlot.getByRole('button', { name: 'Отправить в доработку кодеру' }));
+    await waitFor(() => assert.equal(gateEvents.length, 1));
+    assert.equal(gateEvents[0].event, 'retry_from_blocked');
+    assert.equal(gateEvents[0].comment, 'Исправь валидацию');
+
+    fireEvent.click(gateSlot.getByRole('button', { name: 'Перезапустить Verify' }));
+    await waitFor(() => assert.equal(gateEvents.length, 2));
+    assert.equal(gateEvents[1].event, 'retry_from_blocked');
+    assertAllRpcCallsClean(gateSlot);
+  } finally {
+    gateSlot.lifecycle.unmount();
+  }
+});
+
+test('plan_ready, done, review manual gate, and grilling stall quick actions dispatch expected RPCs and preserve draft', async () => {
+  const events: any[] = [];
+  const enabledCalls: any[] = [];
+
+  const readyRun = makeRun({
+    status: 'plan_ready',
+    autoMode: false,
+    permittedActions: ['start_implementation', 'fast_fix', 'request_replanning'],
+  });
+  const readySlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    rpc: baseComposerRpc(() => readyRun, () => makeMode(), {
+      handoffTaskEvent: (input: any) => {
+        events.push(input);
+        return readyRun;
+      },
+    }),
+  });
+  try {
+    const fastFixBtn = await readySlot.findByRole('button', { name: 'Исправить план (Fast Fix)' }) as HTMLButtonElement;
+    const replanBtn = readySlot.getByRole('button', { name: 'Вернуть на планирование' }) as HTMLButtonElement;
+    assert.equal(fastFixBtn.disabled, true);
+    assert.equal(replanBtn.disabled, true);
+
+    fireEvent.change(readySlot.getByLabelText('Комментарий к плану'), { target: { value: 'Добавь тест на 404' } });
+    assert.equal(fastFixBtn.disabled, false);
+    fireEvent.click(fastFixBtn);
+    await waitFor(() => assert.equal(events.length, 1));
+    assert.equal(events[0].event, 'fast_fix');
+    assert.equal(events[0].comment, 'Добавь тест на 404');
+
+    fireEvent.change(readySlot.getByLabelText('Комментарий к плану'), { target: { value: 'Нужен другой подход' } });
+    fireEvent.click(replanBtn);
+    await waitFor(() => assert.equal(events.length, 2));
+    assert.equal(events[1].event, 'request_replanning');
+    assert.equal(events[1].comment, 'Нужен другой подход');
+
+    fireEvent.click(readySlot.getByRole('button', { name: 'Начать реализацию' }));
+    await waitFor(() => assert.equal(events.length, 3));
+    assert.equal(events[2].event, 'start_implementation');
+    assert.equal(events[2].comment, null);
+    assertAllRpcCallsClean(readySlot);
+  } finally {
+    readySlot.lifecycle.unmount();
+  }
+
+  events.length = 0;
+  const doneRun = makeRun({
+    status: 'done',
+    permittedActions: ['approve_done', 'request_changes'],
+    summary: 'Готово к проверке.',
+  });
+  const doneSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: {
+      scope: { kind: 'thread', threadId: 'thr_run' },
+      selection: { providerId: 'codex', model: 'gpt-5.4', reasoningLevel: 'high' },
+    },
+    rpc: baseComposerRpc(() => doneRun, () => makeMode(), {
+      handoffTaskEvent: (input: any) => {
+        events.push(input);
+        return doneRun;
+      },
+      enableHandoff: (input: any) => {
+        enabledCalls.push(input);
+        return makeMode({ mode: 'armed' });
+      },
+    }),
+  });
+  try {
+    const commitCheckbox = await doneSlot.findByRole('checkbox', { name: 'Создать коммит при подтверждении' });
+    fireEvent.click(commitCheckbox);
+    fireEvent.click(doneSlot.getByRole('button', { name: 'Подтвердить результат' }));
+    await waitFor(() => assert.equal(events.length, 1));
+    assert.equal(events[0].event, 'approve_done');
+    assert.equal(events[0].commitOnApprove, true);
+
+    fireEvent.change(doneSlot.getByLabelText('Комментарий к результату'), { target: { value: 'Поправь типы' } });
+    fireEvent.click(doneSlot.getByRole('button', { name: 'Запросить изменения' }));
+    await waitFor(() => assert.equal(events.length, 2));
+    assert.equal(events[1].event, 'request_changes');
+    assert.equal(events[1].comment, 'Поправь типы');
+
+    fireEvent.click(doneSlot.getByRole('button', { name: 'Повторить цикл Handoff' }));
+    await waitFor(() => assert.equal(enabledCalls.length, 1));
+    assert.equal(events[2].event, 'approve_done');
+    assert.equal(enabledCalls[0].threadId, 'thr_run');
+    assert.equal(enabledCalls[0].previous.model, 'gpt-5.4');
+    assertAllRpcCallsClean(doneSlot);
+  } finally {
+    doneSlot.lifecycle.unmount();
+  }
+
+  events.length = 0;
+  const reviewRun = makeRun({
+    status: 'review',
+    permittedActions: ['request_review_changes', 'complete_review'],
+    manualReview: {
+      required: true,
+      handoffReason: 'max_iterations',
+      iteration: 3,
+      maxIterations: 3,
+      blockingFindings: [{ id: 'R1', source: 'code_review', text: 'Null deref in handler' }],
+    },
+  });
+  const reviewSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    rpc: baseComposerRpc(() => reviewRun, () => makeMode(), {
+      handoffTaskEvent: (input: any) => {
+        events.push(input);
+        return reviewRun;
+      },
+    }),
+  });
+  try {
+    await reviewSlot.findByText('Достигнут лимит итераций автоматического ревью.');
+    await reviewSlot.findByText('[R1] Ревью кода');
+    await reviewSlot.findByText(/Null deref in handler/);
+    fireEvent.click(reviewSlot.getByRole('button', { name: 'Отправить на доработку' }));
+    await waitFor(() => assert.equal(events.length, 1));
+    assert.equal(events[0].event, 'request_review_changes');
+    fireEvent.click(reviewSlot.getByRole('button', { name: 'Принять без доработки' }));
+    await waitFor(() => assert.equal(events.length, 2));
+    assert.equal(events[1].event, 'complete_review');
+    assertAllRpcCallsClean(reviewSlot);
+  } finally {
+    reviewSlot.lifecycle.unmount();
+  }
+
+  const grillingRun = makeRun({
+    status: 'grilling',
+    grillingStallKind: 'missing_brief_or_question',
+  });
+  const grillingSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_run' }, text: 'Черновик следующей задачи' },
+    rpc: baseComposerRpc(() => grillingRun, () => makeMode({ mode: 'grilling' })),
+  });
+  try {
+    fireEvent.click(await grillingSlot.findByRole('button', { name: 'Завершить интервью и собрать план' }));
+    await waitFor(() => assert.equal(grillingSlot.inspection.composer.submits.length, 1));
+    assert.equal(grillingSlot.inspection.composer.text, 'Черновик следующей задачи');
+    assertAllRpcCallsClean(grillingSlot);
+  } finally {
+    grillingSlot.lifecycle.unmount();
+  }
+});
+
+test('useActionLock prevents double synchronous clicks, displays RPC errors in alert, and unlocks in finally', async () => {
+  for (const scenario of [
+    {
+      status: 'plan_ready' as const,
+      autoMode: false,
+      permittedActions: ['start_implementation'] as const,
+      buttonName: 'Начать реализацию',
+      expectedEvent: 'start_implementation',
+    },
+    {
+      status: 'done' as const,
+      autoMode: true,
+      permittedActions: ['approve_done'] as const,
+      buttonName: 'Подтвердить результат',
+      expectedEvent: 'approve_done',
+    },
+  ]) {
+    let calls = 0;
+    let rejectFirst!: (err: Error) => void;
+    const run = makeRun({
+      status: scenario.status,
+      autoMode: scenario.autoMode,
+      permittedActions: [...scenario.permittedActions],
+    });
+    const slot = renderPanelSlot(runBanner, {}, {
+      pluginId: 'aif-chat',
+      composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+      rpc: baseComposerRpc(() => run, () => makeMode(), {
+        handoffTaskEvent: (input: any) => {
+          calls++;
+          assert.equal(input.event, scenario.expectedEvent);
+          if (calls === 1) {
+            return new Promise((_resolve, reject) => {
+              rejectFirst = reject;
+            });
+          }
+          return run;
+        },
+      }),
+    });
+    try {
+      const btn = await slot.findByRole('button', { name: scenario.buttonName }) as HTMLButtonElement;
+      fireEvent.click(btn);
+      fireEvent.click(btn);
+      assert.equal(
+        slot.inspection.rpcCalls.filter(c => c.method === 'handoffTaskEvent').length,
+        1,
+        `${scenario.expectedEvent}: two synchronous clicks must send only 1 RPC call`,
+      );
+      await waitFor(() => assert.equal(calls, 1));
+      await waitFor(() => assert.equal(btn.disabled, true));
+
+      rejectFirst(new Error('Revision conflict on server'));
+      const alert = await slot.findByRole('alert');
+      assert.match(alert.textContent!, /Revision conflict on server/);
+      await waitFor(() => assert.equal(btn.disabled, false));
+
+      fireEvent.click(btn);
+      await waitFor(() => assert.equal(calls, 2));
+      assertAllRpcCallsClean(slot);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  }
+});
+
+test('HandoffSettingsForm respects granular permissions flags, shows lockReason, and saves role changes', async () => {
+  const s = snapshot();
+  s.actions = workflowActions(s);
+  const lockReason = 'Структура цикла и режим плана зафиксированы для текущего Run; модели ролей доступны для смены на паузе.';
+  const settingsCalls: any[] = [];
+  let currentSettings = makeSettingsView({
+    permissions: {
+      canEditRoles: true,
+      canEditPlanMode: false,
+      canEditCycle: false,
+      lockReason,
+    },
+  });
+
+  const slot = renderPanelSlot(workflowTab as any, { threadId: 'thr_run', environment: { id: 'env_test' } }, {
+    rpc: {
+      status: () => s,
+      delegation: () => ({
+        choice: { mode: 'self' },
+        research: { mode: 'self' },
+        research2: { mode: 'self' },
+        research3: { mode: 'self' },
+        verify: { mode: 'self' },
+        review: { mode: 'self' },
+        checkersEnabled: { verify: true, review: true },
+        configured: true,
+        foreign: null,
+        error: null,
+        providers: [{ id: 'codex', name: 'Codex' }],
+        defaults: null,
+        appliedDefaults: null,
+        children: [],
+      }),
+      workflowMode: () => ({
+        projectId: 'proj_test',
+        mode: 'handoff',
+        scopeKey: 'project:proj_test',
+        scopeLevel: 'project',
+        scopeLabel: 'demo',
+        inherited: false,
+        projectMode: 'handoff',
+      }),
+      handoffSettings: () => currentSettings,
+      setHandoffSettings: (input: any) => {
+        settingsCalls.push(input);
+        currentSettings = makeSettingsView({
+          ...currentSettings,
+          effective: { ...currentSettings.effective, ...input.patch },
+        });
+        return currentSettings;
+      },
+      chipScoring: () => ({
+        connection: null,
+        enabled: false,
+        suggestFromContext: false,
+        source: 'manual',
+        catalogName: null,
+        catalogAvailable: false,
+        catalogNames: [],
+        manualKeySet: false,
+        lastError: null,
+        lastScoredAt: null,
+        lastRequestAt: null,
+      }),
+    },
+  });
+  try {
+    fireEvent.click(await slot.findByRole('tab', { name: /Настройки/ }));
+    const cycle = within(await slot.findByRole('region', { name: 'Цикл Handoff' }));
+    const statusCallout = await cycle.findByRole('status');
+    assert.equal(statusCallout.textContent, lockReason);
+
+    const planGroup = within(cycle.getByRole('group', { name: 'Уровень плана' }));
+    for (const btn of planGroup.getAllByRole('button') as HTMLButtonElement[]) {
+      assert.equal(btn.disabled, true);
+    }
+    const controlGroup = within(cycle.getByRole('group', { name: 'Управление' }));
+    for (const btn of controlGroup.getAllByRole('button') as HTMLButtonElement[]) {
+      assert.equal(btn.disabled, true);
+    }
+
+    fireEvent.click(cycle.getByRole('button', { name: /^Improve/ }));
+    const improveToggle = cycle.getByRole('checkbox', { name: /Включить Improve/ }) as HTMLInputElement;
+    assert.equal(improveToggle.disabled, true);
+
+    fireEvent.click(cycle.getByRole('button', { name: /^Git/ }));
+    const gitGroup = within(cycle.getByRole('group', { name: 'Источник настроек Git' }));
+    for (const btn of gitGroup.getAllByRole('button') as HTMLButtonElement[]) {
+      assert.equal(btn.disabled, true);
+    }
+
+    const plannerBtn = cycle.getByRole('button', { name: 'Планировщик' }) as HTMLButtonElement;
+    assert.equal(plannerBtn.disabled, false);
+    fireEvent.click(plannerBtn);
+    const picker = within(await cycle.findByTestId('bb-provider-model-picker'));
+    fireEvent.change(picker.getByLabelText('Provider ID'), { target: { value: 'codex' } });
+    fireEvent.change(picker.getByLabelText('Model'), { target: { value: 'gpt-5.4' } });
+    fireEvent.click(picker.getByRole('button', { name: 'Apply execution selection' }));
+
+    fireEvent.click(cycle.getByRole('button', { name: 'Сохранить' }));
+    await waitFor(() => assert.equal(settingsCalls.length, 1));
+    assert.deepEqual(settingsCalls[0], {
+      threadId: 'thr_run',
+      scope: 'project',
+      patch: {
+        planner: {
+          providerId: 'codex',
+          model: 'gpt-5.4',
+          reasoningLevel: 'high',
+          serviceTier: null,
+        },
+      },
+    });
+    assertAllRpcCallsClean(slot);
+  } finally {
+    slot.lifecycle.unmount();
+    window.sessionStorage.clear();
+  }
+});

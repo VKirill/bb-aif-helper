@@ -1,7 +1,7 @@
 // Parses `## Tasks` checklists from AI Factory plans and packs pending tasks
 // into parallel groups: explicit and phase-implied dependencies, file overlap
 // and solo tasks (commit/deploy markers, unclear file sets) decide the packing.
-import { markdownOutsideFences } from './handoff-commands.ts';
+import { markdownOutsideFences } from './markdown-fences.ts';
 
 export type PlanTaskKind = 'code' | 'commit' | 'deploy';
 

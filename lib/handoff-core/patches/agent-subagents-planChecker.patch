@@ -1,0 +1,47 @@
+--- a/packages/agent/src/subagents/planChecker.ts
++++ b/lib/handoff-core/agent/subagents/planChecker.ts
+@@ -54,7 +54,7 @@
+   // Same branch-restore contract as implementer/reviewer: must run before any
+   // repo read or plan persist. BranchIsolationError → blocked_external.
+   if (task.branchName && !task.isFix) {
+-    restorePersistedBranch({
++    await restorePersistedBranch({
+       projectRoot,
+       taskId,
+       persistedBranchName: task.branchName,
+@@ -82,7 +82,7 @@
+         { taskId, convertedItems: convertible },
+         "Converted plain bullets to checkboxes locally — skipping plan-checker agent",
+       );
+-      persistTaskPlanForTask({
++      await persistTaskPlanForTask({
+         taskId,
+         planText: locallyConverted,
+         projectRoot,
+@@ -125,7 +125,7 @@
+ 
+   // Post-run drift check: subagent must not have switched HEAD.
+   if (task.branchName && !task.isFix) {
+-    assertCurrentBranch(projectRoot, task.branchName);
++    await assertCurrentBranch(projectRoot, task.branchName);
+   }
+ 
+   const normalizedPlan = normalizeMarkdownFence(resultText);
+@@ -153,7 +153,7 @@
+     const fallback = convertBulletsToCheckboxes(task.plan);
+     if (hasChecklistItems(fallback)) {
+       log.info({ taskId }, "Local fallback conversion succeeded — saving converted plan");
+-      persistTaskPlanForTask({
++      await persistTaskPlanForTask({
+         taskId,
+         planText: fallback,
+         projectRoot,
+@@ -168,7 +168,7 @@
+     return;
+   }
+ 
+-  persistTaskPlanForTask({
++  await persistTaskPlanForTask({
+     taskId,
+     planText: normalizedPlan,
+     projectRoot,

@@ -1,0 +1,409 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, relative, resolve, sep } from "node:path";
+import type { ExperimentalHostRpcHandlers } from "@get-bb/plugin-sdk";
+import {
+  assertCurrentBranch,
+  assertWorkingTreeClean,
+  branchExists,
+  buildTaskWorktreePath,
+  countCommitsBetween,
+  describeDirtyWorkingTree,
+  ensureFeatureBranch,
+  ensureTaskWorktree,
+  getCurrentBranch,
+  getHeadCommitSha,
+  isBranchIsolationError,
+  isGitRepo,
+  projectSupportsTaskWorktrees,
+  projectUsesSharedBranchIsolation,
+  restorePersistedBranch,
+  validateBranchName,
+  workingTreeClean,
+} from "../shared/gitIsolation.js";
+import { getProjectConfig } from "../shared/projectConfig.js";
+import { getCanonicalPlanPath, syncPlanTextToCanonicalFile } from "../shared/planFile.js";
+import { writeHandoffLog } from "./log-sink.js";
+import type {
+  DirtyFileEntry,
+  HwaError,
+  HwaHostContract,
+  HwaMethodName,
+  HwaResult,
+} from "./host-contract.js";
+
+const GIT_STATUS_TIMEOUT_MS = 30_000;
+const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Disable interactive Git credential/terminal prompts for the duration of a synchronous host call.
+ */
+export function withNonInteractiveGit<T>(fn: () => T): T {
+  const prevPrompt = process.env.GIT_TERMINAL_PROMPT;
+  const prevGcm = process.env.GCM_INTERACTIVE;
+  process.env.GIT_TERMINAL_PROMPT = "0";
+  process.env.GCM_INTERACTIVE = "never";
+  try {
+    return fn();
+  } finally {
+    if (prevPrompt === undefined) {
+      delete process.env.GIT_TERMINAL_PROMPT;
+    } else {
+      process.env.GIT_TERMINAL_PROMPT = prevPrompt;
+    }
+    if (prevGcm === undefined) {
+      delete process.env.GCM_INTERACTIVE;
+    } else {
+      process.env.GCM_INTERACTIVE = prevGcm;
+    }
+  }
+}
+
+/**
+ * Parse `git status --porcelain=v1 -z --untracked-files=all` into structured entries.
+ */
+export function parsePorcelainDirtyFiles(projectRoot: string): DirtyFileEntry[] {
+  if (!projectRoot || !isAbsolute(projectRoot) || !existsSync(projectRoot)) {
+    return [];
+  }
+
+  let stdout = "";
+  try {
+    stdout = execFileSync(
+      "git",
+      ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      {
+        cwd: projectRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: GIT_STATUS_TIMEOUT_MS,
+      },
+    );
+  } catch {
+    return [];
+  }
+
+  if (!stdout) return [];
+
+  const entries: DirtyFileEntry[] = [];
+  // Do not trim: leading space on the first `XY path` entry is meaningful.
+  const records = stdout.split("\0");
+  for (let i = 0; i < records.length; i += 1) {
+    const record = records[i];
+    if (!record || record.length < 4) continue;
+
+    const x = record[0]!;
+    const y = record[1]!;
+    const filePath = record.slice(3);
+    if (!filePath) continue;
+    if (x === "!" && y === "!") continue;
+
+    // Under `-z`, renames/copies emit `XY new_path\0old_path\0`.
+    if (x === "R" || x === "C" || y === "R" || y === "C") {
+      i += 1;
+    }
+
+    if (x === "?" && y === "?") {
+      entries.push({
+        path: filePath,
+        staged: false,
+        unstaged: false,
+        untracked: true,
+      });
+      continue;
+    }
+
+    entries.push({
+      path: filePath,
+      staged: x !== " " && x !== "?",
+      unstaged: y !== " " && y !== "?",
+      untracked: false,
+    });
+  }
+
+  return entries;
+}
+
+function assertAbsoluteProjectRoot(projectRoot: string): void {
+  if (!projectRoot || !isAbsolute(projectRoot)) {
+    throw new Error(`projectRoot must be an absolute path: ${projectRoot}`);
+  }
+}
+
+function safeGetCurrentBranch(projectRoot: string): string | null {
+  try {
+    if (!projectRoot || !isAbsolute(projectRoot) || !existsSync(projectRoot)) {
+      return null;
+    }
+    return getCurrentBranch(projectRoot);
+  } catch {
+    return null;
+  }
+}
+
+function isStrictlyInsideRoot(realRoot: string, realTarget: string): boolean {
+  const rel = relative(realRoot, realTarget);
+  if (!rel || rel === ".") return false;
+  if (rel === ".." || rel.startsWith(`..${sep}`)) return false;
+  return !isAbsolute(rel);
+}
+
+function resolveContainedPath(projectRoot: string, targetPath: string): string | null {
+  assertAbsoluteProjectRoot(projectRoot);
+  const realRoot = realpathSync(projectRoot);
+  if (!statSync(realRoot).isDirectory()) {
+    throw new Error(`projectRoot must be an existing directory: ${projectRoot}`);
+  }
+
+  const candidate = resolve(realRoot, targetPath);
+  let realTarget: string;
+  try {
+    realTarget = realpathSync(candidate);
+  } catch {
+    return null;
+  }
+
+  return isStrictlyInsideRoot(realRoot, realTarget) ? realTarget : null;
+}
+
+function toHwaError(err: unknown): HwaError {
+  if (isBranchIsolationError(err)) {
+    const rawActual = (err as { actualBranch?: unknown }).actualBranch;
+    const actualBranch =
+      typeof rawActual === "string" || rawActual === null
+        ? rawActual
+        : safeGetCurrentBranch(err.projectRoot);
+    return {
+      type: "branch_isolation",
+      kind: err.kind,
+      message: err.message,
+      branchName: err.branchName,
+      actualBranch,
+      projectRoot: err.projectRoot,
+      dirtyFiles: parsePorcelainDirtyFiles(err.projectRoot),
+    };
+  }
+
+  if (err instanceof Error) {
+    return {
+      type: "error",
+      name: err.name || "Error",
+      message: err.message,
+    };
+  }
+
+  return {
+    type: "error",
+    name: "Error",
+    message: String(err),
+  };
+}
+
+function runGuarded<T>(method: HwaMethodName, fn: () => T): HwaResult<T> {
+  const startedAt = Date.now();
+  try {
+    const value = withNonInteractiveGit(fn);
+    writeHandoffLog("debug", "[handoff:host]", method, {
+      elapsedMs: Date.now() - startedAt,
+      outcome: "ok",
+    });
+    return { ok: true, value };
+  } catch (err) {
+    const error = withNonInteractiveGit(() => toHwaError(err));
+    writeHandoffLog("debug", "[handoff:host]", method, {
+      elapsedMs: Date.now() - startedAt,
+      outcome: error.type,
+      ...(error.type === "branch_isolation" ? { kind: error.kind } : { name: error.name }),
+    });
+    return { ok: false, error };
+  }
+}
+
+export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
+  hwaIsGitRepo: (input) =>
+    runGuarded("hwaIsGitRepo", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      return isGitRepo(input.projectRoot);
+    }),
+
+  hwaGetCurrentBranch: (input) =>
+    runGuarded("hwaGetCurrentBranch", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      return getCurrentBranch(input.projectRoot);
+    }),
+
+  hwaGetHeadCommitSha: (input) =>
+    runGuarded("hwaGetHeadCommitSha", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      return getHeadCommitSha(input.projectRoot);
+    }),
+
+  hwaCountCommitsBetween: (input) =>
+    runGuarded("hwaCountCommitsBetween", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      return countCommitsBetween(input.projectRoot, input.baseSha, input.headSha);
+    }),
+
+  hwaBranchExists: (input) =>
+    runGuarded("hwaBranchExists", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      return branchExists(input.projectRoot, input.branchName);
+    }),
+
+  hwaWorkingTreeClean: (input) =>
+    runGuarded("hwaWorkingTreeClean", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      return workingTreeClean(input.projectRoot);
+    }),
+
+  hwaDescribeDirtyWorkingTree: (input) =>
+    runGuarded("hwaDescribeDirtyWorkingTree", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      return describeDirtyWorkingTree(input.projectRoot);
+    }),
+
+  hwaProjectUsesSharedBranchIsolation: (input) =>
+    runGuarded("hwaProjectUsesSharedBranchIsolation", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      return projectUsesSharedBranchIsolation(input.projectRoot);
+    }),
+
+  hwaProjectSupportsTaskWorktrees: (input) =>
+    runGuarded("hwaProjectSupportsTaskWorktrees", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      return projectSupportsTaskWorktrees(input.projectRoot);
+    }),
+
+  hwaAssertWorkingTreeClean: (input) =>
+    runGuarded("hwaAssertWorkingTreeClean", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      assertWorkingTreeClean(input.projectRoot, input.branchName);
+      return null;
+    }),
+
+  hwaAssertCurrentBranch: (input) =>
+    runGuarded("hwaAssertCurrentBranch", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      assertCurrentBranch(input.projectRoot, input.expected);
+      return null;
+    }),
+
+  hwaValidateBranchName: (input) =>
+    runGuarded("hwaValidateBranchName", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      validateBranchName(input.projectRoot, input.branchName);
+      return null;
+    }),
+
+  hwaEnsureFeatureBranch: (input) =>
+    runGuarded("hwaEnsureFeatureBranch", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      const res = ensureFeatureBranch(input);
+      return {
+        action: res.action,
+        branchName: res.branchName,
+        reason: res.reason ?? null,
+      };
+    }),
+
+  hwaRestorePersistedBranch: (input) =>
+    runGuarded("hwaRestorePersistedBranch", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      restorePersistedBranch(input);
+      return null;
+    }),
+
+  hwaEnsureTaskWorktree: (input) =>
+    runGuarded("hwaEnsureTaskWorktree", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      const res = ensureTaskWorktree(input);
+      return {
+        action: res.action,
+        branchName: res.branchName,
+        worktreePath: res.worktreePath,
+        reason: res.reason ?? null,
+      };
+    }),
+
+  hwaBuildTaskWorktreePath: (input) =>
+    runGuarded("hwaBuildTaskWorktreePath", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      return buildTaskWorktreePath(input.projectRoot, input.branchName, input.taskId);
+    }),
+
+  hwaGetProjectConfig: (input) =>
+    runGuarded("hwaGetProjectConfig", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      const cfg = getProjectConfig(input.projectRoot);
+      return {
+        ...cfg,
+        task_defaults: {
+          autoMode: cfg.task_defaults.autoMode ?? null,
+          plannerMode: cfg.task_defaults.plannerMode ?? null,
+          skipReview: cfg.task_defaults.skipReview ?? null,
+          useSubagents: cfg.task_defaults.useSubagents ?? null,
+          planTests: cfg.task_defaults.planTests ?? null,
+          maxReviewIterations: cfg.task_defaults.maxReviewIterations ?? null,
+        },
+      };
+    }),
+
+  hwaGetCanonicalPlanPath: (input) =>
+    runGuarded("hwaGetCanonicalPlanPath", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      return getCanonicalPlanPath({
+        projectRoot: input.projectRoot,
+        isFix: input.isFix,
+        planPath: input.planPath ?? undefined,
+      });
+    }),
+
+  hwaSyncPlanText: (input) =>
+    runGuarded("hwaSyncPlanText", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      return syncPlanTextToCanonicalFile({
+        projectRoot: input.projectRoot,
+        isFix: input.isFix,
+        planPath: input.planPath ?? undefined,
+        planText: input.planText,
+      });
+    }),
+
+  hwaFileExists: (input) =>
+    runGuarded("hwaFileExists", () => {
+      const realTarget = resolveContainedPath(input.projectRoot, input.targetPath);
+      if (!realTarget) return false;
+      return existsSync(realTarget);
+    }),
+
+  hwaReadTextFile: (input) =>
+    runGuarded("hwaReadTextFile", () => {
+      const realTarget = resolveContainedPath(input.projectRoot, input.targetPath);
+      if (!realTarget) return null;
+      const st = statSync(realTarget);
+      if (!st.isFile()) return null;
+      if (st.size > MAX_TEXT_FILE_BYTES) {
+        throw new Error(`File exceeds 2 MiB limit (${st.size} bytes).`);
+      }
+      return readFileSync(realTarget, "utf8");
+    }),
+
+  hwaGitStatus: (input) =>
+    runGuarded("hwaGitStatus", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      if (!isGitRepo(input.projectRoot)) {
+        return {
+          isRepo: false,
+          branch: null,
+          headSha: null,
+          dirtyFiles: [],
+        };
+      }
+      return {
+        isRepo: true,
+        branch: getCurrentBranch(input.projectRoot),
+        headSha: getHeadCommitSha(input.projectRoot),
+        dirtyFiles: parsePorcelainDirtyFiles(input.projectRoot),
+      };
+    }),
+};

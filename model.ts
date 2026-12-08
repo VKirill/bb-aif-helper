@@ -1,17 +1,10 @@
 import { z } from 'zod';
+import { dirtyFileEntrySchema, type DirtyFileEntry } from './lib/handoff-core/seam/host-contract.ts';
+import { TASK_STATUSES } from './lib/handoff-core/shared/types.ts';
+
+export { dirtyFileEntrySchema, type DirtyFileEntry };
 
 export const phaseSchema = z.enum(['unknown', 'explore', 'plan', 'improve', 'implement', 'verify', 'fix', 'done']);
-export const handoffPhaseSchema = z.enum(['grilling', 'planning', 'improving', 'plan_ready', 'implementing', 'verify', 'review', 'done', 'verified', 'stopped']);
-export const handoffRunSchema = z.object({
-  id: z.string(), threadId: z.string(), projectId: z.string(), environmentId: z.string(), hostId: z.string(),
-  branch: z.string().nullable(), request: z.string(), contextRefs: z.array(z.string()), constraints: z.array(z.string()),
-  phase: handoffPhaseSchema, revision: z.number(), base: z.string().nullable(), planVersion: z.string().nullable(),
-  candidate: z.string().nullable(), acceptedVersion: z.string().nullable(), taskId: z.string().nullable(),
-  improveRound: z.number(), verifyRound: z.number(), reviewRound: z.number(),
-  improveLimit: z.number(), verifyLimit: z.number(), reviewLimit: z.number(),
-  question: z.string().nullable(), reason: z.string().nullable(), stopping: z.boolean(),
-});
-export type HandoffRun = z.infer<typeof handoffRunSchema>;
 
 export const requestSchema = z.object({
   threadId: z.string().min(1).max(200),
@@ -179,3 +172,223 @@ export function modelSpec(c: Extract<DelegationChoice, { mode: 'bb' }>) {
 
 // Skills this plugin ships to agents (package.json bb.skills); their chips need no AI Factory install.
 export const PLUGIN_SKILLS = ['aif-chat', 'aif-scout'] as const;
+
+// ── lee-to/aif-handoff UI & RPC contract schemas (strict JSON, no undefined output fields) ──
+
+export const aifHandoffCoreStatusSchema = z.enum(TASK_STATUSES);
+export type AifHandoffCoreStatus = z.infer<typeof aifHandoffCoreStatusSchema>;
+
+export const handoffUiStatusSchema = z.enum([
+  'grilling',
+  ...TASK_STATUSES,
+  'stopped',
+]);
+export type HandoffUiStatus = z.infer<typeof handoffUiStatusSchema>;
+
+export const handoffErrorCategorySchema = z.enum([
+  // 1) RuntimeExecutionError.category (lib/handoff-core/runtime/errors.ts)
+  'rate_limit',
+  'auth',
+  'permission',
+  'timeout',
+  'stream',
+  'transport',
+  'model_not_found',
+  'context_length',
+  'content_filter',
+  // 2) BranchIsolationError.kind (lib/handoff-core/shared/gitIsolation.ts)
+  'dirty_worktree',
+  'branch_drift',
+  'branch_missing',
+  'base_branch_unavailable',
+  'base_update_failed',
+  'git_checkout_or_create_failed',
+  'git_repo_invalid',
+  // 3) StageManualBlockError & BB Thread lifecycle & verify gate
+  'spawn_rejected',
+  'worker_stalled',
+  'worker_deleted',
+  'verify_blocking_gate',
+  'verify_invalid_gate',
+  'verify_remediation_failed',
+  'plan_missing_or_invalid',
+  'grilling_interrupted',
+  'unknown',
+]);
+export type HandoffErrorCategory = z.infer<typeof handoffErrorCategorySchema>;
+
+export const handoffRecoveryFixKindSchema = z.enum([
+  'commit_dirty',
+  'stash_dirty',
+  'discard_dirty',
+  'restore_branch',
+  'repair_git_head',
+]);
+export type HandoffRecoveryFixKind = z.infer<typeof handoffRecoveryFixKindSchema>;
+
+export const handoffFailedStageSchema = z.enum([
+  'grilling',
+  'planner',
+  'improver',
+  'plan-checker',
+  'implementer',
+  'verifier',
+  'verify-fix',
+  'reviewer',
+  'security-sidecar',
+  'review-gate',
+  'fast-fix',
+]);
+export type HandoffFailedStage = z.infer<typeof handoffFailedStageSchema>;
+
+export const handoffRoleKeySchema = z.enum([
+  'exploreModel',
+  'planner',
+  'improveModel',
+  'coder',
+  'fixerModel',
+  'fixerStrongModel',
+  'verifier',
+  'reviewer',
+  'securityModel',
+]);
+export type HandoffRoleKey = z.infer<typeof handoffRoleKeySchema>;
+
+export const handoffBlockGateBlockerSchema = z.object({
+  id: z.string(),
+  severity: z.enum(['error', 'warning']),
+  file: z.string().nullable(),
+  summary: z.string(),
+});
+export type HandoffBlockGateBlocker = z.infer<typeof handoffBlockGateBlockerSchema>;
+
+export const handoffBlockInfoSchema = z.object({
+  errorCategory: handoffErrorCategorySchema,
+  blockedFromStatus: aifHandoffCoreStatusSchema,
+  failedStage: handoffFailedStageSchema,
+  failedRole: handoffRoleKeySchema,
+  blockedReason: z.string(),
+  retryAfter: z.string().nullable(),
+  retryCount: z.number().int().nonnegative(),
+  canRetry: z.boolean(),
+  canSwitchModel: z.boolean(),
+  dirtyFiles: z.array(dirtyFileEntrySchema),
+  branch: z.object({
+    expected: z.string(),
+    actual: z.string().nullable(),
+  }).nullable(),
+  hungCommand: z.string().nullable(),
+  gateBlockers: z.array(handoffBlockGateBlockerSchema),
+});
+export type HandoffBlockInfo = z.infer<typeof handoffBlockInfoSchema>;
+
+export const handoffWorkerChipSchema = z.object({
+  attemptId: z.string(),
+  stage: z.string(),
+  role: z.string(),
+  threadId: z.string().nullable(),
+  state: z.enum(['reserved', 'sent', 'completed', 'failed', 'cancelled']),
+  modelLabel: z.string().nullable(),
+  taskLabel: z.string().nullable(),
+  round: z.number().int().nullable(),
+  reason: z.string().nullable(),
+});
+export type HandoffWorkerChip = z.infer<typeof handoffWorkerChipSchema>;
+
+export const handoffManualReviewInfoSchema = z.object({
+  required: z.boolean(),
+  handoffReason: z.enum([
+    'new_blockers_after_rework',
+    'malformed_review_output_fallback',
+    'max_iterations',
+  ]).nullable(),
+  iteration: z.number().int().nonnegative(),
+  maxIterations: z.number().int().positive(),
+  blockingFindings: z.array(z.object({
+    id: z.string(),
+    source: z.enum(['code_review', 'security_audit', 'review_gate']),
+    text: z.string(),
+  })),
+});
+export type HandoffManualReviewInfo = z.infer<typeof handoffManualReviewInfoSchema>;
+
+export const handoffRecoveryFixViewSchema = z.object({
+  threadId: z.string(),
+  fixKind: handoffRecoveryFixKindSchema,
+  label: z.string(),
+  state: z.enum(['running', 'failed']),
+  error: z.string().nullable(),
+});
+export type HandoffRecoveryFixView = z.infer<typeof handoffRecoveryFixViewSchema>;
+
+export const handoffGrillingStallKindSchema = z.enum([
+  'missing_brief_or_question',
+  'invalid_brief_json',
+]);
+export type HandoffGrillingStallKind = z.infer<typeof handoffGrillingStallKindSchema>;
+
+export const handoffPermittedActionSchema = z.enum([
+  'start_ai',
+  'accept_existing_plan',
+  'start_implementation',
+  'request_replanning',
+  'fast_fix',
+  'complete_review',
+  'request_review_changes',
+  'approve_done',
+  'request_changes',
+  'retry_from_blocked',
+]);
+export type HandoffPermittedAction = z.infer<typeof handoffPermittedActionSchema>;
+
+export const handoffRunViewSchema = z.object({
+  id: z.string(),
+  threadId: z.string(),
+  projectId: z.string(),
+  environmentId: z.string(),
+  hostId: z.string(),
+  status: handoffUiStatusSchema,
+  revision: z.number().int().nonnegative(),
+  stopping: z.boolean(),
+  autoMode: z.boolean(),
+  isFix: z.boolean(),
+  plannerMode: z.enum(['fast', 'full']),
+  planPath: z.string(),
+  branchName: z.string().nullable(),
+  reworkRequested: z.boolean(),
+  runPlanImprove: z.boolean(),
+  runPostVerify: z.boolean(),
+  skipReview: z.boolean(),
+  exploreEnabled: z.boolean(),
+  checklistProgress: z.object({
+    completed: z.number().int().nonnegative(),
+    total: z.number().int().nonnegative(),
+  }).nullable(),
+  reviewIterationCount: z.number().int().nonnegative(),
+  maxReviewIterations: z.number().int().positive(),
+  verifyFixAttempt: z.number().int().nonnegative(),
+  verifyMaxFixAttempts: z.number().int().nonnegative(),
+  question: z.string().nullable(),
+  grillingStallKind: handoffGrillingStallKindSchema.nullable(),
+  summary: z.string().nullable(),
+  permittedActions: z.array(handoffPermittedActionSchema),
+  block: handoffBlockInfoSchema.nullable(),
+  manualReview: handoffManualReviewInfoSchema.nullable(),
+  recoveryFix: handoffRecoveryFixViewSchema.nullable(),
+  activeWorkers: z.array(handoffWorkerChipSchema),
+  completedSources: z.array(handoffWorkerChipSchema),
+});
+export type HandoffRunView = z.infer<typeof handoffRunViewSchema>;
+
+/** Recursively strips keys whose value is `undefined` from plain objects so RPC outputs pass `normalizeRpcJsonResult`. */
+export function cleanRpcObject<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(cleanRpcObject) as unknown as T;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v !== undefined) out[k] = cleanRpcObject(v);
+  }
+  return out as T;
+}

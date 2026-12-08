@@ -1,0 +1,887 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import Database from "better-sqlite3";
+import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import type { PluginBbSdk } from "@get-bb/plugin-sdk";
+import {
+  createProject,
+  createTask,
+  createTaskComment,
+  findTaskById,
+  handoffTaskExecution,
+  setTaskFields,
+} from "../lib/handoff-core/data/index.ts";
+import {
+  computePendingPlanLayers,
+  computePlanLayers,
+  formatLayerSummary,
+} from "../lib/handoff-core/agent/planLayers.ts";
+import {
+  convertBulletsToCheckboxes,
+  countConvertibleBullets,
+  hasChecklistItems,
+  isPlanAlreadyChecklist,
+  normalizeMarkdownFence,
+  runPlanChecker,
+} from "../lib/handoff-core/agent/subagents/planChecker.ts";
+import { runImplementer } from "../lib/handoff-core/agent/subagents/implementer.ts";
+import { runVerifier } from "../lib/handoff-core/agent/subagents/verifier.ts";
+import { runReviewer } from "../lib/handoff-core/agent/subagents/reviewer.ts";
+import { isBranchIsolationError } from "../lib/handoff-core/agent/gitBranch.ts";
+import {
+  classifyStageError,
+  StageManualBlockError,
+} from "../lib/handoff-core/agent/stageErrorHandler.ts";
+import { bindProject, initHandoffCoreDb } from "../lib/handoff-core/seam/bindings.ts";
+import type { BbRuntimeSdk } from "../lib/handoff-core/seam/bb-runtime-adapter.ts";
+import type { ThreadEventRow } from "../lib/handoff-core/seam/call-journal.ts";
+import { configureHandoffEnv, resetHandoffEnv } from "../lib/handoff-core/seam/env-source.ts";
+import { setHandoffHostClient } from "../lib/handoff-core/seam/host-client.ts";
+import { hwaHandlers } from "../lib/handoff-core/seam/host-handlers.ts";
+import { setHandoffLogSink } from "../lib/handoff-core/seam/log-sink.ts";
+import { setBbRuntimeAdapterDeps } from "../lib/handoff-core/seam/runtime-bootstrap.ts";
+import { unbindDb } from "../lib/handoff-core/shared/db.ts";
+
+const UPSTREAM_SHA = "ef2170dc22ed2b1714ea92132094e80b81b8d0a4";
+
+type ProviderInfo = Awaited<ReturnType<PluginBbSdk["providers"]["list"]>>[number];
+type ProviderModelsResponse = Awaited<ReturnType<PluginBbSdk["providers"]["models"]>>;
+
+type MockReply =
+  | { type: "ok"; text: string; onTurn?: (ctx: { kind: "spawn" | "send"; promptText: string }) => void }
+  | { type: "error"; httpStatus?: number; code?: string; message: string };
+
+function makeProvider(id: string): ProviderInfo {
+  return {
+    id,
+    pluginId: id,
+    displayName: id,
+    available: true,
+    capabilities: {
+      modelCatalogScope: "workspace",
+      permissionModes: ["accept-edits", "auto", "full"],
+      supportsFork: false,
+      supportsNativeUserQuestion: false,
+      supportsServiceTier: false,
+      supportsSessionRewind: false,
+      supportsThreadArchive: true,
+      supportsThreadRename: true,
+    },
+    completedTurnDisplay: "collapse",
+    composerActions: [{ kind: "skills", trigger: "/" }],
+    logoUrl: null,
+    maintenance: { health: false, installation: false, usage: false },
+  };
+}
+
+function makeModelsResponse(modelId: string): ProviderModelsResponse {
+  return {
+    modelLoadError: null,
+    permissionCeiling: "full",
+    providers: [],
+    selectedOnlyModels: [],
+    models: [
+      {
+        id: modelId,
+        model: modelId,
+        displayName: modelId,
+        description: `${modelId} model`,
+        isDefault: true,
+        defaultReasoningEffort: "medium",
+        reasoningDiscovery: "known",
+        supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "medium" }],
+      },
+    ],
+  };
+}
+
+function extractMarker(
+  input: Array<{ type: string; text?: string; visibility?: string }>,
+): string | undefined {
+  for (const block of input) {
+    if (block.visibility === "agent-only" && typeof block.text === "string") {
+      const m = /\[aifh-call:(aifh_[a-z0-9]+)\]/.exec(block.text);
+      if (m) return m[1];
+    }
+  }
+  return undefined;
+}
+
+function extractVisibleText(
+  input: Array<{ type: string; text?: string; visibility?: string }>,
+): string {
+  return input
+    .filter((block) => block.visibility !== "agent-only" && typeof block.text === "string")
+    .map((block) => block.text ?? "")
+    .join("\n");
+}
+
+function extractAgentOnlyText(
+  input: Array<{ type: string; text?: string; visibility?: string }>,
+): string {
+  return input
+    .filter((block) => block.visibility === "agent-only" && typeof block.text === "string")
+    .map((block) => block.text ?? "")
+    .join("\n");
+}
+
+function runGit(cwd: string, args: string[]): string {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+function createTempGitRepo(rootDir: string): string {
+  const repoDir = path.join(rootDir, "repo");
+  fs.mkdirSync(repoDir, { recursive: true });
+  runGit(repoDir, ["init", "-b", "main"]);
+  runGit(repoDir, ["config", "user.name", "Test User"]);
+  runGit(repoDir, ["config", "user.email", "test@example.com"]);
+  runGit(repoDir, ["config", "commit.gpgsign", "false"]);
+  fs.writeFileSync(path.join(repoDir, "README.md"), "# Test Repo\n", "utf8");
+  runGit(repoDir, ["add", "README.md"]);
+  runGit(repoDir, ["commit", "-m", "initial commit", "--no-verify"]);
+  return repoDir;
+}
+
+function setupStageEnv(
+  t: test.TestContext,
+  replies: MockReply[],
+  opts?: { gitRepo?: boolean },
+) {
+  const sqlite = new Database(":memory:");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aifh-stages-"));
+  const projectRoot = opts?.gitRepo ? createTempGitRepo(tmpRoot) : tmpRoot;
+  const spawnedCalls: Array<{
+    threadId: string;
+    promptText: string;
+    agentOnlyText: string;
+    args: Record<string, unknown>;
+  }> = [];
+  const sendCalls: Array<{
+    threadId: string;
+    promptText: string;
+    agentOnlyText: string;
+    args: Record<string, unknown>;
+  }> = [];
+  const childEvents = new Map<string, ThreadEventRow[]>();
+  let seqCounter = 0;
+
+  setHandoffLogSink({ debug() {}, info() {}, warn() {}, error() {} });
+  initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  bindProject({
+    projectId: "proj-stages",
+    hostId: "host-local",
+    rootPath: projectRoot,
+    pathFlavor: process.platform === "win32" ? "win32" : "posix",
+    bbProjectId: "bb_proj_stages",
+    bbEnvironmentId: "env_stages",
+  });
+
+  setHandoffHostClient({
+    call: async (method, input) => {
+      const handler = hwaHandlers[method] as (arg: typeof input) => unknown;
+      return handler(input) as never;
+    },
+  });
+
+  const project = createProject({
+    name: "Stages Test",
+    rootPath: projectRoot,
+    planCheckerMaxBudgetUsd: 1,
+    implementerMaxBudgetUsd: 5,
+    reviewSidecarMaxBudgetUsd: 3,
+  });
+  assert.ok(project);
+
+  const pushTurnEvents = (
+    threadId: string,
+    kind: "spawn" | "send",
+    inputBlocks: Array<{ type: string; text?: string; visibility?: string }>,
+    requestId: string,
+  ) => {
+    const promptText = extractVisibleText(inputBlocks);
+    const agentOnlyText = extractAgentOnlyText(inputBlocks);
+    const marker = extractMarker(inputBlocks);
+    const reply = replies.shift() ?? { type: "ok", text: "Done" };
+    if (reply.type === "error") {
+      const err = Object.assign(new Error(reply.message), {
+        status: reply.httpStatus ?? 500,
+        code: reply.code ?? "runtime_error",
+      });
+      throw err;
+    }
+    reply.onTurn?.({ kind, promptText });
+
+    const existing = childEvents.get(threadId) ?? [];
+    const baseSeq = existing.length;
+    const turnId = `turn_${threadId}_${baseSeq + 1}`;
+    const newEvents: ThreadEventRow[] = [
+      {
+        id: `ev_${threadId}_${baseSeq + 1}`,
+        threadId,
+        seq: baseSeq + 1,
+        createdAt: 10000 + baseSeq + 1,
+        scope: { kind: "thread" },
+        type: "client/turn/requested",
+        data: {
+          direction: "outbound",
+          requestId,
+          initiator: "agent",
+          senderThreadId: "thr_parent_stages",
+          source: "spawn",
+          target: { kind: kind === "spawn" ? "thread-start" : "new-turn" },
+          request: { method: kind === "spawn" ? "thread/start" : "turn/start", params: {} },
+          execution: {
+            model: "gpt-5.4",
+            reasoningLevel: "medium",
+            serviceTier: "default",
+            permissionMode: "auto",
+            source: kind === "spawn" ? "client/thread/start" : "client/turn/start",
+          },
+          input: marker
+            ? [{ type: "text", text: `[aifh-call:${marker}]`, mentions: [], visibility: "agent-only" }]
+            : [],
+        },
+      },
+      {
+        id: `ev_${threadId}_${baseSeq + 2}`,
+        threadId,
+        seq: baseSeq + 2,
+        createdAt: 10000 + baseSeq + 2,
+        scope: { kind: "turn", turnId },
+        type: "turn/input/accepted",
+        data: { clientRequestId: requestId, providerThreadId: "prov_stages_1" },
+      },
+      {
+        id: `ev_${threadId}_${baseSeq + 3}`,
+        threadId,
+        seq: baseSeq + 3,
+        createdAt: 10000 + baseSeq + 3,
+        scope: { kind: "turn", turnId },
+        type: "item/completed",
+        data: {
+          providerThreadId: "prov_stages_1",
+          item: { type: "agentMessage", id: `item_${threadId}_${baseSeq + 3}`, text: reply.text },
+        },
+      },
+      {
+        id: `ev_${threadId}_${baseSeq + 4}`,
+        threadId,
+        seq: baseSeq + 4,
+        createdAt: 10000 + baseSeq + 4,
+        scope: { kind: "turn", turnId },
+        type: "turn/completed",
+        data: { status: "completed", providerThreadId: "prov_stages_1" },
+      },
+    ];
+    childEvents.set(threadId, [...existing, ...newEvents]);
+    return { promptText, agentOnlyText };
+  };
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("claude-code")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: {
+      commands: async () => ({
+        commands: [
+          { name: "aif-implement", argumentHint: null, description: null, origin: "project", source: "skill" },
+          { name: "aif-verify", argumentHint: null, description: null, origin: "project", source: "skill" },
+          { name: "aif-fix", argumentHint: null, description: null, origin: "project", source: "skill" },
+          { name: "aif-review", argumentHint: null, description: null, origin: "project", source: "skill" },
+          { name: "aif-security-checklist", argumentHint: null, description: null, origin: "project", source: "skill" },
+        ],
+      }),
+    },
+    threads: {
+      spawn: async (args) => {
+        const idx = ++seqCounter;
+        const threadId = `thr_stage_${idx}`;
+        const inputBlocks = (args.input ?? []) as Array<{
+          type: string;
+          text?: string;
+          visibility?: string;
+        }>;
+        const { promptText, agentOnlyText } = pushTurnEvents(
+          threadId,
+          "spawn",
+          inputBlocks,
+          `req_spawn_${idx}`,
+        );
+        spawnedCalls.push({
+          threadId,
+          promptText,
+          agentOnlyText,
+          args: args as unknown as Record<string, unknown>,
+        });
+        return makeThreadResponse({
+          id: threadId,
+          projectId: args.projectId,
+          parentThreadId: args.parentThreadId ?? null,
+          environmentId: args.environment?.type === "reuse" ? args.environment.environmentId : null,
+          providerId: args.providerId,
+          status: "idle",
+          runtime: { displayStatus: "idle" },
+        });
+      },
+      send: async (args) => {
+        const inputBlocks = (args.input ?? []) as Array<{
+          type: string;
+          text?: string;
+          visibility?: string;
+        }>;
+        const { promptText, agentOnlyText } = pushTurnEvents(
+          args.threadId,
+          "send",
+          inputBlocks,
+          `req_send_${sendCalls.length + 1}`,
+        );
+        sendCalls.push({
+          threadId: args.threadId,
+          promptText,
+          agentOnlyText,
+          args: args as unknown as Record<string, unknown>,
+        });
+        return { accepted: true, turnId: `turn_send_${sendCalls.length}` } as never;
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_stages",
+          parentThreadId: "thr_parent_stages",
+          environmentId: "env_stages",
+          providerId: "claude-code",
+          status: "idle",
+          runtime: { displayStatus: "idle" },
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => ({ ok: true as const }),
+      events: {
+        list: async ({ threadId, afterSeq }) => {
+          const after = Number(afterSeq ?? "0");
+          return (childEvents.get(threadId) ?? []).filter((e) => e.seq > after);
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  setBbRuntimeAdapterDeps({
+    sdk,
+    sqlite,
+    pollIntervalMs: 5,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_stages",
+      parentThreadId: "thr_parent_stages",
+      environmentId: "env_stages",
+      hostId: "host-local",
+      rootPath: projectRoot,
+    }),
+    resolveStageSelection: () => ({
+      providerId: "claude-code",
+      model: "gpt-5.4",
+    }),
+  });
+
+  t.after(() => {
+    resetHandoffEnv();
+    setBbRuntimeAdapterDeps(null);
+    setHandoffHostClient(null);
+    setHandoffLogSink(null);
+    unbindDb();
+    sqlite.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  return { sqlite, tmpRoot, projectRoot, project, spawnedCalls, sendCalls };
+}
+
+// ---------------------------------------------------------------------------
+// planLayers.ts
+// ---------------------------------------------------------------------------
+
+test("planLayers computes dependency fan-out, implicit phase layers, and pending tasks", () => {
+  const fanOutPlan = `
+### Phase 1: Setup
+- [ ] **Task 1: Scaffold package**
+
+### Phase 2: Build
+- [ ] **Task 2: Build component** (depends on 1)
+- [ ] **Task 3: Add styles** (depends on 1)
+
+### Phase 3: Verify
+- [ ] **Task 4: Verify** (depends on 2, 3)
+`;
+  assert.deepEqual(computePlanLayers(fanOutPlan).layers, [[1], [2, 3], [4]]);
+
+  const implicitPhasePlan = `
+### Phase 1
+- [ ] **Task 1: one**
+- [ ] **Task 2: two**
+
+### Phase 2
+- [ ] **Task 3: three**
+`;
+  assert.deepEqual(computePlanLayers(implicitPhasePlan).layers, [[1, 2], [3]]);
+
+  assert.ok(
+    formatLayerSummary([[1], [2, 3], [4]]).includes("Layer 2 (parallel): tasks 2, 3"),
+  );
+
+  // Ignores non-checkbox headings and numbered checklists without Task keyword
+  assert.deepEqual(
+    computePlanLayers("### Task 1: Init\n**Depends on:** nothing\n### Task 2: UI").layers,
+    [],
+  );
+  assert.deepEqual(
+    computePendingPlanLayers("## Fix Steps\n1. [ ] Remove html\n2. [x] Remove css").layers,
+    [],
+  );
+
+  // Heading-prefixed checkbox Task rows & [~] in-progress tasks
+  const pendingMixed = `
+### Phase 1
+#### - [x] Task 1: Done base setup
+#### - [~] Task 2: In progress (depends on 1)
+#### - [ ] Task 3: Follow-up (depends on 2)
+`;
+  assert.deepEqual(computePendingPlanLayers(pendingMixed).layers, [[2], [3]]);
+});
+
+// ---------------------------------------------------------------------------
+// planChecker.ts
+// ---------------------------------------------------------------------------
+
+test("planChecker helpers normalize fences and convert plain bullets locally", () => {
+  assert.equal(normalizeMarkdownFence("```markdown\n## Plan\n- [ ] A\n```"), "## Plan\n- [ ] A");
+  assert.equal(normalizeMarkdownFence("  ## Plan\n- [ ] A  "), "## Plan\n- [ ] A");
+  assert.equal(hasChecklistItems("- [ ] Do thing"), true);
+  assert.equal(hasChecklistItems("- [x] Done"), true);
+  assert.equal(hasChecklistItems("- plain bullet"), false);
+
+  assert.equal(
+    countConvertibleBullets("- [ ] Already checkbox\n- Plain bullet item\n- Another plain item\n- ab"),
+    2,
+  );
+  assert.equal(convertBulletsToCheckboxes("  - Indented"), "  - [ ] Indented");
+  assert.equal(convertBulletsToCheckboxes("* Another"), "* [ ] Another");
+  assert.equal(isPlanAlreadyChecklist("## Plan\n- [ ] A\n- [x] B"), true);
+  assert.equal(isPlanAlreadyChecklist("- [ ] A\n- Plain bullet"), false);
+  assert.equal(isPlanAlreadyChecklist("## Just a heading"), false);
+});
+
+test("runPlanChecker normalizes mixed bullets locally without LLM and handles LLM fallback/fenced plans", async (t) => {
+  const { project, projectRoot, spawnedCalls } = setupStageEnv(t, [
+    { type: "ok", text: "I cannot help with that request." },
+    { type: "ok", text: "```markdown\n## Custom\n- [ ] Step 1\n- [x] Step 2\n```" },
+    { type: "ok", text: "## Fix\n- [ ] Patch bug\n- [x] Verify fix" },
+  ]);
+
+  // 1. Already checklist -> skips LLM
+  const skipTask = await createTask({ projectId: project.id, title: "Skip", description: "D" });
+  assert.ok(skipTask);
+  setTaskFields(skipTask.id, { plan: "## Plan\n- [ ] Step 1\n- [x] Step 2" });
+  await runPlanChecker(skipTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 0);
+
+  // 2. Mixed bullets -> local normalization without LLM
+  const localTask = await createTask({ projectId: project.id, title: "Local", description: "D" });
+  assert.ok(localTask);
+  setTaskFields(localTask.id, { plan: "## Plan\n- [ ] Checkbox item\n- Plain bullet item" });
+  await runPlanChecker(localTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 0);
+  assert.ok(findTaskById(localTask.id)?.plan?.includes("- [ ] Plain bullet item"));
+
+  // 3. LLM returns non-plan -> local fallback converts bullets
+  const fallbackTask = await createTask({ projectId: project.id, title: "Fallback", description: "D" });
+  assert.ok(fallbackTask);
+  setTaskFields(fallbackTask.id, { plan: "- Implement feature A\n- Write tests for A" });
+  await runPlanChecker(fallbackTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 1);
+  assert.ok(findTaskById(fallbackTask.id)?.plan?.includes("- [ ] Implement feature A"));
+
+  // 4. Fenced markdown + custom planPath
+  const customTask = await createTask({
+    projectId: project.id,
+    title: "CustomPath",
+    description: "D",
+    planPath: "docs/MY_PLAN.md",
+  });
+  assert.ok(customTask);
+  setTaskFields(customTask.id, { plan: "## Custom\nStep 1 prose.\nStep 2 prose." });
+  await runPlanChecker(customTask.id, projectRoot);
+  assert.equal(fs.existsSync(path.join(projectRoot, "docs/MY_PLAN.md")), true);
+
+  // 5. Fix task writes FIX_PLAN.md
+  const fixTask = await createTask({
+    projectId: project.id,
+    title: "FixTask",
+    description: "D",
+    isFix: true,
+  });
+  assert.ok(fixTask);
+  setTaskFields(fixTask.id, { plan: "## Fix\nPatch bug prose.\nVerify fix prose." });
+  await runPlanChecker(fixTask.id, projectRoot);
+  assert.equal(fs.existsSync(path.join(projectRoot, ".ai-factory/FIX_PLAN.md")), true);
+});
+
+// ---------------------------------------------------------------------------
+// implementer.ts
+// ---------------------------------------------------------------------------
+
+test("runImplementer skips when all tasks are [x], syncs incomplete checklist, and runs REWORK REQUEST in a fresh session", async (t) => {
+  const { project, projectRoot, spawnedCalls, sendCalls } = setupStageEnv(t, [
+    // Sync task: implementation + checklist sync
+    { type: "ok", text: "Implementation done" },
+    { type: "ok", text: "## Fix Steps\n- [x] Task 1: Pending step\n- [x] Task 2: Done step" },
+    // Standard session resume flow: run 1 (spawn) -> run 2 (send/resume) -> run 3 rework (spawn fresh!)
+    { type: "ok", text: "First pass done" },
+    { type: "ok", text: "Resumed pass done" },
+    { type: "ok", text: "Rework done" },
+  ]);
+
+  // 1. All [x] and reworkRequested=false -> no-op
+  const noopTask = await createTask({
+    projectId: project.id,
+    title: "Noop",
+    description: "D",
+    planPath: ".ai-factory/NOOP_PLAN.md",
+  });
+  assert.ok(noopTask);
+  setTaskFields(noopTask.id, {
+    plan: "## Plan\n- [x] Task 1: Done",
+    reworkRequested: false,
+  });
+  await runImplementer(noopTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 0);
+  assert.ok(findTaskById(noopTask.id)?.implementationLog?.includes("No pending tasks detected in plan"));
+
+  // 2. Pending [ ] Task -> runs implementation + runChecklistSyncQuery
+  const syncTask = await createTask({
+    projectId: project.id,
+    title: "Sync",
+    description: "D",
+    planPath: ".ai-factory/SYNC_PLAN.md",
+  });
+  assert.ok(syncTask);
+  setTaskFields(syncTask.id, {
+    plan: "## Fix Steps\n- [ ] Task 1: Pending step\n- [x] Task 2: Done step",
+    reworkRequested: false,
+  });
+  await runImplementer(syncTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 2);
+  assert.ok(spawnedCalls[1]!.promptText.includes("Update only checkbox states"));
+  const syncedRow = findTaskById(syncTask.id);
+  assert.ok(syncedRow?.implementationLog?.includes("Implementation done"));
+  assert.ok(syncedRow?.implementationLog?.includes("Plan checklist auto-synced"));
+  assert.ok(syncedRow?.plan?.includes("- [x] Task 1: Pending step"));
+
+  // 3. Session resume vs REWORK REQUEST sessionReusePolicy: 'never'
+  const reworkTask = await createTask({
+    projectId: project.id,
+    title: "Session & Rework",
+    description: "D",
+    useSubagents: false,
+    planPath: ".ai-factory/REWORK_PLAN.md",
+  });
+  assert.ok(reworkTask);
+  // Plain bullet plan (not parsed as Task nodes) so non-rework runs proceed
+  setTaskFields(reworkTask.id, {
+    plan: "Plan:\n- remove old code\n- update docs",
+    reworkRequested: false,
+  });
+
+  // First standard run -> spawns thr_stage_3 and persists sessionId
+  await runImplementer(reworkTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 3);
+  assert.equal(sendCalls.length, 0);
+  const storedSessionId = findTaskById(reworkTask.id)?.sessionId;
+  assert.equal(storedSessionId, spawnedCalls[2]!.threadId);
+
+  // Second standard run -> resumes existing child thread via threads.send
+  await runImplementer(reworkTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 3);
+  assert.equal(sendCalls.length, 1);
+  assert.equal(sendCalls[0]!.threadId, storedSessionId);
+
+  // Rework run -> must NOT resume stored session (sessionReusePolicy: 'never') -> spawns fresh thread!
+  createTaskComment({
+    taskId: reworkTask.id,
+    author: "agent",
+    message: "agent-msg",
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+  createTaskComment({
+    taskId: reworkTask.id,
+    author: "human",
+    message: "first-human",
+    createdAt: "2026-01-01T00:00:01.000Z",
+  });
+  createTaskComment({
+    taskId: reworkTask.id,
+    author: "human",
+    message: "latest-human-rework",
+    createdAt: "2026-01-01T00:00:02.000Z",
+  });
+  setTaskFields(reworkTask.id, {
+    plan: "## Plan\n- [x] Task 1: Done",
+    reworkRequested: true,
+    useSubagents: true,
+    reviewComments: "## Blocking Findings\n- [finding-1] code_review | Fix the retry path",
+    autoReviewState: {
+      strategy: "closure_first",
+      iteration: 2,
+      findings: [{ id: "finding-1", source: "code_review", text: "Fix the retry path" }],
+    },
+  });
+
+  await runImplementer(reworkTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 4);
+  assert.equal(sendCalls.length, 1, "REWORK REQUEST must NOT call threads.send/resume");
+  const reworkCall = spawnedCalls[3]!;
+  assert.ok(reworkCall.promptText.includes("REWORK REQUEST — THIS IS THE PRIMARY TASK"));
+  assert.ok(reworkCall.promptText.includes("<<<REWORK_COMMENT"));
+  assert.ok(reworkCall.promptText.includes("<<<FULL_REVIEW_COMMENTS"));
+  assert.ok(reworkCall.promptText.includes("<<<BLOCKING_FINDINGS_SNAPSHOT"));
+  assert.ok(reworkCall.promptText.includes("- [finding-1] code_review | Fix the retry path"));
+  assert.ok(reworkCall.promptText.includes("message: latest-human-rework"));
+  assert.equal(reworkCall.promptText.includes("message: first-human"), false);
+  assert.equal(reworkCall.promptText.includes("message: agent-msg"), false);
+  assert.ok(reworkCall.agentOnlyText.includes("REWORK MODE: A previously-completed task has been reopened."));
+  assert.equal(findTaskById(reworkTask.id)?.reworkRequested, false);
+});
+
+test("runImplementer restores feature branch and detects missing branch or mid-run drift", async (t) => {
+  let repoRef = "";
+  const { project, projectRoot, spawnedCalls } = setupStageEnv(
+    t,
+    [
+      { type: "ok", text: "Implementation done" },
+      {
+        type: "ok",
+        text: "Drifted",
+        onTurn: () => {
+          runGit(repoRef, ["checkout", "main"]);
+        },
+      },
+    ],
+    { gitRepo: true },
+  );
+  repoRef = projectRoot;
+
+  runGit(projectRoot, ["checkout", "-b", "feature/my-task"]);
+  runGit(projectRoot, ["checkout", "main"]);
+
+  // 1. Switches HEAD to task.branchName before running
+  const branchTask = await createTask({ projectId: project.id, title: "Branch", description: "D" });
+  assert.ok(branchTask);
+  setTaskFields(branchTask.id, {
+    plan: "## Plan\n- [ ] Do work",
+    branchName: "feature/my-task",
+  });
+  await runImplementer(branchTask.id, projectRoot);
+  assert.equal(runGit(projectRoot, ["rev-parse", "--abbrev-ref", "HEAD"]), "feature/my-task");
+
+  // 2. Throws BranchIsolationError(branch_missing) before spawning LLM
+  runGit(projectRoot, ["checkout", "main"]);
+  const missingTask = await createTask({ projectId: project.id, title: "MissingBranch", description: "D" });
+  assert.ok(missingTask);
+  setTaskFields(missingTask.id, {
+    plan: "## Plan\n- [ ] Do work",
+    branchName: "feature/never-existed",
+  });
+  const countBeforeMissing = spawnedCalls.length;
+  await assert.rejects(
+    () => runImplementer(missingTask.id, projectRoot),
+    (err) => isBranchIsolationError(err) && err.kind === "branch_missing",
+  );
+  assert.equal(spawnedCalls.length, countBeforeMissing);
+
+  // 3. Throws BranchIsolationError(branch_drift) if subagent switches HEAD mid-run
+  const driftTask = await createTask({ projectId: project.id, title: "DriftBranch", description: "D" });
+  assert.ok(driftTask);
+  setTaskFields(driftTask.id, {
+    plan: "## Plan\n- [ ] Do work",
+    branchName: "feature/my-task",
+  });
+  await assert.rejects(
+    () => runImplementer(driftTask.id, projectRoot),
+    (err) => isBranchIsolationError(err) && err.kind === "branch_drift",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// verifier.ts
+// ---------------------------------------------------------------------------
+
+function gateResult(gate: unknown): string {
+  return `\n\n\`\`\`aif-gate-result\n${JSON.stringify(gate)}\n\`\`\``;
+}
+
+const PASSING_VERIFY = `Verification passed${gateResult({ status: "pass", blocking: false })}`;
+const BLOCKING_VERIFY = `Verification failed${gateResult({
+  status: "fail",
+  blocking: true,
+  blockers: ["missing regression test"],
+  suggested_next: { command: "/aif-fix", reason: "fix the missing test" },
+})}`;
+
+test("runVerifier runs /aif-verify FAIL -> /aif-fix -> /aif-verify PASS remediation loop and blocks on fix failure or limit", async (t) => {
+  const { project, projectRoot, spawnedCalls } = setupStageEnv(t, [
+    // Loop 1: FAIL -> /aif-fix -> PASS
+    { type: "ok", text: BLOCKING_VERIFY },
+    { type: "ok", text: "Added regression test" },
+    { type: "ok", text: PASSING_VERIFY },
+    // Loop 2: FAIL -> /aif-fix times out -> StageManualBlockError (never auto-retried)
+    { type: "ok", text: BLOCKING_VERIFY },
+    { type: "error", httpStatus: 504, code: "timeout", message: "Fixer timed out" },
+    // Loop 3: Exceeds maxFixAttempts=1 -> StageManualBlockError
+    { type: "ok", text: BLOCKING_VERIFY },
+    { type: "ok", text: "Attempted fix 1" },
+    { type: "ok", text: BLOCKING_VERIFY },
+  ]);
+
+  // 1. Remediation cycle succeeds
+  const loopTask = await createTask({
+    projectId: project.id,
+    title: "Verify Loop",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(loopTask);
+  setTaskFields(loopTask.id, { reviewComments: "Existing review" });
+
+  await runVerifier(loopTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 3);
+  assert.ok(spawnedCalls[0]!.promptText.startsWith("/aif-verify"));
+  assert.ok(spawnedCalls[1]!.promptText.startsWith("/aif-fix"));
+  assert.ok(spawnedCalls[1]!.promptText.includes("missing regression test"));
+  assert.ok(spawnedCalls[2]!.promptText.startsWith("/aif-verify"));
+  const loopReview = findTaskById(loopTask.id)?.reviewComments;
+  assert.equal(
+    loopReview,
+    `Existing review\n\n## Verification\n\n${BLOCKING_VERIFY}\n\n## Verify remediation 1\n\nAdded regression test\n\n## Verification\n\n${PASSING_VERIFY}`,
+  );
+
+  // 2. Fixer timeout/failure -> StageManualBlockError -> blocked_external with retryAfter=null
+  const fixFailTask = await createTask({
+    projectId: project.id,
+    title: "Fix Timeout",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(fixFailTask);
+  const fixErr = await runVerifier(fixFailTask.id, projectRoot).catch((e: unknown) => e);
+  assert.ok(fixErr instanceof StageManualBlockError);
+  assert.ok(fixErr.blockedReason.includes("Automatic retry is disabled"));
+  const recovery = classifyStageError({
+    taskId: fixFailTask.id,
+    stageLabel: "verify",
+    sourceStatus: "verify",
+    retryCount: 0,
+    err: fixErr,
+  });
+  assert.equal(recovery.kind, "blocked_external");
+  if (recovery.kind === "blocked_external") {
+    assert.equal(recovery.retryAfter, null);
+  }
+
+  // 3. Remediation limit reached -> StageManualBlockError
+  configureHandoffEnv({ AGENT_VERIFY_MAX_FIX_ATTEMPTS: "1" });
+  const limitTask = await createTask({
+    projectId: project.id,
+    title: "Verify Limit",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(limitTask);
+  await assert.rejects(
+    () => runVerifier(limitTask.id, projectRoot),
+    (err) =>
+      err instanceof StageManualBlockError &&
+      err.blockedReason.includes("Remediation limit (1) reached"),
+  );
+});
+
+// ---------------------------------------------------------------------------
+// reviewer.ts
+// ---------------------------------------------------------------------------
+
+test("runReviewer preserves existing Verification history and formats structured or legacy review comments", async (t) => {
+  const { project, projectRoot, spawnedCalls } = setupStageEnv(t, [
+    // Task 1: structured review + structured security with existing Verification history
+    {
+      type: "ok",
+      text: "## Blocking Findings\n- none\n\n## Advisories\n- verify advisory remains visible\n\n## Previous Findings\n- none",
+    },
+    {
+      type: "ok",
+      text: "## Blocking Findings\n- none\n\n## Advisories\n- none\n\n## Previous Findings\n- none",
+    },
+    // Task 2: unstructured fallback
+    { type: "ok", text: "Review OK" },
+    { type: "ok", text: "Security OK" },
+  ]);
+
+  const verificationHistory = [
+    '## Verification\n\nBlocking report\n\n```aif-gate-result\n{"status":"fail","blocking":true}\n```',
+    "## Verify remediation 1\n\nAdded missing test",
+    '## Verification\n\nVerification passed with advisory\n\n```aif-gate-result\n{"status":"warn","blocking":false}\n```',
+  ].join("\n\n");
+
+  const structuredTask = await createTask({
+    projectId: project.id,
+    title: "Structured Reviewer",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(structuredTask);
+  setTaskFields(structuredTask.id, {
+    implementationLog: "Implemented",
+    reviewComments: verificationHistory,
+  });
+
+  await runReviewer(structuredTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 2);
+  assert.ok(spawnedCalls[0]!.promptText.startsWith("/aif-review"));
+  assert.ok(spawnedCalls[1]!.promptText.startsWith("/aif-security-checklist"));
+
+  const updatedStructured = findTaskById(structuredTask.id);
+  assert.ok(updatedStructured?.reviewComments?.includes("## Auto Review Metadata"));
+  assert.ok(updatedStructured?.reviewComments?.includes("## Verification"));
+  assert.ok(updatedStructured?.reviewComments?.includes("Verification passed with advisory"));
+  assert.ok(updatedStructured?.reviewComments?.includes(verificationHistory));
+
+  // Unstructured sidecars fall back to legacy headings while still running both sidecars
+  const legacyTask = await createTask({
+    projectId: project.id,
+    title: "Legacy Reviewer",
+    description: "D",
+    useSubagents: true,
+  });
+  assert.ok(legacyTask);
+  handoffTaskExecution({
+    taskId: legacyTask.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: legacyTask.ownershipRevision,
+    expectedExecutionOwner: "ai",
+    expectedStatus: legacyTask.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  setTaskFields(legacyTask.id, { implementationLog: "Implemented" });
+
+  await runReviewer(legacyTask.id, projectRoot);
+  const updatedLegacy = findTaskById(legacyTask.id);
+  assert.ok(updatedLegacy?.reviewComments?.includes("## Code Review\n\nReview OK"));
+  assert.ok(updatedLegacy?.reviewComments?.includes("## Security Audit\n\nSecurity OK"));
+});

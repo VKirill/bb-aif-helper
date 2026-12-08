@@ -1,0 +1,2330 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import Database from "better-sqlite3";
+import {
+  createFakePluginHost,
+  makeQueueEntry,
+  makeThreadResponse,
+} from "@get-bb/plugin-sdk/testing";
+import type { PluginBbSdk } from "@get-bb/plugin-sdk";
+import { COORDINATOR_ID } from "../lib/handoff-core/agent/coordinator.ts";
+import { createProject, findTaskById } from "../lib/handoff-core/data/index.ts";
+import { bootstrapRuntimeRegistry } from "../lib/handoff-core/runtime/bootstrap.ts";
+import { RuntimeExecutionError } from "../lib/handoff-core/runtime/errors.ts";
+import type { RuntimeRegistryLogger } from "../lib/handoff-core/runtime/registry.ts";
+import { RuntimeTransport, UsageSource } from "../lib/handoff-core/runtime/types.ts";
+import {
+  createBbRuntimeAdapter,
+  mapBbFailureToRuntimeError,
+  type BbRuntimeSdk,
+} from "../lib/handoff-core/seam/bb-runtime-adapter.ts";
+import { bindProject, initHandoffCoreDb } from "../lib/handoff-core/seam/bindings.ts";
+import {
+  createInitialCallReducerState,
+  createRuntimeCall,
+  getRuntimeCallById,
+  listThreadIntakesByParent,
+  reduceCallEvents,
+  type ThreadEventRow,
+} from "../lib/handoff-core/seam/call-journal.ts";
+import {
+  archiveFinishedHandoffChildren,
+  type ChildArchiverSdk,
+} from "../lib/handoff-core/seam/child-archiver.ts";
+import { startHandoffCore } from "../lib/handoff-core/seam/engine.ts";
+import { resetHandoffEnv } from "../lib/handoff-core/seam/env-source.ts";
+import { setHandoffHostClient } from "../lib/handoff-core/seam/host-client.ts";
+import { hwaHandlers } from "../lib/handoff-core/seam/host-handlers.ts";
+import { setHandoffLogSink } from "../lib/handoff-core/seam/log-sink.ts";
+import { setBbRuntimeAdapterDeps } from "../lib/handoff-core/seam/runtime-bootstrap.ts";
+import {
+  createHandoffThreadBridge,
+  type ThreadBridgeSdk,
+} from "../lib/handoff-core/seam/thread-bridge.ts";
+import { unbindDb } from "../lib/handoff-core/shared/db.ts";
+
+const UPSTREAM_SHA = "ef2170dc22ed2b1714ea92132094e80b81b8d0a4";
+
+type ProviderInfo = Awaited<ReturnType<PluginBbSdk["providers"]["list"]>>[number];
+type ProviderModelsResponse = Awaited<ReturnType<PluginBbSdk["providers"]["models"]>>;
+type ThreadResponse = Awaited<ReturnType<PluginBbSdk["threads"]["get"]>>;
+
+const SILENT_REGISTRY_LOGGER: RuntimeRegistryLogger = {
+  debug() {},
+  warn() {},
+  error() {},
+};
+
+function queryMockEvents(
+  allEvents: readonly ThreadEventRow[],
+  args: {
+    afterSeq?: string;
+    order?: "asc" | "desc";
+    limit?: string;
+    types?: readonly string[];
+  },
+): ThreadEventRow[] {
+  let rows = [...allEvents];
+  if (args.types && args.types.length > 0) {
+    const allowed = new Set(args.types);
+    rows = rows.filter((e) => allowed.has(e.type));
+  }
+  if (args.afterSeq !== undefined) {
+    const after = Number(args.afterSeq);
+    rows = rows.filter((e) => e.seq > after);
+  }
+  rows.sort((a, b) => (args.order === "desc" ? b.seq - a.seq : a.seq - b.seq));
+  if (args.limit !== undefined) {
+    rows = rows.slice(0, Number(args.limit));
+  }
+  return rows;
+}
+
+function makeProvider(
+  id: string,
+  overrides: Omit<Partial<ProviderInfo>, "capabilities"> & {
+    capabilities?: Partial<ProviderInfo["capabilities"]>;
+  } = {},
+): ProviderInfo {
+  const { capabilities: capOverrides, ...rest } = overrides;
+  return {
+    id,
+    pluginId: id,
+    displayName: id,
+    available: true,
+    capabilities: {
+      modelCatalogScope: "workspace",
+      permissionModes: ["accept-edits", "auto", "full"],
+      supportsFork: false,
+      supportsNativeUserQuestion: false,
+      supportsServiceTier: false,
+      supportsSessionRewind: false,
+      supportsThreadArchive: true,
+      supportsThreadRename: true,
+      ...(capOverrides ?? {}),
+    },
+    completedTurnDisplay: "collapse",
+    composerActions: rest.composerActions ?? [{ kind: "skills", trigger: "/" }],
+    logoUrl: null,
+    maintenance: { health: false, installation: false, usage: false },
+    ...rest,
+  };
+}
+
+function makeModelsResponse(
+  modelId: string,
+  opts?: {
+    reasoningEfforts?: string[];
+    serviceTiers?: string[];
+  },
+): ProviderModelsResponse {
+  return {
+    modelLoadError: null,
+    permissionCeiling: "full",
+    providers: [],
+    selectedOnlyModels: [],
+    models: [
+      {
+        id: modelId,
+        model: modelId,
+        displayName: modelId,
+        description: `${modelId} model`,
+        isDefault: true,
+        defaultReasoningEffort: opts?.reasoningEfforts?.[0] ?? "medium",
+        reasoningDiscovery: opts?.reasoningEfforts ? "known" : "unknown",
+        supportedReasoningEfforts: (opts?.reasoningEfforts ?? ["medium"]).map((r) => ({
+          reasoningEffort: r,
+          description: r,
+        })),
+        ...(opts?.serviceTiers
+          ? {
+              supportedServiceTiers: opts.serviceTiers.map((t) => ({ id: t, label: t })),
+            }
+          : {}),
+      },
+    ],
+  };
+}
+
+function extractMarkerFromSpawnInput(
+  input: Array<{ type: string; text?: string; visibility?: string }>,
+): string | null {
+  for (const block of input) {
+    if (block.visibility === "agent-only" && typeof block.text === "string") {
+      const m = /\[aifh-call:(aifh_[a-z0-9]+)\]/.exec(block.text);
+      if (m) return m[1]!;
+    }
+  }
+  return null;
+}
+
+function evRequested(
+  threadId: string,
+  seq: number,
+  opts: {
+    requestId: string;
+    marker?: string;
+    text?: string;
+    retryOfRequestId?: string;
+    initiator?: "user" | "agent" | "system";
+    senderThreadId?: string | null;
+    execution?: {
+      model: string;
+      reasoningLevel: string;
+      serviceTier: string;
+      permissionMode: "accept-edits" | "auto" | "full";
+      source: "client/thread/start" | "client/turn/start";
+    };
+  },
+): ThreadEventRow {
+  const input: Extract<ThreadEventRow, { type: "client/turn/requested" }>["data"]["input"] = [];
+  if (opts.text !== undefined) {
+    input.push({ type: "text", text: opts.text, mentions: [] });
+  }
+  if (opts.marker) {
+    input.push({
+      type: "text",
+      text: `[aifh-call:${opts.marker}]`,
+      mentions: [],
+      visibility: "agent-only",
+    });
+  }
+  return {
+    id: `ev_${threadId}_${seq}`,
+    threadId,
+    seq,
+    createdAt: 10_000 + seq,
+    scope: { kind: "thread" },
+    type: "client/turn/requested",
+    data: {
+      direction: "outbound",
+      requestId: opts.requestId,
+      ...(opts.retryOfRequestId ? { retryOfRequestId: opts.retryOfRequestId } : {}),
+      initiator: opts.initiator ?? "agent",
+      senderThreadId: opts.senderThreadId === undefined ? "thr_parent" : opts.senderThreadId,
+      source: "spawn",
+      target: { kind: "thread-start" },
+      request: { method: "thread/start", params: {} },
+      execution: opts.execution ?? {
+        model: "gpt-5.4",
+        reasoningLevel: "medium",
+        serviceTier: "default",
+        permissionMode: "auto",
+        source: "client/thread/start",
+      },
+      input,
+    },
+  };
+}
+
+function evRejected(
+  threadId: string,
+  seq: number,
+  requestId: string,
+  reason: string,
+  message: string,
+): ThreadEventRow {
+  return {
+    id: `ev_${threadId}_${seq}`,
+    threadId,
+    seq,
+    createdAt: 10_000 + seq,
+    scope: { kind: "thread" },
+    type: "client/turn/rejected",
+    data: { requestId, reason, message },
+  };
+}
+
+function evAccepted(
+  threadId: string,
+  seq: number,
+  clientRequestId: string,
+  turnId: string,
+  providerThreadId = "prov_thr_1",
+): ThreadEventRow {
+  return {
+    id: `ev_${threadId}_${seq}`,
+    threadId,
+    seq,
+    createdAt: 10_000 + seq,
+    scope: { kind: "turn", turnId },
+    type: "turn/input/accepted",
+    data: { clientRequestId, providerThreadId },
+  };
+}
+
+function evTurnStarted(
+  threadId: string,
+  seq: number,
+  turnId: string,
+  providerThreadId = "prov_thr_1",
+): ThreadEventRow {
+  return {
+    id: `ev_${threadId}_${seq}`,
+    threadId,
+    seq,
+    createdAt: 10_000 + seq,
+    scope: { kind: "turn", turnId },
+    type: "turn/started",
+    data: { providerThreadId },
+  };
+}
+
+function evAgentMessage(
+  threadId: string,
+  seq: number,
+  turnId: string,
+  text: string,
+  opts?: { parentToolCallId?: string; providerThreadId?: string },
+): ThreadEventRow {
+  return {
+    id: `ev_${threadId}_${seq}`,
+    threadId,
+    seq,
+    createdAt: 10_000 + seq,
+    scope: { kind: "turn", turnId },
+    type: "item/completed",
+    data: {
+      providerThreadId: opts?.providerThreadId ?? "prov_thr_1",
+      item: {
+        type: "agentMessage",
+        id: `item_${seq}`,
+        text,
+        ...(opts?.parentToolCallId ? { parentToolCallId: opts.parentToolCallId } : {}),
+      },
+    },
+  };
+}
+
+function evTurnCompleted(
+  threadId: string,
+  seq: number,
+  turnId: string,
+  status: "completed" | "failed" | "interrupted",
+  errorMessage?: string,
+  providerThreadId = "prov_thr_1",
+): ThreadEventRow {
+  return {
+    id: `ev_${threadId}_${seq}`,
+    threadId,
+    seq,
+    createdAt: 10_000 + seq,
+    scope: { kind: "turn", turnId },
+    type: "turn/completed",
+    data: {
+      status,
+      providerThreadId,
+      ...(errorMessage ? { error: { message: errorMessage } } : {}),
+    },
+  };
+}
+
+function evProviderError(
+  threadId: string,
+  seq: number,
+  turnId: string | null,
+  opts: {
+    category: NonNullable<Extract<ThreadEventRow, { type: "provider/error" }>["data"]["errorInfo"]>["category"];
+    httpStatusCode?: number | null;
+    providerCode?: string | null;
+    message: string;
+    willRetry?: boolean;
+  },
+): ThreadEventRow {
+  return {
+    id: `ev_${threadId}_${seq}`,
+    threadId,
+    seq,
+    createdAt: 10_000 + seq,
+    scope: turnId ? { kind: "turn", turnId } : { kind: "thread" },
+    type: "provider/error",
+    data: {
+      providerThreadId: "prov_thr_1",
+      message: opts.message,
+      ...(opts.willRetry !== undefined ? { willRetry: opts.willRetry } : {}),
+      errorInfo: {
+        category: opts.category,
+        httpStatusCode: opts.httpStatusCode ?? null,
+        providerCode: opts.providerCode ?? null,
+      },
+    },
+  };
+}
+
+function setupTestEnv(t: test.TestContext) {
+  const sqlite = new Database(":memory:");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aifh-bb-runtime-"));
+  const capturedLogs: Array<{ level: string; line: string }> = [];
+
+  setHandoffLogSink({
+    debug: (line) => capturedLogs.push({ level: "debug", line }),
+    info: (line) => capturedLogs.push({ level: "info", line }),
+    warn: (line) => capturedLogs.push({ level: "warn", line }),
+    error: (line) => capturedLogs.push({ level: "error", line }),
+  });
+
+  initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  const project = createProject({
+    name: "Test Project",
+    rootPath: tmpRoot,
+  });
+  assert.ok(project);
+  bindProject({
+    projectId: project.id,
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    pathFlavor: process.platform === "win32" ? "win32" : "posix",
+    bbProjectId: "bb_proj_1",
+    bbEnvironmentId: "env_1",
+  });
+
+  setHandoffHostClient({
+    call: async (method, input) => {
+      const handler = hwaHandlers[method] as (arg: typeof input) => unknown;
+      return handler(input) as never;
+    },
+  });
+
+  t.after(() => {
+    setBbRuntimeAdapterDeps(null);
+    setHandoffHostClient(null);
+    setHandoffLogSink(null);
+    resetHandoffEnv();
+    unbindDb();
+    sqlite.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  return { sqlite, tmpRoot, capturedLogs };
+}
+
+// ===========================================================================
+// BLOCK 1: Providers (codex, claude-code, pi, antigravity-pool, acp-*)
+// ===========================================================================
+
+test("Block 1a: registers codex, claude-code, pi, antigravity-pool & dynamic acp-*; resolves native skills vs resolveSkillFile fallback and sets executionInputSources", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+
+  const providers: ProviderInfo[] = [
+    makeProvider("codex", {
+      composerActions: [{ kind: "skills", trigger: "$" }],
+      capabilities: { supportsServiceTier: true, supportsNativeUserQuestion: false },
+      serviceTiers: [{ id: "standard", label: "Standard" }],
+    }),
+    makeProvider("claude-code", {
+      composerActions: [{ kind: "skills", trigger: "/" }],
+      capabilities: { supportsNativeUserQuestion: true },
+    }),
+    makeProvider("pi", { composerActions: [] }),
+    makeProvider("antigravity-pool", { composerActions: [] }),
+    makeProvider("acp-kimi", { composerActions: [] }),
+  ];
+
+  const modelsByProvider: Record<string, ProviderModelsResponse> = {
+    codex: makeModelsResponse("gpt-5.4", { reasoningEfforts: ["low", "medium", "high"], serviceTiers: ["standard"] }),
+    "claude-code": makeModelsResponse("claude-sonnet-4-6", { reasoningEfforts: ["medium", "high"] }),
+    pi: makeModelsResponse("pi-default"),
+    "antigravity-pool": makeModelsResponse("gemini-3-pro", { reasoningEfforts: ["low", "medium"] }),
+    "acp-kimi": makeModelsResponse("kimi-k2"),
+  };
+
+  const spawnedCalls: Array<Parameters<BbRuntimeSdk["threads"]["spawn"]>[0]> = [];
+  const resolveSkillFileCalls: Array<{ hostId: string; root: string; skill: string }> = [];
+  const childEvents = new Map<string, ThreadEventRow[]>();
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => providers,
+      models: async (args) => modelsByProvider[args?.providerId ?? "codex"]!,
+    },
+    projects: {
+      commands: async (args) => {
+        if (args.provider === "codex" || args.provider === "claude-code") {
+          return {
+            commands: [
+              {
+                name: "aif-plan",
+                source: "skill",
+                origin: "project",
+                description: "Plan task",
+                argumentHint: null,
+              },
+            ],
+          };
+        }
+        return { commands: [] };
+      },
+    },
+    threads: {
+      spawn: async (args) => {
+        const idx = spawnedCalls.length + 1;
+        const threadId = `thr_child_${args.providerId}_${idx}`;
+        spawnedCalls.push(structuredClone(args));
+        const marker = extractMarkerFromSpawnInput(
+          args.input as Array<{ type: string; text?: string; visibility?: string }>,
+        );
+        childEvents.set(threadId, [
+          evRequested(threadId, 1, {
+            requestId: `req_${idx}`,
+            marker: marker ?? undefined,
+            execution: {
+              model: args.model ?? "gpt-5.4",
+              reasoningLevel: args.reasoningLevel ?? "medium",
+              serviceTier: args.serviceTier ?? "default",
+              permissionMode: "auto",
+              source: "client/thread/start",
+            },
+          }),
+          evAccepted(threadId, 2, `req_${idx}`, `turn_${idx}`),
+          evAgentMessage(threadId, 3, `turn_${idx}`, `Result from ${args.providerId}`),
+          evTurnCompleted(threadId, 4, `turn_${idx}`, "completed"),
+        ]);
+        return makeThreadResponse({
+          id: threadId,
+          projectId: args.projectId,
+          parentThreadId: args.parentThreadId ?? null,
+          environmentId: args.environment?.type === "reuse" ? args.environment.environmentId : null,
+          providerId: args.providerId,
+          status: "idle",
+          runtime: { displayStatus: "idle" },
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_1",
+          environmentId: "env_1",
+          status: "idle",
+          runtime: { displayStatus: "idle" },
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => ({ ok: true as const }),
+      events: {
+        list: async ({ threadId, afterSeq }) => {
+          const after = Number(afterSeq ?? "0");
+          return (childEvents.get(threadId) ?? []).filter((e) => e.seq > after);
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  let activeSelection: {
+    providerId: string;
+    model: string;
+    reasoningLevel?: string;
+    serviceTier?: string;
+  } = { providerId: "codex", model: "gpt-5.4", reasoningLevel: "high", serviceTier: "standard" };
+
+  setBbRuntimeAdapterDeps({
+    sdk,
+    sqlite,
+    pollIntervalMs: 5,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_1",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => activeSelection,
+    resolveSkillFile: async (input) => {
+      resolveSkillFileCalls.push(input);
+      return {
+        path: ".ai-factory/skills/aif-plan/SKILL.md",
+        content: "# Skill fallback instructions for aif-plan",
+      };
+    },
+  });
+
+  const registry = await bootstrapRuntimeRegistry({ logger: SILENT_REGISTRY_LOGGER });
+  assert.ok(registry.hasRuntime("codex"));
+  assert.ok(registry.hasRuntime("claude-code"));
+  assert.ok(registry.hasRuntime("pi"));
+  assert.ok(registry.hasRuntime("antigravity-pool"));
+  assert.ok(registry.hasRuntime("acp-kimi"), "dynamic acp-* provider must be registered");
+
+  // 1. Codex: native $aif-plan mention, no resolveSkillFile, executionInputSources explicit
+  const codexRes = await registry.resolveRuntime("codex").run({
+    runtimeId: "codex",
+    providerId: "codex",
+    transport: RuntimeTransport.SDK,
+    projectId: "bb_proj_1",
+    projectRoot: tmpRoot,
+    workflowKind: "planner",
+    prompt: "/aif-plan build auth",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_p1" },
+  });
+  assert.equal(codexRes.outputText, "Result from codex");
+  assert.equal(resolveSkillFileCalls.length, 0);
+  const codexSpawn = spawnedCalls.at(-1)!;
+  assert.deepEqual(codexSpawn.executionInputSources, {
+    providerId: "explicit",
+    model: "explicit",
+    reasoningLevel: "explicit",
+    serviceTier: "explicit",
+    permissionMode: "explicit",
+  });
+  const codexVisible = (codexSpawn.input ?? [])[0] as { type: string; text: string; mentions: Array<Record<string, unknown>> };
+  assert.ok(codexVisible.text.startsWith("$aif-plan "));
+  assert.equal(codexVisible.mentions.length, 1);
+  assert.equal((codexVisible.mentions[0]!.resource as { trigger: string }).trigger, "$");
+
+  // 2. Claude Code: native /aif-plan mention
+  activeSelection = { providerId: "claude-code", model: "claude-sonnet-4-6", reasoningLevel: "medium" };
+  const claudeRes = await registry.resolveRuntime("claude-code").run({
+    runtimeId: "claude-code",
+    providerId: "claude-code",
+    transport: RuntimeTransport.SDK,
+    projectId: "bb_proj_1",
+    projectRoot: tmpRoot,
+    workflowKind: "planner",
+    prompt: "/aif-plan build auth",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_p2" },
+  });
+  assert.equal(claudeRes.outputText, "Result from claude-code");
+  assert.equal(resolveSkillFileCalls.length, 0);
+  const claudeVisible = (spawnedCalls.at(-1)!.input ?? [])[0] as { text: string; mentions: Array<Record<string, unknown>> };
+  assert.ok(claudeVisible.text.startsWith("/aif-plan "));
+  assert.equal(claudeVisible.mentions.length, 1);
+
+  // 3. pi, antigravity-pool, acp-kimi: not in projects.commands -> resolveSkillFile fallback in agent-only
+  for (const [providerId, model] of [
+    ["pi", "pi-default"],
+    ["antigravity-pool", "gemini-3-pro"],
+    ["acp-kimi", "kimi-k2"],
+  ] as const) {
+    activeSelection = { providerId, model };
+    const res = await registry.resolveRuntime(providerId).run({
+      runtimeId: providerId,
+      providerId,
+      transport: RuntimeTransport.SDK,
+      projectId: "bb_proj_1",
+      projectRoot: tmpRoot,
+      workflowKind: "planner",
+      prompt: "/aif-plan build auth",
+      usageContext: { source: UsageSource.SUBAGENT, taskId: `task_${providerId}` },
+    });
+    assert.equal(res.outputText, `Result from ${providerId}`);
+    const spawn = spawnedCalls.at(-1)!;
+    assert.equal(spawn.providerId, providerId);
+    assert.equal(spawn.executionInputSources?.providerId, "explicit");
+    assert.equal(spawn.executionInputSources?.model, "explicit");
+    const visible = (spawn.input ?? [])[0] as { mentions: unknown[] };
+    assert.equal(visible.mentions.length, 0);
+    const agentOnly = (spawn.input ?? [])[1] as { visibility?: string; text: string };
+    assert.equal(agentOnly.visibility, "agent-only");
+    assert.ok(agentOnly.text.includes("Skill contract fallback (aif-plan from .ai-factory/skills/aif-plan/SKILL.md"));
+    assert.ok(agentOnly.text.includes("# Skill fallback instructions for aif-plan"));
+    assert.ok(!agentOnly.text.includes("bb-bridge:AskUserQuestion"), "child worker must never receive AskUserQuestion hint");
+  }
+  assert.equal(resolveSkillFileCalls.length, 3);
+});
+
+test("Block 1b: rejects unsupported reasoningLevel, serviceTier, or missing provider BEFORE spawn (never falls back to codex)", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  let spawnCalls = 0;
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [
+        makeProvider("antigravity-pool", {
+          capabilities: { supportsServiceTier: false },
+        }),
+      ],
+      models: async () =>
+        makeModelsResponse("gemini-3-pro", {
+          reasoningEfforts: ["low", "medium"],
+          serviceTiers: ["standard"],
+        }),
+    },
+    projects: {
+      commands: async () => ({ commands: [] }),
+    },
+    threads: {
+      spawn: async () => {
+        spawnCalls += 1;
+        throw new Error("spawn must never be called on pre-dispatch validation failure");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async () => makeThreadResponse({ id: "thr_x" }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => ({ ok: true as const }),
+      events: { list: async () => [] },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  let selection: { providerId: string; model?: string; reasoningLevel?: string; serviceTier?: string } = {
+    providerId: "antigravity-pool",
+    model: "gemini-3-pro",
+    reasoningLevel: "xhigh",
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_1",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => selection,
+  });
+
+  // 1. Unsupported reasoningLevel
+  await assert.rejects(
+    () =>
+      adapter.run({
+        runtimeId: "antigravity-pool",
+        providerId: "antigravity-pool",
+        transport: RuntimeTransport.SDK,
+        projectRoot: tmpRoot,
+        workflowKind: "planner",
+        prompt: "Plan work",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "t_err_1" },
+      }),
+    (err: unknown) =>
+      err instanceof RuntimeExecutionError && err.adapterCode === "bb_unsupported_reasoning_level",
+  );
+  assert.equal(spawnCalls, 0);
+
+  // 2. Unsupported serviceTier
+  selection = {
+    providerId: "antigravity-pool",
+    model: "gemini-3-pro",
+    serviceTier: "flex",
+  };
+  await assert.rejects(
+    () =>
+      adapter.run({
+        runtimeId: "antigravity-pool",
+        providerId: "antigravity-pool",
+        transport: RuntimeTransport.SDK,
+        projectRoot: tmpRoot,
+        workflowKind: "planner",
+        prompt: "Plan work",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "t_err_2" },
+      }),
+    (err: unknown) =>
+      err instanceof RuntimeExecutionError && err.adapterCode === "bb_unsupported_service_tier",
+  );
+  assert.equal(spawnCalls, 0);
+
+  // 3. Unregistered acp-* provider -> no fallback to codex
+  selection = {
+    providerId: "acp-missing",
+    model: "missing-model",
+  };
+  await assert.rejects(
+    () =>
+      adapter.run({
+        runtimeId: "acp-missing",
+        providerId: "acp-missing",
+        transport: RuntimeTransport.SDK,
+        projectRoot: tmpRoot,
+        workflowKind: "planner",
+        prompt: "Plan work",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "t_err_3" },
+      }),
+    (err: unknown) =>
+      err instanceof RuntimeExecutionError &&
+      err.category === "model_not_found" &&
+      err.adapterCode === "bb_provider_not_found",
+  );
+  assert.equal(spawnCalls, 0);
+
+  // 4. Missing skill in both projects.commands and resolveSkillFile
+  selection = {
+    providerId: "antigravity-pool",
+    model: "gemini-3-pro",
+  };
+  await assert.rejects(
+    () =>
+      adapter.run({
+        runtimeId: "antigravity-pool",
+        providerId: "antigravity-pool",
+        transport: RuntimeTransport.SDK,
+        projectRoot: tmpRoot,
+        workflowKind: "planner",
+        prompt: "/aif-plan missing skill",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "t_err_4" },
+      }),
+    (err: unknown) =>
+      err instanceof RuntimeExecutionError && err.adapterCode === "bb_skill_not_found",
+  );
+  assert.equal(spawnCalls, 0);
+});
+
+test("Block 1c: threadBridge.instructions emits bb-bridge:AskUserQuestion ONLY in parent pre-task explore when supportsNativeUserQuestion === false", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  const fake = createFakePluginHost({
+    pluginId: "aif-chat",
+    sdk: {
+      threads: {
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            environmentId: "env_1",
+            providerId: "codex",
+            status: "idle",
+          }),
+        list: async () => [],
+        stop: async () => ({ ok: true as const }),
+        events: { list: async () => [] },
+        queuedMessages: { list: async () => [] },
+      },
+      environments: {
+        get: async () =>
+          ({
+            id: "env_1",
+            projectId: "bb_proj_1",
+            hostId: "host_1",
+            path: tmpRoot,
+            status: "ready",
+            lifecycle: { phase: "active" },
+          }) as never,
+      },
+    },
+  });
+  t.after(() => fake.harness.lifecycle.dispose());
+
+  const bridge = createHandoffThreadBridge({
+    sqlite,
+    sdk: fake.bb.sdk as unknown as ThreadBridgeSdk,
+  });
+
+  await bridge.enable({
+    threadId: "thr_parent_ask",
+    projectId: "bb_proj_1",
+    environmentId: "env_1",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: true,
+    grilling: true,
+    providerId: "codex",
+  });
+
+  const nonNative = bridge.instructions("thr_parent_ask", {
+    providerId: "codex",
+    supportsNativeUserQuestion: false,
+    nativeGrilling: false,
+  });
+  assert.ok(nonNative.includes("bb-bridge:AskUserQuestion"));
+  assert.ok(nonNative.includes("$aif-explore --grilling"));
+
+  const native = bridge.instructions("thr_parent_ask", {
+    providerId: "claude-code",
+    supportsNativeUserQuestion: true,
+    nativeGrilling: true,
+  });
+  assert.ok(!native.includes("bb-bridge:AskUserQuestion"));
+  assert.ok(native.includes("/aif-explore --grilling"));
+
+  // Once task is created (explore: false), no bb-bridge:AskUserQuestion even if supportsNativeUserQuestion === false
+  await bridge.enable({
+    threadId: "thr_parent_direct",
+    projectId: "bb_proj_1",
+    environmentId: "env_1",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: false,
+    providerId: "codex",
+  });
+  const direct = bridge.instructions("thr_parent_direct", {
+    providerId: "codex",
+    supportsNativeUserQuestion: false,
+  });
+  assert.ok(!direct.includes("bb-bridge:AskUserQuestion"));
+});
+
+// ===========================================================================
+// BLOCK 2: provider-retry (rejected A -> retry B; failed T1 -> queued retry -> B/T2)
+// ===========================================================================
+
+test("Block 2a: provider-retry requested A -> rejected A -> requested B(retryOf=A) -> accepted B/T2 -> completed T2 in reducer, BbRuntimeAdapter, and parent ensureIntake", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+
+  // 1. Pure reducer verification
+  const marker = "aifh_retry_case_1";
+  const childEvents: ThreadEventRow[] = [
+    evRequested("thr_c1", 1, { requestId: "req_A", marker, text: "Run task" }),
+    evRejected("thr_c1", 2, "req_A", "rate_limit", "429 temporary"),
+    evRequested("thr_c1", 3, {
+      requestId: "req_B",
+      retryOfRequestId: "req_A",
+      text: "Run task",
+    }),
+    evAccepted("thr_c1", 4, "req_B", "turn_2"),
+    evTurnStarted("thr_c1", 5, "turn_2"),
+    evAgentMessage("thr_c1", 6, "turn_2", "Completed via B/T2"),
+    evTurnCompleted("thr_c1", 7, "turn_2", "completed"),
+  ];
+  const reduced = reduceCallEvents(createInitialCallReducerState({ marker }), childEvents);
+  assert.equal(reduced.rootRequestId, "req_A");
+  assert.equal(reduced.requestGraph.req_B, "req_A");
+  assert.deepEqual(reduced.rejectedRequestIds, ["req_A"]);
+  assert.equal(reduced.finalResultTurnId, "turn_2");
+  assert.equal(reduced.finalResultText, "Completed via B/T2");
+
+  // 2. End-to-end BbRuntimeAdapter verification (event pages delivered incrementally)
+  let spawnCount = 0;
+  let pollStep = 0;
+  const adapterSdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (args) => {
+        spawnCount += 1;
+        return makeThreadResponse({
+          id: "thr_child_retry_1",
+          projectId: args.projectId,
+          parentThreadId: args.parentThreadId ?? null,
+          environmentId: "env_1",
+          providerId: args.providerId,
+          status: "active",
+          runtime: { displayStatus: "active" },
+        });
+      },
+      send: async () => {
+        throw new Error("send must not be called");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_retry",
+          environmentId: "env_1",
+          status: pollStep < 2 ? "error" : "idle",
+          runtime: { displayStatus: pollStep < 2 ? "error" : "idle" },
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => ({ ok: true as const }),
+      events: {
+        list: async ({ threadId, afterSeq }) => {
+          pollStep += 1;
+          const after = Number(afterSeq ?? "0");
+          const callRow = sqlite
+            .prepare("SELECT marker FROM aifh_runtime_calls WHERE bb_thread_id = ?")
+            .get(threadId) as { marker: string } | undefined;
+          const m = callRow?.marker ?? "";
+          if (pollStep === 1) {
+            return [
+              evRequested(threadId, 1, { requestId: "req_A", marker: m, text: "Run task" }),
+              evRejected(threadId, 2, "req_A", "rate_limit", "429 temporary"),
+            ].filter((e) => e.seq > after);
+          }
+          return [
+            evRequested(threadId, 1, { requestId: "req_A", marker: m, text: "Run task" }),
+            evRejected(threadId, 2, "req_A", "rate_limit", "429 temporary"),
+            evRequested(threadId, 3, {
+              requestId: "req_B",
+              retryOfRequestId: "req_A",
+              text: "Run task",
+            }),
+            evAccepted(threadId, 4, "req_B", "turn_2"),
+            evAgentMessage(threadId, 5, "turn_2", "Adapter result T2"),
+            evTurnCompleted(threadId, 6, "turn_2", "completed"),
+          ].filter((e) => e.seq > after);
+        },
+      },
+      queuedMessages: {
+        list: async () =>
+          pollStep <= 1
+            ? [
+                makeQueueEntry({
+                  id: "q_retry_1",
+                  threadId: "thr_child_retry_1",
+                  state: "waiting",
+                  payload: {
+                    kind: "retry",
+                    attempt: 1,
+                    reason: "rate-limit",
+                    retryOfTurnRequestId: "req_A",
+                  },
+                }),
+              ]
+            : [],
+      },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk: adapterSdk,
+    sqlite,
+    pollIntervalMs: 5,
+    retryDecisionGraceMs: 50,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_retry",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+  });
+
+  const adapterRes = await adapter.run({
+    runtimeId: "codex",
+    providerId: "codex",
+    transport: RuntimeTransport.SDK,
+    projectRoot: tmpRoot,
+    workflowKind: "planner",
+    prompt: "Run task",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_retry_a" },
+  });
+  assert.equal(adapterRes.outputText, "Adapter result T2");
+  assert.equal(spawnCount, 1);
+
+  // 3. Parent thread ensureIntake: requested A (user) -> rejected A -> requested B(retryOf=A) -> accepted B/T2
+  const parentEvents: ThreadEventRow[] = [];
+
+  const bridgeSdk: ThreadBridgeSdk = {
+    threads: {
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          environmentId: "env_1",
+          providerId: "codex",
+          status: "idle",
+        }),
+      list: async () => [],
+      stop: async () => ({ ok: true as const }),
+      events: {
+        list: async (args) => queryMockEvents(parentEvents, args),
+      },
+      queuedMessages: { list: async () => [] },
+    },
+    environments: {
+      get: async () =>
+        ({
+          id: "env_1",
+          projectId: "bb_proj_1",
+          hostId: "host_1",
+          path: tmpRoot,
+          status: "ready",
+          lifecycle: { phase: "active" },
+        }) as never,
+    },
+  };
+
+  const bridge = createHandoffThreadBridge({ sqlite, sdk: bridgeSdk });
+  await bridge.enable({
+    threadId: "thr_parent_intake",
+    projectId: "bb_proj_1",
+    environmentId: "env_1",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: false,
+  });
+
+  parentEvents.push(
+    evRequested("thr_parent_intake", 1, {
+      requestId: "req_user_A",
+      initiator: "user",
+      senderThreadId: null,
+      text: "Implement OAuth login",
+    }),
+    evRejected("thr_parent_intake", 2, "req_user_A", "overloaded", "Try again"),
+    evRequested("thr_parent_intake", 3, {
+      requestId: "req_retry_B",
+      retryOfRequestId: "req_user_A",
+      initiator: "system",
+      senderThreadId: null,
+      text: "Implement OAuth login",
+    }),
+    evAccepted("thr_parent_intake", 4, "req_retry_B", "turn_parent_2"),
+  );
+
+  const view1 = await bridge.ensureIntake("thr_parent_intake");
+  assert.equal(view1.mode, "active");
+  assert.equal(view1.rootRequestId, "req_user_A", "intake must be keyed by root request A, not retry B");
+  assert.ok(view1.taskId);
+  assert.equal(findTaskById(view1.taskId)?.status, "planning");
+
+  // Re-running ensureIntake must remain idempotent (only 1 intake / 1 task)
+  const view2 = await bridge.ensureIntake("thr_parent_intake");
+  assert.equal(view2.taskId, view1.taskId);
+  assert.equal(listThreadIntakesByParent(sqlite, "thr_parent_intake").length, 1);
+});
+
+test("Block 2b: provider-retry accepted A/T1 -> failed T1 -> queued retry -> B(retryOf=A) -> accepted B/T2 -> completed T2", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  let spawnCount = 0;
+  let phase = 0;
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("claude-code")],
+      models: async () => makeModelsResponse("claude-sonnet-4-6"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    plugins: {
+      callRpc: async <TOutput>({ method }: { method: string }): Promise<TOutput> => {
+        if (method === "decision.get") {
+          return { requestId: "req_A", willRetry: true, sendAt: Date.now() + 20 } as TOutput;
+        }
+        return {} as TOutput;
+      },
+    },
+    threads: {
+      spawn: async (args) => {
+        spawnCount += 1;
+        return makeThreadResponse({
+          id: "thr_child_t1_t2",
+          projectId: args.projectId,
+          parentThreadId: args.parentThreadId ?? null,
+          environmentId: "env_1",
+          providerId: args.providerId,
+          status: "active",
+          runtime: { displayStatus: "active" },
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_2b",
+          environmentId: "env_1",
+          status: phase < 2 ? "error" : "idle",
+          runtime: { displayStatus: phase < 2 ? "error" : "idle" },
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => ({ ok: true as const }),
+      events: {
+        list: async ({ threadId, afterSeq }) => {
+          phase += 1;
+          const after = Number(afterSeq ?? "0");
+          const callRow = sqlite
+            .prepare("SELECT marker FROM aifh_runtime_calls WHERE bb_thread_id = ?")
+            .get(threadId) as { marker: string } | undefined;
+          const m = callRow?.marker ?? "";
+
+          const baseEvents: ThreadEventRow[] = [
+            evRequested(threadId, 1, {
+              requestId: "req_A",
+              marker: m,
+              text: "Original prompt",
+              execution: {
+                model: "claude-sonnet-4-6",
+                reasoningLevel: "medium",
+                serviceTier: "default",
+                permissionMode: "auto",
+                source: "client/thread/start",
+              },
+            }),
+            evAccepted(threadId, 2, "req_A", "turn_1"),
+            evTurnStarted(threadId, 3, "turn_1"),
+            evAgentMessage(threadId, 4, "turn_1", "Partial broken T1 output"),
+            evProviderError(threadId, 5, "turn_1", {
+              category: "overloaded",
+              httpStatusCode: 529,
+              message: "Overloaded",
+              willRetry: true,
+            }),
+            evTurnCompleted(threadId, 6, "turn_1", "failed", "Overloaded"),
+          ];
+
+          if (phase >= 3) {
+            baseEvents.push(
+              evRequested(threadId, 7, {
+                requestId: "req_B",
+                retryOfRequestId: "req_A",
+                text: "Retried prompt with updated context",
+                execution: {
+                  model: "claude-sonnet-4-6",
+                  reasoningLevel: "medium",
+                  serviceTier: "default",
+                  permissionMode: "auto",
+                  source: "client/thread/start",
+                },
+              }),
+              evAccepted(threadId, 8, "req_B", "turn_2"),
+              evTurnStarted(threadId, 9, "turn_2"),
+              evAgentMessage(threadId, 10, "turn_2", "Clean T2 output"),
+              evTurnCompleted(threadId, 11, "turn_2", "completed"),
+            );
+          }
+
+          return baseEvents.filter((e) => e.seq > after);
+        },
+      },
+      queuedMessages: {
+        list: async () =>
+          phase < 3
+            ? [
+                makeQueueEntry({
+                  id: "q_retry_t1",
+                  threadId: "thr_child_t1_t2",
+                  state: "waiting",
+                  payload: {
+                    kind: "retry",
+                    attempt: 1,
+                    reason: "overloaded",
+                    retryOfTurnRequestId: "req_A",
+                  },
+                }),
+              ]
+            : [],
+      },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    pollIntervalMs: 5,
+    retryDecisionWaitMs: 5_000,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_2b",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "claude-code", model: "claude-sonnet-4-6" }),
+  });
+
+  const res = await adapter.run({
+    runtimeId: "claude-code",
+    providerId: "claude-code",
+    transport: RuntimeTransport.SDK,
+    projectRoot: tmpRoot,
+    workflowKind: "implementer",
+    prompt: "Implement feature",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_2b" },
+  });
+
+  assert.equal(spawnCount, 1);
+  assert.equal(res.outputText, "Clean T2 output");
+});
+
+// ===========================================================================
+// BLOCK 3: Confirmable Stop (HTTP 500, waiting-for-host, eventual settle)
+// ===========================================================================
+
+test("Block 3: Stop keeps stop_pending/stopping on HTTP 500 and on status=idle + displayStatus=waiting-for-host, then settles when both become idle", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+
+  // Part A: BbRuntimeAdapter confirmStopProtocol on HTTP 500
+  let stopBehavior: "500" | "waiting-for-host" | "idle" = "500";
+  const abortController = new AbortController();
+
+  const adapterSdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (args) => {
+        setTimeout(() => abortController.abort(new Error("owner_stop")), 15);
+        return makeThreadResponse({
+          id: "thr_stop_1",
+          projectId: args.projectId,
+          parentThreadId: args.parentThreadId ?? null,
+          environmentId: "env_1",
+          providerId: args.providerId,
+          status: "active",
+          runtime: { displayStatus: "active" },
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_stop",
+          environmentId: "env_1",
+          status: "idle",
+          runtime: {
+            displayStatus: stopBehavior === "waiting-for-host" ? "waiting-for-host" : "idle",
+          },
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => {
+        if (stopBehavior === "500") {
+          const err = new Error("Internal Server Error") as Error & { status: number };
+          err.status = 500;
+          throw err;
+        }
+        return { ok: true as const };
+      },
+      events: { list: async () => [] },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk: adapterSdk,
+    sqlite,
+    pollIntervalMs: 5,
+    stopConfirmTimeoutMs: 40,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_stop",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+  });
+
+  await assert.rejects(
+    () =>
+      adapter.run({
+        runtimeId: "codex",
+        providerId: "codex",
+        transport: RuntimeTransport.SDK,
+        projectRoot: tmpRoot,
+        workflowKind: "implementer",
+        prompt: "Long running task",
+        execution: { abortController },
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "task_stop_1" },
+      }),
+    (err: unknown) => err instanceof RuntimeExecutionError && err.adapterCode === "bb_stop_pending",
+  );
+
+  const callRow500 = sqlite
+    .prepare("SELECT call_id FROM aifh_runtime_calls WHERE bb_thread_id = ?")
+    .get("thr_stop_1") as { call_id: string };
+  assert.equal(getRuntimeCallById(sqlite, callRow500.call_id)?.state, "stop_pending");
+
+  // Part B: waiting-for-host keeps barrier in BbRuntimeAdapter even when threads.stop returns 200
+  stopBehavior = "waiting-for-host";
+  const abortController2 = new AbortController();
+  const adapter2 = createBbRuntimeAdapter({
+    sdk: {
+      ...adapterSdk,
+      threads: {
+        ...adapterSdk.threads,
+        spawn: async (args) => {
+          setTimeout(() => abortController2.abort(new Error("owner_stop")), 15);
+          return makeThreadResponse({
+            id: "thr_stop_2",
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId ?? null,
+            environmentId: "env_1",
+            providerId: args.providerId,
+            status: "active",
+            runtime: { displayStatus: "active" },
+          });
+        },
+      },
+    },
+    sqlite,
+    pollIntervalMs: 5,
+    stopConfirmTimeoutMs: 40,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_stop_2",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+  });
+
+  await assert.rejects(
+    () =>
+      adapter2.run({
+        runtimeId: "codex",
+        providerId: "codex",
+        transport: RuntimeTransport.SDK,
+        projectRoot: tmpRoot,
+        workflowKind: "verifier",
+        prompt: "Verify task",
+        execution: { abortController: abortController2 },
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "task_stop_2" },
+      }),
+    (err: unknown) => err instanceof RuntimeExecutionError && err.adapterCode === "bb_stop_pending",
+  );
+
+  // Part C: threadBridge.stop & engine.reconcileNow() end-to-end
+  let bridgeStopState: "500" | "waiting-for-host" | "idle" = "500";
+  const bridgeParentEvents: ThreadEventRow[] = [];
+  const engineSdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: adapterSdk.providers,
+    projects: adapterSdk.projects,
+    threads: {
+      spawn: adapterSdk.threads.spawn,
+      send: adapterSdk.threads.send,
+      archive: async () => ({ archivedCount: 1, threadIds: [] } as never),
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_bridge_stop",
+          environmentId: "env_1",
+          status: "idle",
+          runtime: {
+            displayStatus: bridgeStopState === "waiting-for-host" ? "waiting-for-host" : "idle",
+          },
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => {
+        if (bridgeStopState === "500") {
+          const err = new Error("500 from server") as Error & { status: number };
+          err.status = 500;
+          throw err;
+        }
+        return { ok: true as const };
+      },
+      events: {
+        list: async (args) => {
+          if (args.threadId !== "thr_parent_bridge_stop") return [];
+          return queryMockEvents(bridgeParentEvents, args);
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+    environments: {
+      get: async () =>
+        ({
+          id: "env_1",
+          projectId: "bb_proj_1",
+          hostId: "host_1",
+          path: tmpRoot,
+          status: "ready",
+          lifecycle: { phase: "active" },
+        }) as never,
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk: engineSdk,
+    autoStart: false,
+    pollIntervalMs: 10,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  await engine.threadBridge.enable({
+    threadId: "thr_parent_bridge_stop",
+    projectId: "bb_proj_1",
+    environmentId: "env_1",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: false,
+  });
+  bridgeParentEvents.push(
+    evRequested("thr_parent_bridge_stop", 1, {
+      requestId: "req_owner_stop",
+      initiator: "user",
+      senderThreadId: null,
+      text: "Implement module",
+    }),
+    evAccepted("thr_parent_bridge_stop", 2, "req_owner_stop", "turn_owner_stop"),
+  );
+  const activeView = await engine.threadBridge.ensureIntake("thr_parent_bridge_stop");
+  assert.ok(activeView.taskId);
+
+  const runningCall = createRuntimeCall(sqlite, {
+    taskId: activeView.taskId,
+    stageAttemptId: "attempt_stop_1",
+    workflowKind: "planner",
+    logicalSlot: "planner",
+    iteration: 1,
+    bbThreadId: "thr_child_bridge_stop",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "aifh_bridge_stop",
+    state: "running",
+  });
+
+  // 1. Stop with HTTP 500 -> stays stopping / stop_pending
+  const view500 = await engine.threadBridge.stop("thr_parent_bridge_stop");
+  assert.equal(view500.mode, "stopping");
+  assert.equal(getRuntimeCallById(sqlite, runningCall.callId)?.state, "stop_pending");
+  assert.equal(findTaskById(activeView.taskId)?.paused, true);
+
+  // 2. Stop with status=idle + displayStatus=waiting-for-host -> STILL stopping / stop_pending
+  bridgeStopState = "waiting-for-host";
+  const viewWaiting = await engine.threadBridge.stop("thr_parent_bridge_stop");
+  assert.equal(viewWaiting.mode, "stopping");
+  assert.equal(getRuntimeCallById(sqlite, runningCall.callId)?.state, "stop_pending");
+
+  const pendingSummary = await engine.reconcileNow();
+  assert.ok(pendingSummary.pendingStops >= 1);
+  assert.equal(getRuntimeCallById(sqlite, runningCall.callId)?.state, "stop_pending");
+  assert.equal(engine.threadBridge.view("thr_parent_bridge_stop").mode, "stopping");
+
+  // 3. Both status and displayStatus become idle -> reconcileNow completes stop to stopped/cancelled
+  bridgeStopState = "idle";
+  const reconcileSummary = await engine.reconcileNow();
+  assert.equal(reconcileSummary.confirmedStops, 3);
+  assert.equal(reconcileSummary.pendingStops, 0);
+  assert.equal(getRuntimeCallById(sqlite, runningCall.callId)?.state, "cancelled");
+  assert.equal(engine.threadBridge.view("thr_parent_bridge_stop").mode, "stopped");
+});
+
+// ===========================================================================
+// BLOCK 4: Crash-recovery (reconcileInFlightCalls without duplicate spawn)
+// ===========================================================================
+
+test("Block 4: crash-recovery reconciles running and dispatch_unknown calls before pollAndProcess with 0 duplicate threads.spawn", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  let spawnCalls = 0;
+
+  // Create initial task & bridge records before simulated crash
+  const bootstrapEvents = new Map<string, ThreadEventRow[]>();
+  const bootstrapBridge = createHandoffThreadBridge({
+    sqlite,
+    sdk: {
+      threads: {
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            environmentId: "env_1",
+            status: "idle",
+          }),
+        list: async () => [],
+        stop: async () => ({ ok: true as const }),
+        events: {
+          list: async (args) => queryMockEvents(bootstrapEvents.get(args.threadId) ?? [], args),
+        },
+        queuedMessages: { list: async () => [] },
+      },
+      environments: {
+        get: async () =>
+          ({
+            id: "env_1",
+            projectId: "bb_proj_1",
+            hostId: "host_1",
+            path: tmpRoot,
+            status: "ready",
+            lifecycle: { phase: "active" },
+          }) as never,
+      },
+    },
+  });
+
+  await bootstrapBridge.enable({
+    threadId: "thr_parent_cr1",
+    projectId: "bb_proj_1",
+    environmentId: "env_1",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: false,
+  });
+  bootstrapEvents.set("thr_parent_cr1", [
+    evRequested("thr_parent_cr1", 1, {
+      requestId: "req_thr_parent_cr1",
+      initiator: "user",
+      senderThreadId: null,
+      text: "Task for thr_parent_cr1",
+    }),
+    evAccepted("thr_parent_cr1", 2, "req_thr_parent_cr1", "turn_thr_parent_cr1"),
+  ]);
+  const intake1 = await bootstrapBridge.ensureIntake("thr_parent_cr1");
+  assert.ok(intake1.taskId);
+
+  await bootstrapBridge.enable({
+    threadId: "thr_parent_cr2",
+    projectId: "bb_proj_1",
+    environmentId: "env_1",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: false,
+  });
+  bootstrapEvents.set("thr_parent_cr2", [
+    evRequested("thr_parent_cr2", 1, {
+      requestId: "req_thr_parent_cr2",
+      initiator: "user",
+      senderThreadId: null,
+      text: "Task for thr_parent_cr2",
+    }),
+    evAccepted("thr_parent_cr2", 2, "req_thr_parent_cr2", "turn_thr_parent_cr2"),
+  ]);
+  const intake2 = await bootstrapBridge.ensureIntake("thr_parent_cr2");
+  assert.ok(intake2.taskId);
+
+  // Simulate two unfinished calls across a process crash:
+  // 1) `running` call with bound bbThreadId that is still active
+  createRuntimeCall(sqlite, {
+    callId: "call_crash_running",
+    taskId: intake1.taskId,
+    stageAttemptId: "attempt_cr_1",
+    workflowKind: "planner",
+    logicalSlot: "planner",
+    iteration: 1,
+    bbThreadId: "thr_child_alive_1",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "aifh_cr_running",
+    state: "running",
+  });
+
+  // 2) `dispatch_unknown` call where spawn succeeded before crash and child has marker event
+  createRuntimeCall(sqlite, {
+    callId: "call_crash_unknown",
+    taskId: intake2.taskId,
+    stageAttemptId: "attempt_cr_2",
+    workflowKind: "planner",
+    logicalSlot: "planner",
+    iteration: 1,
+    bbThreadId: null,
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "aifh_cr_unknown_marker",
+    state: "dispatch_unknown",
+  });
+
+  // Restarted coordinator engine
+  const restartedSdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => {
+        spawnCalls += 1;
+        throw new Error("crash recovery must NOT spawn duplicate child threads");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      archive: async () => ({ archivedCount: 0, threadIds: [] } as never),
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: threadId === "thr_child_alive_1" ? "thr_parent_cr1" : "thr_parent_cr2",
+          environmentId: "env_1",
+          status: "active",
+          runtime: { displayStatus: "active" },
+        }),
+      list: async (args) => {
+        if (args?.parentThreadId === "thr_parent_cr2" && args.archived === false) {
+          return [
+            makeThreadResponse({
+              id: "thr_child_recovered_2",
+              projectId: "bb_proj_1",
+              parentThreadId: "thr_parent_cr2",
+              environmentId: "env_1",
+              status: "active",
+              runtime: { displayStatus: "active" },
+            }),
+          ] as unknown as Awaited<ReturnType<BbRuntimeSdk["threads"]["list"]>>;
+        }
+        return [];
+      },
+      output: async () => ({ output: null }),
+      stop: async () => ({ ok: true as const }),
+      events: {
+        list: async ({ threadId, afterSeq }) => {
+          const after = Number(afterSeq ?? "0");
+          if (threadId === "thr_child_recovered_2") {
+            return [
+              evRequested(threadId, 1, {
+                requestId: "req_cr_2",
+                marker: "aifh_cr_unknown_marker",
+                text: "Plan task 2",
+              }),
+            ].filter((e) => e.seq > after);
+          }
+          return [];
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk: restartedSdk,
+    autoStart: false,
+    pollIntervalMs: 10,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  const summary = await engine.reconcileNow();
+  assert.equal(summary.checked, 2);
+  assert.equal(summary.reboundDispatchUnknown, 1);
+  assert.equal(summary.heldBarriers, 2);
+
+  const reboundCall = getRuntimeCallById(sqlite, "call_crash_unknown")!;
+  assert.equal(reboundCall.bbThreadId, "thr_child_recovered_2");
+  assert.equal(reboundCall.state, "running");
+
+  const lockedTask1 = findTaskById(intake1.taskId)!;
+  const lockedTask2 = findTaskById(intake2.taskId)!;
+  assert.equal(lockedTask1.lockedBy, COORDINATOR_ID);
+  assert.equal(lockedTask2.lockedBy, COORDINATOR_ID);
+
+  // Full coordinator poll tick must NOT spawn any duplicate worker
+  await engine.pollOnce();
+  assert.equal(spawnCalls, 0);
+
+  // 3) Orphaned `running` call that completed while coordinator was offline -> settled without respawn
+  await bootstrapBridge.enable({
+    threadId: "thr_parent_cr3",
+    projectId: "bb_proj_1",
+    environmentId: "env_1",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: false,
+  });
+  bootstrapEvents.set("thr_parent_cr3", [
+    evRequested("thr_parent_cr3", 1, {
+      requestId: "req_thr_parent_cr3",
+      initiator: "user",
+      senderThreadId: null,
+      text: "Task for thr_parent_cr3",
+    }),
+    evAccepted("thr_parent_cr3", 2, "req_thr_parent_cr3", "turn_thr_parent_cr3"),
+  ]);
+  const intake3 = await bootstrapBridge.ensureIntake("thr_parent_cr3");
+  assert.ok(intake3.taskId);
+
+  createRuntimeCall(sqlite, {
+    callId: "call_crash_completed_offline",
+    taskId: intake3.taskId,
+    stageAttemptId: "attempt_cr_3",
+    workflowKind: "planner",
+    logicalSlot: "planner",
+    iteration: 1,
+    bbThreadId: "thr_child_finished_offline",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "aifh_cr_offline_done",
+    state: "running",
+  });
+
+  const originalGet = restartedSdk.threads.get;
+  const originalEventsList = restartedSdk.threads.events.list;
+  restartedSdk.threads.get = async (args) => {
+    if (args.threadId === "thr_child_finished_offline") {
+      return makeThreadResponse({
+        id: "thr_child_finished_offline",
+        projectId: "bb_proj_1",
+        parentThreadId: "thr_parent_cr3",
+        environmentId: "env_1",
+        status: "idle",
+        runtime: { displayStatus: "idle" },
+      });
+    }
+    return originalGet(args);
+  };
+  restartedSdk.threads.events.list = async (args) => {
+    if (args.threadId === "thr_child_finished_offline") {
+      return queryMockEvents(
+        [
+          evRequested("thr_child_finished_offline", 1, {
+            requestId: "req_off_1",
+            marker: "aifh_cr_offline_done",
+            text: "Plan offline",
+          }),
+          evAccepted("thr_child_finished_offline", 2, "req_off_1", "turn_off_1"),
+          evAgentMessage("thr_child_finished_offline", 3, "turn_off_1", "Offline finished plan"),
+          evTurnCompleted("thr_child_finished_offline", 4, "turn_off_1", "completed"),
+        ],
+        args,
+      );
+    }
+    return originalEventsList(args);
+  };
+
+  const settledSummary = await engine.reconcileNow();
+  assert.equal(settledSummary.settledOrphaned, 1);
+  const settledCall = getRuntimeCallById(sqlite, "call_crash_completed_offline")!;
+  assert.equal(settledCall.state, "completed");
+  assert.equal(settledCall.resultText, "Offline finished plan");
+  assert.equal(spawnCalls, 0);
+});
+
+// ===========================================================================
+// BLOCK 5: accept_existing_plan (valid plan vs broken/missing/empty/escaping)
+// ===========================================================================
+
+test("Block 5a: accept_existing_plan moves valid plan backlog -> plan_ready without starting planner (autoMode=false waits in plan_ready)", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  fs.mkdirSync(path.join(tmpRoot, ".ai-factory", "plans"), { recursive: true });
+  const planContent = "# Implementation Plan\n\n- [ ] Step 1: Add endpoint\n";
+  fs.writeFileSync(path.join(tmpRoot, ".ai-factory", "plans", "feature.md"), planContent, "utf8");
+
+  let spawnCalls = 0;
+  const adoptEvents: ThreadEventRow[] = [];
+  const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => {
+        spawnCalls += 1;
+        throw new Error("planner must not spawn for accept_existing_plan");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      archive: async () => ({ archivedCount: 0, threadIds: [] } as never),
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          environmentId: "env_1",
+          status: "idle",
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => ({ ok: true as const }),
+      events: {
+        list: async (args) => queryMockEvents(adoptEvents, args),
+      },
+      queuedMessages: { list: async () => [] },
+    },
+    environments: {
+      get: async () =>
+        ({
+          id: "env_1",
+          projectId: "bb_proj_1",
+          hostId: "host_1",
+          path: tmpRoot,
+          status: "ready",
+          lifecycle: { phase: "active" },
+        }) as never,
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk,
+    autoStart: false,
+    pollIntervalMs: 10,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  await engine.threadBridge.enable({
+    threadId: "thr_adopt_ok",
+    projectId: "bb_proj_1",
+    environmentId: "env_1",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    autoMode: false,
+  });
+
+  adoptEvents.push(
+    evRequested("thr_adopt_ok", 1, {
+      requestId: "req_adopt_1",
+      initiator: "user",
+      senderThreadId: null,
+      text: "/aif-implement .ai-factory/plans/feature.md",
+    }),
+    evAccepted("thr_adopt_ok", 2, "req_adopt_1", "turn_adopt_1"),
+  );
+
+  const view = await engine.threadBridge.ensureIntake("thr_adopt_ok");
+  assert.equal(view.mode, "active");
+  assert.equal(view.route, "adopt");
+  assert.equal(view.errorText, null);
+  assert.ok(view.taskId);
+
+  const task = findTaskById(view.taskId)!;
+  assert.equal(task.status, "plan_ready");
+  assert.equal(task.planPath, ".ai-factory/plans/feature.md");
+  assert.equal(task.plan, planContent);
+
+  // Even after pollOnce(), autoMode=false stays in plan_ready waiting for owner
+  await engine.pollOnce();
+  assert.equal(findTaskById(view.taskId)?.status, "plan_ready");
+  assert.equal(spawnCalls, 0);
+});
+
+test("Block 5b: accept_existing_plan rejects missing, empty, escaping, and incomplete paths with intake errorText, 0 tasks, and 0 planner spawns", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  fs.mkdirSync(path.join(tmpRoot, ".ai-factory", "plans"), { recursive: true });
+  fs.writeFileSync(path.join(tmpRoot, ".ai-factory", "plans", "empty.md"), "   \n\t ", "utf8");
+
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "aifh-outside-"));
+  const outsideFile = path.join(outsideDir, "secret.md");
+  fs.writeFileSync(outsideFile, "# Outside plan\n", "utf8");
+  t.after(() => {
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  const cases = [
+    { threadId: "thr_bad_missing", text: "/aif-implement .ai-factory/plans/missing.md" },
+    { threadId: "thr_bad_empty", text: "/aif-implement .ai-factory/plans/empty.md" },
+    { threadId: "thr_bad_escape_rel", text: "/aif-implement ../outside.md" },
+    { threadId: "thr_bad_escape_abs", text: `/aif-implement ${outsideFile}` },
+    { threadId: "thr_bad_no_arg", text: "/aif-implement" },
+  ];
+
+  let spawnCalls = 0;
+  for (const tc of cases) {
+    const tcEvents: ThreadEventRow[] = [];
+    const sdk: ThreadBridgeSdk = {
+      threads: {
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            environmentId: "env_1",
+            status: "idle",
+          }),
+        list: async () => [],
+        stop: async () => ({ ok: true as const }),
+        events: {
+          list: async (args) => queryMockEvents(tcEvents, args),
+        },
+        queuedMessages: { list: async () => [] },
+      },
+      environments: {
+        get: async () =>
+          ({
+            id: "env_1",
+            projectId: "bb_proj_1",
+            hostId: "host_1",
+            path: tmpRoot,
+            status: "ready",
+            lifecycle: { phase: "active" },
+          }) as never,
+      },
+    };
+
+    const bridge = createHandoffThreadBridge({ sqlite, sdk });
+    await bridge.enable({
+      threadId: tc.threadId,
+      projectId: "bb_proj_1",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+      autoMode: true,
+    });
+
+    tcEvents.push(
+      evRequested(tc.threadId, 1, {
+        requestId: `req_${tc.threadId}`,
+        initiator: "user",
+        senderThreadId: null,
+        text: tc.text,
+      }),
+      evAccepted(tc.threadId, 2, `req_${tc.threadId}`, `turn_${tc.threadId}`),
+    );
+
+    const view = await bridge.ensureIntake(tc.threadId);
+    assert.equal(view.mode, "error", `case ${tc.threadId} must transition to error mode`);
+    assert.ok(view.errorText && view.errorText.length > 0, `case ${tc.threadId} must record errorText`);
+    assert.equal(view.taskId, null, `case ${tc.threadId} must NOT create a task`);
+
+    const intakes = listThreadIntakesByParent(sqlite, tc.threadId);
+    assert.equal(intakes.length, 1);
+    assert.ok(intakes[0]!.errorText && intakes[0]!.errorText.length > 0);
+  }
+
+  const taskCount = (sqlite.prepare("SELECT COUNT(*) AS cnt FROM tasks").get() as { cnt: number }).cnt;
+  assert.equal(taskCount, 0);
+  assert.equal(spawnCalls, 0);
+});
+
+// ===========================================================================
+// BLOCK 6: child-archiver
+// ===========================================================================
+
+test("Block 6: child-archiver skips active, waiting-for-host, and mismatched-env threads, and archives completed leaf exactly once", async (t) => {
+  const { sqlite } = setupTestEnv(t);
+
+  // 1. Active child thread -> skipped / pending, archived_at === null
+  createRuntimeCall(sqlite, {
+    callId: "call_arch_active",
+    taskId: "task_arch_1",
+    stageAttemptId: "att_1",
+    workflowKind: "planner",
+    logicalSlot: "planner",
+    iteration: 1,
+    bbThreadId: "thr_arch_active",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "m1",
+    state: "completed",
+  });
+
+  // 2. waiting-for-host child thread -> not settled, archived_at === null
+  createRuntimeCall(sqlite, {
+    callId: "call_arch_wfh",
+    taskId: "task_arch_1",
+    stageAttemptId: "att_2",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    bbThreadId: "thr_arch_wfh",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "m2",
+    state: "completed",
+  });
+
+  // 3. Mismatched environmentId child thread -> skipped, archived_at === null
+  createRuntimeCall(sqlite, {
+    callId: "call_arch_env_mismatch",
+    taskId: "task_arch_1",
+    stageAttemptId: "att_3",
+    workflowKind: "verifier",
+    logicalSlot: "verifier",
+    iteration: 1,
+    bbThreadId: "thr_arch_env_mismatch",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "m3",
+    state: "completed",
+  });
+
+  // 4. Settled leaf child thread -> archived exactly once
+  createRuntimeCall(sqlite, {
+    callId: "call_arch_leaf",
+    taskId: "task_arch_1",
+    stageAttemptId: "att_4",
+    workflowKind: "reviewer",
+    logicalSlot: "reviewer",
+    iteration: 1,
+    bbThreadId: "thr_arch_leaf",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "m4",
+    state: "completed",
+  });
+
+  const archiveCalls: string[] = [];
+  const threadMap: Record<string, ThreadResponse> = {
+    thr_arch_active: makeThreadResponse({
+      id: "thr_arch_active",
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_arch",
+      environmentId: "env_1",
+      status: "active",
+      runtime: { displayStatus: "active" },
+    }),
+    thr_arch_wfh: makeThreadResponse({
+      id: "thr_arch_wfh",
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_arch",
+      environmentId: "env_1",
+      status: "idle",
+      runtime: { displayStatus: "waiting-for-host" },
+    }),
+    thr_arch_env_mismatch: makeThreadResponse({
+      id: "thr_arch_env_mismatch",
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_arch",
+      environmentId: "env_OTHER",
+      status: "idle",
+      runtime: { displayStatus: "idle" },
+    }),
+    thr_arch_leaf: makeThreadResponse({
+      id: "thr_arch_leaf",
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_arch",
+      environmentId: "env_1",
+      status: "idle",
+      runtime: { displayStatus: "idle" },
+    }),
+  };
+
+  const sdk: ChildArchiverSdk = {
+    threads: {
+      get: async ({ threadId }) => threadMap[threadId]!,
+      archive: async ({ threadId }) => {
+        archiveCalls.push(threadId);
+        return { archivedCount: 1, threadIds: [threadId] } as never;
+      },
+      queuedMessages: { list: async () => [] },
+      interactions: { list: async () => [] },
+    },
+  };
+
+  const first = await archiveFinishedHandoffChildren({
+    sqlite,
+    sdk,
+    getParentThreadId: () => "thr_parent_arch",
+    getTaskEnvironmentId: () => "env_1",
+  });
+
+  assert.equal(first.checked, 4);
+  assert.equal(first.archived, 1);
+  assert.deepEqual(archiveCalls, ["thr_arch_leaf"]);
+
+  assert.equal(getRuntimeCallById(sqlite, "call_arch_active")?.archivedAt, null);
+  assert.equal(getRuntimeCallById(sqlite, "call_arch_wfh")?.archivedAt, null);
+  assert.equal(getRuntimeCallById(sqlite, "call_arch_env_mismatch")?.archivedAt, null);
+  assert.ok(getRuntimeCallById(sqlite, "call_arch_leaf")?.archivedAt !== null);
+
+  // Second run must NEVER re-archive thr_arch_leaf
+  const second = await archiveFinishedHandoffChildren({
+    sqlite,
+    sdk,
+    getParentThreadId: () => "thr_parent_arch",
+    getTaskEnvironmentId: () => "env_1",
+  });
+  assert.equal(second.archived, 0);
+  assert.deepEqual(archiveCalls, ["thr_arch_leaf"]);
+});
+
+// ===========================================================================
+// BLOCK 7: Error mapping (RuntimeExecutionError categories + metadata)
+// ===========================================================================
+
+test("Block 7: maps BB failures to RuntimeExecutionError with exact categories and metadata", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  const nowMs = 1_700_000_000_000;
+  const resetsAtMs = nowMs + 120_000;
+
+  // 1. rate_limit with resetAt & retryAfterSeconds
+  const rateLimit = mapBbFailureToRuntimeError(
+    {
+      op: "provider_error",
+      providerCategory: "rate-limit",
+      httpStatus: 429,
+      providerCode: "rate_limit_exceeded",
+      message: "Too many requests",
+      rateLimits: {
+        kind: "subscription-window",
+        providerId: "codex",
+        status: "blocked",
+        overageStatus: null,
+        overageReason: null,
+        reachedReason: "window_exhausted",
+        windows: [
+          {
+            label: "5h",
+            providerKey: "five_hour",
+            status: "blocked",
+            resetsAtMs,
+          },
+        ],
+      },
+    },
+    { providerId: "codex", runtimeId: "codex", nowMs },
+  );
+  assert.ok(rateLimit.error instanceof RuntimeExecutionError);
+  assert.equal(rateLimit.error.category, "rate_limit");
+  assert.equal(rateLimit.error.httpStatus, 429);
+  assert.equal(rateLimit.error.resetAt, new Date(resetsAtMs).toISOString());
+  assert.equal(rateLimit.error.retryAfterSeconds, 120);
+  assert.equal(rateLimit.blockInfo.category, "rate_limit");
+
+  // 2. auth (401 & bare 403)
+  assert.equal(
+    mapBbFailureToRuntimeError({ op: "spawn", httpStatus: 401, message: "Unauthorized" }).error.category,
+    "auth",
+  );
+  assert.equal(
+    mapBbFailureToRuntimeError({ op: "spawn", httpStatus: 403, message: "Forbidden" }).error.category,
+    "auth",
+  );
+
+  // 3. timeout (408 & 504)
+  assert.equal(
+    mapBbFailureToRuntimeError({ op: "send", httpStatus: 408, message: "Request timeout" }).error.category,
+    "timeout",
+  );
+  assert.equal(
+    mapBbFailureToRuntimeError({ op: "send", httpStatus: 504, message: "Gateway timeout" }).error.category,
+    "timeout",
+  );
+
+  // 4. model_not_found
+  assert.equal(
+    mapBbFailureToRuntimeError({
+      op: "providers_models",
+      httpStatus: 404,
+      providerCode: "model_not_found",
+      message: "Model missing",
+    }).error.category,
+    "model_not_found",
+  );
+
+  // 5. context_length
+  assert.equal(
+    mapBbFailureToRuntimeError({
+      op: "provider_error",
+      providerCategory: "context-window-exceeded",
+      httpStatus: 413,
+      message: "Context limit",
+    }).error.category,
+    "context_length",
+  );
+
+  // 6. transport (500 / connection-failed / thread deleted 404)
+  assert.equal(
+    mapBbFailureToRuntimeError({
+      op: "provider_error",
+      providerCategory: "connection-failed",
+      httpStatus: 503,
+      message: "Connection lost",
+    }).error.category,
+    "transport",
+  );
+  const deletedErr = mapBbFailureToRuntimeError({
+    op: "thread_get",
+    httpStatus: 404,
+    providerCode: "thread_not_found",
+    message: "Deleted",
+  });
+  assert.equal(deletedErr.error.category, "transport");
+  assert.equal(deletedErr.error.adapterCode, "bb_thread_deleted");
+
+  // 7. End-to-end RuntimeExecutionError surfaced from BbRuntimeAdapter.run on terminal rate_limit event
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    plugins: {
+      callRpc: async <TOutput>(): Promise<TOutput> => ({ requestId: "req_rl", willRetry: false }) as TOutput,
+    },
+    threads: {
+      spawn: async (args) =>
+        makeThreadResponse({
+          id: "thr_rl_1",
+          projectId: args.projectId,
+          parentThreadId: args.parentThreadId ?? null,
+          environmentId: "env_1",
+          providerId: args.providerId,
+          status: "error",
+          runtime: { displayStatus: "error" },
+        }),
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_rl",
+          environmentId: "env_1",
+          status: "error",
+          runtime: { displayStatus: "error" },
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => ({ ok: true as const }),
+      events: {
+        list: async ({ threadId, afterSeq }) => {
+          const after = Number(afterSeq ?? "0");
+          const callRow = sqlite
+            .prepare("SELECT marker FROM aifh_runtime_calls WHERE bb_thread_id = ?")
+            .get(threadId) as { marker: string };
+          return [
+            evRequested(threadId, 1, { requestId: "req_rl", marker: callRow.marker, text: "Go" }),
+            evAccepted(threadId, 2, "req_rl", "turn_rl"),
+            {
+              id: "ev_rl_limit",
+              threadId,
+              seq: 3,
+              createdAt: nowMs,
+              scope: { kind: "thread" as const },
+              type: "provider/rateLimits/updated" as const,
+              data: {
+                providerThreadId: "prov_rl",
+                rateLimits: {
+                  kind: "subscription-window" as const,
+                  providerId: "codex",
+                  status: "blocked" as const,
+                  overageStatus: null,
+                  overageReason: null,
+                  reachedReason: "quota",
+                  windows: [
+                    {
+                      label: "5h",
+                      providerKey: "5h",
+                      status: "blocked" as const,
+                      resetsAtMs,
+                    },
+                  ],
+                },
+              },
+            },
+            evProviderError(threadId, 4, "turn_rl", {
+              category: "rate-limit",
+              httpStatusCode: 429,
+              providerCode: "rate_limit",
+              message: "Quota reached",
+              willRetry: false,
+            }),
+            evTurnCompleted(threadId, 5, "turn_rl", "failed", "Quota reached"),
+          ].filter((e) => e.seq > after);
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    pollIntervalMs: 5,
+    now: () => nowMs,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_rl",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+  });
+
+  await assert.rejects(
+    () =>
+      adapter.run({
+        runtimeId: "codex",
+        providerId: "codex",
+        transport: RuntimeTransport.SDK,
+        projectRoot: tmpRoot,
+        workflowKind: "planner",
+        prompt: "Go",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "task_rl" },
+      }),
+    (err: unknown) =>
+      err instanceof RuntimeExecutionError &&
+      err.category === "rate_limit" &&
+      err.resetAt === new Date(resetsAtMs).toISOString() &&
+      err.retryAfterSeconds === 120,
+  );
+});

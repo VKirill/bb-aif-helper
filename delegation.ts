@@ -168,11 +168,11 @@ export function serialByRoot<T>(root: string, job: () => Promise<T>): Promise<T>
   return next;
 }
 
-export function readDelegation(root: string): Promise<DelegationState> {
-  return serialByRoot(root, () => readDelegationNow(root));
+export function readDelegation(root: string, options?: { readOnly?: boolean }): Promise<DelegationState> {
+  return serialByRoot(root, () => readDelegationNow(root, options));
 }
 
-async function readDelegationNow(root: string): Promise<DelegationState> {
+async function readDelegationNow(root: string, options?: { readOnly?: boolean }): Promise<DelegationState> {
   let research = selfSlots();
   try { research = parseResearch(await readText(join(root, RESEARCH_PATH))); } catch { /* unreadable context: research stays self */ }
   const checkers = selfCheckers();
@@ -182,7 +182,8 @@ async function readDelegationNow(root: string): Promise<DelegationState> {
   const base = await readImplement(root);
   // Best effort: a folder that cannot be written (read-only checkout, permissions) still answers the read.
   // A parallel worker's copy is left alone: its patch must carry the worker's edits, not a refreshed block.
-  const linkedError = !insideWorktrees(root) ? await refreshBlocks(root, base.choice, research, checkers).catch(() => null) : null;
+  // When readOnly is true (e.g., an active Handoff Run on this checkout), never mutate `.ai-factory/` files.
+  const linkedError = !options?.readOnly && !insideWorktrees(root) ? await refreshBlocks(root, base.choice, research, checkers).catch(() => null) : null;
   return { ...base, ...(base.error ? {} : { error: linkedError }), ...research, ...checkers };
 }
 

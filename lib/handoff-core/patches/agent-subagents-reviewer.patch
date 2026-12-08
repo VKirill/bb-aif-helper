@@ -1,0 +1,20 @@
+--- a/packages/agent/src/subagents/reviewer.ts
++++ b/lib/handoff-core/agent/subagents/reviewer.ts
+@@ -68,7 +68,7 @@
+   // Reviewer must diff against the task's feature branch — not whatever HEAD
+   // happens to be. Same mandatory-restore contract as implementer/plan-checker.
+   if (task.branchName && !task.isFix) {
+-    restorePersistedBranch({
++    await restorePersistedBranch({
+       projectRoot,
+       taskId,
+       persistedBranchName: task.branchName,
+@@ -255,7 +255,7 @@
+ 
+     // Post-run drift check: review sidecars must not have switched HEAD.
+     if (task.branchName && !task.isFix) {
+-      assertCurrentBranch(projectRoot, task.branchName);
++      await assertCurrentBranch(projectRoot, task.branchName);
+     }
+ 
+     log.info({ taskId }, "Review and security sidecars completed");

@@ -7,6 +7,7 @@ import { workflowActions } from '../workflow.ts';
 import { lockUnchangedChecks } from '../check-actions.ts';
 import { parseReplyGate } from '../gate.ts';
 import { rpcContract } from '../contract.ts';
+import { DEFAULT_HANDOFF_SETTINGS, DEFAULT_PROJECT_GIT } from '../handoff-settings.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
 for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle', 'CustomEvent']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
@@ -1927,21 +1928,16 @@ test('Settings tab shows «Заданы» on populated «По умолчанию
         projectId: 'proj_test', mode: 'aif', scopeKey: 'project:proj_test',
         scopeLevel: 'project', scopeLabel: 'demo', inherited: false, projectMode: 'aif',
       }),
-      chipScoring: () => scoringView(),
       handoffSettings: () => ({
-        effective: {
-          planMode: 'full', control: 'manual', explore: false, grilling: false, exploreModel: null,
-          planner: null, improve: false, improveModel: null, improveLimit: 2, peer: false, peerModel: null,
-          coder: null, parallel: 1, verifier: null, reviewer: null, verifyLimit: 2, reviewLimit: 2,
-          fixerModel: null, fixerStrongModel: null, fixLimit: 3, fixEscalateAfter: 1,
-          strict: false, check: false, checkModel: null, coupling: false, tests: false, testsModel: null,
-          security: false, securityModel: null, git: true, baseBranch: 'main', branchPrefix: 'feature/',
-          createPlanBranch: false, skipPushPrompt: false,
-        },
-        offerResearch: false, overrides: {}, inheritedVerify: 'normal',
-        inheritedGit: { git: true, baseBranch: 'main', createPlanBranch: false, branchPrefix: 'feature/', skipPushPrompt: false },
-        gitInherited: true, issues: [], locked: false, started: false,
+        effective: { ...DEFAULT_HANDOFF_SETTINGS },
+        overrides: {},
+        inheritedVerify: 'normal',
+        inheritedGit: { ...DEFAULT_PROJECT_GIT },
+        gitInherited: true,
+        issues: [],
+        permissions: { canEditRoles: true, canEditPlanMode: true, canEditCycle: true, lockReason: null },
       }),
+      chipScoring: () => scoringView(),
     },
   });
   try {
@@ -1966,7 +1962,6 @@ test('Settings tab shows «Заданы» on populated «По умолчанию
     slot.getByText('Модель для выполнения задач плана (/aif-implement)');
     slot.getByText('Модели для веб- и код-разведки (/aif-plan, /aif-scout)');
     slot.getByText('Модели по умолчанию для новых проектов');
-    slot.getByText('Настройки автоматического цикла Handoff');
     slot.getByText('Проценты вероятности на кнопках-подсказках');
 
     fireEvent.click(hintsBtn);

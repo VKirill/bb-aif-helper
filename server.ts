@@ -1,25 +1,13 @@
-import type { Manifest } from './handoff-plan-model.ts';
-import { HandoffReview,savedCommitOutcome } from './handoff-review.ts';
-import { HandoffVerify } from './handoff-gates.ts';
-import { HandoffResults } from './handoff-results.ts';
-import { HandoffReady } from './handoff-ready.ts';
-import { HandoffImprove } from './handoff-improve.ts';
-import type { HandoffRun } from './model.ts';
-import { HandoffPlanning } from './handoff-planning.ts';
-import { HandoffInput, isThreadNotFound } from './handoff-input.ts';
-import { setTimeout as wait } from 'node:timers/promises';
-import { researchSchema, type Research, profileSchema, selection as roleSelection, resolveSettings, enabledRoles, roleNames, type Scope, type Profile, type Settings, type ProjectGit, projectGitSchema, delegationToHandoffLayer, isGitInherited, stripSharedRoleOverrides } from './handoff-settings.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash, randomUUID } from 'node:crypto';
-import { HandoffRuntime } from './handoff-runtime.ts';
-import { HandoffStore, handoffMigration } from './handoff-store.ts';
+import { frozenPluginMigrations, legacyMigrations } from './legacy-migrations.ts';
 import { z } from 'zod';
-import { hostContract, hostSignals, rpcContract, workspaceProbeSchema, type HandoffDraft, type ChipScoringInput, type ChipScoringView, type DelegationView, type WorkflowModeView, type WorkspaceProbe } from './contract.ts';
+import { hostContract, hostSignals, rpcContract, workspaceProbeSchema, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type HandoffModeView, type WorkflowModeView, type WorkspaceProbe } from './contract.ts';
 import { CHECKER_ROLES, DELEGATION_ROLES, checkerToggleSchema, delegationDefaultsSchema, modelSpec } from './model.ts';
-import { sameWorkspaceDir } from './handoff-commands.ts';
+import { sameWorkspaceDir } from './workspace-path.ts';
 import { childModel, type ChildModel } from './child-model.ts';
 import type { CheckerRole, CheckerToggle, DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from './delegation.ts';
-import { PLUGIN_SKILLS, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, delegationStateSchema, type CardRequest, type ChipScoringState, type Snapshot, type Phase, type Suggestions } from './model.ts';
+import { PLUGIN_SKILLS, cleanRpcObject, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, delegationStateSchema, type CardRequest, type ChipScoringState, type HandoffRunView, type Snapshot, type Phase, type Suggestions } from './model.ts';
 import { actionPrompt, workflowActions, commitNavigationDeferred } from './workflow.ts';
 import { applyRan, applySkipped, RUN_CONFIRMED_STEPS } from './readiness.ts';
 import { analyzeReply, contextCandidates, nextStepItems, withTopic, rulesSyncCommand } from './suggestions.ts';
@@ -27,7 +15,7 @@ import { blockedByGate } from './gate.ts';
 import { attachChatChecks, readChatChecks, type ChatCheck, type HistoryRow } from './check-history.ts';
 import { lockUnchangedChecks, unchangedCheck, unchangedReason } from './check-actions.ts';
 import { SnapshotCache } from './snapshot-cache.ts';
-import { AIF_MENTION, WORKFLOW_MODES, aifMentionItems, aifModeInstructions, normalizeScopePath, projectScopeKey, resolveCanonicalScope, resolveEffectiveWorkflowMode, scopeLookupKeys, shouldContribute, type ResolvedScope, type ScopeLocation, type WorkflowMode } from './aif-mode.ts';
+import { AIF_MENTION, WORKFLOW_MODES, aifMentionItems, aifModeInstructions, folderScopeKey, normalizeScopePath, projectScopeKey, resolveCanonicalScope, resolveEffectiveWorkflowMode, scopeLookupKeys, shouldContribute, type ResolvedScope, type ScopeLocation, type WorkflowMode } from './aif-mode.ts';
 import { versionSampleFresh } from './versions.ts';
 import { DECISIONS_URL, chipContext, decisionsRequest, decisionsResponseSchema, probabilitiesFor, scoringErrorMessage, scoringKey } from './chip-scoring.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './live-updates.ts';
@@ -40,11 +28,62 @@ import { GATE_EVIDENCE_COMMAND, gateEvidenceCommandAvailable } from './gate-evid
 import { registerWorktreeProvider, WORKTREE_PROVIDER_ID } from './worktree-provider.ts';
 import { requiredPreparationComplete } from './project-preparation.ts';
 import { waitWorker } from './worker-wait.ts';
-import { isAcceptNoChangesComment, isWorkspaceDriftReason } from './lib/handoff-recovery.ts';
+import {
+  DEFAULT_PROJECT_GIT,
+  HANDOFF_ROLE_KEYS,
+  computeSettingsPermissions,
+  isGitInherited,
+  resolveEffectiveSettings,
+  resolveRoleForStage,
+  settingsSchema,
+  type HandoffProfile,
+  type HandoffRoleKey,
+  type HandoffSelection,
+  type HandoffSettings,
+  type HandoffSettingsView,
+  type ProjectGit,
+  type Scope,
+} from './handoff-settings.ts';
+import {
+  buildHandoffBlockInfo,
+  buildHandoffRunView,
+  buildSafeRecoveryFixPrompt,
+  canonicalCheckoutKey,
+  clearPausedTaskRoleOverridesForProject,
+  DELEGATION_TO_HANDOFF_ROLE,
+  ensureHandoffServerTables,
+  hasActiveHandoffRunOnCheckout,
+  overlayDelegationPendingSync,
+  projectConfigToHandoffLayer,
+  projectConfigToInheritedGit,
+  promotePreTaskProfile,
+  readPendingDelegationSync,
+  readStoredProfile,
+  readTaskRevision,
+  runNativeFastFix,
+  upsertPendingDelegationSync,
+  writeStoredProfile,
+  type PendingDelegationPayload,
+  type RecoveryFixRow,
+} from './handoff-server-bridge.ts';
+import { ensureAutoQueueTaskCommit } from './lib/handoff-core/agent/autoQueueCommit.ts';
+import {
+  clearTaskActiveRuntimeSelection,
+  clearTaskRuntimeLimitSnapshot,
+  createTaskComment,
+  findTaskById,
+  handoffTaskExecution,
+  setTaskFields,
+} from './lib/handoff-core/data/index.ts';
+import { applyTaskAction } from './lib/handoff-core/data/taskTransitions.ts';
+import { getProjectBinding } from './lib/handoff-core/seam/bindings.ts';
+import { listCallsForTask } from './lib/handoff-core/seam/call-journal.ts';
+import { startHandoffCore, type HandoffCoreHandle, type HandoffCoreSdk } from './lib/handoff-core/seam/engine.ts';
+import { writeHandoffLog } from './lib/handoff-core/seam/log-sink.ts';
+import { resolveTaskAction } from './lib/handoff-core/shared/stateMachine.ts';
+import type { TaskEvent } from './lib/handoff-core/shared/types.ts';
 export { rpcContract } from './contract.ts';
-type DraftRoute = 'draft' | 'factory' | 'system';
-const handoffPreparing = 'Дождитесь подготовки Handoff и отправьте задачу ещё раз.';
-type DraftBinding = { id: string; value: string; createdAt: number; threadId: string | null; route: DraftRoute; admitted: number; error: string | null };
+export { legacyMigrations } from './legacy-migrations.ts';
 type Selection = { environmentId: string; target: string; phase: Phase; newTask?: boolean };
 type Delivery = { requestId: string; fingerprint: string; actionId: string; state: 'attempting' | 'sent' | 'uncertain'; at: number };
 type DismissedSuggestions = { sourceKey: string; ids: string[] };
@@ -72,23 +111,6 @@ const projectFoldersListSchema = z.looseObject({
     name: z.string().optional(),
   })).default([]),
 });
-const pr5StrictMigrations = [
-  'CREATE TABLE strict_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, base_root TEXT NOT NULL, base_sha TEXT NOT NULL, current_package TEXT)',
-  'CREATE TABLE strict_run_plan_packages (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES strict_runs(id), value TEXT NOT NULL)',
-  'CREATE TABLE strict_run_reviews (id TEXT PRIMARY KEY, package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), value TEXT NOT NULL)',
-  'CREATE TABLE strict_run_acceptances (id TEXT PRIMARY KEY, package_id TEXT NOT NULL UNIQUE REFERENCES strict_run_plan_packages(id), review_id TEXT NOT NULL UNIQUE REFERENCES strict_run_reviews(id), value TEXT NOT NULL)',
-  'CREATE TABLE strict_run_progress (package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), task_id TEXT NOT NULL, PRIMARY KEY (package_id, task_id))',
-  'CREATE TABLE strict_run_change_requests (id TEXT PRIMARY KEY, package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), value TEXT NOT NULL)',
-  'ALTER TABLE strict_runs ADD COLUMN host_id TEXT',
-  'ALTER TABLE strict_runs ADD COLUMN block_reason TEXT',
-  'CREATE TABLE strict_run_baselines (acceptance_id TEXT NOT NULL REFERENCES strict_run_acceptances(id), task_id TEXT NOT NULL, probe TEXT NOT NULL, baseline TEXT NOT NULL, PRIMARY KEY (acceptance_id, task_id))',
-  'CREATE TABLE strict_run_leases (key TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES strict_runs(id), attempt INTEGER NOT NULL, value TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT, reason TEXT, UNIQUE(run_id, attempt))',
-  "CREATE UNIQUE INDEX strict_run_active_lease ON strict_run_leases (run_id) WHERE state <> 'revoked'",
-];
-export const legacyMigrations = ['CREATE TABLE IF NOT EXISTS status_cache (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value TEXT NOT NULL)',
-    'CREATE TABLE IF NOT EXISTS local_versions (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value TEXT NOT NULL)',
-    'CREATE TABLE IF NOT EXISTS project_modes (project_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL)',
-    ...Array<string>(11).fill('SELECT 1')];
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
@@ -126,410 +148,15 @@ export default async function plugin(bb: BbPluginApi) {
   db.transaction(() => {
     // Migration 17 is already shipped. Preserve explicit nulls across its JSON Merge Patch.
     const originalProfiles = upgrading ? db.prepare("SELECT owner,value FROM handoff_profiles WHERE scope='project'").all() as {owner:string;value:string}[] : [];
-    const baseMigrations = tableExists('strict_runs') && tableExists('strict_run_leases')
-      ? [...legacyMigrations.slice(0, 3), ...pr5StrictMigrations]
-      : legacyMigrations;
-    bb.storage.migrate(db, [...baseMigrations, handoffMigration,
-    'CREATE TABLE handoff_profiles (scope TEXT NOT NULL, owner TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,owner))',
-    `CREATE TABLE handoff_thread_research (threadId TEXT PRIMARY KEY, value TEXT NOT NULL);
-     INSERT INTO handoff_profiles(scope,owner,value)
-       SELECT 'project',id,'{"explore":true,"grilling":true}' FROM (
-         SELECT project_id AS id FROM project_modes UNION SELECT owner FROM handoff_profiles WHERE scope='project'
-         UNION SELECT json_extract(mode,'$.projectId') FROM handoff_modes
-         UNION SELECT json_extract(value,'$.projectId') FROM handoff_runs
-       ) WHERE id IS NOT NULL ON CONFLICT(scope,owner) DO UPDATE SET value=json_patch(excluded.value,handoff_profiles.value);
-     UPDATE handoff_settings SET value=json_set(value,'$.explore',json('true'),'$.grilling',json('true'),'$.exploreModel',json_extract(value,'$.planner'));
-     UPDATE handoff_modes SET mode=json_set(mode,'$.settings.explore',json('true'),'$.settings.grilling',json('true'),
-       '$.settings.exploreModel',json_extract(mode,'$.settings.planner')) WHERE json_type(mode,'$.settings')='object';`,
-    'CREATE TABLE handoff_drafts(id TEXT PRIMARY KEY, projectId TEXT NOT NULL, value TEXT NOT NULL, threadId TEXT UNIQUE, createdAt INTEGER NOT NULL, error TEXT)',
-    `ALTER TABLE handoff_drafts ADD COLUMN route TEXT NOT NULL DEFAULT 'draft';
-     ALTER TABLE handoff_drafts ADD COLUMN admitted INTEGER NOT NULL DEFAULT 0;
-     UPDATE handoff_drafts SET admitted=1 WHERE error IS NOT NULL OR threadId IN (
-       SELECT threadId FROM handoff_modes UNION SELECT threadId FROM handoff_runs
-     );`,
-    `CREATE TABLE IF NOT EXISTS workflow_modes (scope_key TEXT PRIMARY KEY, project_id TEXT NOT NULL, mode TEXT NOT NULL, updated_at INTEGER NOT NULL);
-     INSERT OR IGNORE INTO workflow_modes (scope_key, project_id, mode, updated_at)
-       SELECT 'project:' || project_id, project_id, CASE WHEN enabled = 1 THEN 'aif' ELSE 'off' END, updated_at FROM project_modes;`
-    ]);
+    const hasStrictRuns = tableExists('strict_runs') && tableExists('strict_run_leases');
+    bb.storage.migrate(db, frozenPluginMigrations(hasStrictRuns));
     const preserve = db.prepare(`INSERT OR IGNORE INTO handoff_profiles VALUES ('project',?,'{"explore":true,"grilling":true}')`);
     for (const project of existingProjects) preserve.run(project.id);
     const restoreProfile = db.prepare(`UPDATE handoff_profiles SET value=json_insert(?,'$.explore',json('true'),'$.grilling',json('true')) WHERE scope='project' AND owner=?`);
     for (const profile of originalProfiles) restoreProfile.run(profile.value,profile.owner);
   }).immediate();
-  const handoff = new HandoffStore(db, bb.log);
-  const runtime = new HandoffRuntime(handoff, bb, undefined, undefined, undefined, undefined, async (run, environmentId, skill) => {
-    const env = await bb.sdk.environments.get({ environmentId }).catch(() => null);
-    if (!env?.path) return null;
-    const res = await host.call('resolveSkillFile', { root: env.path, skill }, { hostId: env.hostId ?? run.hostId }).catch(() => null);
-    return res?.path ?? null;
-  });
-  bb.background.service('handoff-runtime', { start: signal => runtime.serve(signal) });
-  async function planHost(run: HandoffRun) {
-    const { environment } = await context(run.threadId);
-    if (environment.id !== run.environmentId || environment.hostId !== run.hostId) throw new Error('Изменилась среда Run.');
-    return { root: environment.path!, hostId: environment.hostId };
-  }
-  const planning = new HandoffPlanning(handoff,bb,{
-    async destination(run,options) { const {root,hostId} = await planHost(run); return host.call('planDestination',{ root,options },{ hostId }); },
-    async adoptExisting(run,options,ref) {
-      const {root,hostId} = await planHost(run);
-      const res = await host.call('resolveExistingPlan',{ root,options,ref },{ hostId });
-      if (!res.found) {
-        if (res.reason) bb.log.warn(`handoff adoptExisting ref=${ref} skipped: ${res.reason}`);
-        return null;
-      }
-      return { destination: res.destination, mode: res.mode, slug: res.slug, manifest: res.manifest };
-    },
-    async prepare(run,options,destination) { const {root,hostId} = await planHost(run); return host.call('preparePlanBranch',{ root,options,destination },{ hostId }); },
-    async load(run,options,d,brief) { const {root,hostId} = await planHost(run); return host.call('loadManifest',{ root,options,entry:d.entry,evidence:{ brief,request:run.request,layout:d.layout,...(d.adopted?{adopted:true}:{}) } },{ hostId }); },
-  });
-  const entry = new HandoffInput(bb, handoff, runtime, async (threadId, researchPatch, systemDraft) => {
-    const { thread, environment } = await context(threadId);
-    const { effective, issues, offerResearch } = await handoffSettings(threadId, 'task', researchPatch);
-    const plannerIssue = issues.find(issue => issue.startsWith(roleNames.planner) || (effective.explore && !systemDraft && issue.startsWith(roleNames.exploreModel)));
-    if (plannerIssue) throw new Error(plannerIssue);
-    const facts = await host.call('handoffEntryFacts', {
-      root: environment.path!,
-      gitEnabled: effective.git,
-      ...(effective.git && effective.createPlanBranch ? { baseBranch: effective.baseBranch } : {}),
-      inspectExplore: effective.explore,
-    }, { hostId: environment.hostId });
-    if (effective.git && facts.gitError) throw new Error(facts.gitError);
-    if (effective.explore && facts.explore === false) throw new Error('Для исследования установите базовый навык aif-explore в проекте.');
-    return { projectId: thread.projectId, environmentId: environment.id, hostId: environment.hostId, branch: facts.branch, threadProviderId: thread.providerId ?? null, settings: effective, nativeGrilling: facts.grilling,
-      research: { explore: effective.explore, grilling: effective.grilling, exploreModel: effective.exploreModel, offered: offerResearch, environmentId: environment.id } };
-  }, (run,text,seq) => planning.ownerAnswer(run,text,seq));
-  const improve = new HandoffImprove(handoff);
-  const ready = new HandoffReady(handoff);
-  const reviewer=new HandoffReview(handoff,bb);
-  const verifier=new HandoffVerify(handoff,bb);
-  const results=new HandoffResults(handoff,bb);
-  function improveContext(run: HandoffRun) {
-    const context=planning.improveContext(run,async (p,before,after) => {
-      const {root,hostId} = await planHost(run);
-      return host.call('updatePlanBundle',{root,entry:p.destination.entry,options:p.options,evidence:{ brief:p.brief,request:run.request,layout:p.destination.layout,...(p.destination.adopted?{adopted:true}:{}) },before,after},{hostId});
-    });
-    const scope={root:context.root,runId:run.id};
-    return {...context,
-      terminalCommit:async(base:string,candidate:string)=>{
-        const row=handoff.db.prepare('SELECT value FROM handoff_tasks WHERE runId=? AND taskId=?').get(run.id,run.taskId) as {value:string}|undefined;
-        const task=row?JSON.parse(row.value):null;
-        const saved=savedCommitOutcome(task,context.settings.git);
-        if(saved)return saved;
-        if(!context.branch)throw new Error('Ветка для локального коммита не определена.');
-        return host.call('commitCandidate',{...scope,branch:context.branch,base,candidate,proof:await reviewer.commitProof(run,bb)},{hostId:run.hostId});
-      },
-      helper:async(operation:'prepare'|'finish',payload:unknown)=>JSON.parse(await host.call('reviewHelper',{root:context.root,operation,payload:JSON.stringify(payload)},{hostId:run.hostId})) as unknown,
-      report:(file:string)=>host.call('saveTaskReport',{...scope,file},{hostId:run.hostId}),
-      capture:async(m:Manifest)=>(await host.call('captureCandidate',{...scope,git:context.settings.git,branch:context.branch,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId})).id,
-      diff:(base:string,candidate:string)=>host.call('candidateDiff',{...scope,base,candidate},{hostId:run.hostId}),
-      patch:(worker:string,attempt:string,sha:string,m:Manifest)=>host.call('preparePatch',{...scope,worker,attempt,sha,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId}),
-      apply:(id:string,recover:boolean)=>host.call('applyPatch',{...scope,id,recover},{hostId:run.hostId}),
-      checkpoint:async(docs: Parameters<typeof context.write>[1])=>{
-        const {root,hostId}=await planHost(run);
-        if(!context.branch)throw new Error('Ветка Run не определена.');
-        const base=reviewer.read<string>(run,'execution','base');
-        if(run.candidate && !base)throw new Error('Нет сохранённого снимка Run.');
-        const accepted=run.candidate && base && run.candidate!==base ? {runId:run.id,base,candidate:run.candidate,proof:await reviewer.commitProof(run,bb)} : undefined;
-        return (await host.call('checkpointGroup',{root,docs,branch:context.branch,accepted},{hostId})).sha;
-      }};
-  }
-  const ROLE_SETTING_KEYS = new Set<string>([
-    'planner', 'coder', 'verifier', 'reviewer',
-    'exploreModel', 'improveModel', 'peerModel',
-    'fixerModel', 'fixerStrongModel',
-    'checkModel', 'testsModel', 'securityModel',
-  ]);
-  const roleSettingKey = (role: string): keyof Settings | null => {
-    switch (role) {
-      case 'planner': case 'formatter': case 'fast_fix': return 'planner';
-      case 'coder': case 'task_check': return 'coder';
-      case 'verify': return 'verifier';
-      case 'review': return 'reviewer';
-      case 'improve': return 'improveModel';
-      case 'peer': return 'peerModel';
-      case 'check': return 'checkModel';
-      case 'tests': return 'testsModel';
-      case 'security': return 'securityModel';
-      default: return null;
-    }
-  };
-  async function resolveRetrySelection(run: HandoffRun): Promise<Parameters<HandoffStore['resume']>[3]> {
-    const recovery = handoff.recovery(run);
-    if (!recovery) return undefined;
-    const targetAttempt = recovery.attemptId
-      ? db.prepare('SELECT role, requested FROM handoff_attempts WHERE runId=? AND id=?').get(run.id, recovery.attemptId) as { role: string; requested: string } | undefined
-      : db.prepare("SELECT role, requested FROM handoff_attempts WHERE runId=? AND state='reserved' AND reason IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(run.id) as { role: string; requested: string } | undefined;
-    if (!targetAttempt) return undefined;
-    const key = roleSettingKey(targetAttempt.role);
-    if (!key) return undefined;
-    try {
-      const latestSettings = (await handoffSettings({ threadId: run.threadId }, 'task')).effective;
-      const fresh = latestSettings[key];
-      const parsed = roleSelection.safeParse(fresh);
-      if (parsed.success && JSON.stringify(parsed.data) !== targetAttempt.requested) {
-        db.prepare(`UPDATE handoff_settings SET value=json_set(value,'$.${key}',json(?)) WHERE runId=?`).run(JSON.stringify(parsed.data), run.id);
-        return parsed.data;
-      }
-    } catch {}
-    return undefined;
-  }
-  async function resumeRun(run: HandoffRun, comment: string, options?: { afterRecoveryFix?: boolean }) {
-    const recovery = handoff.recovery(run);
-    if (
-      recovery?.attemptId &&
-      run.phase === 'implementing' &&
-      /не содержит изменений/i.test(recovery.reason) &&
-      isAcceptNoChangesComment(comment)
-    ) {
-      handoff.acceptNoChanges(run, comment);
-      return;
-    }
-    if (
-      recovery &&
-      !recovery.attemptId &&
-      ['implementing', 'verify', 'review'].includes(run.phase) &&
-      run.planVersion &&
-      isWorkspaceDriftReason(recovery.reason, options)
-    ) {
-      const context = improveContext(run);
-      const currentPlan = await context.read();
-      if (currentPlan.version !== run.planVersion) {
-        throw new Error('Сохранённый комплект плана изменён вне Run. Верните сохранённую редакцию плана перед возобновлением.');
-      }
-      const fresh = await host.call(
-        'captureCandidate',
-        {
-          root: context.root,
-          runId: run.id,
-          git: context.settings.git,
-          branch: context.branch,
-          exclude: currentPlan.documents.map(d => d.path),
-        },
-        { hostId: run.hostId },
-      );
-      handoff.resume(run, comment, { snapshot: fresh.id, head: fresh.head });
-      return;
-    }
-    const overrideSelection = await resolveRetrySelection(run);
-    handoff.resume(run, comment, undefined, overrideSelection);
-  }
-  type RecoveryFixRecord = {
-    threadId: string;
-    label: string;
-    resumeComment: string;
-    state: 'running' | 'failed';
-    startedAt?: number;
-    marker?: string;
-    error?: string | null;
-  };
-  const RECOVERY_FIX_STALL_MS = 15 * 60_000;
-  const RECOVERY_FIX_IDLE_GRACE_MS = 15_000;
-  const readRecoveryFix = (run: HandoffRun): RecoveryFixRecord | null => {
-    const row = db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='recovery_fix' AND version=?")
-      .get(run.id, String(run.revision)) as { value: string } | undefined;
-    if (!row) return null;
-    try { return JSON.parse(row.value) as RecoveryFixRecord; } catch { return null; }
-  };
-  const saveRecoveryFix = (run: HandoffRun, record: RecoveryFixRecord) => {
-    db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'recovery_fix',?,?)")
-      .run(run.id, String(run.revision), JSON.stringify(record));
-  };
-  const stopRunningRecoveryFix = async (run: HandoffRun | null, reason: string) => {
-    if (!run) return;
-    const fix = readRecoveryFix(run);
-    if (fix?.state !== 'running') return;
-    try { await bb.sdk.threads.stop({ threadId: fix.threadId }); } catch {}
-    saveRecoveryFix(run, { ...fix, state: 'failed', error: reason });
-  };
-  const archiveFinishedChildThreads = async (run: HandoffRun) => {
-    const recoveryAttemptId = handoff.recovery(run)?.attemptId ?? null;
-    const rows = db.prepare(`SELECT a.id, a.role, a.taskId, a.state, a.threadId, a.rowid
-      FROM handoff_attempts a
-      WHERE a.runId=? AND a.threadId IS NOT NULL AND a.threadId<>? AND a.role<>'grilling'
-        AND a.environmentId=? AND a.state IN ('completed','failed','cancelled')
-        AND NOT EXISTS (SELECT 1 FROM handoff_versions v WHERE v.runId=a.runId AND v.kind='archived_child' AND v.version=a.threadId)
-        AND NOT EXISTS (SELECT 1 FROM handoff_attempts active WHERE active.runId=a.runId AND active.threadId=a.threadId AND active.state IN ('reserved','sent','uncertain'))
-      ORDER BY a.rowid`).all(run.id, run.threadId, run.environmentId) as Array<{ id: string; role: string; taskId: string | null; state: string; threadId: string; rowid: number }>;
-    if (!rows.length) return;
-    const seen = new Set<string>();
-    for (const row of rows) {
-      if (seen.has(row.threadId)) continue;
-      if (recoveryAttemptId && row.id === recoveryAttemptId) continue;
-      const isReusableRoleStillNeeded =
-        (row.role === 'planner' && row.state === 'completed' && !run.planVersion) ||
-        (row.role === 'improve' && row.state === 'completed' && run.phase === 'improving') ||
-        (row.role === 'coder' && row.state === 'completed' && run.phase === 'implementing' && row.taskId !== null && !db.prepare(
-          "SELECT 1 FROM handoff_attempts tc WHERE tc.runId=? AND tc.role='task_check' AND tc.taskId=? AND tc.rowid>? AND tc.state='completed' LIMIT 1",
-        ).get(run.id, row.taskId, row.rowid));
-      if (isReusableRoleStillNeeded) continue;
-      seen.add(row.threadId);
-      try {
-        const child = await bb.sdk.threads.get({ threadId: row.threadId });
-        if (child.parentThreadId === run.threadId && child.projectId === run.projectId && !child.archivedAt && !child.deletedAt && (child.status === 'idle' || child.status === 'error')) {
-          await bb.sdk.threads.archive({ threadId: row.threadId });
-        }
-        db.prepare("INSERT OR IGNORE INTO handoff_versions VALUES (?,'archived_child',?,'true')").run(run.id, row.threadId);
-      } catch (err) {
-        if (isThreadNotFound(err)) {
-          db.prepare("INSERT OR IGNORE INTO handoff_versions VALUES (?,'archived_child',?,'true')").run(run.id, row.threadId);
-        }
-      }
-    }
-  };
-  const refreshEntry = (threadId: string) => serial('handoff:' + threadId, async () => {
-    await entry.refresh(threadId);
-    if (entry.view(threadId).mode !== 'active') return;
-    const run = handoff.latest(threadId);
-    if (!run || run.stopping) return;
-    if (handoff.recovery(run)) {
-      const fix = readRecoveryFix(run);
-      if (fix?.state === 'running') {
-        try {
-          const child = await bb.sdk.threads.get({ threadId: fix.threadId });
-          if (child.deletedAt || child.archivedAt) {
-            saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Тред исправления был закрыт до завершения.' });
-            bb.rpc.experimental_invalidate([threadTag(threadId)]);
-          } else if (child.status === 'error') {
-            saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Агент исправления завершился с ошибкой. Откройте его тред или повторите вручную.' });
-            bb.rpc.experimental_invalidate([threadTag(threadId)]);
-          } else if (child.status === 'idle' && child.runtime.displayStatus === 'idle' && child.queuedMessageCount === 0) {
-            const evs = await bb.sdk.threads.events.list({ threadId: child.id, order: 'asc', limit: '100', types: ['client/turn/requested', 'turn/input/accepted', 'turn/completed'] });
-            const hasRequestEvents = evs.some(e => e.type === 'client/turn/requested');
-            let ownedTurnId: string | null = null;
-            if (fix.marker && hasRequestEvents) {
-              const req = evs.find(e => e.type === 'client/turn/requested' && e.data.input.some(p => p.type === 'text' && p.text.includes(fix.marker!)));
-              if (req?.type === 'client/turn/requested') {
-                const acc = evs.find(e => e.type === 'turn/input/accepted' && e.data.clientRequestId === req.data.requestId);
-                if (acc?.scope.kind === 'turn') ownedTurnId = acc.scope.turnId;
-              }
-            }
-            const completed = evs.filter(e => e.type === 'turn/completed' && (!(fix.marker && hasRequestEvents) || (ownedTurnId !== null && e.scope.kind === 'turn' && e.scope.turnId === ownedTurnId))).at(-1);
-            if (completed?.type === 'turn/completed') {
-              if (completed.data.status === 'completed') {
-                try {
-                  await resumeRun(run, fix.resumeComment, { afterRecoveryFix: true });
-                } catch (e) {
-                  saveRecoveryFix(run, { ...fix, state: 'failed', error: errMessage(e) });
-                }
-                bb.rpc.experimental_invalidate([threadTag(threadId)]);
-                // Immediately advance / sweep on next tick.
-              } else {
-                saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Исправление было прервано. Проверьте тред агента или возобновите вручную.' });
-                bb.rpc.experimental_invalidate([threadTag(threadId)]);
-              }
-            } else {
-              const latestEv = (await bb.sdk.threads.events.list({ threadId: child.id, order: 'desc', limit: '1' }).catch(() => []))[0];
-              const baseline = (latestEv as { createdAt?: number } | undefined)?.createdAt ?? fix.startedAt ?? child.createdAt ?? 0;
-              if (baseline > 0 && Date.now() - baseline >= RECOVERY_FIX_IDLE_GRACE_MS) {
-                saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Агент исправления завершился без подтверждения turn/completed. Проверьте его тред или повторите вручную.' });
-                bb.rpc.experimental_invalidate([threadTag(threadId)]);
-              }
-            }
-          } else {
-            const latestEv = (await bb.sdk.threads.events.list({ threadId: child.id, order: 'desc', limit: '1' }).catch(() => []))[0];
-            const lastAt = (latestEv as { createdAt?: number } | undefined)?.createdAt ?? fix.startedAt ?? child.createdAt ?? 0;
-            if (lastAt > 0 && Date.now() - lastAt > RECOVERY_FIX_STALL_MS) {
-              try { await bb.sdk.threads.stop({ threadId: child.id }); } catch {}
-              saveRecoveryFix(run, { ...fix, state: 'failed', error: `Агент исправления не проявляет активности дольше ${Math.round(RECOVERY_FIX_STALL_MS / 60_000)} мин и был остановлен.` });
-              bb.rpc.experimental_invalidate([threadTag(threadId)]);
-            }
-          }
-        } catch (error) {
-          if (isThreadNotFound(error)) {
-            saveRecoveryFix(run, { ...fix, state: 'failed', error: 'Тред исправления был удалён до завершения.' });
-            bb.rpc.experimental_invalidate([threadTag(threadId)]);
-          } else {
-            bb.log.warn(`handoff recovery-fix poll failed run=${run.id}: ${errMessage(error)}`);
-          }
-        }
-      }
-      return;
-    }
-    if (['improving','plan_ready','implementing','verify','review'].includes(run.phase)) {
-      try { await (run.phase === 'improving' ? improve : run.phase==='implementing'?results:run.phase==='verify'?verifier:run.phase==='review'?reviewer:ready).advance(run,improveContext(run)); }
-      catch (e) {
-        handoff.pause(handoff.get(run.id),e);
-      }
-      const afterAdvance = handoff.get(run.id);
-      if (run.revision !== afterAdvance.revision) bb.rpc.experimental_invalidate([threadTag(threadId)]);
-      await archiveFinishedChildThreads(afterAdvance).catch(() => {});
-    } else await planning.advance(threadId);
-  });
-  bb.background.service('handoff-input', { async start(signal) {
-    while (!signal.aborted) {
-      try {
-        for (const { threadId } of entry.pendingThreads()) {
-          try { await refreshEntry(threadId); } catch (error) { bb.log.warn(`handoff reconcile failed thread=${threadId}: ${errMessage(error)}`); }
-        }
-      } catch (error) {
-        bb.log.warn(`handoff-input poll failed: ${errMessage(error)}`);
-      }
-      await wait(2000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
-    }
-  } });
-  bb.background.service('handoff-cleanup',{async start(signal){
-    while(!signal.aborted){
-      try {
-        const ended=db.prepare(`SELECT r.value FROM handoff_runs r WHERE active=0 AND NOT EXISTS
-          (SELECT 1 FROM handoff_versions v WHERE v.runId=r.id AND v.kind='cleanup' AND v.version=CAST(json_extract(r.value,'$.revision') AS TEXT))`).all() as {value:string}[];
-        for(const row of ended){
-          if(signal.aborted)break;
-          let run: HandoffRun;
-          try { run=JSON.parse(row.value) as HandoffRun; }
-          catch (e) { bb.log.warn('Handoff cleanup malformed run: '+errMessage(e)); continue; }
-          try {
-            await serial('handoff:'+run.threadId,async()=>{
-              if(handoff.get(run.id).revision!==run.revision)return;
-              // Worktree copies: strictly archive ONLY when patch transfer was confirmed (applied=1),
-              // so unapplied worktree edits are NEVER deleted by BB's workspace retirement grace window.
-              // Main-checkout child threads share run.environmentId so archiving them never deletes files.
-              const appliedWorktreeWorkers=db.prepare(`SELECT DISTINCT a.threadId FROM handoff_attempts a WHERE a.runId=? AND a.threadId IS NOT NULL AND
-                EXISTS (SELECT 1 FROM handoff_versions v JOIN handoff_attempts w ON w.id=v.version
-                  WHERE v.runId=a.runId AND v.kind='worker_copy' AND w.environmentId=a.environmentId)
-                AND a.environmentId<>? AND EXISTS (SELECT 1 FROM handoff_versions r JOIN handoff_attempts w ON w.id=r.version
-                  WHERE r.runId=a.runId AND r.kind='task_result' AND w.environmentId=a.environmentId AND json_extract(r.value,'$.applied')=1)`).all(run.id,run.environmentId) as {threadId:string}[];
-              const mainCheckoutWorkers=db.prepare(`SELECT DISTINCT a.threadId FROM handoff_attempts a WHERE a.runId=? AND a.threadId IS NOT NULL AND a.threadId<>? AND a.role<>'grilling' AND a.environmentId=?`).all(run.id,run.threadId,run.environmentId) as {threadId:string}[];
-              const workers=[...new Set([...appliedWorktreeWorkers.map(w=>w.threadId), ...mainCheckoutWorkers.map(w=>w.threadId)])];
-              for(const threadId of workers){
-                try {
-                  const thread=await bb.sdk.threads.get({threadId});
-                  if(thread.parentThreadId===run.threadId && thread.projectId===run.projectId && !thread.archivedAt && !thread.deletedAt)
-                    await bb.sdk.threads.archive({threadId});
-                } catch (workerErr) {
-                  if (!isThreadNotFound(workerErr)) throw workerErr;
-                }
-              }
-              // Done still supports owner-requested changes against the accepted snapshot.
-              let filesReleased = run.phase === 'done';
-              if(run.phase!=='done'){
-                try {
-                  const env=await bb.sdk.environments.get({environmentId:run.environmentId});
-                  if(env.hostId!==run.hostId || env.projectId!==run.projectId || !env.path) {
-                    throw new Error('Недоступна исходная рабочая папка.');
-                  }
-                  await host.call('releaseCandidateFiles',{root:env.path,runId:run.id},{hostId:run.hostId});
-                  filesReleased = true;
-                } catch (envErr) {
-                  if (isThreadNotFound(envErr)) filesReleased = true;
-                  else throw envErr;
-                }
-              }
-              if (filesReleased) reviewer.save(run,'cleanup',String(run.revision),true);
-            });
-          } catch(e){bb.log.warn('Handoff cleanup '+run.id+': '+errMessage(e));}
-        }
-      } catch (e) {
-        bb.log.warn('Handoff cleanup poll failed: '+errMessage(e));
-      }
-      await wait(60000,undefined,{signal}).catch(error=>{if(!signal.aborted)throw error;});
-    }
-  }});
-  const draftByThread = db.prepare('SELECT * FROM handoff_drafts WHERE threadId=?');
-  const draftById = db.prepare('SELECT * FROM handoff_drafts WHERE id=? AND projectId=?');
-  const admitDraft = db.prepare('UPDATE handoff_drafts SET admitted=1 WHERE id=? AND threadId=?');
-  const bindDraft = db.prepare(`UPDATE handoff_drafts SET threadId=?,route=? WHERE id=? AND admitted=0
-    AND (threadId IS NULL OR threadId=?) AND NOT EXISTS (SELECT 1 FROM handoff_drafts WHERE threadId=?)`);
+  ensureHandoffServerTables(db);
+  let handoffCore!: HandoffCoreHandle;
   const THREAD_TRACKER_LIMIT = 500;
   const setBounded = <V,>(map: Map<string, V>, key: string, value: V) => {
     if (map.has(key)) map.delete(key);
@@ -547,54 +174,10 @@ export default async function plugin(bb: BbPluginApi) {
   const threadNeedsActivation = new Set<string>();
   const threadPanelSkills = new Set<string>();
   const threadExplicitAifMention = new Set<string>();
-  async function activateDraft(threadId: string, ready: boolean) {
-    const row = draftByThread.get(threadId) as DraftBinding | undefined;
-    if (!row || row.error || entry.view(threadId).activation || handoff.latest(threadId)) return;
-    const draft = JSON.parse(row.value) as HandoffDraft;
-    if (row.admitted && !ready && (row.route === 'draft' || row.route === 'system')) return;
-    // BB records the first request after every dispatch hook has allowed it.
-    const [request] = await bb.sdk.threads.events.list({ threadId, types:['client/turn/requested'], order:'asc', limit:'1' });
-    if (request?.type !== 'client/turn/requested' || request.data.target?.kind !== 'thread-start' || request.data.initiator !== 'user') return;
-    const hasExpectedMention = row.route === 'system' || request.data.input.some(p=>p.type === 'text' && p.mentions?.some(({resource})=>resource.kind === 'plugin' &&
-      resource.pluginId === 'aif-chat' && resource.itemId === `handoff:${row.route}/${draft.id}`));
-    if (!hasExpectedMention) return;
-    if (!admitDraft.run(draft.id,threadId).changes) return;
-    if (row.route === 'factory') {
-      entry.setLocalAif(threadId,true,draft.id);
-      return;
-    }
-    if (!ready) return;
-    try {
-      await entry.startDraft(threadId,draft,row.route === 'system');
-    } catch (e) {
-      const reason = e instanceof Error ? e.message : String(e);
-      db.prepare('UPDATE handoff_drafts SET error=? WHERE id=?').run(reason,draft.id);
-      bb.rpc.experimental_invalidate([threadTag(threadId)]);
-      throw e;
-    }
-  }
   bb.events.on('experimental_thread.events', async ({ thread }) => {
     setBounded(threadSectionIds, thread.id, thread.sectionId ?? null);
-    if (thread.status !== 'pending' && thread.deletedAt === null) {
-      const boundDraft = draftByThread.get(thread.id) as DraftBinding | undefined;
-      if (boundDraft) {
-        if (thread.status === 'error' && boundDraft.admitted && !boundDraft.error && !entry.view(thread.id).activation && !handoff.latest(thread.id)) {
-          db.prepare('UPDATE handoff_drafts SET error=? WHERE id=?').run('Не удалось запустить новый тред Handoff.', boundDraft.id);
-          bb.rpc.experimental_invalidate([threadTag(thread.id)]);
-        } else {
-          await serial('handoff:'+thread.id,()=>activateDraft(thread.id,!!thread.environmentId && ['active','idle'].includes(thread.status))).catch(()=>{});
-        }
-      }
-    }
-    if (entry.view(thread.id).mode !== 'off') {
-      await refreshEntry(thread.id).catch(err => bb.log.warn(`handoff event refresh failed thread=${thread.id}: ${errMessage(err)}`));
-    }
-    if (thread.parentThreadId && entry.view(thread.parentThreadId).mode === 'active') {
-      await refreshEntry(thread.parentThreadId).catch(err => bb.log.warn(`handoff parent event refresh failed thread=${thread.parentThreadId}: ${errMessage(err)}`));
-    }
   });
   const AIF_SYSTEM_INSTRUCTIONS = 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.\n\n' + aifModeInstructions() + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.';
-  const HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS = 'В этом треде активен режим Handoff. На первом сообщении один раз вызови инструмент handoff_start и следуй полученным инструкциям текущего этапа Handoff. При ошибке сообщи её владельцу и остановись. Ответ владельца на открытый вопрос продолжает текущий этап.';
   bb.experimental_hooks.on('message.dispatch', async ctx => {
     setBounded(threadSectionIds, ctx.thread.id, ctx.thread.sectionId ?? null);
     const markers = ctx.input.blocks.flatMap(p => p.type === 'text' ? p.mentions.map(m => m.resource) : [])
@@ -607,53 +190,46 @@ export default async function plugin(bb: BbPluginApi) {
         bb.rpc.experimental_invalidate([threadTag(ctx.thread.id)]);
       }
     }
-    if (markers.some(r=>r.kind === 'plugin' && r.itemId.startsWith('handoff:preparing/')))
-      return {action:'reject',message:handoffPreparing};
-    const marker = markers.find(r => r.kind === 'plugin' && /^handoff:(draft|factory)\//.test(r.itemId));
-    if (marker?.kind === 'plugin') {
-      const [route,id] = marker.itemId.slice('handoff:'.length).split('/');
-      const row = draftById.get(id,ctx.project.id) as DraftBinding | undefined;
-      const stale = {action:'reject' as const,message:'Выбор режима устарел. Включите режим заново для этой задачи.'};
-      if (!enabled || !row || row.admitted || marker.itemId !== `handoff:${route}/${id}` ||
-        ctx.parentThreadId || ctx.senderThreadId || ctx.initiator !== 'user' || ctx.thread.status !== 'pending') return stale;
-      if (!ctx.input.blocks.some(p => p.type !== 'text' || (p.visibility !== 'agent-only' && p.text.replace(route === 'draft' ? '@Handoff' : '@AI Factory','').trim())))
-        return {action:'reject',message:'Введите задачу.'};
-      if (route === 'draft') {
-        const draft = JSON.parse(row.value) as HandoffDraft;
-        const exec = ctx.requestedExecution;
-        if (exec?.providerId && exec.model) {
-          const actualSelected = {
-            providerId: exec.providerId,
-            model: exec.model,
-            reasoningLevel: exec.reasoningLevel ?? null,
-            ...(exec.serviceTier ? { serviceTier: exec.serviceTier } : {}),
-          };
-          draft.selected = actualSelected;
-          if (draft.research.explore) draft.research = { ...draft.research, exploreModel: actualSelected };
-          db.prepare('UPDATE handoff_drafts SET value=? WHERE id=? AND admitted=0').run(JSON.stringify(draft), row.id);
+    const handoffMarker = markers.find(
+      r => r.kind === 'plugin' && r.itemId.startsWith('handoff:') && !r.itemId.startsWith('handoff:factory/'),
+    );
+    if (handoffMarker && handoffMarker.kind === 'plugin') {
+      if (handoffMarker.itemId.startsWith('handoff:draft/')) {
+        const draftId = handoffMarker.itemId.slice('handoff:draft/'.length);
+        const draft = handoffCore.threadBridge.getDraft({ draftId });
+        if (draft && !draft.threadId) {
+          await handoffCore.threadBridge.startDraft({
+            draftId: draft.id,
+            projectId: draft.projectId,
+            environmentId: draft.environmentId,
+            hostId: draft.hostId,
+            rootPath: draft.rootPath,
+            projectName: draft.projectName,
+            threadId: ctx.thread.id,
+            explore: draft.explore,
+            grilling: draft.grilling,
+            autoMode: draft.autoMode,
+            plannerMode: draft.plannerMode,
+            activation: draft.activation,
+            requireMention: draft.requireMention,
+            providerId: ctx.thread.providerId,
+          });
+        }
+      } else if (ctx.environment?.path && ctx.environment?.hostId) {
+        const currentBridge = handoffCore.threadBridge.view(ctx.thread.id);
+        if (currentBridge.mode === 'off') {
+          await handoffCore.threadBridge.enable({
+            threadId: ctx.thread.id,
+            projectId: ctx.project.id,
+            environmentId: ctx.environment.id,
+            hostId: ctx.environment.hostId,
+            rootPath: ctx.environment.path,
+            projectName: ctx.project.name,
+            providerId: ctx.thread.providerId,
+          });
         }
       }
-      if (row.threadId === ctx.thread.id) return row.route === route ? {action:'proceed'} : stale;
-      if (row.threadId) {
-        // Unlike threads.get, this includes soft-deleted threads. Recover a
-        // missed deletion only after BB no longer has the provisional thread.
-        try {
-          const {threads} = await bb.sdk.threads.experimental_listAncestors({threadIds:[row.threadId]});
-          if (threads.length) return stale;
-        } catch {
-          return {action:'reject',message:'BB не подтвердил удаление временного треда. Повторите отправку.'};
-        }
-      }
-      if (!bindDraft.run(ctx.thread.id,route,id,row.threadId,ctx.thread.id).changes) return stale;
-      return {action:'proceed'};
-    }
-    const m = entry.view(ctx.thread.id);
-    if (m.mode === 'arming' || m.mode === 'stopping') return { action: 'reject', message: m.reason ?? 'Дождитесь переключения режима.' };
-    if (m.mode === 'armed' && ctx.initiator === 'user' && !ctx.senderThreadId && !ctx.originPluginId && !ctx.queuedMessages.length) {
-      const itemId = 'handoff:' + ctx.thread.id + '/' + m.activation;
-      if (!ctx.input.blocks.some(p => p.type === 'text' && p.mentions.some(({resource}) =>
-        resource.kind === 'plugin' && resource.pluginId === 'aif-chat' && resource.itemId === itemId)))
-        return { action: 'reject', message: 'Дождитесь метки Handoff в поле ввода этого чата и отправьте сообщение ещё раз.' };
+      bb.rpc.experimental_invalidate([threadTag(ctx.thread.id)]);
     }
     return { action: 'proceed' };
   });
@@ -1191,28 +767,16 @@ export default async function plugin(bb: BbPluginApi) {
       return { ...result, seq: plan.seq, hash: plan.hash, environmentId: environment.id };
     });
   }
-  const isHandoffWorkerThread = (threadId: string) => !!db.prepare(
-    "SELECT 1 FROM handoff_attempts a JOIN handoff_runs r ON r.id = a.runId WHERE a.threadId=? AND a.role <> 'grilling' AND r.threadId <> a.threadId AND r.active = 1 LIMIT 1",
-  ).get(threadId);
   async function suggested(threadId: string, fresh = false) {
     const empty: Suggestions = { sourceKey: '', fingerprint: '', threadState: 'unknown', items: [], gate: null, gateError: null, origin: 'reply' };
-    if (!enabled || entry.suppressesAif(threadId)) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
+    if (!enabled) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
     const { output } = await bb.sdk.threads.output({ threadId });
     const reply = analyzeReply(output ?? '');
-    const isHandoffWorker = isHandoffWorkerThread(threadId);
-    if (isHandoffWorker) {
-      if (!reply.gate && !reply.error) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
-      const view: Suggestions = {
-        sourceKey: suggestionSource('', output ?? ''), fingerprint: '', threadState: 'idle',
-        items: [], gate: reply.gate, gateError: reply.error, ...(reply.warning ? { gateWarning: reply.warning } : {}), origin: 'reply',
-      };
-      return { view, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
-    }
     const ids = [...reply.ids];
     const applyQuestion = asksToApplyPlanChanges(output ?? '');
     if (!ids.length && !reply.gate && !reply.error && !applyQuestion) {
       const { scope } = await resolveWorkflowScope({ threadId });
-      if (!(threadAifOverrides.get(threadId) ?? entry.view(threadId).localAif ?? (readEffectiveMode(scope).mode === 'aif'))) return { view: empty, ids, hidden: [] as string[], snapshot: null, proposal: null };
+      if (!(threadAifOverrides.get(threadId) ?? (readEffectiveMode(scope).mode === 'aif'))) return { view: empty, ids, hidden: [] as string[], snapshot: null, proposal: null };
       return fallbackSuggestions(threadId, output, fresh);
     }
     const history: HistoryRow[] = [];
@@ -1315,142 +879,90 @@ export default async function plugin(bb: BbPluginApi) {
     bb.rpc.experimental_invalidate([projectTag(target.projectId), ...(target.threadId ? [threadTag(target.threadId)] : [])]);
     return delegationView(targetInput);
   }
-  function readProfile(scope: Scope, owner: string): Profile {
-    const row = db.prepare('SELECT value FROM handoff_profiles WHERE scope=? AND owner=?').get(scope, owner) as { value: string } | undefined;
-    return row ? profileSchema.parse(JSON.parse(row.value)) : {};
+  async function resolveHandoffScopeKey(targetInput: WorkflowScopeInput | string): Promise<{
+    threadId?: string;
+    projectId: string;
+    scopeKey: string;
+    workspace: WorkspaceRef | null;
+  }> {
+    const scopeInput: WorkflowScopeInput = typeof targetInput === 'string' ? { threadId: targetInput } : targetInput;
+    const { threadId, scope, workspace } = await resolveWorkflowScope(scopeInput);
+    const scopeKey =
+      scope.projectId === 'proj_personal' && scope.scopeLevel === 'project' && workspace
+        ? folderScopeKey(scope.projectId, workspace.hostId, workspace.path)
+        : scope.scopeKey;
+    return { threadId, projectId: scope.projectId, scopeKey, workspace };
   }
 
-  function clearLegacyRoleOverrides(projectId: string, roles: readonly ('implement' | 'verify' | 'review')[]) {
-    const current = readProfile('project', projectId);
-    const cleaned = stripSharedRoleOverrides(current, roles);
-    if (Object.keys(cleaned).length === Object.keys(current).length) return;
-    db.prepare('UPDATE handoff_profiles SET value=? WHERE scope=? AND owner=?').run(JSON.stringify(cleaned), 'project', projectId);
-  }
-
-  async function handoffSettings(targetInput: WorkflowScopeInput | string, requestedScope: Scope, researchPatch?: Partial<Research>) {
-    const target = await resolveTarget(targetInput);
-    const { environment } = target;
-    const scope: Scope = !target.threadId && requestedScope === 'task' ? 'project' : requestedScope;
-    const catalogs = new Map<string, Awaited<ReturnType<typeof bb.sdk.providers.models>> | null>();
-    const loadCatalog = async (id: string) => {
-      if (!catalogs.has(id)) {
-        const routing = environment.id
-          ? { environmentId: environment.id }
-          : { hostId: environment.hostId, projectId: target.projectId };
-        catalogs.set(id, await bb.sdk.providers.models({ providerId: id, ...routing }).catch(() => null));
-      }
-      return catalogs.get(id)!;
-    };
-    const primaryProvider = target.providerId;
-    const [primaryCatalog, inheritedVerify, rawGitConfig, rawDelegation] = await Promise.all([
-      loadCatalog(primaryProvider),
-      host.call('handoffConfig', { root: environment.path }, { hostId: environment.hostId }),
-      host.call('handoffGitConfig', { root: environment.path }, { hostId: environment.hostId }).catch(() => null),
-      scope === 'global'
-        ? Promise.resolve(null)
-        : host.call('delegation', { root: environment.path }, { hostId: environment.hostId }).catch(() => null),
-    ]);
-    const parsedGit = projectGitSchema.partial().safeParse(rawGitConfig);
-    const projectConfigGit: Partial<ProjectGit> = parsedGit.success ? parsedGit.data : {};
-    const parsedDelegation = delegationStateSchema.safeParse(rawDelegation);
-    const delegation = parsedDelegation.success ? parsedDelegation.data : null;
-    const seedProvider = primaryCatalog?.providers.find(p => p.id === primaryProvider && p.available)?.id
-      ?? primaryCatalog?.providers.find(p => p.available)?.id
-      ?? 'codex';
-    const seedCatalog = seedProvider === primaryProvider && primaryCatalog?.models.length ? primaryCatalog : await loadCatalog(seedProvider);
-    const owners = { global: '', project: target.projectId, task: target.threadId ?? '' };
-    const overrides = readProfile(scope, owners[scope]);
-    const globalProfile = scope === 'global' ? overrides : readProfile('global', '');
-    const projectProfile = scope === 'project' ? overrides : scope === 'task' ? readProfile('project', target.projectId) : null;
-    const inheritedGitBase = resolveSettings(
-      null,
-      ...(scope === 'global' ? [] : [globalProfile, projectConfigGit]),
-      ...(scope === 'task' && projectProfile ? [projectProfile] : []),
-    );
-    const inheritedGit: ProjectGit = projectGitSchema.parse({
-      git: inheritedGitBase.git,
-      baseBranch: inheritedGitBase.baseBranch,
-      createPlanBranch: inheritedGitBase.createPlanBranch,
-      branchPrefix: inheritedGitBase.branchPrefix,
-      skipPushPrompt: inheritedGitBase.skipPushPrompt,
+  async function flushPendingDelegationSyncForCheckout(hostId: string, rootPath: string): Promise<void> {
+    if (!hostId || !rootPath) return;
+    if (hasActiveHandoffRunOnCheckout(db, hostId, rootPath)) return;
+    const rootKey = canonicalCheckoutKey(rootPath);
+    const row = db
+      .prepare('SELECT * FROM aifh_pending_delegation_sync WHERE host_id = ? AND root_key = ?')
+      .get(hostId, rootKey) as { host_id: string; root_key: string; root_path: string; payload_json: string } | undefined;
+    if (!row) return;
+    let payload: PendingDelegationPayload = {};
+    try {
+      payload = JSON.parse(row.payload_json) as PendingDelegationPayload;
+    } catch {
+      payload = {};
+    }
+    const entries = Object.entries(payload) as Array<[DelegationRole, DelegationChoice | undefined]>;
+    for (const [role, choice] of entries) {
+      if (!choice) continue;
+      await host.call('setDelegation', { root: row.root_path, choice, role }, { hostId: row.host_id });
+    }
+    db.prepare('DELETE FROM aifh_pending_delegation_sync WHERE host_id = ? AND root_key = ?')
+      .run(hostId, rootKey);
+    writeHandoffLog('info', '[handoff:rpc]', 'Flushed pending_delegation_sync to disk', {
+      hostId,
+      rootPath: row.root_path,
+      roles: entries.map(([r]) => r),
     });
-    const layers: Profile[] = scope === 'global'
-      ? [globalProfile]
-      : scope === 'project'
-        ? [globalProfile, projectConfigGit, delegationToHandoffLayer(delegation), projectProfile!]
-        : [globalProfile, projectConfigGit, delegationToHandoffLayer(delegation), projectProfile!, overrides];
-    const gitInherited = isGitInherited(overrides);
-    const latest = target.threadId ? handoff.latest(target.threadId) : null;
-    const active = latest && !['done','verified','stopped'].includes(latest.phase) ? latest : null;
-    const run = scope === 'task' ? active : null;
-    const stored = run && db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as { value: string } | null;
-    const defaultModel = seedCatalog?.models.find(model => model.isDefault) ?? seedCatalog?.models[0];
-    const seed = defaultModel ? { providerId: seedProvider, model: defaultModel.model, reasoningLevel: defaultModel.defaultReasoningEffort || null } : null;
-    const base = resolveSettings(seed,...layers);
-    const offerResearch = scope === 'task' && !base.explore;
-    const threadResearch = offerResearch && target.threadId ? db.prepare('SELECT value FROM handoff_thread_research WHERE threadId=?').get(target.threadId) as {value:string} | undefined : undefined;
-    const effective = resolveSettings(seed,...layers,...(threadResearch ? [researchSchema.partial().parse(JSON.parse(threadResearch.value))] : []),
-      ...(offerResearch && researchPatch ? [researchPatch] : []), ...(stored ? [profileSchema.parse(JSON.parse(stored.value))] : []));
-    const roleProviders = [...new Set(enabledRoles(effective).map(role => effective[role]?.providerId).filter((id): id is string => !!id))];
-    await Promise.all(roleProviders.map(loadCatalog));
-    const issues = enabledRoles(effective).flatMap(role => {
-      const pick = effective[role];
-      const catalog = pick ? catalogs.get(pick.providerId) : null;
-      const model = catalog?.models.find(m => m.model === pick?.model || m.id === pick?.model);
-      const available = !!pick && catalog?.providers.some(p => p.id === pick.providerId && p.available) && model &&
-        (!pick.reasoningLevel || model.supportedReasoningEfforts.some(r => r.reasoningEffort === pick.reasoningLevel));
-      return available ? [] : [roleNames[role] + ' — выбранная модель или уровень рассуждения недоступны в этой среде.'];
-    });
-    return { effective, offerResearch, overrides, inheritedVerify, inheritedGit, gitInherited, issues, locked: !!run && run.phase !== 'grilling' && !handoff.recovery(run), started: !!run };
   }
 
-  async function saveHandoffSettings(input: WorkflowScopeInput & { scope: Scope; patch: Profile; inherit?: keyof Settings; inheritKeys?: (keyof Settings)[] }) {
-    const target = await resolveTarget(input);
-    const scope: Scope = !target.threadId && input.scope === 'task' ? 'project' : input.scope;
-    const owner = scope === 'global' ? '' : scope === 'project' ? target.projectId : target.threadId!;
-    db.transaction(() => {
-      const run = target.threadId ? handoff.latest(target.threadId) : null;
-      if (run && scope === 'task' && !['stopped','done','verified'].includes(run.phase)) {
-        const keys = Object.keys(input.patch);
-        const canEditPlanMode = run.phase === 'grilling' && !input.inherit && !input.inheritKeys?.length && keys.length === 1 && !!input.patch.planMode;
-        const canEditPausedRoles = !!handoff.recovery(run) && !input.inherit && !input.inheritKeys?.length && keys.length > 0 && keys.every(k => ROLE_SETTING_KEYS.has(k));
-        if (canEditPlanMode) {
-          db.prepare("UPDATE handoff_settings SET value=json_set(value,'$.planMode',?) WHERE runId=?").run(input.patch.planMode, run.id);
-          handoff.transition({ runId: run.id, phase: run.phase, revision: run.revision, eventId: randomUUID(), decision: 'plan_mode', basis: input.patch.planMode! }, {});
-          return;
-        }
-        if (canEditPausedRoles) {
-          const row = db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as { value: string } | undefined;
-          if (row) {
-            const nextSettings = { ...JSON.parse(row.value), ...input.patch };
-            db.prepare('UPDATE handoff_settings SET value=? WHERE runId=?').run(JSON.stringify(nextSettings), run.id);
+  async function syncProjectProfileForDelegation(
+    targetInput: WorkflowScopeInput | string,
+    updates: Partial<Record<DelegationRole, DelegationChoice>>,
+  ): Promise<string[]> {
+    const { projectId, scopeKey } = await resolveHandoffScopeKey(targetInput);
+    const current = readStoredProfile(db, 'project', [scopeKey, projectId]);
+    const next: Record<string, unknown> = { ...current };
+    const changedRoles: HandoffRoleKey[] = [];
+    for (const [role, choice] of Object.entries(updates) as Array<[DelegationRole, DelegationChoice | undefined]>) {
+      if (!choice) continue;
+      const mapped = DELEGATION_TO_HANDOFF_ROLE[role];
+      if (!mapped) continue;
+      changedRoles.push(mapped);
+      next[mapped] = choice.mode === 'bb'
+        ? {
+            providerId: choice.providerId,
+            model: choice.model,
+            reasoningLevel: choice.reasoning ?? null,
+            serviceTier: choice.tier ?? null,
           }
-          return;
-        }
-        throw new Error('В текущем Run режим плана можно изменить только до планирования.');
-      }
-      const updated = { ...readProfile(scope, owner), ...input.patch };
-      if (input.inherit) delete updated[input.inherit];
-      if (input.inheritKeys?.length) {
-        for (const key of input.inheritKeys) delete updated[key];
-      }
-      db.prepare('INSERT INTO handoff_profiles VALUES (?,?,?) ON CONFLICT(scope,owner) DO UPDATE SET value=excluded.value')
-        .run(scope, owner, JSON.stringify(updated));
-    }).immediate();
-    bb.rpc.experimental_invalidate(['handoff-settings', projectTag(target.projectId), ...(target.threadId ? [threadTag(target.threadId)] : [])]);
-    bb.log.debug(`handoff settings scope=${scope} fields=${Object.keys(input.patch).join(',')}`);
-    return handoffSettings(input, scope);
+        : null;
+    }
+    if (changedRoles.length > 0) {
+      writeStoredProfile(db, 'project', scopeKey, next as HandoffProfile);
+      return clearPausedTaskRoleOverridesForProject(db, projectId, changedRoles);
+    }
+    return [];
   }
-  async function delegationView(targetInput: WorkflowScopeInput | string): Promise<DelegationView> {
+
+  async function delegationView(targetInput: WorkflowScopeInput | string, readOnlyOverride?: boolean): Promise<DelegationView> {
     const target = await resolveTarget(targetInput);
     const { environment } = target;
+    const activeRun = readOnlyOverride ?? hasActiveHandoffRunOnCheckout(db, environment.hostId, environment.path);
     const defaults = delegationDefaultsSchema.safeParse(await bb.storage.kv.get<DelegationDefaults>('delegation-defaults'));
-    const [state, providers, children, checkersEnabled] = await Promise.all([
-      host.call('delegation', { root: environment.path }, { hostId: environment.hostId }),
+    const [rawState, providers, children, checkersEnabled] = await Promise.all([
+      host.call('delegation', { root: environment.path, ...(activeRun ? { readOnly: true } : {}) }, { hostId: environment.hostId }),
       bb.sdk.providers.list(environment.id ? { environmentId: environment.id } : { hostId: environment.hostId }).catch(() => []),
       target.threadId ? bb.sdk.threads.list({ parentThreadId: target.threadId, limit: 20 }).catch(() => []) : Promise.resolve([]),
       readCheckerToggle(environment),
     ]);
+    const state = overlayDelegationPendingSync(rawState, readPendingDelegationSync(db, environment.hostId, environment.path));
     return { ...state,
       providers: providers.filter(p => p.available).map(p => ({ id: p.id, name: p.displayName })),
       children: await Promise.all(children.map(async c => ({ id: c.id, title: c.title ?? null, status: c.status, providerId: c.providerId ?? null, updatedAt: String(c.updatedAt), worktree: c.environmentIsWorktree === true,
@@ -1462,7 +974,20 @@ export default async function plugin(bb: BbPluginApi) {
   async function setDelegation(targetInput: WorkflowScopeInput | string, choice: DelegationChoice, role: DelegationRole = 'implement') {
     const target = await resolveTarget(targetInput);
     const { environment } = target;
-    const state = await host.call('setDelegation', { root: environment.path, choice, role }, { hostId: environment.hostId });
+    const activeRun = hasActiveHandoffRunOnCheckout(db, environment.hostId, environment.path);
+    const touchedThreadIds = await syncProjectProfileForDelegation(targetInput, { [role]: choice });
+    if (activeRun) {
+      upsertPendingDelegationSync(db, environment.hostId, environment.path, { [role]: choice });
+      writeHandoffLog('info', '[handoff:rpc]', 'Deferred setDelegation while Handoff run active', {
+        hostId: environment.hostId,
+        root: environment.path,
+        role,
+        mode: choice.mode,
+      });
+    } else {
+      const state = await host.call('setDelegation', { root: environment.path, choice, role }, { hostId: environment.hostId });
+      if (state.removedLegacy) bb.log.info(`aif-chat: removed legacy runner root=${environment.path}`);
+    }
     if (choice.mode === 'bb' && (CHECKER_ROLES as readonly string[]).includes(role)) {
       const checkerRole = role as CheckerRole;
       const key = checkerToggleKey(environment);
@@ -1471,43 +996,62 @@ export default async function plugin(bb: BbPluginApi) {
         await bb.storage.kv.set(key, { ...current, [checkerRole]: true });
       });
     }
-    if (role === 'implement' || role === 'verify' || role === 'review') {
-      clearLegacyRoleOverrides(target.projectId, [role]);
-    }
     await markApplied(environment);
     bb.log.info(`aif-chat: delegation saved target=${target.threadId ?? target.projectId} role=${role} mode=${choice.mode}`);
-    if (state.removedLegacy) bb.log.info(`aif-chat: removed legacy runner root=${environment.path}`);
     if (target.threadId) cache.invalidate(key => !!watchers.get(key)?.has(target.threadId!));
     else invalidateRoot(environment.hostId, environment.path);
-    bb.rpc.experimental_invalidate(['handoff-settings', projectTag(target.projectId), ...(target.threadId ? [threadTag(target.threadId)] : [])]);
-    return delegationView(targetInput);
+    bb.rpc.experimental_invalidate([
+      'handoff-settings',
+      projectTag(target.projectId),
+      ...(target.threadId ? [threadTag(target.threadId)] : []),
+      ...touchedThreadIds.map(threadTag),
+    ]);
+    return delegationView(targetInput, activeRun);
   }
   async function setDelegationDefaults(targetInput: WorkflowScopeInput | string, action: 'from-project' | 'apply' | 'clear') {
     const target = await resolveTarget(targetInput);
     const { environment } = target;
     const root = environment.path;
     const hostId = environment.hostId;
+    const activeRun = hasActiveHandoffRunOnCheckout(db, hostId, root);
+    let touchedThreadIds: string[] = [];
     if (action === 'clear') {
       await bb.storage.kv.delete('delegation-defaults');
     } else if (action === 'from-project') {
-      const state = await host.call('delegation', { root }, { hostId });
+      const rawState = await host.call('delegation', { root, ...(activeRun ? { readOnly: true } : {}) }, { hostId });
+      const state = overlayDelegationPendingSync(rawState, readPendingDelegationSync(db, hostId, root));
       const defaults: DelegationDefaults = { implement: state.choice, research: state.research, research2: state.research2, research3: state.research3, verify: state.verify, review: state.review };
       if (DELEGATION_ROLES.every(role => defaults[role].mode === 'self')) throw new Error('В этом проекте у всех ролей «Этот агент» — брать нечего.');
       await bb.storage.kv.set('delegation-defaults', defaults);
     } else {
       const parsed = delegationDefaultsSchema.safeParse(await bb.storage.kv.get<DelegationDefaults>('delegation-defaults'));
       if (!parsed.success) throw new Error('Модели по умолчанию не заданы.');
-      const state = await host.call('delegation', { root }, { hostId });
-      await applyDefaults(root, hostId, parsed.data, state.foreign);
-      clearLegacyRoleOverrides(target.projectId, ['implement', 'verify', 'review']);
+      const rawState = await host.call('delegation', { root, ...(activeRun ? { readOnly: true } : {}) }, { hostId });
+      const state = overlayDelegationPendingSync(rawState, readPendingDelegationSync(db, hostId, root));
+      const updates: PendingDelegationPayload = {};
+      for (const role of DELEGATION_ROLES) {
+        if (role === 'implement' && state.foreign) continue;
+        updates[role] = parsed.data[role];
+      }
+      touchedThreadIds = await syncProjectProfileForDelegation(targetInput, updates);
+      if (activeRun) {
+        upsertPendingDelegationSync(db, hostId, root, updates);
+      } else {
+        await applyDefaults(root, hostId, parsed.data, state.foreign);
+      }
     }
     if (action !== 'clear') await markApplied(environment);
     bb.log.info(`aif-chat: delegation defaults ${action} target=${target.threadId ?? target.projectId}`);
     if (target.threadId) cache.invalidate(key => !!watchers.get(key)?.has(target.threadId!));
     else invalidateRoot(environment.hostId, environment.path);
-    const baseTags = [projectTag(target.projectId), ...(target.threadId ? [threadTag(target.threadId)] : [])];
-    bb.rpc.experimental_invalidate(action === 'apply' ? ['handoff-settings', ...baseTags] : baseTags);
-    return delegationView(targetInput);
+    const baseTags = [
+      'handoff-settings',
+      projectTag(target.projectId),
+      ...(target.threadId ? [threadTag(target.threadId)] : []),
+      ...touchedThreadIds.map(threadTag),
+    ];
+    bb.rpc.experimental_invalidate(baseTags);
+    return delegationView(targetInput, activeRun);
   }
   async function applyDefaults(root: string, hostId: string, defaults: DelegationDefaults, foreign: string | null): Promise<DelegationRole[]> {
     const written: DelegationRole[] = [];
@@ -1787,177 +1331,425 @@ export default async function plugin(bb: BbPluginApi) {
       bb.rpc.experimental_invalidate([threadTag(threadId)]);
     }).catch(() => {}).finally(() => chipScoreInflight.delete(key));
   }
-  bb.rpc.register(rpcContract, {
-    handoffOutcome:async({threadId})=>{
-      const run=handoff.latest(threadId);
-      const out=run?.candidate?reviewer.read<{reason:string;commit:{status:string;sha:string|null};warnings:string[]}>(run,'terminal',run.candidate):null;
-      const task=run?results.pendingCoordinatorTask(run):undefined;
-      const settings=task&&run?improveContext(run).settings:null;
-      const plan=run?.planVersion?reviewer.read<Manifest>(run,'plan',run.planVersion):null;
-      const taskTitles=new Map((plan?.tasks??[]).map(t=>[String(t.id),t.title]));
-      const taskRoles=new Set(['coder','task_check']);
-      const roundRoles=new Set(['verify','review','improve','peer','tests','security','check']);
-      const seenSources=new Set<string>();
-      const sources=run?runtime.attempts(run.id).flatMap(a=>{
-        if(!a.threadId||a.state!=='completed'||a.role==='grilling'||a.threadId===threadId)return [];
-        const taskId=taskRoles.has(a.role)?a.taskId:null;
-        const key=`${a.role}:${taskId??''}:${a.threadId}`;
-        if(seenSources.has(key))return [];
-        seenSources.add(key);
-        const taskTitle=taskId?taskTitles.get(taskId)??null:null;
-        return [{
-          role:a.role,
-          threadId:a.threadId,
-          ...(taskId?{taskId}:{}),
-          ...(taskTitle?{taskTitle}:{}),
-          ...(roundRoles.has(a.role)&&typeof a.round==='number'&&a.round>0?{round:a.round}:{}),
-        }];
-      }):[];
-      const recovery=run ? handoff.recovery(run) : null;
-      const manualGate=run ? reviewer.read(run,'manual',String(run.revision)) : null;
-      const fix=run && recovery ? readRecoveryFix(run) : null;
-      return {manual:!!(recovery || manualGate),
-        manualReview:!!(run && run.phase==='review' && !recovery && manualGate),
-        recovery:!!recovery,
-        ...(task?{coordinatorTask:{id:task.id,title:task.title,canWaive:task.kind==='commit'&&settings?.git===false}}:{}),
-        ...(fix?{recoveryFix:{threadId:fix.threadId,label:fix.label,state:fix.state,error:fix.error??null}}:{}),
-        summary:out?[out.reason,'Коммит '+out.commit.status+(out.commit.sha?' '+out.commit.sha:''),...out.warnings,...results.coordinatorNotes(run!)].join(' · '):null,
-        sources};
+  async function readHandoffSettingsBundle(input: WorkflowScopeInput & { scope: Scope }): Promise<{
+    threadId?: string;
+    projectId: string | null;
+    scopeKey: string;
+    workspace: WorkspaceRef | null;
+    globalProfile: HandoffProfile;
+    projectProfile: HandoffProfile;
+    taskProfile: HandoffProfile;
+    delegation: DelegationState | null;
+    projectConfigLayer: HandoffProfile | null;
+    inheritedVerify: 'normal' | 'strict' | 'lenient';
+    inheritedGit: ProjectGit;
+    effective: HandoffSettings;
+    projectEffective: HandoffSettings;
+    overrides: HandoffProfile;
+    task: ReturnType<typeof findTaskById>;
+    preTaskKey: string | null;
+    uiStatus: HandoffRunView['status'] | null;
+    stopping: boolean;
+    manualReviewRequired: boolean;
+    issues: string[];
+  }> {
+    const globalProfile = readStoredProfile(db, 'global', ['']);
+    if (input.scope === 'global' && !input.threadId && !input.projectId) {
+      const effective = resolveEffectiveSettings({ global: globalProfile });
+      return {
+        threadId: undefined,
+        projectId: null,
+        scopeKey: '',
+        workspace: null,
+        globalProfile,
+        projectProfile: {},
+        taskProfile: {},
+        delegation: null,
+        projectConfigLayer: null,
+        inheritedVerify: 'normal',
+        inheritedGit: DEFAULT_PROJECT_GIT,
+        effective,
+        projectEffective: effective,
+        overrides: globalProfile,
+        task: undefined,
+        preTaskKey: null,
+        uiStatus: null,
+        stopping: false,
+        manualReviewRequired: false,
+        issues: [],
+      };
+    }
+
+    const scoped = await resolveHandoffScopeKey(input);
+    const projectKeys = scoped.scopeKey === projectScopeKey(scoped.projectId)
+      ? [scoped.scopeKey, scoped.projectId]
+      : [scoped.scopeKey, projectScopeKey(scoped.projectId), scoped.projectId];
+    const projectProfile = readStoredProfile(db, 'project', projectKeys);
+
+    const issues: string[] = [];
+    let delegation: DelegationState | null = null;
+    let projectConfigLayer: HandoffProfile | null = null;
+    let inheritedVerify: 'normal' | 'strict' | 'lenient' = 'normal';
+    let inheritedGit: ProjectGit = DEFAULT_PROJECT_GIT;
+
+    if (scoped.workspace) {
+      const [rawDel, cfgRes] = await Promise.all([
+        host.call('delegation', { root: scoped.workspace.path, readOnly: true }, { hostId: scoped.workspace.hostId }).catch(() => null),
+        host.call('hwaGetProjectConfig', { projectRoot: scoped.workspace.path }, { hostId: scoped.workspace.hostId }).catch(() => null),
+      ]);
+      if (rawDel) {
+        delegation = overlayDelegationPendingSync(rawDel, readPendingDelegationSync(db, scoped.workspace.hostId, scoped.workspace.path));
+      }
+      if (cfgRes?.ok) {
+        projectConfigLayer = projectConfigToHandoffLayer(cfgRes.value);
+        inheritedVerify = cfgRes.value.workflow.verify_mode;
+        inheritedGit = projectConfigToInheritedGit(cfgRes.value);
+      }
+    }
+
+    let task: ReturnType<typeof findTaskById> = undefined;
+    let preTaskKey: string | null = null;
+    let uiStatus: HandoffRunView['status'] | null = null;
+    let stopping = false;
+    let manualReviewRequired = false;
+    let taskProfile: HandoffProfile = {};
+
+    if (scoped.threadId) {
+      const bridgeView = handoffCore.threadBridge.view(scoped.threadId);
+      preTaskKey = bridgeView.activation ? `thread:${scoped.threadId}:${bridgeView.activation}` : `thread:${scoped.threadId}`;
+      if (bridgeView.taskId) {
+        task = findTaskById(bridgeView.taskId);
+      }
+      if (task) {
+        taskProfile = promotePreTaskProfile(db, preTaskKey, task.id);
+        uiStatus = bridgeView.mode === 'stopped' ? 'stopped' : task.status;
+        stopping = bridgeView.mode === 'stopping';
+        manualReviewRequired = Boolean(task.manualReviewRequired);
+      } else if (bridgeView.mode === 'grilling') {
+        taskProfile = readStoredProfile(db, 'task', [preTaskKey]);
+        uiStatus = 'grilling';
+      } else if (bridgeView.mode === 'stopping') {
+        taskProfile = readStoredProfile(db, 'task', [preTaskKey]);
+        stopping = true;
+      } else if (bridgeView.mode === 'stopped') {
+        taskProfile = readStoredProfile(db, 'task', [preTaskKey]);
+        uiStatus = 'stopped';
+      } else {
+        taskProfile = readStoredProfile(db, 'task', [preTaskKey]);
+      }
+    }
+
+    const projectEffective = resolveEffectiveSettings({
+      global: globalProfile,
+      projectConfig: projectConfigLayer,
+      delegation,
+      project: projectProfile,
+    });
+    const effective =
+      input.scope === 'global'
+        ? resolveEffectiveSettings({ global: globalProfile })
+        : input.scope === 'project'
+          ? projectEffective
+          : resolveEffectiveSettings({
+              global: globalProfile,
+              projectConfig: projectConfigLayer,
+              delegation,
+              project: projectProfile,
+              task: taskProfile,
+            });
+
+    if (input.scope === 'task') {
+      inheritedGit = {
+        git: projectEffective.git,
+        baseBranch: projectEffective.baseBranch,
+        branchPrefix: projectEffective.branchPrefix,
+        createBranches: projectEffective.createBranches,
+        commitMode: projectEffective.commitMode,
+      };
+    }
+
+    const overrides =
+      input.scope === 'global' ? globalProfile : input.scope === 'project' ? projectProfile : taskProfile;
+
+    return {
+      threadId: scoped.threadId,
+      projectId: scoped.projectId,
+      scopeKey: scoped.scopeKey,
+      workspace: scoped.workspace,
+      globalProfile,
+      projectProfile,
+      taskProfile,
+      delegation,
+      projectConfigLayer,
+      inheritedVerify,
+      inheritedGit,
+      effective,
+      projectEffective,
+      overrides,
+      task,
+      preTaskKey,
+      uiStatus,
+      stopping,
+      manualReviewRequired,
+      issues,
+    };
+  }
+
+  async function buildHandoffSettingsView(input: WorkflowScopeInput & { scope: Scope }): Promise<HandoffSettingsView> {
+    const bundle = await readHandoffSettingsBundle(input);
+    const permissions = computeSettingsPermissions(
+      input.scope,
+      bundle.uiStatus,
+      bundle.stopping,
+      bundle.manualReviewRequired,
+    );
+    return cleanRpcObject({
+      effective: bundle.effective,
+      overrides: bundle.overrides,
+      inheritedVerify: bundle.inheritedVerify,
+      inheritedGit: bundle.inheritedGit,
+      gitInherited: isGitInherited(bundle.overrides),
+      issues: bundle.issues,
+      permissions,
+    });
+  }
+
+  async function resolveSeedForThreadOrProject(threadId?: string | null, projectId?: string | null): Promise<{ seed: HandoffSelection | null; parentProviderId: string | null }> {
+    let seed: HandoffSelection | null = null;
+    let parentProviderId: string | null = null;
+    if (threadId) {
+      const parentThread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+      parentProviderId = parentThread?.providerId ?? null;
+      const defaults = await bb.sdk.threads.defaultExecutionOptions({ threadId }).catch(() => null);
+      if (parentProviderId && defaults?.model) {
+        seed = {
+          providerId: parentProviderId,
+          model: defaults.model,
+          reasoningLevel: defaults.reasoningLevel ?? null,
+          serviceTier: defaults.serviceTier ?? null,
+        };
+      }
+    }
+    if (!seed && projectId) {
+      const projDefaults = await bb.sdk.projects.defaultExecutionOptions({ projectId }).catch(() => null);
+      if (projDefaults?.providerId && projDefaults?.model) {
+        seed = {
+          providerId: projDefaults.providerId,
+          model: projDefaults.model,
+          reasoningLevel: projDefaults.reasoningLevel ?? null,
+          serviceTier: projDefaults.serviceTier ?? null,
+        };
+      }
+    }
+    return { seed, parentProviderId };
+  }
+
+  handoffCore = startHandoffCore({
+    sqlite: db,
+    bb: bb as unknown as Parameters<typeof startHandoffCore>[0]['bb'],
+    hostClient: host,
+    logSink: bb.log,
+    broadcastHandler: (event) => {
+      if (event.kind === 'task') {
+        const parentThreadId = handoffCore?.threadBridge.getParentThreadId(event.taskId);
+        const task = findTaskById(event.taskId);
+        const binding = task ? getProjectBinding(task.projectId) : null;
+        bb.rpc.experimental_invalidate([
+          ...(parentThreadId ? [threadTag(parentThreadId)] : []),
+          ...(binding?.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
+        ]);
+      } else if (event.kind === 'project') {
+        const binding = getProjectBinding(event.projectId);
+        if (binding?.bbProjectId) bb.rpc.experimental_invalidate([projectTag(binding.bbProjectId)]);
+      }
     },
-    handoffRecoveryFix: input => serial('handoff:' + input.threadId, async () => {
-      const run = handoff.latest(input.threadId);
-      if (!run || run.id !== input.runId || run.revision !== input.revision || run.stopping) {
-        throw new Error('Состояние Run изменилось.');
-      }
-      const recovery = handoff.recovery(run);
-      if (!recovery) throw new Error('Run сейчас не стоит на технической паузе.');
-      const existing = readRecoveryFix(run);
-      if (existing?.state === 'running') return { threadId: existing.threadId };
-      const settingsRow = db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as { value: string } | undefined;
-      let selection: { providerId: string; model: string; reasoningLevel: string | null; serviceTier?: string | null } | null = null;
-      if (settingsRow) {
-        try {
-          const raw = JSON.parse(settingsRow.value) as { coder?: unknown; planner?: unknown };
-          for (const candidate of [raw?.coder, raw?.planner]) {
-            const parsed = roleSelection.safeParse(candidate);
-            if (parsed.success) { selection = parsed.data; break; }
-          }
-        } catch {}
-      }
-      if (!selection) {
-        const ownerThread = await bb.sdk.threads.get({ threadId: input.threadId });
-        const def = await bb.sdk.threads.defaultExecutionOptions({ threadId: input.threadId }).catch(() => null);
-        if (ownerThread.providerId && def?.model) {
-          selection = { providerId: ownerThread.providerId, model: def.model, reasoningLevel: def.reasoningLevel ?? null };
+    invalidateThread: (threadId) => {
+      bb.rpc.experimental_invalidate([threadTag(threadId)]);
+    },
+    resolveIntakeSettings: async (threadId) => {
+      const bundle = await readHandoffSettingsBundle({ threadId, scope: 'task' }).catch(() => null);
+      if (!bundle) return null;
+      return {
+        explore: bundle.effective.explore,
+        grilling: bundle.effective.grilling,
+        autoMode: bundle.effective.autoMode,
+        plannerMode: bundle.effective.planMode,
+        runPlanImprove: bundle.effective.runPlanImprove,
+        runPostVerify: bundle.effective.runPostVerify,
+        skipReview: bundle.effective.skipReview,
+        maxReviewIterations: bundle.effective.maxReviewIterations,
+        planTests: bundle.effective.planTests,
+        planDocs: bundle.effective.planDocs,
+        useSubagents: bundle.effective.useSubagents,
+      };
+    },
+    resolveSkillFile: async ({ hostId, root, skill }) => {
+      const res = await host.call('resolveSkillFile', { root, skill }, { hostId }).catch(() => null);
+      return res?.path ? { path: res.path } : null;
+    },
+    resolveStageSelection: async (stageCtx) => {
+      const task = findTaskById(stageCtx.taskId);
+      const taskCtx = handoffCore.threadBridge.resolveTaskThreadContext(stageCtx.taskId);
+      const binding = task ? getProjectBinding(task.projectId) : null;
+      const bbProjectId = taskCtx?.projectId ?? binding?.bbProjectId ?? stageCtx.projectId ?? '';
+      const hostId = taskCtx?.hostId ?? binding?.hostId ?? null;
+      const rootPath = taskCtx?.rootPath ?? binding?.rootPath ?? null;
+      const parentThreadId = taskCtx?.parentThreadId ?? null;
+
+      let scopeKey = bbProjectId ? projectScopeKey(bbProjectId) : '';
+      let sectionId: string | null = null;
+      if (parentThreadId) {
+        sectionId = threadSectionIds.get(parentThreadId) ?? null;
+        if (!sectionId) {
+          const parentThread = await bb.sdk.threads.get({ threadId: parentThreadId }).catch(() => null);
+          sectionId = parentThread?.sectionId ?? null;
         }
       }
-      if (!selection?.providerId || !selection.model) {
-        throw new Error('Не выбрана модель для агента исправления. Проверьте раздел «Исполнители».');
+      if (bbProjectId) {
+        const proj = await bb.sdk.projects.get({ projectId: bbProjectId }).catch(() => null);
+        const sources = proj?.sources?.map(s => ({ hostId: s.hostId, path: s.path })) ?? null;
+        const resolvedScope = resolveCanonicalScope({ projectId: bbProjectId, hostId, path: rootPath, sectionId }, sources);
+        scopeKey =
+          resolvedScope.projectId === 'proj_personal' && resolvedScope.scopeLevel === 'project' && hostId && rootPath
+            ? folderScopeKey(resolvedScope.projectId, hostId, rootPath)
+            : resolvedScope.scopeKey;
       }
-      const marker = `<!-- handoff-recovery-fix:${randomUUID()} -->`;
-      const prompt = [
-        'В рабочей папке этого проекта Handoff встал на паузу со следующей ошибкой:',
-        recovery.reason,
-        '',
-        `Владелец выбрал действие: ${input.label}`,
-        `Инструкция: ${input.instruction}`,
-        '',
-        'Правила:',
-        '- Выполни ТОЛЬКО указанное действие в рабочей папке проекта.',
-        '- После выполнения проверь результат командой (например `git status --short` или `git rev-parse --verify HEAD`), чтобы убедиться, что причина паузы устранена.',
-        '- Не изменяй код задач плана и не запускай планирование/реализацию — после твоего ответа Handoff продолжит работу автоматически.',
-        marker,
-      ].join('\n');
-      const child = await bb.sdk.threads.spawn({
-        projectId: run.projectId,
-        parentThreadId: run.threadId,
-        environment: { type: 'reuse', environmentId: run.environmentId },
-        providerId: selection.providerId,
-        model: selection.model,
-        ...(selection.reasoningLevel ? { reasoningLevel: selection.reasoningLevel } : {}),
-        ...(selection.serviceTier ? { serviceTier: selection.serviceTier } : {}),
-        title: ('Handoff · ' + input.label).slice(0, 80),
-        prompt,
-        parentNotifications: 'off',
+
+      const globalProfile = readStoredProfile(db, 'global', ['']);
+      const projectKeys = bbProjectId
+        ? (scopeKey === projectScopeKey(bbProjectId)
+            ? [scopeKey, bbProjectId]
+            : [scopeKey, projectScopeKey(bbProjectId), bbProjectId])
+        : [];
+      const projectProfile = bbProjectId ? readStoredProfile(db, 'project', projectKeys) : {};
+
+      const preTaskKey = parentThreadId
+        ? (() => {
+            const b = handoffCore.threadBridge.view(parentThreadId);
+            return b.activation ? `thread:${parentThreadId}:${b.activation}` : `thread:${parentThreadId}`;
+          })()
+        : null;
+      const taskProfile = preTaskKey
+        ? promotePreTaskProfile(db, preTaskKey, stageCtx.taskId)
+        : readStoredProfile(db, 'task', [stageCtx.taskId]);
+
+      let delegation: DelegationState | null = null;
+      if (hostId && rootPath) {
+        const rawDel = await host.call('delegation', { root: rootPath, readOnly: true }, { hostId }).catch(() => null);
+        if (rawDel) {
+          delegation = overlayDelegationPendingSync(rawDel, readPendingDelegationSync(db, hostId, rootPath));
+        }
+      }
+
+      const cfgRes = rootPath && hostId
+        ? await host.call('hwaGetProjectConfig', { projectRoot: rootPath }, { hostId }).catch(() => null)
+        : null;
+      const projectConfigLayer = cfgRes?.ok ? projectConfigToHandoffLayer(cfgRes.value) : null;
+
+      const { seed, parentProviderId } = await resolveSeedForThreadOrProject(parentThreadId, bbProjectId || null);
+
+      const effective = resolveEffectiveSettings({
+        seed,
+        global: globalProfile,
+        projectConfig: projectConfigLayer,
+        delegation,
+        project: projectProfile,
+        task: taskProfile,
       });
-      saveRecoveryFix(run, {
-        threadId: child.id,
-        label: input.label,
-        resumeComment: input.resumeComment,
-        state: 'running',
-        startedAt: Date.now(),
-        marker,
+
+      const attemptIndex =
+        stageCtx.workflowKind === 'implementer' && task?.reworkRequested
+          ? Math.max(stageCtx.iteration, task.reviewIterationCount > 0 ? task.reviewIterationCount : 1)
+          : stageCtx.iteration;
+
+      const resolved = resolveRoleForStage(effective, stageCtx.workflowKind, attemptIndex, {
+        seed,
+        reworkRequested: Boolean(task?.reworkRequested),
       });
-      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
-      return { threadId: child.id };
-    }),
-    cancelHandoffRecoveryFix: input => serial('handoff:' + input.threadId, async () => {
-      const run = handoff.latest(input.threadId);
-      if (!run || run.id !== input.runId || run.revision !== input.revision || run.stopping) {
-        throw new Error('Состояние Run изменилось.');
+
+      writeHandoffLog('debug', '[handoff:settings]', 'Resolved role for stage', {
+        taskId: stageCtx.taskId,
+        workflowKind: stageCtx.workflowKind,
+        role: resolved.role,
+        tier: resolved.tier,
+        providerId: resolved.selection?.providerId ?? parentProviderId ?? null,
+        model: resolved.selection?.model ?? null,
+      });
+
+      if (resolved.selection) {
+        return {
+          providerId: resolved.selection.providerId,
+          model: resolved.selection.model,
+          reasoningLevel: resolved.selection.reasoningLevel,
+          serviceTier: resolved.selection.serviceTier,
+        };
       }
-      await stopRunningRecoveryFix(run, 'Агент исправления остановлен владельцем.');
-      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
-      return { ok: true as const };
-    }),
-    coordinatorAction:input=>serial('handoff:'+input.threadId,async()=>{
-      const run=handoff.latest(input.threadId);
-      if(!run||run.id!==input.runId||run.revision!==input.revision||run.stopping)throw new Error('Состояние Run изменилось.');
-      await results.confirmCoordinatorTask(run,improveContext(run),input.taskId,input.result,input.waived);
-      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
-      return handoff.get(run.id);
-    }),
-    outcomeAction:input=>serial('handoff:'+input.threadId,async()=>{
-      const run=handoff.latest(input.threadId);
-      if(!run||run.id!==input.runId||run.revision!==input.revision||run.stopping)throw new Error('Состояние Run изменилось.');
-      if (input.action==='restart' && handoff.recovery(run)) {
-        await stopRunningRecoveryFix(run, 'Остановлено из-за ручного возобновления Run.');
-        await resumeRun(run,input.comment);
+      if (parentProviderId) {
+        return { providerId: parentProviderId, model: null };
       }
-      else await reviewer.owner(run,improveContext(run),input.action,input.comment,()=>entry.reactivate(run));
-      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
-      return handoff.get(run.id);
-    }),
-    readyAction: input => serial('handoff:' + input.threadId,async () => {
-      const run = handoff.latest(input.threadId);
-      if (!run || run.id!==input.runId || run.revision!==input.revision) throw new Error('План уже изменился.');
-      await ready.action(run,improveContext(run),input.action,input.comment);
-      bb.rpc.experimental_invalidate([threadTag(input.threadId)]); return handoff.get(run.id);
-    }),
-    chooseImprovements: input => serial('handoff:' + input.threadId,async () => {
-      const run = handoff.latest(input.threadId);
-      if (!run || run.id!==input.runId || run.revision!==input.revision || run.stopping) throw new Error('Устаревший выбор поправок.');
-      improve.choose(run,input.ids,improveContext(run)); bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
-      return handoff.get(run.id);
-    }),
-    prepareHandoffDraft: async ({ projectId, hostId, environmentId, previous, research }) => {
-      const routing = environmentId ? {environmentId} : hostId ? {projectId,hostId} : {projectId};
-      const defaultProvider = previous?.providerId || 'codex';
-      const catalog = await bb.sdk.providers.models({...routing,providerId:defaultProvider}).catch(() => null)
-        ?? (defaultProvider !== 'codex' ? await bb.sdk.providers.models({...routing,providerId:'codex'}).catch(() => null) : null);
-      const seedProvider = catalog?.providers.find(p => p.id === defaultProvider && p.available)?.id
-        ?? catalog?.providers.find(p => p.available)?.id ?? defaultProvider;
-      const model = catalog?.models.find(m=>m.isDefault) ?? catalog?.models[0];
-      const seed = model ? {providerId:seedProvider, model:model.model,reasoningLevel:model.defaultReasoningEffort || null} : null;
-      const base = resolveSettings(seed,readProfile('global',''),readProfile('project',projectId));
-      const choice = researchSchema.parse({explore:base.explore,grilling:base.grilling,exploreModel:base.exploreModel,...(!base.explore ? research : {})});
-      const selected = choice.explore ? choice.exploreModel : base.planner;
-      if (!selected) throw new Error('Выберите модель для Handoff.');
-      const draft = {id:randomUUID(),projectId,research:choice,offered:!base.explore,previous,selected};
-      db.prepare('DELETE FROM handoff_drafts WHERE threadId IS NULL AND createdAt < ?').run(Date.now()-30*86400000);
-      db.prepare('INSERT INTO handoff_drafts(id,projectId,value,createdAt) VALUES (?,?,?,?)').run(draft.id,projectId,JSON.stringify(draft),Date.now());
-      return draft;
+      return null;
     },
-    cancelHandoffDraft: async ({ projectId, id }) => {
-      if (id) {
-        db.prepare('DELETE FROM handoff_drafts WHERE id=? AND projectId=? AND threadId IS NULL AND admitted=0').run(id, projectId);
+  });
+
+  async function getHandoffStatusView(threadId: string): Promise<HandoffRunView | null> {
+    await handoffCore.threadBridge.refresh(threadId).catch(() => undefined);
+    const bridgeView = handoffCore.threadBridge.view(threadId);
+    if (bridgeView.mode === 'off' || (bridgeView.mode === 'armed' && !bridgeView.taskId)) {
+      return null;
+    }
+    const bundle = await readHandoffSettingsBundle({ threadId, scope: 'task' });
+    let questionText: string | null = null;
+    if (bridgeView.mode === 'grilling') {
+      const interactions = await bb.sdk.threads.interactions.list({ threadId }).catch(() => []);
+      if (interactions.length > 0) {
+        questionText = 'Ожидается ответ на вопрос в чате.';
       }
-      return { ok: true as const };
-    },
-    handoffDraft: async ({id,projectId}) => {
-      const row = draftById.get(id,projectId) as DraftBinding | undefined;
-      return row ? JSON.parse(row.value) as HandoffDraft : null;
-    },
+    }
+    return buildHandoffRunView({
+      db,
+      threadId,
+      bridgeView,
+      effective: bundle.effective,
+      questionText,
+    });
+  }
+
+  async function buildHandoffModeView(threadId: string): Promise<HandoffModeView> {
+    const bridgeView = handoffCore.threadBridge.view(threadId);
+    const bundle = await readHandoffSettingsBundle({ threadId, scope: 'task' }).catch(() => null);
+    const effective = bundle?.effective ?? resolveEffectiveSettings({});
+    const previous = await bb.storage.kv.get<HandoffSelection | null>(`handoff-previous:${threadId}`) ?? null;
+    const envId = bridgeView.environmentId ?? (await context(threadId).then(c => c.environment.id).catch(() => null));
+    const modeMap: Record<typeof bridgeView.mode, HandoffModeView['mode']> = {
+      off: 'off',
+      armed: 'armed',
+      grilling: 'grilling',
+      active: 'active',
+      stopping: 'stopping',
+      stopped: 'stopped',
+      error: 'error',
+    };
+    return cleanRpcObject({
+      mode: modeMap[bridgeView.mode],
+      activation: bridgeView.activation,
+      interview: bridgeView.grilling,
+      research: envId
+        ? {
+            explore: bridgeView.explore,
+            grilling: bridgeView.grilling,
+            exploreModel: effective.exploreModel,
+            offered: true,
+            environmentId: envId,
+          }
+        : null,
+      reason: bridgeView.errorText,
+      planner: effective.planner,
+      previous,
+      localAif: null,
+    });
+  }
+
+  bb.rpc.register(rpcContract, {
     systemInstructionsPreview: async () => ({
       enabled,
       modes: {
@@ -1976,66 +1768,11 @@ export default async function plugin(bb: BbPluginApi) {
         handoff: {
           tools: ['handoff_start'],
           skills: [],
-          instructions: HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS,
-          stageNote: 'На первом сообщении инструмент handoff_start возвращает инструкции текущего этапа: при Explore/Grilling — запуск /aif-explore [--grilling] с интервью и сводкой handoff-brief; без Explore — передачу задачи планировщику и координатору Run.',
+          instructions: 'Автономный цикл Handoff (lee-to/aif-handoff): исследование/интервью (grilling) → планирование (/aif-plan) → проверка плана → реализация (/aif-implement) → верификация (/aif-verify) → ревью кода и безопасности → подтверждение результата.',
+          stageNote: 'Передаётся верхнеуровневому треду при запуске Handoff (дочерние воркеры получают только контракт своей стадии без родительских инструкций; для провайдеров без нативных кнопок вопросов добавляется правило bb-bridge:AskUserQuestion).',
         },
       },
     }),
-    handoffMode: async ({ threadId }) => {
-      const mode = entry.view(threadId);
-      const failure = (mode.mode === 'off' && !mode.activation ? db.prepare('SELECT error FROM handoff_drafts WHERE threadId=?').get(threadId) : undefined) as {error:string}|undefined;
-      return failure?.error ? {...mode,reason:failure.error} : mode;
-    },
-    enableHandoff: ({ threadId, previous, remember }) => serial('handoff:' + threadId, async () => {
-      const result = await entry.enable(threadId, previous);
-      threadNeedsActivation.delete(threadId);
-      if (result.mode !== 'off' && remember !== false) {
-        const resolved = await resolveWorkflowScope({ threadId }).catch(() => null);
-        if (resolved) {
-          saveWorkflowModeRecord(resolved.scope.scopeKey, resolved.scope.projectId, 'handoff', resolved.scope.scopeLevel === 'project');
-          bb.rpc.experimental_invalidate([projectTag(resolved.scope.projectId), threadTag(threadId)]);
-        }
-      }
-      return result;
-    }),
-    stopHandoff: ({ threadId, toAif, armedActivation, remember }) => serial('handoff:' + threadId, async () => {
-      const current = entry.view(threadId);
-      if (armedActivation && (current.mode !== 'armed' || current.activation !== armedActivation)) return current;
-      await stopRunningRecoveryFix(handoff.latest(threadId), 'Остановлено владельцем.');
-      const result = await entry.stop(threadId, toAif);
-      const resolved = await resolveWorkflowScope({ threadId }).catch(() => null);
-      if (resolved) {
-        if (remember !== false && readEffectiveMode(resolved.scope).mode === 'handoff') {
-          rememberLastActiveMode(resolved.scope.scopeKey, 'handoff');
-          saveWorkflowModeRecord(resolved.scope.scopeKey, resolved.scope.projectId, 'off', resolved.scope.scopeLevel === 'project');
-        }
-        bb.rpc.experimental_invalidate([projectTag(resolved.scope.projectId), threadTag(threadId)]);
-      }
-      return result;
-    }),
-    handoffSettings: ({ scope, ...target }) => handoffSettings(target, scope),
-    setThreadResearch: input => serial('handoff:' + input.threadId, () => entry.updateResearch(input.threadId,input.activation,input.patch)),
-    setHandoffSettings: async input => {
-      const result = await saveHandoffSettings(input);
-      const projectId = input.scope === 'project'
-        ? (input.projectId ?? (input.threadId ? (await context(input.threadId)).thread.projectId : undefined))
-        : undefined;
-      for (const {threadId} of entry.pendingThreads(projectId)) {
-        const mode = entry.view(threadId);
-        if (mode.mode !== 'armed' || (input.scope === 'task' && threadId !== input.threadId)) continue;
-        try {
-          await serial('handoff:' + threadId, () => entry.updateResearch(threadId,mode.activation!));
-        } catch (error) {
-          bb.log.warn(`handoff updateResearch failed thread=${threadId}: ${errMessage(error)}`);
-        }
-      }
-      return result;
-    },
-    handoffAttempts: async ({ threadId }) => {
-      const run = handoff.latest(threadId);
-      return run ? runtime.attempts(run.id) : [];
-    },
-    handoffStatus: async ({ threadId }) => handoff.latest(threadId),
     cardVisibility: async input => {
       if (!enabled) return { state: 'hidden' as const };
       const latest = await bb.storage.kv.get<{ cardId: string; environmentId: string }>(`inline-card:${input.threadId}`);
@@ -2065,11 +1802,10 @@ export default async function plugin(bb: BbPluginApi) {
     planDocument: input => saveCompletedPlan(input.threadId, input.text),
     suggestions: async input => (await suggested(input.threadId)).view,
     delegation: async input => {
-      const hasActiveRun = input.threadId
-        ? Boolean(handoff.latest(input.threadId) && !['stopped', 'done', 'verified'].includes(handoff.latest(input.threadId)!.phase))
-        : false;
-      const appliedDefaults = hasActiveRun ? null : await autoApplyDefaults(input);
-      return { ...await delegationView(input), appliedDefaults };
+      const target = await resolveTarget(input);
+      const activeRun = hasActiveHandoffRunOnCheckout(db, target.environment.hostId, target.environment.path);
+      const appliedDefaults = activeRun ? null : await autoApplyDefaults(input);
+      return cleanRpcObject({ ...await delegationView(input, activeRun), appliedDefaults });
     },
     setDelegation: input => serial(`delegation:${input.threadId ?? input.projectId ?? ''}`, () => setDelegation(input, input.choice, input.role)),
     setDelegationDefaults: input => serial(`delegation:${input.threadId ?? input.projectId ?? ''}`, () => setDelegationDefaults(input, input.action)),
@@ -2156,7 +1892,6 @@ export default async function plugin(bb: BbPluginApi) {
       return { sent: true, message: 'Команда отправлена в этот чат.' };
     }),
     run: input => serial(input.threadId, async () => {
-      if (entry.suppressesAif(input.threadId)) throw new Error('В треде активен Handoff.');
       if ((input.actionId === 'basic-explore' || input.actionId === 'scout') && !input.researchTask) {
         throw new Error(input.actionId === 'scout' ? 'Опишите вопрос или тему для внешней разведки.' : 'Опишите, что нужно исследовать.');
       }
@@ -2310,34 +2045,23 @@ export default async function plugin(bb: BbPluginApi) {
       const { threadId, scope, workspace } = await resolveWorkflowScope(input);
       const modeOn = readEffectiveMode(scope).mode === 'aif';
       const override = threadId ? threadAifOverrides.get(threadId) : undefined;
-      const on = threadId ? !entry.suppressesAif(threadId) && (override ?? entry.view(threadId).localAif ?? modeOn) : modeOn;
+      const on = threadId ? (override ?? modeOn) : modeOn;
       return aifModeView(threadId, scope.projectId, on, workspace);
     },
     setAifMode: input => serial(`aif-mode:${input.projectId ?? input.threadId}`, async () => {
       const { threadId, scope, workspace } = await resolveWorkflowScope(input);
-      const changeMode = async () => {
-        if (threadId) {
-          if (entry.suppressesAif(threadId)) throw new Error('Сначала подтвердите остановку Handoff.');
-          await syncThreadNeedsActivation(threadId, input.on);
-          const failed = draftByThread.get(threadId) as DraftBinding | undefined;
-          if (input.remember === false) {
-            setBounded(threadAifOverrides, threadId, input.on);
-            bb.rpc.experimental_invalidate([threadTag(threadId)]);
-            return;
-          }
-          threadAifOverrides.delete(threadId);
-          if (entry.view(threadId).localAif !== null || failed?.error) {
-            entry.setLocalAif(threadId, input.on, failed?.id);
-            bb.rpc.experimental_invalidate([threadTag(threadId)]);
-            return;
-          }
+      if (threadId) {
+        await syncThreadNeedsActivation(threadId, input.on);
+        if (input.remember === false) {
+          setBounded(threadAifOverrides, threadId, input.on);
+          bb.rpc.experimental_invalidate([threadTag(threadId)]);
+          return aifModeView(threadId, scope.projectId, input.on, workspace);
         }
-        saveWorkflowModeRecord(scope.scopeKey, scope.projectId, input.on ? 'aif' : 'off', scope.scopeLevel === 'project');
-        bb.log.info(`aif-chat: aif-mode set scope=${scope.scopeKey} on=${input.on}`);
-        bb.rpc.experimental_invalidate([projectTag(scope.projectId), ...(threadId ? [threadTag(threadId)] : [])]);
-      };
-      if (threadId) await serial('handoff:' + threadId, changeMode);
-      else await changeMode();
+        threadAifOverrides.delete(threadId);
+      }
+      saveWorkflowModeRecord(scope.scopeKey, scope.projectId, input.on ? 'aif' : 'off', scope.scopeLevel === 'project');
+      bb.log.info(`aif-chat: aif-mode set scope=${scope.scopeKey} on=${input.on}`);
+      bb.rpc.experimental_invalidate([projectTag(scope.projectId), ...(threadId ? [threadTag(threadId)] : [])]);
       return aifModeView(threadId, scope.projectId, input.on, workspace);
     }),
     workflowMode: async input => {
@@ -2356,45 +2080,484 @@ export default async function plugin(bb: BbPluginApi) {
       const effectiveMode = readEffectiveMode(scope).mode;
       if (threadId) {
         threadAifOverrides.delete(threadId);
-        // Reconcile open-thread Handoff / localAif / activation card state immediately with the new mode.
-        await serial('handoff:' + threadId, async () => {
-          const currentEntry = entry.view(threadId);
-          if (effectiveMode === 'aif') {
-            if (currentEntry.mode === 'armed' || currentEntry.mode === 'arming' || currentEntry.mode === 'pending_if_busy') {
-              await entry.stop(threadId, true);
-            }
-            if (entry.view(threadId).mode === 'off' && entry.view(threadId).localAif !== null) {
-              entry.setLocalAif(threadId, null);
-            }
-            if (!entry.suppressesAif(threadId)) await syncThreadNeedsActivation(threadId, true);
-          } else if (effectiveMode === 'off') {
-            threadNeedsActivation.delete(threadId);
-            if (currentEntry.mode === 'armed' || currentEntry.mode === 'arming' || currentEntry.mode === 'pending_if_busy') {
-              await entry.stop(threadId, false);
-            }
-            if (entry.view(threadId).mode === 'off' && entry.view(threadId).localAif !== null) {
-              entry.setLocalAif(threadId, null);
-            }
-          } else if (effectiveMode === 'handoff') {
-            threadNeedsActivation.delete(threadId);
-            if (currentEntry.mode === 'off' && currentEntry.localAif !== null) {
-              entry.setLocalAif(threadId, null);
-            }
-            if (entry.view(threadId).mode === 'off') {
-              try {
-                await entry.enable(threadId, null);
-              } catch (error) {
-                bb.log.warn(`aif-chat: setWorkflowMode handoff arm skipped thread=${threadId}: ${errMessage(error)}`);
-              }
-            }
-          }
-        });
+        if (effectiveMode === 'aif') await syncThreadNeedsActivation(threadId, true);
+        else threadNeedsActivation.delete(threadId);
       }
       bb.log.info(`aif-chat: workflow-mode set scope=${targetKey} mode=${input.mode ?? 'inherit'} effective=${effectiveMode}`);
       if (threadId) cache.invalidate(key => !!watchers.get(key)?.has(threadId));
       bb.rpc.experimental_invalidate([projectTag(scope.projectId), ...(threadId ? [threadTag(threadId)] : [])]);
       return workflowModeView(scope);
     }),
+    handoffStatus: async ({ threadId }) => cleanRpcObject(await getHandoffStatusView(threadId)),
+    handoffTaskEvent: input => serial(`handoff-task:${input.threadId}`, async () => {
+      const task = findTaskById(input.taskId);
+      if (!task) throw new Error('Задача Handoff не найдена.');
+      const parentThreadId = handoffCore.threadBridge.getParentThreadId(task.id);
+      if (parentThreadId !== input.threadId) {
+        throw new Error('Задача не принадлежит текущему треду.');
+      }
+      const currentRevision = readTaskRevision(db, task);
+      if (currentRevision !== input.revision) {
+        throw new Error('Состояние задачи изменилось. Обновите карточку и повторите действие.');
+      }
+      const trimmedComment = input.comment?.trim() ?? '';
+      if (input.event === 'fast_fix' && !trimmedComment) {
+        throw new Error('Укажите комментарий для быстрой правки плана.');
+      }
+      if ((input.event === 'request_changes' || input.event === 'request_replanning') && !trimmedComment) {
+        throw new Error('Укажите комментарий для возврата задачи.');
+      }
+      if (trimmedComment) {
+        createTaskComment({ taskId: task.id, author: 'human', message: trimmedComment });
+      }
+      const binding = getProjectBinding(task.projectId);
+      const projectRoot = task.worktreePath ?? binding?.rootPath ?? null;
+      const useHumanReviewContext =
+        (input.event === 'complete_review' || input.event === 'request_review_changes') &&
+        task.status === 'review' &&
+        task.manualReviewRequired &&
+        task.executionOwner === 'human';
+      const actionContext = useHumanReviewContext
+        ? {
+            participantsModeEnabled: true,
+            actor: { kind: 'participant' as const, id: 'owner', displayNameSnapshot: 'Owner' },
+            participantRole: 'admin' as const,
+            participantActive: true,
+          }
+        : {
+            participantsModeEnabled: false,
+            actor: { kind: 'anonymous' as const, id: null, displayNameSnapshot: 'Owner' },
+          };
+      const resolution = resolveTaskAction(
+        {
+          status: task.status,
+          autoMode: task.autoMode,
+          executionOwner: task.executionOwner,
+          assignees: [],
+          blockedFromStatus: task.blockedFromStatus,
+          skipReview: task.skipReview,
+          runPostVerify: task.runPostVerify,
+        },
+        input.event as TaskEvent,
+        actionContext,
+      );
+      if (!resolution.ok) {
+        throw new Error(`Действие «${input.event}» недоступно: ${resolution.error}`);
+      }
+      if (input.event === 'fast_fix') {
+        if (!projectRoot) throw new Error('Не найден корневой каталог проекта для Fast Fix.');
+        await runNativeFastFix({ task, projectRoot, comment: trimmedComment });
+      }
+      if (input.event === 'accept_existing_plan' && !task.plan?.trim() && projectRoot) {
+        const diskPlan = await host.call('hwaReadTextFile', { projectRoot, targetPath: task.planPath }, { hostId: binding?.hostId ?? '' }).catch(() => null);
+        if (diskPlan?.ok && diskPlan.value) {
+          setTaskFields(task.id, { plan: diskPlan.value, updatedAt: new Date().toISOString() });
+        }
+      }
+      if (input.event === 'approve_done' && input.commitOnApprove && projectRoot) {
+        setTaskFields(task.id, { autoQueueCommitStatus: 'pending', updatedAt: new Date().toISOString() });
+        await ensureAutoQueueTaskCommit({ taskId: task.id, projectRoot });
+      }
+      const transition = applyTaskAction({
+        taskId: task.id,
+        event: input.event as TaskEvent,
+        expectedStatus: task.status,
+        ...actionContext,
+      });
+      if (!transition.ok) {
+        throw new Error(`Не удалось применить переход «${input.event}»: ${transition.message}`);
+      }
+      if (useHumanReviewContext) {
+        const refreshed = findTaskById(task.id);
+        if (refreshed && refreshed.executionOwner === 'human') {
+          handoffTaskExecution({
+            taskId: task.id,
+            executionOwner: 'ai',
+            expectedOwnershipRevision: refreshed.ownershipRevision,
+            expectedExecutionOwner: 'human',
+            actor: { kind: 'system', id: 'manual-review', displayNameSnapshot: 'Owner' },
+            reason: input.event,
+          });
+        }
+      }
+      if (input.event === 'retry_from_blocked') {
+        clearTaskRuntimeLimitSnapshot(task.id);
+        setTaskFields(task.id, { paused: false, updatedAt: new Date().toISOString() });
+      } else if (
+        input.event === 'start_implementation' ||
+        input.event === 'request_replanning' ||
+        input.event === 'request_changes' ||
+        input.event === 'complete_review' ||
+        input.event === 'request_review_changes'
+      ) {
+        setTaskFields(task.id, { paused: false, manualReviewRequired: false, updatedAt: new Date().toISOString() });
+      }
+      writeHandoffLog('info', '[handoff:rpc]', 'Applied handoffTaskEvent', {
+        threadId: input.threadId,
+        taskId: task.id,
+        event: input.event,
+        fromStatus: transition.fromStatus,
+        toStatus: transition.toStatus,
+      });
+      if (transition.toStatus === 'verified') {
+        if (binding?.hostId && binding.rootPath) {
+          await flushPendingDelegationSyncForCheckout(binding.hostId, binding.rootPath);
+        }
+      } else {
+        await handoffCore.wake(`task_event:${input.event}`);
+      }
+      const updatedView = await getHandoffStatusView(input.threadId);
+      if (!updatedView) throw new Error('Не удалось собрать состояние задачи после перехода.');
+      bb.rpc.experimental_invalidate([
+        threadTag(input.threadId),
+        ...(binding?.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
+      ]);
+      return cleanRpcObject(updatedView);
+    }),
+    handoffRecoveryFix: input => serial(`handoff-task:${input.threadId}`, async () => {
+      const task = findTaskById(input.taskId);
+      if (!task) throw new Error('Задача Handoff не найдена.');
+      if (task.status !== 'blocked_external') {
+        throw new Error('Автоматическое восстановление доступно только на паузе blocked_external.');
+      }
+      const currentRevision = readTaskRevision(db, task);
+      if (currentRevision !== input.revision) {
+        throw new Error('Состояние задачи изменилось. Обновите карточку и повторите действие.');
+      }
+      const existingRunning = db
+        .prepare("SELECT * FROM aifh_recovery_fixes WHERE task_id = ? AND state = 'running' LIMIT 1")
+        .get(task.id) as RecoveryFixRow | undefined;
+      if (existingRunning) {
+        throw new Error('Ремонтный агент уже выполняется для этой задачи.');
+      }
+      const bridgeView = handoffCore.threadBridge.view(input.threadId);
+      const bundle = await readHandoffSettingsBundle({ threadId: input.threadId, scope: 'task' });
+      const calls = listCallsForTask(db, task.id);
+      const block = await buildHandoffBlockInfo({
+        task,
+        calls,
+        effective: bundle.effective,
+        projectRoot: bridgeView.rootPath,
+        baseBranch: bundle.effective.baseBranch,
+      });
+      const { prompt, validatedPaths } = buildSafeRecoveryFixPrompt({
+        fixKind: input.fixKind,
+        targetPaths: input.targetPaths,
+        block,
+        fallbackBranch: task.branchName ?? null,
+      });
+      const { thread, environment } = await context(input.threadId);
+      const fixRoleSelection = bundle.effective.coder ?? (await resolveSeedForThreadOrProject(input.threadId, thread.projectId)).seed;
+      const fixId = randomUUID();
+      const nowIso = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO aifh_recovery_fixes (
+          id, task_id, parent_thread_id, fix_kind, target_paths_json, child_thread_id, state, error_text, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, NULL, 'running', NULL, ?, ?)
+      `).run(fixId, task.id, input.threadId, input.fixKind, JSON.stringify(validatedPaths), nowIso, nowIso);
+
+      try {
+        const spawned = await bb.sdk.threads.spawn({
+          projectId: thread.projectId,
+          origin: 'plugin',
+          title: `Handoff Fix · ${input.fixKind}`,
+          prompt,
+          environment: { type: 'reuse', environmentId: environment.id },
+          parentThreadId: input.threadId,
+          lifecycleOwnerThreadId: input.threadId,
+          parentNotifications: 'off',
+          ...(fixRoleSelection
+            ? {
+                providerId: fixRoleSelection.providerId,
+                model: fixRoleSelection.model,
+                ...(fixRoleSelection.reasoningLevel ? { reasoningLevel: fixRoleSelection.reasoningLevel } : {}),
+                serviceTier: fixRoleSelection.serviceTier || 'default',
+                executionInputSources: {
+                  providerId: 'explicit' as const,
+                  model: 'explicit' as const,
+                  ...(fixRoleSelection.reasoningLevel ? { reasoningLevel: 'explicit' as const } : {}),
+                  serviceTier: 'explicit' as const,
+                },
+              }
+            : {}),
+        });
+        db.prepare('UPDATE aifh_recovery_fixes SET child_thread_id = ?, updated_at = ? WHERE id = ?')
+          .run(spawned.id, new Date().toISOString(), fixId);
+        writeHandoffLog('info', '[handoff:rpc]', 'Spawned handoffRecoveryFix child thread', {
+          threadId: input.threadId,
+          taskId: task.id,
+          fixKind: input.fixKind,
+          childThreadId: spawned.id,
+          pathCount: validatedPaths.length,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        db.prepare("UPDATE aifh_recovery_fixes SET state = 'failed', error_text = ?, updated_at = ? WHERE id = ?")
+          .run(msg, new Date().toISOString(), fixId);
+        throw err;
+      }
+
+      const view = await getHandoffStatusView(input.threadId);
+      if (!view) throw new Error('Не удалось прочитать состояние задачи.');
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return cleanRpcObject(view);
+    }),
+    cancelHandoffRecoveryFix: input => serial(`handoff-task:${input.threadId}`, async () => {
+      const task = findTaskById(input.taskId);
+      if (!task) throw new Error('Задача Handoff не найдена.');
+      const currentRevision = readTaskRevision(db, task);
+      if (currentRevision !== input.revision) {
+        throw new Error('Состояние задачи изменилось. Обновите карточку и повторите действие.');
+      }
+      const running = db
+        .prepare("SELECT * FROM aifh_recovery_fixes WHERE task_id = ? AND state = 'running' ORDER BY updated_at DESC LIMIT 1")
+        .get(task.id) as RecoveryFixRow | undefined;
+      if (running) {
+        if (running.child_thread_id) {
+          await bb.sdk.threads.stop({ threadId: running.child_thread_id }).catch(() => undefined);
+        }
+        db.prepare("UPDATE aifh_recovery_fixes SET state = 'cancelled', updated_at = ? WHERE id = ?")
+          .run(new Date().toISOString(), running.id);
+      }
+      const view = await getHandoffStatusView(input.threadId);
+      if (!view) throw new Error('Не удалось прочитать состояние задачи.');
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return cleanRpcObject(view);
+    }),
+    handoffMode: async ({ threadId }) => buildHandoffModeView(threadId),
+    enableHandoff: async input => {
+      const { thread, environment } = await context(input.threadId);
+      if (input.previous !== undefined) {
+        await bb.storage.kv.set(`handoff-previous:${input.threadId}`, input.previous);
+      }
+      const bundle = await readHandoffSettingsBundle({ threadId: input.threadId, scope: 'task' });
+      await handoffCore.threadBridge.enable({
+        threadId: input.threadId,
+        projectId: thread.projectId,
+        environmentId: environment.id,
+        hostId: environment.hostId,
+        rootPath: environment.path!,
+        explore: bundle.effective.explore,
+        grilling: bundle.effective.grilling,
+        autoMode: bundle.effective.autoMode,
+        plannerMode: bundle.effective.planMode,
+        providerId: thread.providerId,
+      });
+      if (input.remember !== false) {
+        const { scope } = await resolveWorkflowScope({ threadId: input.threadId });
+        saveWorkflowModeRecord(scope.scopeKey, scope.projectId, 'handoff', scope.scopeLevel === 'project');
+      }
+      bb.rpc.experimental_invalidate([threadTag(input.threadId), projectTag(thread.projectId)]);
+      return buildHandoffModeView(input.threadId);
+    },
+    stopHandoff: async input => {
+      const stoppedBridge = await handoffCore.threadBridge.stop(input.threadId);
+      if (input.toAif) {
+        const { scope } = await resolveWorkflowScope({ threadId: input.threadId });
+        if (input.remember === false) {
+          setBounded(threadAifOverrides, input.threadId, true);
+        } else {
+          saveWorkflowModeRecord(scope.scopeKey, scope.projectId, 'aif', scope.scopeLevel === 'project');
+        }
+      }
+      if (stoppedBridge.hostId && stoppedBridge.rootPath && stoppedBridge.mode === 'stopped') {
+        await flushPendingDelegationSyncForCheckout(stoppedBridge.hostId, stoppedBridge.rootPath);
+      }
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return buildHandoffModeView(input.threadId);
+    },
+    setThreadResearch: async input => {
+      await handoffCore.threadBridge.setResearch(
+        input.threadId,
+        input.patch.explore ?? handoffCore.threadBridge.view(input.threadId).explore,
+        input.patch.grilling !== undefined ? { grilling: input.patch.grilling } : undefined,
+      );
+      if (input.patch.exploreModel !== undefined) {
+        const bridge = handoffCore.threadBridge.view(input.threadId);
+        const key = bridge.taskId ?? (bridge.activation ? `thread:${input.threadId}:${bridge.activation}` : `thread:${input.threadId}`);
+        const existing = readStoredProfile(db, 'task', [key]);
+        writeStoredProfile(db, 'task', key, { ...existing, exploreModel: input.patch.exploreModel });
+      }
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return buildHandoffModeView(input.threadId);
+    },
+    prepareHandoffDraft: async input => {
+      const target = await resolveTarget({
+        projectId: input.projectId,
+        hostId: input.hostId,
+        environmentId: input.environmentId,
+      });
+      const bundle = await readHandoffSettingsBundle({
+        projectId: input.projectId,
+        hostId: target.environment.hostId,
+        path: target.environment.path,
+        scope: 'project',
+      });
+      const draftId = randomUUID();
+      const envId = target.environment.id ?? `env:${target.environment.hostId}:${target.environment.path}`;
+      const record = await handoffCore.threadBridge.startDraft({
+        draftId,
+        projectId: input.projectId,
+        environmentId: envId,
+        hostId: target.environment.hostId,
+        rootPath: target.environment.path,
+        explore: input.research?.explore ?? bundle.effective.explore,
+        grilling: input.research?.grilling ?? bundle.effective.grilling,
+        autoMode: bundle.effective.autoMode,
+        plannerMode: bundle.effective.planMode,
+        requireMention: true,
+      });
+      const exploreModel = input.research?.exploreModel !== undefined
+        ? input.research.exploreModel
+        : bundle.effective.exploreModel;
+      if (input.previous !== undefined) {
+        await bb.storage.kv.set(`handoff-draft-meta:${record.id}`, { previous: input.previous, exploreModel });
+      }
+      const { seed } = await resolveSeedForThreadOrProject(null, input.projectId);
+      const selected: HandoffSelection =
+        bundle.effective.planner ??
+        input.previous ??
+        seed ??
+        { providerId: 'codex', model: 'default', reasoningLevel: null, serviceTier: null };
+      const view: HandoffDraft = {
+        id: record.id,
+        projectId: record.projectId,
+        research: {
+          explore: record.explore,
+          grilling: record.grilling,
+          exploreModel,
+        },
+        offered: true,
+        previous: input.previous,
+        selected,
+      };
+      return cleanRpcObject(view);
+    },
+    cancelHandoffDraft: async input => {
+      await handoffCore.threadBridge.cancelDraft(
+        input.id ? { draftId: input.id } : { projectId: input.projectId },
+      );
+      return { ok: true as const };
+    },
+    handoffDraft: async input => {
+      const record = handoffCore.threadBridge.getDraft({ draftId: input.id });
+      if (!record || record.projectId !== input.projectId) return null;
+      const meta = await bb.storage.kv.get<{ previous: HandoffSelection | null; exploreModel: HandoffSelection | null }>(`handoff-draft-meta:${record.id}`);
+      const bundle = await readHandoffSettingsBundle({
+        projectId: input.projectId,
+        hostId: record.hostId,
+        path: record.rootPath,
+        scope: 'project',
+      }).catch(() => null);
+      const { seed } = await resolveSeedForThreadOrProject(null, input.projectId);
+      const selected: HandoffSelection =
+        bundle?.effective.planner ??
+        meta?.previous ??
+        seed ??
+        { providerId: 'codex', model: 'default', reasoningLevel: null, serviceTier: null };
+      const view: HandoffDraft = {
+        id: record.id,
+        projectId: record.projectId,
+        research: {
+          explore: record.explore,
+          grilling: record.grilling,
+          exploreModel: meta?.exploreModel ?? bundle?.effective.exploreModel ?? null,
+        },
+        offered: true,
+        previous: meta?.previous ?? null,
+        selected,
+      };
+      return cleanRpcObject(view);
+    },
+    handoffSettings: async input => buildHandoffSettingsView(input),
+    setHandoffSettings: async input => {
+      const bundle = await readHandoffSettingsBundle(input);
+      const permissions = computeSettingsPermissions(
+        input.scope,
+        bundle.uiStatus,
+        bundle.stopping,
+        bundle.manualReviewRequired,
+      );
+      const inheritKeys = [
+        ...(input.inherit ? [input.inherit] : []),
+        ...(input.inheritKeys ?? []),
+      ];
+      const patchEntries = Object.entries(input.patch).filter(([, v]) => v !== undefined) as Array<[keyof HandoffSettings, unknown]>;
+      const touchedKeys = new Set<keyof HandoffSettings>([
+        ...patchEntries.map(([k]) => k),
+        ...inheritKeys,
+      ]);
+      const roleKeySet = new Set<string>(HANDOFF_ROLE_KEYS);
+      for (const key of touchedKeys) {
+        if (roleKeySet.has(key)) {
+          if (!permissions.canEditRoles) {
+            throw new Error(permissions.lockReason ?? 'Смена моделей ролей сейчас недоступна.');
+          }
+        } else if (key === 'planMode') {
+          if (!permissions.canEditPlanMode) {
+            throw new Error(permissions.lockReason ?? 'В текущем Run режим плана можно изменить только до планирования.');
+          }
+        } else if (!permissions.canEditCycle) {
+          throw new Error(permissions.lockReason ?? 'Структура цикла зафиксирована для текущего Run.');
+        }
+      }
+
+      const nextOverrides: Record<string, unknown> = { ...bundle.overrides };
+      for (const key of inheritKeys) {
+        delete nextOverrides[key];
+      }
+      for (const [key, val] of patchEntries) {
+        nextOverrides[key] = val;
+      }
+
+      const storageKey =
+        input.scope === 'global'
+          ? ''
+          : input.scope === 'project'
+            ? bundle.scopeKey
+            : bundle.task?.id ?? bundle.preTaskKey ?? (input.threadId ? `thread:${input.threadId}` : '');
+      if (input.scope === 'task' && !storageKey) {
+        throw new Error('Для настроек задачи укажите threadId.');
+      }
+
+      writeStoredProfile(db, input.scope, storageKey, nextOverrides as HandoffProfile);
+
+      const changedRoleKeys = [...touchedKeys].filter((k): k is HandoffRoleKey => roleKeySet.has(k));
+      let touchedThreadIds: string[] = [];
+      if (input.scope === 'task' && bundle.task) {
+        if (changedRoleKeys.length > 0) {
+          clearTaskActiveRuntimeSelection(bundle.task.id);
+          clearTaskRuntimeLimitSnapshot(bundle.task.id);
+        }
+        const taskPatch: Record<string, unknown> = {};
+        if (touchedKeys.has('autoMode')) taskPatch.autoMode = nextOverrides.autoMode ?? bundle.projectEffective.autoMode;
+        if (touchedKeys.has('planMode')) taskPatch.plannerMode = nextOverrides.planMode ?? bundle.projectEffective.planMode;
+        if (touchedKeys.has('runPlanImprove')) taskPatch.runPlanImprove = nextOverrides.runPlanImprove ?? bundle.projectEffective.runPlanImprove;
+        if (touchedKeys.has('runPostVerify')) taskPatch.runPostVerify = nextOverrides.runPostVerify ?? bundle.projectEffective.runPostVerify;
+        if (touchedKeys.has('skipReview')) taskPatch.skipReview = nextOverrides.skipReview ?? bundle.projectEffective.skipReview;
+        if (touchedKeys.has('maxReviewIterations')) taskPatch.maxReviewIterations = nextOverrides.maxReviewIterations ?? bundle.projectEffective.maxReviewIterations;
+        if (Object.keys(taskPatch).length > 0) {
+          setTaskFields(bundle.task.id, { ...taskPatch, updatedAt: new Date().toISOString() });
+        }
+      } else if (input.scope === 'project' && bundle.projectId && changedRoleKeys.length > 0) {
+        touchedThreadIds = clearPausedTaskRoleOverridesForProject(db, bundle.projectId, changedRoleKeys);
+      }
+
+      writeHandoffLog('info', '[handoff:rpc]', 'Updated handoffSettings', {
+        scope: input.scope,
+        keys: [...touchedKeys],
+        taskId: bundle.task?.id ?? null,
+      });
+
+      bb.rpc.experimental_invalidate([
+        'handoff-settings',
+        ...(bundle.projectId ? [projectTag(bundle.projectId)] : []),
+        ...(bundle.threadId ? [threadTag(bundle.threadId)] : []),
+        ...touchedThreadIds.map(threadTag),
+      ]);
+      return buildHandoffSettingsView(input);
+    },
   });
   const liveRoots = new Map<string, { hostId: string; root: string; refs: number; retriedAt: number }>();
   // A loss within this window of the last retry counts as consecutive: give up instead of looping.
@@ -2501,22 +2664,21 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
   bb.agents.registerTool({
-    name:'handoff_start', description:'Получить инструкции Handoff для первого сообщения нового треда.',
-    parameters:z.object({}).strict(),
-    async execute(_input,ctx) {
-      // The first dispatch precedes environment provisioning. At tool execution
-      // the actual checkout and its installed Explore instructions are available.
-      return serial('handoff:'+ctx.threadId,async()=>{
-        const row = draftByThread.get(ctx.threadId) as DraftBinding | undefined;
-        if (!row || (row.route !== 'draft' && row.route !== 'system')) throw new Error('В этом треде нет запроса Handoff.');
-        if (row.error) throw new Error(row.error);
-        await activateDraft(ctx.threadId,true);
-        const mode = entry.view(ctx.threadId);
-        if (mode.activation !== row.id || !['armed','active'].includes(mode.mode)) throw new Error('Этот Handoff уже остановлен.');
-        await entry.refresh(ctx.threadId);
-        return entry.instructions(ctx.threadId);
+    name: 'handoff_start',
+    description: 'Check or advance Handoff intake on this thread after explore/grilling or brief submission.',
+    parameters: z.object({
+      reason: z.string().max(500).optional(),
+    }).strict(),
+    presentation: { label: { pending: 'Запуск Handoff', completed: 'Handoff запущен' } },
+    async execute(_input, ctx) {
+      const view = await handoffCore.threadBridge.ensureIntake(ctx.threadId);
+      return JSON.stringify({
+        mode: view.mode,
+        status: view.taskStatus,
+        taskId: view.taskId,
+        route: view.route,
       });
-    }
+    },
   });
   const NON_NATIVE_QUESTION_HINT = 'Когда задаёшь пользователю вопросы с вариантами выбора, вызывай MCP-тул `bb-bridge:AskUserQuestion` (если доступен), вместо встроенного `ask_question` или нумерованного текстового списка.';
   const withQuestionHint = (base: string, ctx: { provider?: { id?: string; capabilities?: { supportsNativeUserQuestion?: boolean } } }) =>
@@ -2525,16 +2687,23 @@ export default async function plugin(bb: BbPluginApi) {
       : base;
   bb.agents.configure(ctx => {
     if (!enabled) return { tools: [], skills: [], instructions: '' };
-    const binding = draftByThread.get(ctx.thread.id) as DraftBinding | undefined;
-    const active = entry.view(ctx.thread.id);
-    // BB builds agent configuration after admitting the dispatch and before
-    // invoking the provider. Keep that evidence even if it deletes the journal.
-    if (binding && !binding.admitted) admitDraft.run(binding.id,ctx.thread.id);
-    if ((binding?.route === 'draft' || binding?.route === 'system') && ((!active.activation && !handoff.latest(ctx.thread.id)) ||
-      (active.activation === binding.id && entry.suppressesAif(ctx.thread.id))))
-      return {tools:['handoff_start'],skills:[],instructions:HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS};
-    if (entry.suppressesAif(ctx.thread.id)) {
-      return { tools: [], skills: [], instructions: withQuestionHint(entry.instructions(ctx.thread.id), ctx) };
+    if (ctx.thread.parentThreadId !== null) {
+      const isHandoffWorker =
+        !!db.prepare('SELECT 1 FROM aifh_runtime_calls WHERE bb_thread_id = ? LIMIT 1').get(ctx.thread.id) ||
+        !!db.prepare('SELECT 1 FROM aifh_recovery_fixes WHERE child_thread_id = ? LIMIT 1').get(ctx.thread.id);
+      if (isHandoffWorker) {
+        return { tools: [], skills: [], instructions: '' };
+      }
+      return { tools: [], skills: [], instructions: '' };
+    }
+    const bridgeView = handoffCore.threadBridge.view(ctx.thread.id);
+    if (bridgeView.mode !== 'off' && !threadExplicitAifMention.has(ctx.thread.id)) {
+      const instructions = handoffCore.threadBridge.instructions(ctx.thread.id, {
+        providerId: ctx.provider?.id ?? null,
+        supportsNativeUserQuestion: ctx.provider?.capabilities?.supportsNativeUserQuestion ?? null,
+        nativeGrilling: null,
+      });
+      return { tools: ['handoff_start'], skills: [], instructions };
     }
     let modeOn = false;
     try {
@@ -2552,7 +2721,7 @@ export default async function plugin(bb: BbPluginApi) {
         getMode(ctx.project.id),
       );
       const override = threadAifOverrides.get(ctx.thread.id);
-      modeOn = override ?? active.localAif ?? (binding?.route === 'factory' || resolved.mode === 'aif');
+      modeOn = override ?? (resolved.mode === 'aif');
     } catch (error) { bb.log.warn(`aif-chat: aif-mode read failed projectId=${ctx.project.id}: ${error instanceof Error ? error.message : String(error)}`); }
     if (!shouldContribute({ enabled, modeOn, parentThreadId: ctx.thread.parentThreadId })) {
       if (enabled && !ctx.thread.parentThreadId && threadPanelSkills.has(ctx.thread.id)) {
@@ -2569,33 +2738,45 @@ export default async function plugin(bb: BbPluginApi) {
     return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: withQuestionHint(AIF_SYSTEM_INSTRUCTIONS, ctx) };
   });
   bb.ui.registerMentionProvider({
-    id: 'handoff', label: 'Handoff', search: () => [],
-    resolve(itemId) {
-      if (itemId.startsWith('preparing/')) throw new Error(handoffPreparing);
-      if (itemId.startsWith('draft/') || itemId.startsWith('factory/')) {
-        const [route,id] = itemId.split('/');
-        if (!enabled || !db.prepare('SELECT 1 FROM handoff_drafts WHERE id=?').get(id)) throw new Error('Устаревший черновик Handoff.');
-        return {context:route === 'factory' ? aifModeInstructions() :
-          'Один раз вызови handoff_start и следуй полученным инструкциям текущего этапа Handoff. При ошибке сообщи её владельцу и остановись.'};
-      }
-      const [threadId] = itemId.split('/');
-      const m = entry.view(threadId);
-      if (!enabled || !['armed','active'].includes(m.mode) || itemId !== threadId + '/' + m.activation)
-        throw new Error('Режим Handoff изменился. Откройте актуальную карточку и повторите отправку.');
-      return { context: entry.instructions(threadId) };
-    },
-  });
-  bb.ui.registerMentionProvider({
     id: AIF_MENTION.provider,
     label: 'AI Factory',
-    search: ({ query, threadId }) => {
-      if (!enabled || (threadId && entry.suppressesAif(threadId))) return [];
+    search: ({ query }) => {
+      if (!enabled) return [];
       return aifMentionItems(query);
     },
     resolve: itemId => {
       if (itemId !== AIF_MENTION.id) throw new Error('Неизвестное упоминание AI Factory.');
       bb.log.info('aif-chat: aif-mode mention resolved');
       return { context: aifModeInstructions() };
+    },
+  });
+  bb.ui.registerMentionProvider({
+    id: 'handoff',
+    label: 'Handoff',
+    search: ({ query, threadId }) => {
+      if (!enabled || !threadId) return [];
+      const bridge = handoffCore.threadBridge.view(threadId);
+      if (!bridge.activation || bridge.mode === 'off') return [];
+      const q = query.trim().toLowerCase();
+      if (q && !'handoff'.startsWith(q) && !'хэндофф'.startsWith(q)) return [];
+      return [{ id: `${threadId}/${bridge.activation}`, title: 'Handoff', subtitle: 'Автономный цикл разработки Handoff', icon: 'Workflow' }];
+    },
+    resolve: itemId => {
+      if (itemId.startsWith('draft/')) {
+        const draftId = itemId.slice('draft/'.length);
+        const draft = handoffCore.threadBridge.getDraft({ draftId });
+        if (!draft) throw new Error('Черновик Handoff не найден или устарел.');
+        return { context: 'Запущен режим Handoff (черновик нового треда).' };
+      }
+      const slash = itemId.indexOf('/');
+      if (slash > 0) {
+        const threadId = itemId.slice(0, slash);
+        const bridge = handoffCore.threadBridge.view(threadId);
+        if (bridge.mode !== 'off') {
+          return { context: handoffCore.threadBridge.instructions(threadId) || 'Запущен режим Handoff.' };
+        }
+      }
+      throw new Error('Неизвестное упоминание Handoff.');
     },
   });
   // Parallel /aif-implement: the git and spawn steps run here and on the folder's machine, so no path or JSON ever
@@ -2661,10 +2842,6 @@ export default async function plugin(bb: BbPluginApi) {
     const role: CheckerRole = roleRaw;
     if (!brief?.trim()) throw new Error('Укажите файл задания: --brief <файл>.');
     const { thread, environment } = await context(threadId);
-    if (isHandoffWorkerThread(threadId)) {
-      const reason = 'Проверка уже запущена координатором Handoff: выполните проверку напрямую в этом потоке.';
-      return { exitCode: 0, data: { delegated: false as const, role, reason }, text: reason };
-    }
     const root = environment.path!, hostId = environment.hostId;
     const state = await host.call('delegation', { root }, { hostId });
     const choice = state[role];
@@ -2773,9 +2950,6 @@ export default async function plugin(bb: BbPluginApi) {
           return { exitCode: result.exitCode, stdout: json ? JSON.stringify(result.data) : result.text };
         }
         if (command === 'spawn-worker' || command === 'bring-back') {
-          if (command === 'spawn-worker' && isHandoffWorkerThread(input.threadId)) {
-            return { exitCode: 1, stderr: 'Задача уже выполняется в потоке Handoff: не запускайте вложенных исполнителей.' };
-          }
           // Launches of one chat run one by one, so two at once cannot both pass the worker limit.
           const run = () => parallelCommand(command, input.threadId, input.target, options);
           const result = command === 'spawn-worker' ? await serial(`spawn-worker:${input.threadId}`, run) : await run();
@@ -2799,8 +2973,48 @@ export default async function plugin(bb: BbPluginApi) {
     }
     bb.rpc.experimental_invalidate([threadTag(thread.id), ...(thread.parentThreadId ? [threadTag(thread.parentThreadId)] : [])]);
   });
+  bb.events.on('thread.failed', ({ thread, error }) => {
+    const recoveryFix = db
+      .prepare("SELECT * FROM aifh_recovery_fixes WHERE child_thread_id = ? AND state = 'running' LIMIT 1")
+      .get(thread.id) as RecoveryFixRow | undefined;
+    if (recoveryFix) {
+      db.prepare("UPDATE aifh_recovery_fixes SET state = 'failed', error_text = ?, updated_at = ? WHERE id = ?")
+        .run(error || 'Ремонтный тред завершился с ошибкой.', new Date().toISOString(), recoveryFix.id);
+      bb.rpc.experimental_invalidate([threadTag(recoveryFix.parent_thread_id)]);
+    }
+  });
   bb.events.on('thread.idle', async ({ thread, lastAssistantText }) => {
-    if (entry.suppressesAif(thread.id)) return;
+    const recoveryFix = db
+      .prepare("SELECT * FROM aifh_recovery_fixes WHERE child_thread_id = ? AND state = 'running' LIMIT 1")
+      .get(thread.id) as RecoveryFixRow | undefined;
+    if (recoveryFix) {
+      db.prepare("UPDATE aifh_recovery_fixes SET state = 'completed', updated_at = ? WHERE id = ?")
+        .run(new Date().toISOString(), recoveryFix.id);
+      const blockedTask = findTaskById(recoveryFix.task_id);
+      if (blockedTask && blockedTask.status === 'blocked_external') {
+        const res = applyTaskAction({
+          taskId: blockedTask.id,
+          event: 'retry_from_blocked',
+          expectedStatus: 'blocked_external',
+          participantsModeEnabled: false,
+          actor: { kind: 'system', id: 'recovery-fix', displayNameSnapshot: 'Recovery Fix' },
+        });
+        if (res.ok) {
+          clearTaskRuntimeLimitSnapshot(blockedTask.id);
+          setTaskFields(blockedTask.id, { paused: false, updatedAt: new Date().toISOString() });
+          await handoffCore.wake('recovery_fix_done');
+        }
+      }
+      bb.rpc.experimental_invalidate([threadTag(recoveryFix.parent_thread_id)]);
+      return;
+    }
+    if (thread.parentThreadId === null) {
+      const bridgeView = handoffCore.threadBridge.view(thread.id);
+      if (bridgeView.mode !== 'off' && bridgeView.mode !== 'stopped') {
+        await handoffCore.threadBridge.ensureIntake(thread.id).catch(() => undefined);
+        bb.rpc.experimental_invalidate([threadTag(thread.id)]);
+      }
+    }
     try { await saveCompletedPlan(thread.id); }
     catch { bb.log.warn('Could not save the completed plan; its response remains intact and the document view can retry.'); }
     const updating = await bb.storage.kv.get<{ key: string }>(`updating-versions:${thread.id}`);
@@ -2841,12 +3055,6 @@ export default async function plugin(bb: BbPluginApi) {
     } catch { bb.log.warn('Could not bind completed gate to workspace inputs; repeat checks remain available.'); }
   });
   bb.events.on('thread.deleted', async ({ thread }) => {
-    // A later hook can discard the pending thread after our preflight succeeded.
-    if (thread.status === 'pending') db.prepare('UPDATE handoff_drafts SET threadId=NULL WHERE threadId=? AND admitted=0').run(thread.id);
-    await serial('handoff:' + thread.id, async () => {
-      await stopRunningRecoveryFix(handoff.latest(thread.id), 'Исходный тред удалён.');
-      if (entry.abandon(thread.id)) await runtime.sweep();
-    }).catch(err => bb.log.warn(`handoff abandon on delete failed thread=${thread.id}: ${errMessage(err)}`));
     historyEpochs.delete(thread.id);
     threadEnvironments.delete(thread.id);
     threadSectionIds.delete(thread.id);
@@ -2864,5 +3072,5 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.delete(`suggestions-dismissed:${thread.id}`);
     await bb.storage.kv.delete(`updating-versions:${thread.id}`); versionScopes.delete(thread.id);
   });
-  bb.onDispose(() => { disposed = true; liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); threadExplicitAifMention.clear(); lastActiveWorkflowModes.clear(); workspaceProbeCache.clear(); });
+  bb.onDispose(() => { disposed = true; void handoffCore.stop(); liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); threadExplicitAifMention.clear(); lastActiveWorkflowModes.clear(); workspaceProbeCache.clear(); });
 }

@@ -1,0 +1,44 @@
+--- a/packages/agent/src/subagents/verifier.ts
++++ b/lib/handoff-core/agent/subagents/verifier.ts
+@@ -80,7 +80,7 @@
+   const remediationEnabled = getEnv().AIF_AGENT_VERIFY_REMEDIATION_ENABLED;
+ 
+   if (task.branchName && !task.isFix) {
+-    restorePersistedBranch({
++    await restorePersistedBranch({
+       projectRoot,
+       taskId,
+       persistedBranchName: task.branchName,
+@@ -91,7 +91,7 @@
+     task.branchName && !task.isFix
+       ? task.branchName
+       : remediationEnabled
+-        ? getCurrentBranch(projectRoot)
++        ? await getCurrentBranch(projectRoot)
+         : null;
+ 
+   const project = findProjectById(task.projectId);
+@@ -152,12 +152,12 @@
+       );
+     }
+     if (!remediationEnabled && expectedBranch) {
+-      assertCurrentBranch(projectRoot, expectedBranch);
++      await assertCurrentBranch(projectRoot, expectedBranch);
+     }
+     saveReport(taskId, "Verification", resultText);
+ 
+     if (remediationEnabled && expectedBranch) {
+-      assertCurrentBranch(projectRoot, expectedBranch);
++      await assertCurrentBranch(projectRoot, expectedBranch);
+     }
+ 
+     const gate = extractVerifyGateResult(resultText, remediationEnabled);
+@@ -242,7 +242,7 @@
+       });
+       saveReport(taskId, `Verify remediation ${fixAttempts + 1}`, fixResult.resultText);
+       if (expectedBranch) {
+-        assertCurrentBranch(projectRoot, expectedBranch);
++        await assertCurrentBranch(projectRoot, expectedBranch);
+       }
+     } catch (err) {
+       log.error(

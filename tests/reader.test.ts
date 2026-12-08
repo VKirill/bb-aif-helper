@@ -5,8 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { collectSnapshot, inheritedGitConfig, parseYaml, probeWorkspace, safeRelative, taskList, lastGate } from '../reader.ts';
-import { DEFAULT_PROJECT_GIT } from '../handoff-settings.ts';
+import { collectSnapshot, parseYaml, probeWorkspace, safeRelative, taskList, lastGate } from '../reader.ts';
 import { fixture } from './fixtures.ts';
 import { markPlanVerified } from '../plan-document.ts';
 import { planVerification } from '../plan-verification.ts';
@@ -468,53 +467,6 @@ test('plan and QA directories from config.yaml may end with a slash', async () =
 test('taskList keeps implement-coordinator marks [~] and [!] as open tasks', () => {
   const tasks = taskList('## Tasks\n<!-- parallel: tasks 1, 2 -->\n- [~] Task 1: A <!-- in-progress -->\n- [!] Task 2: B <!-- failed: tests -->\n- [x] Task 3: C\n');
   assert.deepEqual(tasks.map(t => [t.id, t.done]), [['1', false], ['2', false], ['3', true]]);
-});
-
-test('inheritedGitConfig reads project git settings and falls back safely on missing, invalid, or malformed config', async () => {
-  const f = await fixture();
-  try {
-    await fs.unlink(path.join(f.root, '.ai-factory/config.yaml'));
-    assert.deepEqual(await inheritedGitConfig(f.root), DEFAULT_PROJECT_GIT);
-
-    await f.write('.ai-factory/config.yaml', [
-      'git:',
-      '  enabled: false',
-      '  base_branch: dev',
-      '  create_branches: true',
-      '  branch_prefix: feat/',
-      '  skip_push_after_commit: true',
-    ].join('\n'));
-    assert.deepEqual(await inheritedGitConfig(f.root), {
-      git: false,
-      baseBranch: 'dev',
-      createPlanBranch: true,
-      branchPrefix: 'feat/',
-      skipPushPrompt: true,
-    });
-
-    for (const invalidBase of ['..bad', '-flag']) {
-      await f.write('.ai-factory/config.yaml', [
-        'git:',
-        '  enabled: false',
-        `  base_branch: ${invalidBase}`,
-        '  create_branches: true',
-        '  branch_prefix: feat/',
-        '  skip_push_after_commit: true',
-      ].join('\n'));
-      assert.deepEqual(await inheritedGitConfig(f.root), {
-        git: false,
-        baseBranch: DEFAULT_PROJECT_GIT.baseBranch,
-        createPlanBranch: true,
-        branchPrefix: 'feat/',
-        skipPushPrompt: true,
-      });
-    }
-
-    await f.write('.ai-factory/config.yaml', 'git:\n  enabled: [unclosed\n');
-    assert.deepEqual(await inheritedGitConfig(f.root), DEFAULT_PROJECT_GIT);
-  } finally {
-    await f.cleanup();
-  }
 });
 
 test('collect maps BB claude-code provider to the claude AI Factory installation in multi-agent repos', async () => {

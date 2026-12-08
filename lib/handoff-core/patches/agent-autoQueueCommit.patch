@@ -1,0 +1,81 @@
+--- a/packages/agent/src/autoQueueCommit.ts
++++ b/lib/handoff-core/agent/autoQueueCommit.ts
+@@ -62,14 +62,14 @@
+   throw new StageManualBlockError(reason);
+ }
+ 
+-function isVerifiedSingleCommit(
++async function isVerifiedSingleCommit(
+   projectRoot: string,
+   beforeSha: string | null,
+   afterSha: string | null,
+-): afterSha is string {
++): Promise<boolean> {
+   if (!afterSha || afterSha === beforeSha) return false;
+   if (!beforeSha) return true;
+-  return countCommitsBetween(projectRoot, beforeSha, afterSha) === 1;
++  return (await countCommitsBetween(projectRoot, beforeSha, afterSha)) === 1;
+ }
+ 
+ function reconcileCleanTree(input: {
+@@ -120,20 +120,20 @@
+   }
+ 
+   const executionRoot = task.worktreePath ?? input.projectRoot;
+-  if (!isGitRepo(executionRoot)) {
++  if (!(await isGitRepo(executionRoot))) {
+     recordCommitOutcome(task.id, { status: "not_applicable", commitSha: null });
+     return { status: "not_applicable", commitSha: null };
+   }
+ 
+   if (task.branchName && !task.isFix) {
+-    restorePersistedBranch({
++    await restorePersistedBranch({
+       projectRoot: executionRoot,
+       taskId: task.id,
+       persistedBranchName: task.branchName,
+     });
+   }
+ 
+-  const currentSha = getHeadCommitSha(executionRoot);
++  const currentSha = await getHeadCommitSha(executionRoot);
+   const baseSha = task.autoQueueCommitStatus == null ? currentSha : task.autoQueueCommitBaseSha;
+   if (task.autoQueueCommitStatus == null) {
+     setTaskFields(task.id, {
+@@ -146,7 +146,7 @@
+     });
+   }
+ 
+-  const dirtyBefore = describeDirtyWorkingTree(executionRoot);
++  const dirtyBefore = await describeDirtyWorkingTree(executionRoot);
+   log.info(
+     {
+       taskId: task.id,
+@@ -215,7 +215,7 @@
+ 
+   if (task.branchName && !task.isFix) {
+     try {
+-      assertCurrentBranch(executionRoot, task.branchName);
++      await assertCurrentBranch(executionRoot, task.branchName);
+     } catch (err) {
+       return blockForCommitFailure(
+         task.id,
+@@ -225,11 +225,14 @@
+     }
+   }
+ 
+-  const afterSha = getHeadCommitSha(executionRoot);
+-  const dirtyAfter = describeDirtyWorkingTree(executionRoot);
+-  const commitVerified = !dirtyAfter && isVerifiedSingleCommit(executionRoot, currentSha, afterSha);
++  const afterSha = await getHeadCommitSha(executionRoot);
++  const dirtyAfter = await describeDirtyWorkingTree(executionRoot);
++  const commitVerified =
++    Boolean(afterSha) &&
++    !dirtyAfter &&
++    (await isVerifiedSingleCommit(executionRoot, currentSha, afterSha));
+ 
+-  if (commitVerified) {
++  if (commitVerified && afterSha) {
+     recordCommitOutcome(task.id, { status: "committed", commitSha: afterSha });
+     return { status: "committed", commitSha: afterSha };
+   }
