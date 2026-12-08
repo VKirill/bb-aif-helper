@@ -8,7 +8,7 @@ import type { ResultContext,Rework } from './handoff-results.ts';
 import type { ReviewPacket,SavedReview } from './handoff-review.ts';
 import { filesOverlap } from './parallel-plan.ts';
 import { checkCommandsInMarkdown, checksByPhase, matchCommandEvidence, matchesCheckCommand, sameWorkspaceDir, shellArg, splitPostPushChecks, taskCheckCommands } from './handoff-commands.ts';
-import { checkCommands, compactBrief, handoffWorkerHeader, skillPrefix } from './handoff-settings.ts';
+import { checkCommands, compactBrief, handoffWorkerHeader, selectFixModel, skillPrefix } from './handoff-settings.ts';
 import type { HandoffRun } from './model.ts';
 import type { AttemptSpec,HandoffStore } from './handoff-store.ts';
 
@@ -192,6 +192,10 @@ export class GateLedger {
       const snapshot=receipt?.startSnapshot??row.candidate;
       const origin=snapshot?{snapshot}:{};
       if(receipt?.applied&&receipt.patch){proof.push({...origin,transfer:receipt.patch});continue;}
+      if(receipt?.inCheckoutFix && receipt.startSnapshot && receipt.candidate && receipt.checked){
+        proof.push({...origin,before:receipt.startSnapshot,after:receipt.candidate});
+        continue;
+      }
       let cursor=0,diff='';
       for(;;){
         const events=await bb.sdk.threads.events.list({threadId:row.threadId,types:['turn/diff/updated'],order:'asc',afterSeq:String(cursor),limit:'100'});
@@ -214,21 +218,25 @@ export class GateLedger {
   }
   fix(run:HandoffRun,c:ResultContext,m:Manifest,source:'verify'|'review'|'owner',reason:string,taskIds=reworkTaskIds(m,[])){
     const tasks=m.tasks.filter(t=>t.kind==='code'&&taskIds?.includes(t.id));
-    const coder=c.settings.coder;
-    if(!tasks.length||tasks.length!==taskIds?.length||!coder)throw new Error('Укажите Task N для исправления и проверьте модель кодера.');
+    const attemptNo=source==='verify'?Math.max(1,run.verifyRound):source==='review'?Math.max(1,run.reviewRound):1;
+    const fixPick=selectFixModel(c.settings,attemptNo);
+    if(!tasks.length||tasks.length!==taskIds?.length||!fixPick)throw new Error('Укажите Task N для исправления и проверьте модель кодера.');
     const taskId=String(tasks[0].id);
     const scope=tasks.map(task=>'Task '+task.id).join(', ');
+    const tierLabel=fixPick.escalated
+      ?`Tier L2 escalation (${fixPick.selection.model})`
+      :`Tier L1 (${fixPick.selection.model})`;
     this.db.transaction(()=>{
       const rework:Rework={source,candidate:run.candidate!,reason,taskIds:tasks.map(task=>task.id),
         verify:source==='owner'?0:run.verifyRound,review:source==='owner'?0:run.reviewRound};
       this.save(run,'execution','rework',rework);
-      this.move(run,'request_rework',reason,{phase:'implementing',taskId,reason:null,...(source==='owner'?{candidate:run.candidate,reviewRound:0,verifyRound:0}:{})},{role:'coder',taskId,round:run.revision,selection:coder,resume:'never',
+      this.move(run,'request_rework',`${tierLabel} · ${reason}`,{phase:'implementing',taskId,reason:null,...(source==='owner'?{candidate:run.candidate,reviewRound:0,verifyRound:0}:{})},{role:'coder',taskId,round:run.revision,selection:fixPick.selection,resume:'never',
         message:[
-          `${skillPrefix(c.settings.coder?.providerId)}aif-implement @${m.entry}`,
-          `REWORK REQUEST (${scope}) — THIS IS THE PRIMARY TASK`,
-          `Fix ONLY ${scope}. This rework request supersedes the checklist state of the plan — do NOT treat checked [x] items as "already done". Do NOT create FIX_PLAN, switch branches, commit, edit plan files, or delegate to other agents.`,
+          `${skillPrefix(fixPick.selection.providerId)}aif-fix --fix-now --no-patch Fix ${scope} in @${m.entry}`,
+          `REWORK REQUEST (${scope} · ${tierLabel}) — THIS IS THE PRIMARY TASK`,
+          `Fix ONLY ${scope}. This rework request supersedes the checklist state of the plan — do NOT treat checked [x] items as "already done". Do NOT create FIX_PLAN.md, switch branches, commit, edit plan files, or delegate to other agents.`,
           ...handoffWorkerHeader(run.id, c.root),
-          `Rework source: ${source}. Candidate: ${run.candidate}`,
+          `Rework source: ${source}. Fix tier: ${tierLabel} (round ${attemptNo}). Candidate: ${run.candidate}`,
           `Original request: ${run.request}`,
           `Context refs: ${JSON.stringify(run.contextRefs)}`,
           `Brief: ${compactBrief(c.brief)}`,
@@ -237,9 +245,9 @@ export class GateLedger {
           '<<<FINDINGS_AND_OBSERVED_BEHAVIOR',
           reason,
           'FINDINGS_AND_OBSERVED_BEHAVIOR',
-          'Rework protocol:',
+          'Rework protocol (Regression-First):',
           '1) FIRST, briefly restate the rework request in your own words (1-2 sentences), referencing specific files, functions, or finding IDs.',
-          '2) Identify which files and code paths need to change; make the minimal set of changes required (do NOT refactor unrelated code).',
+          '2) Reproduce or locate the root cause; make the minimal set of changes required (do NOT refactor unrelated code).',
           '3) Run the relevant tests/build checks and verify the fix.',
           '4) If a finding cannot be satisfied inside this workspace (e.g. requires an external push/deploy or contradicts an earlier decision), state so EXPLICITLY in your final report — do NOT silently skip it or claim "already done".',
           '5) In your final report, explicitly list which finding IDs were resolved and which remain unresolved (with reasons).',

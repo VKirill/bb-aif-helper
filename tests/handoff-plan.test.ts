@@ -577,7 +577,7 @@ for(const exit of [0,1])for(const withReport of [false,true])test('manual fast_f
   const h=createFakePluginHost({pluginId:'aif-chat',agentSkillIds:['aif-chat'],experimental_hostEntry:true});
   t.after(()=>h.harness.lifecycle.dispose());await plugin(h.bb);
   const store=new HandoffStore(h.bb.storage.database(),h.bb.log);
-  const settings=resolveSettings({providerId:'codex',model:'test',reasoningLevel:null},{control:'manual',git:false});
+  const settings=resolveSettings({providerId:'codex',model:'test',reasoningLevel:null},{control:'manual',git:false,fixLimit:0});
   const run=store.start({threadId:'owner',hostId:'host',projectId:'p',environmentId:'env',branch:null,settings,request,contextRefs:[],constraints:[],messageId:'r'});
   options.runId=run.id;
   const d=await planDestination({root,options});const entry=d.entry;

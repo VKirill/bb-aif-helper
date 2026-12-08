@@ -132,7 +132,13 @@ export class HandoffStore {
       const {id}=this.db.prepare("SELECT id FROM handoff_attempts WHERE runId=? ORDER BY rowid DESC LIMIT 1").get(run.id) as {id:string};
       this.db.prepare("UPDATE handoff_versions SET value=json_set(value,'$.attemptId',?) WHERE runId=? AND kind='ready' AND version='pending' AND json_extract(value,'$.attemptId')=?")
         .run(id,next.id,previous.id);
-      if(recovery.inCheckout)this.db.prepare("INSERT INTO handoff_versions VALUES (?,'task_result',?,?)").run(run.id,id,JSON.stringify({applied:true}));
+      if(recovery.inCheckout){
+        const prevResult=this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='task_result' AND version=?").get(run.id,previous.id) as {value:string}|undefined;
+        const prevCandidate=prevResult?(JSON.parse(prevResult.value) as {candidate?:string}).candidate:undefined;
+        this.db.prepare("INSERT INTO handoff_versions VALUES (?,'task_result',?,?)").run(
+          run.id,id,JSON.stringify({applied:true,...(prevCandidate?{startSnapshot:prevCandidate,inCheckoutFix:true}:{})}),
+        );
+      }
     }).immediate();
   }
 

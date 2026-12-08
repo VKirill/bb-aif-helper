@@ -1,7 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { briefSchema, reportBlock, type Brief, type Destination, type PlanOptions, type Manifest } from './handoff-plan-model.ts';
-import { handoffWorkerHeader, skillPrefix, settingsSchema, type Settings } from './handoff-settings.ts';
+import { handoffWorkerHeader, parseStoredSettings, skillPrefix, type Settings } from './handoff-settings.ts';
 import { HandoffAttemptError, type HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
 import { threadTag } from './live-updates.ts';
@@ -36,7 +36,7 @@ export class HandoffPlanning {
     const p = this.value<Packet>(run,'planning','packet');
     if (!p) throw new Error('Пакет Run не найден.');
     const row = this.db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as {value:string};
-    return { root:p.destination.checkout, branch:p.destination.branch, settings: settingsSchema.parse(JSON.parse(row.value)), brief:p.brief,
+    return { root:p.destination.checkout, branch:p.destination.branch, settings: parseStoredSettings(JSON.parse(row.value)), brief:p.brief,
       read: () => this.ops.load(run,p.options,p.destination,p.brief),
       write: (m:Manifest, after:Manifest['documents']) => write(p,m,after) };
   }
@@ -67,7 +67,7 @@ export class HandoffPlanning {
     const run = this.store.latest(threadId);
     if (!run || run.stopping || !['grilling','planning'].includes(run.phase) || run.planVersion) return;
     const row = this.db.prepare('SELECT value FROM handoff_settings WHERE runId=?').get(run.id) as { value: string };
-    const settings = settingsSchema.parse(JSON.parse(row.value));
+    const settings = parseStoredSettings(JSON.parse(row.value));
     if (!settings.planner) return;
     try {
       if (run.phase === 'grilling') await this.interview(run,settings);

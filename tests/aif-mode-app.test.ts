@@ -659,6 +659,7 @@ test('Settings tab shows WorkflowModeSection for the current section and lets th
           planMode: 'full', control: 'manual', explore: false, grilling: false, exploreModel: null,
           planner: null, improve: false, improveModel: null, improveLimit: 2, peer: false, peerModel: null,
           coder: null, parallel: 1, verifier: null, reviewer: null, verifyLimit: 2, reviewLimit: 2,
+      fixerModel: null, fixerStrongModel: null, fixLimit: 3, fixEscalateAfter: 1,
           strict: false, check: false, checkModel: null, coupling: false, tests: false, testsModel: null,
           security: false, securityModel: null, git: true, baseBranch: 'main', branchPrefix: 'feature/',
           createPlanBranch: false, skipPushPrompt: false,
@@ -699,6 +700,7 @@ test('Settings shows Планировщик and expanded Цикл Handoff when m
       planner: { providerId: 'codex', model: 'gpt-6.2-sol', reasoningLevel: 'high' },
       improve: false, improveModel: null, improveLimit: 2, peer: false, peerModel: null,
       coder: null, parallel: 1, verifier: null, reviewer: null, verifyLimit: 2, reviewLimit: 2,
+      fixerModel: null, fixerStrongModel: null, fixLimit: 3, fixEscalateAfter: 1,
       strict: false, check: false, checkModel: null, coupling: false, tests: false, testsModel: null,
       security: false, securityModel: null, git: true, baseBranch: 'main', branchPrefix: 'feature/',
       createPlanBranch: false, skipPushPrompt: false,
@@ -927,6 +929,7 @@ test('newThreadPanelAction exposes AI Factory and Handoff settings before starti
             planner: { providerId: 'codex', model: 'gpt-6.2-sol', reasoningLevel: 'high' },
             improve: false, improveModel: null, improveLimit: 2, peer: false, peerModel: null,
             coder: null, parallel: 1, verifier: null, reviewer: null, verifyLimit: 2, reviewLimit: 2,
+      fixerModel: null, fixerStrongModel: null, fixLimit: 3, fixEscalateAfter: 1,
             strict: false, check: false, checkModel: null, coupling: false, tests: false, testsModel: null,
             security: false, securityModel: null, git: true, baseBranch: 'main', branchPrefix: 'feature/',
             createPlanBranch: false, skipPushPrompt: false,
@@ -1448,4 +1451,82 @@ test('HandoffRunCard shows 1-click quick-action buttons when grilling finishes w
     assert.match(seenPrompts[1] ?? '', /handoff-brief/);
     assert.equal(slot.inspection.composer.draft.text, 'мой черновик');
   } finally { slot.lifecycle.unmount(); }
+});
+
+test('HandoffSettings exposes Исправления section with unlimited +/- steppers and L1/L2 fixer role rows', async () => {
+  const s = snapshot(); s.actions = workflowActions(s);
+  const tab = app.tabs.find(t => t.id === 'workflow')!;
+  const savedPatches: Array<{ scope: string; patch: Record<string, unknown> }> = [];
+  let effective = {
+    explore: false, grilling: false, exploreModel: null,
+    coder: { providerId: 'codex', model: 'gpt-5', reasoningLevel: 'medium' },
+    planner: { providerId: 'codex', model: 'gpt-5', reasoningLevel: 'medium' },
+    improveModel: null, reviewer: null, verifier: null,
+    peerModel: null, checkModel: null, testsModel: null, securityModel: null,
+    fixerModel: null as { providerId: string; model: string; reasoningLevel: string | null } | null,
+    fixerStrongModel: null as { providerId: string; model: string; reasoningLevel: string | null } | null,
+    improve: false, peer: false, strict: false, check: false, coupling: false, tests: false, security: false,
+    improveLimit: 3, verifyLimit: 3, reviewLimit: 3, fixLimit: 3, fixEscalateAfter: 1,
+    parallel: 1 as const, planMode: 'full' as const, control: 'automatic' as const,
+    git: true, baseBranch: 'main', branchPrefix: 'feature/', createPlanBranch: false, skipPushPrompt: false,
+  };
+  const slot = renderSlot(tab as any, { threadId: 'thr_fix_ui', environment: { id: 'env_1' } }, {
+    pluginId: 'aif-chat',
+    rpc: {
+      status: () => s,
+      workflowMode: () => ({
+        projectId: 'proj_test', mode: 'handoff', scopeKey: 'project:proj_test',
+        scopeLevel: 'project', scopeLabel: 'demo', inherited: false, projectMode: 'handoff',
+      }),
+      delegation: () => ({
+        choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' },
+        verify: { mode: 'self' }, review: { mode: 'self' }, checkersEnabled: { verify: true, review: true },
+        configured: true, foreign: null, error: null, providers: [{ id: 'codex', name: 'Codex' }],
+        defaults: null, appliedDefaults: null, children: [],
+      }),
+      handoffSettings: () => ({
+        effective,
+        offerResearch: false,
+        overrides: {},
+        inheritedVerify: 'normal',
+        inheritedGit: { git: true, baseBranch: 'main', branchPrefix: 'feature/', createPlanBranch: false, skipPushPrompt: false },
+        gitInherited: true,
+        issues: [],
+        locked: false,
+        started: false,
+      }),
+      setHandoffSettings: (raw: unknown) => {
+        const input = raw as { scope: string; patch: Record<string, unknown> };
+        savedPatches.push(input);
+        effective = { ...effective, ...input.patch };
+        return { ok: true };
+      },
+      chipScoring: () => ({ connection: null, enabled: false, suggestFromContext: false, source: 'manual', catalogName: null, catalogAvailable: false, catalogNames: [], manualKeySet: false, lastError: null, lastScoredAt: null, lastRequestAt: null }),
+      systemInstructionsPreview: () => ({ enabled: true, modes: { off: { tools: [], skills: [], text: '' }, aif: { tools: [], skills: [], text: '' }, handoff: { tools: [], skills: [], text: '' } } }),
+    },
+  });
+  try {
+    fireEvent.click(await slot.findByRole('tab', { name: 'Настройки' }));
+    const fixDisclosure = await slot.findByRole('button', { name: /Исправления/ });
+    fireEvent.click(fixDisclosure);
+
+    // Stepper "Повторы исправлений" can be incremented freely (e.g. 3 -> 4).
+    const incLimit = await slot.findByRole('button', { name: 'Увеличить: Повторы исправлений' });
+    fireEvent.click(incLimit);
+
+    // Stepper "Попыток L1 до L2" can be incremented (1 -> 2).
+    const incEscalate = await slot.findByRole('button', { name: 'Увеличить: Попыток L1 до L2' });
+    fireEvent.click(incEscalate);
+
+    // L1 defaults to "Как Кодер", L2 defaults to "Не задан (использует L1 / Кодер)".
+    assert.ok(slot.getByRole('button', { name: 'Фиксер 1-го уровня (L1)' }));
+    assert.ok(slot.getByText('Как Кодер'));
+    assert.ok(slot.getByRole('button', { name: 'Фиксер 2-го уровня (L2)' }));
+    assert.ok(slot.getByText('Не задан (использует L1 / Кодер)'));
+
+    // Save persists the edited fixer limits cleanly.
+    fireEvent.click(await slot.findByRole('button', { name: 'Сохранить' }));
+    await waitFor(() => assert.equal(savedPatches.length, 1));
+    assert.deepEqual(savedPatches[0].patch, { fixLimit: 4, fixEscalateAfter: 2 });
+  } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
 });

@@ -1063,3 +1063,198 @@ test('grillingContainsQuestion detects questions inside Markdown blockquotes whi
   assert.deepEqual(quoteErr.map(a => a.id), ['fix-brief', 'continue-interview']);
   assert.deepEqual(handoffGrillingQuickActions('Рабочая папка или план заняты другим Run.'), []);
 });
+
+test('task_check failure auto-fixes with L1 -> L2 escalation, passes report & history, commits cleanly via commitCandidate, and GateLedger.fix escalates across rounds', async t => {
+  const { createHash } = await import('node:crypto');
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtemp, readFile, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { captureCandidate, candidateDiff, commitCandidate } = await import('../handoff-candidate.ts');
+  const { HandoffResults } = await import('../handoff-results.ts');
+  const { GateLedger } = await import('../handoff-gates.ts');
+  const { resolveSettings } = await import('../handoff-settings.ts');
+  const { handoffRecoveryGuidance } = await import('../lib/handoff-recovery.ts');
+
+  const root = await mkdtemp(join(tmpdir(), 'handoff-autofix-'));
+  const storage = await mkdtemp(join(tmpdir(), 'handoff-autofix-vault-'));
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+    await rm(storage, { recursive: true, force: true });
+  });
+  const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-b', 'main');
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+
+  const planText = [
+    '# Plan',
+    '',
+    '## Tasks',
+    '',
+    '- [ ] Task 1: Add greeting module. Files: `app.js`.',
+    '  Verification: `node --check app.js`',
+    '',
+  ].join('\n');
+  await writeFile(join(root, 'app.js'), 'export const x = 1;\n');
+  await writeFile(join(root, 'plan.md'), planText);
+  git('add', 'app.js', 'plan.md');
+  git('commit', '-qm', 'init');
+  const head0 = git('rev-parse', 'HEAD');
+
+  const readManifest = async () => {
+    const text = await readFile(join(root, 'plan.md'), 'utf8');
+    return {
+      entry: 'plan.md',
+      format: 'aif-plan/1.0.0:test',
+      version: createHash('sha256').update(text).digest('hex'),
+      documents: [{ path: 'plan.md', text }],
+      tasks: [{
+        id: 1, title: 'Add greeting module', done: /- \[x\] Task 1:/m.test(text), phase: 1, kind: 'code' as const,
+        dependsOn: [], files: ['app.js'], source: 'plan.md', detail: 'Verification: `node --check app.js`',
+      }],
+      verification: 'node --check app.js',
+    };
+  };
+
+  const coderModel = { providerId: 'acp-antigravity', model: 'gemini-fast', reasoningLevel: 'low' };
+  const strongModel = { providerId: 'claude-code', model: 'claude-opus', reasoningLevel: 'high' };
+  const settings = resolveSettings(coderModel, {
+    git: true, parallel: 1, fixLimit: 2, fixEscalateAfter: 1, fixerStrongModel: strongModel,
+  });
+
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const results = new HandoffResults(store, h.bb);
+  const ledger = new GateLedger(store);
+  const manifest0 = await readManifest();
+  const run0 = store.start({ ...origin, settings });
+  const baseSnap = await captureCandidate({ root, runId: run0.id, git: true, branch: 'main', exclude: ['plan.md'] }, storage);
+
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'plan',?,?)").run(run0.id, manifest0.version, JSON.stringify(manifest0));
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','base',?)").run(run0.id, JSON.stringify(baseSnap.id));
+  store.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'execution','group',?)").run(run0.id, JSON.stringify({
+    ids: [1], sha: head0, root, snapshot: baseSnap.id, sequential: false, reason: null,
+  }));
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}')").run(run0.id);
+  store.transition(
+    { runId: run0.id, phase: run0.phase, revision: run0.revision, eventId: 'start-impl', decision: 'implementing', basis: 'test' },
+    { phase: 'implementing', base: head0, planVersion: manifest0.version, acceptedVersion: manifest0.version, taskId: '1', reason: null },
+    undefined,
+    { checkout: root, artifact: join(root, 'plan.md'), exists: false },
+  );
+
+  const c = {
+    settings,
+    brief: { goal: 'test' },
+    root,
+    branch: 'main',
+    read: readManifest,
+    write: async (_m: Awaited<ReturnType<typeof readManifest>>, docs: Array<{ path: string; text: string }>) => {
+      await writeFile(join(root, docs[0].path), docs[0].text);
+      return readManifest();
+    },
+    capture: async (m: Awaited<ReturnType<typeof readManifest>>) => (await captureCandidate({ root, runId: run0.id, git: true, branch: 'main', exclude: m.documents.map(d => d.path) }, storage)).id,
+    diff: (base: string, candidate: string) => candidateDiff({ root, runId: run0.id, base, candidate }, storage),
+    patch: async () => { throw new Error('unused'); },
+    apply: async () => { throw new Error('unused'); },
+  };
+
+  // Track synthetic BB command events by threadId.
+  const eventsByThread = new Map<string, Array<{ seq: number; type: string; scope: { kind: string; turnId?: string }; data: unknown }>>();
+  h.harness.sdk.stub('threads.events.list', ({ threadId }: { threadId: string }) => eventsByThread.get(threadId) ?? []);
+
+  const completeLatest = (role: 'coder' | 'task_check', threadId: string, turnId: string, reportText: string, exitCode?: number) => {
+    const a = store.db.prepare('SELECT id FROM handoff_attempts WHERE runId=? AND role=? ORDER BY rowid DESC LIMIT 1').get(run0.id, role) as { id: string };
+    store.db.prepare("UPDATE handoff_attempts SET state='completed', threadId=?, turnId=? WHERE id=?").run(threadId, turnId, a.id);
+    store.db.prepare('INSERT OR REPLACE INTO handoff_results VALUES (?,?)').run(a.id, reportText);
+    if (exitCode !== undefined) {
+      eventsByThread.set(threadId, [{
+        seq: 13, type: 'item/completed', scope: { kind: 'turn', turnId },
+        data: { item: { type: 'commandExecution', cwd: root, command: 'node --check app.js', exitCode, status: exitCode === 0 ? 'completed' : 'failed' } },
+      }]);
+    }
+    return a.id;
+  };
+
+  // 1) Original coder introduces a syntax error -> task_check fails with exitCode 2.
+  store.db.prepare(`INSERT INTO handoff_attempts(id,runId,role,taskId,round,planVersion,candidate,state,requested,environmentId,resume,threadId,turnId,message)
+    VALUES ('coder-orig',?,'coder','1',1,?,NULL,'completed',?,'env','never','thr-orig','turn-orig','initial')`).run(run0.id, manifest0.version, JSON.stringify(coderModel));
+  await writeFile(join(root, 'app.js'), 'export const x = (;\n');
+  await results.advance(store.get(run0.id), c); // schedules task_check #1
+  completeLatest('task_check', 'thr-chk-1', 'turn-chk-1', 'FAIL: SyntaxError unexpected token ; in app.js:1', 2);
+
+  // Advance -> MUST NOT pause! Schedules auto-fix attempt #1 on Tier L1 (= coderModel) with /aif-fix --fix-now --no-patch and failure report.
+  await results.advance(store.get(run0.id), c);
+  assert.equal(store.recovery(store.get(run0.id)), null);
+  const fix1 = store.db.prepare("SELECT * FROM handoff_attempts WHERE runId=? AND role='coder' ORDER BY rowid DESC LIMIT 1").get(run0.id) as { id: string; requested: string; message: string; state: string };
+  assert.equal(fix1.state, 'reserved');
+  assert.deepEqual(JSON.parse(fix1.requested), coderModel);
+  assert.match(fix1.message, /^\/aif-fix --fix-now --no-patch/);
+  assert.match(fix1.message, /Tier L1 \(gemini-fast\) · attempt 1\/2/);
+  assert.match(fix1.message, /SyntaxError unexpected token/);
+
+  // 2) L1 fixer edits app.js but STILL leaves a bug -> task_check fails with exitCode 1.
+  await writeFile(join(root, 'app.js'), 'export const x = [;\n');
+  completeLatest('coder', 'thr-fix-1', 'turn-fix-1', 'Attempted L1 fix.');
+  await results.advance(store.get(run0.id), c); // schedules task_check #2
+  completeLatest('task_check', 'thr-chk-2', 'turn-chk-2', 'FAIL: SyntaxError unexpected token ; after [ in app.js:1', 1);
+
+  // Advance -> escalates to Tier L2 (= strongModel) with prior failed attempt summary!
+  await results.advance(store.get(run0.id), c);
+  assert.equal(store.recovery(store.get(run0.id)), null);
+  const fix2 = store.db.prepare("SELECT * FROM handoff_attempts WHERE runId=? AND role='coder' ORDER BY rowid DESC LIMIT 1").get(run0.id) as { id: string; requested: string; message: string; state: string };
+  assert.equal(fix2.state, 'reserved');
+  assert.deepEqual(JSON.parse(fix2.requested), strongModel);
+  assert.match(fix2.message, /^\/aif-fix --fix-now --no-patch/);
+  assert.match(fix2.message, /Tier L2 escalation \(claude-opus\) · attempt 2\/2/);
+  assert.match(fix2.message, /Previous auto-fix attempts that STILL failed/);
+  assert.match(fix2.message, /Attempt #1 \(L1, gemini-fast\)/);
+
+  // 3) L2 fixer fixes app.js cleanly -> task_check exits 0 -> Task 1 completed & commitCandidate succeeds!
+  await writeFile(join(root, 'app.js'), 'export const x = 42;\n');
+  completeLatest('coder', 'thr-fix-2', 'turn-fix-2', 'Fixed root cause in app.js.');
+  await results.advance(store.get(run0.id), c); // schedules task_check #3
+  completeLatest('task_check', 'thr-chk-3', 'turn-chk-3', 'PASS: node --check app.js exited 0', 0);
+  await results.advance(store.get(run0.id), c);
+
+  const afterTask1 = store.get(run0.id);
+  assert.equal((await readManifest()).tasks[0].done, true);
+  assert.ok(afterTask1.candidate);
+  const proof = await ledger.commitProof(afterTask1, h.bb);
+  assert.equal(proof.length, 3, 'original coder + L1 fix + L2 fix form a complete proof chain');
+  const committed = await commitCandidate({
+    root, runId: run0.id, branch: 'main', base: baseSnap.id, candidate: afterTask1.candidate!, proof,
+  }, storage);
+  assert.equal(committed.status, 'committed');
+  assert.equal(git('show', 'HEAD:app.js'), 'export const x = 42;');
+
+  // 4) GateLedger.fix escalates Verify/Review rework from L1 (round 1) -> L2 (round 2) using /aif-fix --fix-now --no-patch.
+  const verifyR1 = store.transition(
+    { runId: run0.id, phase: afterTask1.phase, revision: afterTask1.revision, eventId: 'v1', decision: 'verify', basis: 'test' },
+    { phase: 'verify', verifyRound: 1 },
+  );
+  ledger.fix(verifyR1, c, await readManifest(), 'verify', 'Verify round 1 failure', [1]);
+  const vFix1 = store.db.prepare("SELECT id, requested, message FROM handoff_attempts WHERE runId=? AND role='coder' ORDER BY rowid DESC LIMIT 1").get(run0.id) as { id: string; requested: string; message: string };
+  assert.deepEqual(JSON.parse(vFix1.requested), coderModel);
+  assert.match(vFix1.message, /^\/aif-fix --fix-now --no-patch/);
+  assert.match(vFix1.message, /Tier L1 \(gemini-fast\)/);
+  store.db.prepare("UPDATE handoff_attempts SET state='completed' WHERE id=?").run(vFix1.id);
+
+  const verifyR2 = store.transition(
+    { runId: run0.id, phase: store.get(run0.id).phase, revision: store.get(run0.id).revision, eventId: 'v2', decision: 'verify', basis: 'test' },
+    { phase: 'verify', verifyRound: 2 },
+  );
+  ledger.fix(verifyR2, c, await readManifest(), 'verify', 'Verify round 2 failure', [1]);
+  const vFix2 = store.db.prepare("SELECT requested, message FROM handoff_attempts WHERE runId=? AND role='coder' ORDER BY rowid DESC LIMIT 1").get(run0.id) as { requested: string; message: string };
+  assert.deepEqual(JSON.parse(vFix2.requested), strongModel);
+  assert.match(vFix2.message, /^\/aif-fix --fix-now --no-patch/);
+  assert.match(vFix2.message, /Tier L2 escalation \(claude-opus\)/);
+
+  // 5) Recovery guidance for exhausted auto-fix shows clear task-fix action instead of generic crash text.
+  const guidance = handoffRecoveryGuidance('Task 7: код выхода 2 · thr_x#msg=13 (авто-фикс 2/2 не устранил ошибку: FAIL)', 'implementing', '7', { isRecovery: true });
+  assert.equal(guidance.options[0].id, 'retry-task-fix');
+  assert.equal(guidance.options[0].mode, 'instant_resume');
+});

@@ -5,6 +5,7 @@ export const roleNames = {
   exploreModel: 'Исследователь (Explore)', coder: 'Кодер', planner: 'Планировщик', improveModel: 'Улучшение плана', reviewer: 'Проверяющий (Review)',
   verifier: 'Верификатор (Verify)', peerModel: 'Независимый рецензент плана', checkModel: 'Перепроверка замечаний',
   testsModel: 'Качество тестов', securityModel: 'Аудитор безопасности',
+  fixerModel: 'Фиксер 1-го уровня (L1)', fixerStrongModel: 'Фиксер 2-го уровня (L2)',
 } as const;
 export type ModelRole = keyof typeof roleNames;
 export const modelRoles = Object.keys(roleNames) as ModelRole[];
@@ -49,8 +50,11 @@ export const settingsSchema = z.object({
   explore: z.boolean(), grilling: z.boolean(), exploreModel: role,
   coder: role, planner: role, improveModel: role, reviewer: role, verifier: role,
   peerModel: role, checkModel: role, testsModel: role, securityModel: role,
+  fixerModel: role, fixerStrongModel: role,
   improve: z.boolean(), peer: z.boolean(), strict: z.boolean(), check: z.boolean(), coupling: z.boolean(), tests: z.boolean(), security: z.boolean(),
-  improveLimit: limit, verifyLimit: limit, reviewLimit: limit, parallel: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+  improveLimit: limit, verifyLimit: limit, reviewLimit: limit,
+  fixLimit: z.number().int().min(0), fixEscalateAfter: z.number().int().min(0),
+  parallel: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
   planMode: z.enum(['fast','full','ultra']), control: z.enum(['automatic','manual']),
   git: z.boolean(), baseBranch: z.string().max(250).refine(validBranch, 'Недопустимая базовая ветка.'),
   branchPrefix: z.string().max(200).refine(s => validBranch(s + 'plan'), 'Недопустимый префикс ветки.'),
@@ -131,12 +135,48 @@ export function stripSharedRoleOverrides(profile: Profile, roles: readonly ('imp
   return copy;
 }
 
+export function parseStoredSettings(raw: unknown): Settings {
+  const record = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+  return settingsSchema.parse({
+    fixerModel: null,
+    fixerStrongModel: null,
+    fixLimit: 3,
+    fixEscalateAfter: 1,
+    ...record,
+  });
+}
+
 export function resolveSettings(seed: z.infer<typeof role>, ...layers: Profile[]): Settings {
-  const roleDefaults = Object.fromEntries(modelRoles.map(key => [key, seed]));
+  const roleDefaults = Object.fromEntries(modelRoles.map(key => [key, key === 'fixerModel' || key === 'fixerStrongModel' ? null : seed]));
   const merged = Object.assign({ ...roleDefaults, explore: false, grilling: false, improve: false, peer: false, strict: false, check: false, coupling: false,
-    tests: false, security: false, improveLimit: 3, verifyLimit: 3, reviewLimit: 3, parallel: 1, planMode: 'full', control: 'automatic',
+    tests: false, security: false, improveLimit: 3, verifyLimit: 3, reviewLimit: 3, fixLimit: 3, fixEscalateAfter: 1, parallel: 1, planMode: 'full', control: 'automatic',
     git: true, baseBranch: 'main', branchPrefix: 'feature/', createPlanBranch: false, skipPushPrompt: false }, ...layers);
   return settingsSchema.parse({ ...merged, exploreModel: layers.reduce((pick, layer) => layer.exploreModel ?? pick, merged.planner ?? seed) });
+}
+
+export type FixSelection = {
+  selection: NonNullable<Settings['coder']>;
+  tier: 'L1' | 'L2';
+  escalated: boolean;
+};
+
+/**
+ * Selects the model for fix attempt `attemptNo` (1-based).
+ * Attempts `1..fixEscalateAfter` use Tier L1 (`fixerModel ?? coder`);
+ * attempts `> fixEscalateAfter` escalate to Tier L2 (`fixerStrongModel ?? fixerModel ?? coder`).
+ */
+export function selectFixModel(settings: Settings, attemptNo: number): FixSelection | null {
+  const l1 = settings.fixerModel ?? settings.coder;
+  const l2 = settings.fixerStrongModel ?? l1;
+  const shouldEscalate = attemptNo > settings.fixEscalateAfter;
+  const chosen = shouldEscalate ? l2 : l1;
+  if (!chosen) return null;
+  const isDistinctL2 = shouldEscalate && !!settings.fixerStrongModel;
+  return {
+    selection: chosen,
+    tier: isDistinctL2 ? 'L2' : 'L1',
+    escalated: isDistinctL2,
+  };
 }
 
 export function enabledRoles(s: Settings): ModelRole[] {
@@ -147,6 +187,8 @@ export function enabledRoles(s: Settings): ModelRole[] {
   if (s.check) roles.push('checkModel');
   if (s.tests) roles.push('testsModel');
   if (s.security) roles.push('securityModel');
+  if (s.fixerModel) roles.push('fixerModel');
+  if (s.fixerStrongModel) roles.push('fixerStrongModel');
   return roles;
 }
 

@@ -1231,12 +1231,13 @@ const HANDOFF_CYCLE_KEYS = [
   'planMode', 'control',
   'explore', 'exploreModel', 'grilling',
   'improve', 'improveModel', 'improveLimit', 'peer', 'peerModel',
+  'fixLimit', 'fixEscalateAfter', 'fixerModel', 'fixerStrongModel',
   'verifyLimit', 'reviewLimit', 'strict', 'check', 'checkModel', 'coupling', 'tests', 'testsModel', 'security', 'securityModel',
   'git', 'baseBranch', 'createPlanBranch', 'branchPrefix', 'skipPushPrompt',
 ] as const satisfies readonly (keyof Settings)[];
 
-function formatModelSelection(current: Settings[ModelRole]): string {
-  if (!current) return 'Выбрать модель';
+function formatModelSelection(current: Settings[ModelRole], emptyLabel = 'Выбрать модель'): string {
+  if (!current) return emptyLabel;
   const providerLabel = current.providerId === 'codex'
     ? 'Codex'
     : current.providerId === 'claude-code'
@@ -1253,6 +1254,8 @@ function formatModelSelection(current: Settings[ModelRole]): string {
 function StageModelRow({
   label,
   value,
+  emptyLabel,
+  clearable = false,
   hint,
   showHints = false,
   open,
@@ -1264,6 +1267,8 @@ function StageModelRow({
 }: {
   label: string;
   value: Settings[ModelRole];
+  emptyLabel?: string;
+  clearable?: boolean;
   hint?: string;
   showHints?: boolean;
   open: boolean;
@@ -1287,14 +1292,26 @@ function StageModelRow({
           <RowHint hint={hint} showHint={showHints}>
             <span className="w-fit text-sm font-medium leading-snug">{label}</span>
           </RowHint>
-          <span className="block truncate text-xs text-muted-foreground">{formatModelSelection(value)}</span>
+          <span className="block truncate text-xs text-muted-foreground">{formatModelSelection(value, emptyLabel)}</span>
           {showHints && hint && <span className="text-[11px] leading-snug text-primary/80">{hint}</span>}
         </span>
         <Icon name="ChevronRight" className={cn('size-4 shrink-0 text-muted-foreground transition-transform duration-200', open && 'rotate-90')} />
       </button>
       {open && (
         <div className="flex min-w-0 flex-col gap-1 pb-1">
-          <span className="text-xs text-muted-foreground">Провайдер и модель</span>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-muted-foreground">Провайдер и модель</span>
+            {clearable && value && (
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => onChange(null)}
+                className="cursor-pointer text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline disabled:pointer-events-none disabled:opacity-50"
+              >
+                Сбросить ({emptyLabel ?? 'по умолчанию'})
+              </button>
+            )}
+          </div>
           <ProviderModelPicker
             className="max-w-full"
             align="start"
@@ -1438,7 +1455,7 @@ function HandoffSettingsForm({
   const [saving, setSaving] = useState(false);
   const [editRole, setEditRole] = useState<ModelRole | null>(null);
   const [cycleExpanded, setCycleExpanded] = useState(false);
-  const [stagesOpen, setStagesOpen] = useState({ explore: false, improve: false, checks: false, git: false });
+  const [stagesOpen, setStagesOpen] = useState({ explore: false, improve: false, fix: false, checks: false, git: false });
   const data = query.data;
   const gitInherited = data?.gitInherited ?? true;
   const [gitCustom, setGitCustom] = useState(!gitInherited);
@@ -1537,10 +1554,12 @@ function HandoffSettingsForm({
     setStagesOpen(prev => ({ ...prev, [stage]: !prev[stage] }));
   };
 
-  const modelRow = (role: ModelRole, customLabel?: string) => (
+  const modelRow = (role: ModelRole, customLabel?: string, opts?: { emptyLabel?: string; clearable?: boolean }) => (
     <StageModelRow
       label={customLabel ?? roleNames[role]}
       value={s[role]}
+      emptyLabel={opts?.emptyLabel}
+      clearable={opts?.clearable}
       hint={roleHelp[role]}
       showHints={showHints}
       open={editRole === role}
@@ -1555,10 +1574,10 @@ function HandoffSettingsForm({
     />
   );
 
-  const stepperRow = (key: 'improveLimit' | 'verifyLimit' | 'reviewLimit', label: string) => (
+  const stepperRow = (key: 'improveLimit' | 'verifyLimit' | 'reviewLimit' | 'fixLimit' | 'fixEscalateAfter', label: string, min = 1) => (
     <div className="flex min-h-11 min-w-0 items-center justify-between gap-3 py-2">
       <span className="text-sm font-medium leading-snug">{label}</span>
-      <NumberStepper label={label} value={s[key]} onChange={v => change(key, v)} disabled={frozen || saving} />
+      <NumberStepper label={label} value={s[key]} min={min} onChange={v => change(key, v)} disabled={frozen || saving} />
     </div>
   );
 
@@ -1686,6 +1705,35 @@ function HandoffSettingsForm({
                 {s.peer && modelRow('peerModel')}
               </>
             )}
+          </div>
+        </DisclosureRow>
+
+        <DisclosureRow
+          title="Исправления"
+          summary={s.fixLimit === 0
+            ? 'Выкл'
+            : s.fixerStrongModel
+              ? `до ${s.fixLimit} · L1→L2 (${s.fixEscalateAfter})`
+              : `до ${s.fixLimit} · L1`}
+          hint="Автоисправление провалившихся проверок (L1 → L2)"
+          showHint={showHints}
+          open={stagesOpen.fix}
+          onToggle={() => toggleStage('fix')}
+        >
+          <div className="flex min-w-0 flex-col divide-y divide-border">
+            {stepperRow('fixLimit', 'Повторы исправлений', 0)}
+            {stepperRow('fixEscalateAfter', 'Попыток L1 до L2', 0)}
+            <p className="m-0 py-2 text-xs text-muted-foreground">
+              {s.fixLimit === 0
+                ? 'Авто-фикс локальных проверок задач отключён (сразу пауза). Лестница L1 → L2 всё равно применяется при доработках Verify/Review.'
+                : s.fixEscalateAfter === 0
+                  ? `Все ${s.fixLimit} авто-исправлений идут сразу на Фиксер L2 (если выбран) через /aif-fix --fix-now.`
+                  : s.fixEscalateAfter >= s.fixLimit
+                    ? `Все ${s.fixLimit} авто-исправлений идут на Фиксер L1; в Verify/Review эскалация на L2 после ${s.fixEscalateAfter}-го раунда.`
+                    : `Попытки 1–${s.fixEscalateAfter} → Фиксер L1, попытки ${s.fixEscalateAfter + 1}–${s.fixLimit} → Фиксер L2. Та же эскалация работает в Verify/Review.`}
+            </p>
+            {modelRow('fixerModel', undefined, { emptyLabel: 'Как Кодер', clearable: true })}
+            {modelRow('fixerStrongModel', undefined, { emptyLabel: 'Не задан (использует L1 / Кодер)', clearable: true })}
           </div>
         </DisclosureRow>
 
@@ -1882,6 +1930,8 @@ const roleHelp: Record<ModelRole, string> = {
   peerModel: 'Независимо проверяет предложенные улучшения.', verifier: 'Сверяет результат реализации с планом и проверками.',
   reviewer: 'Ищет ошибки и регрессии в изменённом коде.', checkModel: 'Перепроверяет замечания ревью по коду.',
   testsModel: 'Проверяет, нужны ли тесты и проверяют ли они требуемое поведение.', securityModel: 'Проверяет изменения на риски безопасности.',
+  fixerModel: 'Исправляет первые провалы проверок задач и Verify/Review (по умолчанию — модель Кодера).',
+  fixerStrongModel: 'Усиленная модель для эскалации повторных провалов после исчерпания попыток L1.',
 };
 
 function useDelegationView(target: string | SettingsTarget, notifyToast = false) {

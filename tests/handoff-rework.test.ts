@@ -158,7 +158,7 @@ for (const ambiguous of [false, true]) test(`Verify keeps every independent defe
     await f.reviewer.owner(f.current(), f.context, 'restart', 'Task 2: исправить самостоятельный блокер.');
   }
   const message = f.assignment();
-  assert.match(message, /^\$aif-implement @PLAN\.md\nREWORK REQUEST \(Task 1, Task 2\) — THIS IS THE PRIMARY TASK/);
+  assert.match(message, /^\$aif-fix --fix-now --no-patch Fix Task 1, Task 2 in @PLAN\.md\nREWORK REQUEST \(Task 1, Task 2 · Tier L1 \(test\)\) — THIS IS THE PRIMARY TASK/);
   assert.match(message, /cannot be satisfied inside this workspace/);
   assert.match(message, /Дефект первого критерия/);
   assert.match(message, /independent/);

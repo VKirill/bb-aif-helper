@@ -6,14 +6,20 @@ import type { HandoffRun } from './model.ts';
 import type { Manifest } from './handoff-plan-model.ts';
 import { matchCommandEvidence, sameWorkspaceDir, taskCheckCommands } from './handoff-commands.ts';
 import {gateFacts,verifyCriteria,verifyOutcome,type GateAttempt} from './handoff-gates.ts';
-import { handoffWorkerHeader } from './handoff-settings.ts';
+import { handoffWorkerHeader, selectFixModel, skillPrefix } from './handoff-settings.ts';
 import { compactReviewDiff, diffStatSummary, reviewVerdict, type ReviewPacket, type SavedReview } from './handoff-review.ts';
 
 type Attempt={rowid:number;id:string;state:string;threadId:string;turnId:string;environmentId:string;taskId:string;role:string};
 type Evidence={seq:number;command:string;cwd:string;exitCode:number;outputRef:string;report:{file:string;hash:string}|null};
 export type Rework={source:'verify'|'review'|'owner';candidate:string;reason:string;verify:number;review:number;taskIds?:number[]};
 type CoordinatorReceipt={result:string;candidate:string;planVersion:string;waived:boolean};
-type Receipt={startSnapshot?:string;patch?:string;applied?:boolean;checked?:Evidence[];writeIntent?:boolean;candidate?:string};
+type Receipt={startSnapshot?:string;patch?:string;applied?:boolean;checked?:Evidence[];writeIntent?:boolean;candidate?:string;inCheckoutFix?:boolean};
+type TaskFixRecord={attemptId:string;fixNo:number;tier:'L1'|'L2';model:string;failedCommand:string;exitCode:number;outputRef:string;summary:string};
+type TaskFixHistory={planVersion:string;reworkCandidate:string|null;attempts:TaskFixRecord[]};
+function compactFixSummary(text:string,maxChars=240):string{
+  const oneLine=text.replace(/\s+/g,' ').trim();
+  return oneLine.length<=maxChars?oneLine:oneLine.slice(0,maxChars-1)+'…';
+}
 export type ResultContext=GroupContext & {root:string;read():Promise<Manifest>;write(m:Manifest,docs:Manifest['documents']):Promise<Manifest>;
   capture(m:Manifest):Promise<string>; diff(base:string,candidate:string):Promise<{files:string[];deleted?:string[];diff:string}>;
   patch(worker:string,attempt:string,sha:string,m:Manifest):Promise<{id:string}>;
@@ -174,6 +180,13 @@ export class HandoffResults {
     if(!group.snapshot)throw new Error('Нет исходного снимка группы для проверки изменений.');
     if(!receipt.checked){
       if(!receipt.candidate){receipt.candidate=await c.capture(m);record();}
+      if(receipt.inCheckoutFix && receipt.startSnapshot && receipt.candidate===receipt.startSnapshot){
+        const escalated=this.scheduleTaskAutoFix(run,m,t,coder,receipt,c,commands,
+          {command:commands[0]??'verification',exitCode:1,outputRef:coder.id},
+          'Previous auto-fix attempt made no file changes.',rework);
+        if(escalated)return;
+        throw new HandoffAttemptError(coder.id,'Task '+t.id+' не содержит изменений.',!!receipt.applied);
+      }
       const delta=await c.diff(run.candidate??group.snapshot,receipt.candidate);
       if(!delta.files.length && !(rework && receipt.candidate===rework.candidate && await this.warningOnly(run,m,c,rework)))
         throw new HandoffAttemptError(coder.id,'Task '+t.id+' не содержит изменений.',!!receipt.applied);
@@ -205,7 +218,17 @@ export class HandoffResults {
       receipt.checked=facts;record();
     }
     const failed=receipt.checked.find(f=>f.exitCode!==0);
-    if(failed)throw new HandoffAttemptError(coder.id,'Task '+t.id+': код выхода '+failed.exitCode+' · '+failed.outputRef,!!receipt.applied);
+    if(failed){
+      const check=attempts.find(a=>a.role==='task_check'&&a.taskId===String(t.id)&&a.rowid>coder.rowid);
+      const checkOut=check?(this.db.prepare('SELECT value FROM handoff_results WHERE attemptId=?').get(check.id) as {value:string}|undefined)?.value??'':'';
+      if(this.scheduleTaskAutoFix(run,m,t,coder,receipt,c,commands,failed,checkOut,rework))return;
+      const history=this.taskFixHistory(run,t.id,m.version,rework?.candidate??null);
+      const summary=compactFixSummary(checkOut);
+      const detail=history.attempts.length>0
+        ?` (авто-фикс ${history.attempts.length}/${c.settings.fixLimit} не устранил ошибку${summary?': '+summary:''})`
+        :'';
+      throw new HandoffAttemptError(coder.id,'Task '+t.id+': код выхода '+failed.exitCode+' · '+failed.outputRef+detail,!!receipt.applied);
+    }
     if(await c.capture(m)!==receipt.candidate)throw new Error('Кандидат изменился во время проверки Task '+t.id+'.');
     if(rework){
       this.db.transaction(()=>{
@@ -219,9 +242,102 @@ export class HandoffResults {
     const updated=await c.write(m,completedLedger(m,t.id));
     this.db.transaction(()=>{
       this.put(run,'plan',updated.version,updated);
+      this.db.prepare("DELETE FROM handoff_versions WHERE runId=? AND kind='task_fix' AND version=?").run(run.id,String(t.id));
       this.db.prepare("UPDATE handoff_tasks SET value=json_set(value,'$.state','completed','$.result',?) WHERE runId=? AND taskId=?").run(coder.id,run.id,String(t.id));
       this.store.transition(this.event(run,'task_completed',coder.id),{planVersion:updated.version,candidate:receipt.candidate,taskId:String(t.id),reason:null});
     }).immediate();
+  }
+  private taskFixHistory(run:HandoffRun,taskId:number,planVersion:string,reworkCandidate:string|null):TaskFixHistory{
+    const saved=this.artifact<TaskFixHistory>(run,'task_fix',String(taskId));
+    if(saved && saved.planVersion===planVersion && saved.reworkCandidate===reworkCandidate)return saved;
+    return {planVersion,reworkCandidate,attempts:[]};
+  }
+  private scheduleTaskAutoFix(
+    run:HandoffRun,
+    m:Manifest,
+    t:Task,
+    coder:Attempt,
+    receipt:Receipt,
+    c:ResultContext,
+    commands:string[],
+    failed:{command:string;exitCode:number;outputRef:string},
+    checkReportRaw:string,
+    rework?:Rework,
+  ):boolean{
+    if(c.settings.fixLimit<=0)return false;
+    const history=this.taskFixHistory(run,t.id,m.version,rework?.candidate??null);
+    const nextFixNo=history.attempts.length+1;
+    if(nextFixNo>c.settings.fixLimit)return false;
+    const fixPick=selectFixModel(c.settings,nextFixNo);
+    if(!fixPick)return false;
+    const checkReport=checkReportRaw.trim().length<=6_000
+      ?checkReportRaw.trim()
+      :checkReportRaw.trim().slice(0,3_500)+'\n… [truncated]\n'+checkReportRaw.trim().slice(-2_200);
+    const failedLines=(receipt.checked?.filter(f=>f.exitCode!==0)??[failed])
+      .map(f=>`- Command: \`${f.command}\` · exit code ${f.exitCode} · ${f.outputRef}`);
+    const priorSection=history.attempts.length
+      ?[
+        'Previous auto-fix attempts that STILL failed (do NOT repeat the same unsuccessful approach):',
+        ...history.attempts.map(a=>`- Attempt #${a.fixNo} (${a.tier}, ${a.model}): failed \`${a.failedCommand}\` (exit ${a.exitCode}) — ${a.summary}`),
+      ]
+      :[];
+    const tierLabel=fixPick.escalated
+      ?`Tier L2 escalation (${fixPick.selection.model})`
+      :`Tier L1 (${fixPick.selection.model})`;
+    const fixMessage=[
+      `${skillPrefix(fixPick.selection.providerId)}aif-fix --fix-now --no-patch Fix failing verification for Task ${t.id} in @${m.entry}`,
+      `AUTO-FIX REQUEST (${tierLabel} · attempt ${nextFixNo}/${c.settings.fixLimit}) — THIS IS THE PRIMARY TASK`,
+      `Fix ONLY the failing verification for Task ${t.id} directly in ${c.root}. Do NOT create FIX_PLAN.md, switch branches, commit/push, edit plan files, or spawn child threads.`,
+      ...handoffWorkerHeader(run.id,c.root),
+      'HANDOFF_SKIP_REVIEW: 0',
+      `Plan: @${m.entry} · document set version ${m.version}`,
+      `Task ${t.id} specification:\n${t.detail}`,
+      '<<<FAILURE_EVIDENCE',
+      'Failed verification commands:',
+      ...failedLines,
+      ...(checkReport?['','Verification check report:',checkReport]:[]),
+      'FAILURE_EVIDENCE',
+      ...priorSection,
+      'Fix protocol (Regression-First):',
+      '1) Reproduce the failing command(s) above and identify the true root cause (do NOT weaken tests or skip checks).',
+      '2) Apply the minimal, clean fix in the current workspace directory.',
+      '3) Re-run EVERY required verification command VERBATIM and confirm exit code 0:',
+      ...commands,
+      '4) Report the root cause, modified files, and verified command results.',
+    ].join('\n');
+    this.db.transaction(()=>{
+      const basis=`Task ${t.id} · ${tierLabel} · attempt ${nextFixNo}/${c.settings.fixLimit} · exit ${failed.exitCode}`;
+      this.store.transition(
+        this.event(run,'auto_fix_task',basis),
+        {taskId:String(t.id),reason:null},
+        {role:'coder',taskId:String(t.id),round:nextFixNo+1,selection:fixPick.selection,resume:'never',environmentId:run.environmentId,message:fixMessage},
+      );
+      const {id}=this.db.prepare('SELECT id FROM handoff_attempts WHERE runId=? ORDER BY rowid DESC LIMIT 1').get(run.id) as {id:string};
+      this.put(run,'task_result',id,{
+        applied:!!receipt.applied,
+        ...(receipt.candidate?{startSnapshot:receipt.candidate}:{}),
+        inCheckoutFix:true,
+      } satisfies Receipt);
+      const nextHistory:TaskFixHistory={
+        planVersion:m.version,
+        reworkCandidate:rework?.candidate??null,
+        attempts:[
+          ...history.attempts,
+          {
+            attemptId:id,
+            fixNo:nextFixNo,
+            tier:fixPick.tier,
+            model:fixPick.selection.model,
+            failedCommand:failed.command,
+            exitCode:failed.exitCode,
+            outputRef:failed.outputRef,
+            summary:compactFixSummary(checkReportRaw||`exit ${failed.exitCode} (from ${coder.id})`),
+          },
+        ],
+      };
+      this.put(run,'task_fix',String(t.id),nextHistory);
+    }).immediate();
+    return true;
   }
   private async warningOnly(run:HandoffRun,m:Manifest,c:ResultContext,rework:Rework){
     if(rework.source==='owner')return false;

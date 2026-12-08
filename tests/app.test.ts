@@ -1933,6 +1933,7 @@ test('Settings tab shows «Заданы» on populated «По умолчанию
           planMode: 'full', control: 'manual', explore: false, grilling: false, exploreModel: null,
           planner: null, improve: false, improveModel: null, improveLimit: 2, peer: false, peerModel: null,
           coder: null, parallel: 1, verifier: null, reviewer: null, verifyLimit: 2, reviewLimit: 2,
+          fixerModel: null, fixerStrongModel: null, fixLimit: 3, fixEscalateAfter: 1,
           strict: false, check: false, checkModel: null, coupling: false, tests: false, testsModel: null,
           security: false, securityModel: null, git: true, baseBranch: 'main', branchPrefix: 'feature/',
           createPlanBranch: false, skipPushPrompt: false,

@@ -10,6 +10,8 @@ import {
   isGitInherited,
   profileSchema,
   resolveSettings,
+  parseStoredSettings,
+  selectFixModel,
   enabledRoles,
   checkCommands,
   stripSharedRoleOverrides,
@@ -510,4 +512,50 @@ test('empty or partial project config.yaml git overrides do not shadow globalPro
   assert.equal(partialConfig.effective.createPlanBranch, true);
   assert.equal(partialConfig.inheritedGit.baseBranch, 'develop');
   assert.equal(partialConfig.inheritedGit.createPlanBranch, true);
+});
+
+test('two-tier fixer settings default safely, parse legacy profiles, and escalate L1 -> L2 by attempt number', () => {
+  const coder = { providerId: 'acp-antigravity', model: 'gemini-fast', reasoningLevel: 'low' };
+  const l1 = { providerId: 'claude-code', model: 'claude-sonnet', reasoningLevel: 'medium' };
+  const l2 = { providerId: 'claude-code', model: 'claude-opus', reasoningLevel: 'high' };
+
+  const defaults = resolveSettings(coder);
+  assert.equal(defaults.fixLimit, 3);
+  assert.equal(defaults.fixEscalateAfter, 1);
+  assert.equal(defaults.fixerModel, null);
+  assert.equal(defaults.fixerStrongModel, null);
+  assert.equal(enabledRoles(defaults).includes('fixerModel'), false);
+  assert.equal(enabledRoles(defaults).includes('fixerStrongModel'), false);
+
+  // Legacy persisted settings JSON (missing the 4 new fixer keys) must parse cleanly via parseStoredSettings.
+  const { fixerModel: _m1, fixerStrongModel: _m2, fixLimit: _fl, fixEscalateAfter: _fe, ...legacyObj } = defaults;
+  const parsedLegacy = parseStoredSettings(legacyObj);
+  assert.equal(parsedLegacy.fixLimit, 3);
+  assert.equal(parsedLegacy.fixEscalateAfter, 1);
+  assert.equal(parsedLegacy.fixerModel, null);
+  assert.equal(parsedLegacy.fixerStrongModel, null);
+  // Partial profileSchema must NOT inject fixer defaults into unrelated patches.
+  assert.deepEqual(profileSchema.parse({ planMode: 'fast' }), { planMode: 'fast' });
+
+  // Default L1 (= coder) + explicit L2 with fixEscalateAfter = 1: attempt 1 -> L1 (coder), attempts 2..10 -> L2 (opus).
+  const withL2 = resolveSettings(coder, { fixerStrongModel: l2, fixLimit: 10, fixEscalateAfter: 1 });
+  assert.equal(enabledRoles(withL2).includes('fixerModel'), false);
+  assert.equal(enabledRoles(withL2).includes('fixerStrongModel'), true);
+  assert.deepEqual(selectFixModel(withL2, 1), { selection: coder, tier: 'L1', escalated: false });
+  assert.deepEqual(selectFixModel(withL2, 2), { selection: l2, tier: 'L2', escalated: true });
+  assert.deepEqual(selectFixModel(withL2, 10), { selection: l2, tier: 'L2', escalated: true });
+
+  // Custom L1 + L2 with fixEscalateAfter = 2: attempts 1..2 -> L1, attempts 3+ -> L2.
+  const customBoth = resolveSettings(coder, { fixerModel: l1, fixerStrongModel: l2, fixLimit: 6, fixEscalateAfter: 2 });
+  assert.equal(enabledRoles(customBoth).includes('fixerModel'), true);
+  assert.deepEqual(selectFixModel(customBoth, 1), { selection: l1, tier: 'L1', escalated: false });
+  assert.deepEqual(selectFixModel(customBoth, 2), { selection: l1, tier: 'L1', escalated: false });
+  assert.deepEqual(selectFixModel(customBoth, 3), { selection: l2, tier: 'L2', escalated: true });
+
+  // fixEscalateAfter = 0 -> immediate L2 on attempt 1.
+  const immediateL2 = resolveSettings(coder, { fixerStrongModel: l2, fixEscalateAfter: 0 });
+  assert.deepEqual(selectFixModel(immediateL2, 1), { selection: l2, tier: 'L2', escalated: true });
+
+  // No L2 configured -> falls back cleanly to L1/coder without escalation flag.
+  assert.deepEqual(selectFixModel(defaults, 2), { selection: coder, tier: 'L1', escalated: false });
 });
