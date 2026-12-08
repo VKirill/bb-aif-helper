@@ -1,4 +1,6 @@
-# Совместимость с AI Factory 2.22
+[← Настройки, CLI и проблемы](reference.md) · [К README](../README.md) · [Галерея скриншотов →](screenshots/README.md)
+
+# Совместимость с AI Factory 2.22+
 
 Проверено по [релизу 2.22.0](https://github.com/lee-to/ai-factory/releases/tag/2.22.0), commit `4723d0bbc3b2fae0306d9934545fdd2d193c9578`. Это описание адаптации BB AIF Helper; наличие metadata не подтверждает выполнение workflow.
 
@@ -31,3 +33,9 @@
 - [Общие skills](https://github.com/lee-to/ai-factory/blob/2.22.0/src/core/skill-symlinks.ts)
 - [CLI](https://github.com/lee-to/ai-factory/blob/2.22.0/src/cli/index.ts)
 - [Completion hook](https://github.com/lee-to/ai-factory/blob/2.22.0/src/core/completion-hook.ts)
+
+## См. также
+
+- [Workflow и проверки](workflow.md) — маршруты AI Factory/AIFHub, проверки и ограничения автоматизации
+- [Настройки, CLI и проблемы](reference.md) — параметры плагина и консольные команды
+- [Галерея скриншотов](screenshots/README.md) — все экраны интерфейса в светлой теме
