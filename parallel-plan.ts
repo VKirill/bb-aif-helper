@@ -20,7 +20,7 @@ const TASK_LINE = /^\s*- \[([ xX])\] Task (\d+):\s*(.*)$/;
 const COMMIT_MARKER = '<!-- aif:task-kind:commit -->';
 const DEPLOY_TITLE = /^(?:выкатка|deploy|publish|release|push)(?=$|[\s:—–-])/i;
 const NON_DEPLOY_RELEASE_TITLE = /^release\s+(?:notes?|changelog|history|summary|page|docs?)\b/i;
-const FILES_END = /Depends on|Логи:|Logs:/;
+const FILES_END = /Depends on|Логи:|Logs:/i;
 const FILE_RANGE = /(\d+)\s*[-–]\s*(\d+)/g;
 const FILE_SINGLE = /\d+/g;
 const FILE_TOKEN = /`([^`]+)`/g;
@@ -30,7 +30,7 @@ type DependsHint = { ids: number[]; ranges: [number, number][] } | 'none' | null
 
 function parseDependsOn(line: string): DependsHint {
   // The hint is the last occurrence: a task description may mention `Depends on` earlier.
-  const all = [...line.matchAll(/Depends on\s+([^.;`]*)/g)];
+  const all = [...line.matchAll(/\bDepends on\s+([^.;`)]*)/gi)];
   const m = all[all.length - 1];
   if (!m) return null;
   const cap = m[1].trim();

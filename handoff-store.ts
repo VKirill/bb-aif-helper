@@ -11,7 +11,7 @@ export type AttemptSpec = {
   resume?: 'resume_if_available' | 'never'; environmentId?: string; copy?: WorkerCopy;
   taskId: string | null; round: number; selection: Selection; message: string;
 };
-type Workspace = { checkout: string; artifact: string; exists: boolean };
+type Workspace = { checkout: string; artifact: string; exists: boolean; adopted?: boolean };
 type Start = Pick<HandoffRun, 'projectId' | 'threadId' | 'environmentId' | 'hostId' | 'branch' | 'request' | 'contextRefs' | 'constraints'> & {
   initialPhase?: 'planning' | 'grilling'; messageId: string; settings: Record<string, unknown>; limits?: Pick<HandoffRun, 'improveLimit' | 'verifyLimit' | 'reviewLimit'>;
 };
@@ -178,6 +178,28 @@ export class HandoffStore {
     }).immediate();
   }
 
+  /** Accept a zero-diff task result on owner recovery without re-running the coder, letting HandoffResults verify and advance. */
+  acceptNoChanges(run: HandoffRun, comment: string) {
+    const recovery = this.recovery(run);
+    if (!recovery || !recovery.attemptId || !comment.trim() || run.stopping) {
+      throw new Error('Для принятия шага без изменений нужен актуальный остановленный этап.');
+    }
+    this.db.transaction(() => {
+      const existingRow = this.db.prepare("SELECT value FROM handoff_versions WHERE runId=? AND kind='task_result' AND version=?")
+        .get(run.id, recovery.attemptId!) as { value: string } | undefined;
+      const receipt = existingRow ? JSON.parse(existingRow.value) as Record<string, unknown> : {};
+      receipt.allowNoChanges = true;
+      delete receipt.checked;
+      this.db.prepare("INSERT OR REPLACE INTO handoff_versions VALUES (?,'task_result',?,?)")
+        .run(run.id, recovery.attemptId!, JSON.stringify(receipt));
+      this.db.prepare("DELETE FROM handoff_versions WHERE runId=? AND kind='recovery' AND version='current'").run(run.id);
+      const current = this.get(run.id);
+      const next = handoffRunSchema.parse({ ...current, reason: null, revision: current.revision + 1 });
+      this.db.prepare('UPDATE handoff_runs SET value=? WHERE id=?').run(JSON.stringify(next), run.id);
+      this.db.prepare('INSERT INTO handoff_events VALUES (?,?,?,?,?)').run(run.id, 'accept-no-changes-' + next.revision, next.revision, 'owner_accept_no_changes', comment.trim());
+    }).immediate();
+  }
+
   start(input: Start) {
     return this.db.transaction(() => {
       const previous = this.db.prepare('SELECT runId FROM handoff_messages WHERE threadId=? AND messageId=?').get(input.threadId, input.messageId) as { runId: string } | undefined;
@@ -248,7 +270,7 @@ export class HandoffStore {
       .get(run.hostId, path) as { runId: string } | undefined)?.runId;
     const paths = [workspace.checkout, workspace.artifact];
     if (paths.some(path => { const id = owner(path); return id && id !== run.id; })) return 'Рабочая папка или план заняты другим Run.';
-    if (workspace.exists && owner(workspace.artifact) !== run.id) return 'По этому пути уже существует чужой план.';
+    if (workspace.exists && !workspace.adopted && owner(workspace.artifact) !== run.id) return 'По этому пути уже существует чужой план.';
     for (const path of paths) this.db.prepare('INSERT OR IGNORE INTO handoff_reservations VALUES (?,?,?)').run(run.hostId, path, run.id);
     return null;
   }

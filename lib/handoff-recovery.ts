@@ -74,6 +74,12 @@ export function isWorkspaceDriftReason(
   return options?.afterRecoveryFix ? RECOVERY_FIX_REBASELINE_RE.test(text) : WORKSPACE_DRIFT_RE.test(text);
 }
 
+export const ACCEPT_NO_CHANGES_COMMENT = 'Принять текущее состояние без изменений файлов и выполнить проверку.';
+
+export function isAcceptNoChangesComment(comment: string): boolean {
+  return /без изменений файлов|без правок кода|принять без правок/i.test(comment);
+}
+
 /** Build context-aware Russian recovery guidance and one-click actions (agent auto-fix + auto-resume, instant retry, or comment fill) for a paused Handoff Run. */
 export function handoffRecoveryGuidance(
   reason: string | null | undefined,
@@ -327,15 +333,21 @@ export function handoffRecoveryGuidance(
 
   if (/не содержит изменений/i.test(text)) {
     return {
-      hint: 'Кодер завершил шаг без изменений файлов (задача уже выполнена, либо замечание требует внешнего действия вроде commit/push). Уточните, что именно нужно поправить в коде, или остановите Handoff если по коду всё готово:',
-      placeholder: 'Опишите конкретное изменение в коде (или остановите Handoff, если код готов)',
+      hint: 'Кодер завершил шаг без изменений файлов в репозитории (например, проверочная задача, внешние артефакты или код уже готов). Можно сразу принять результат и перейти к проверке, либо уточнить правку для кодера:',
+      placeholder: 'Опишите конкретное изменение в коде или нажмите кнопку выше',
       options: [
+        {
+          id: 'accept-no-changes',
+          label: 'Принять без правок и проверить',
+          comment: ACCEPT_NO_CHANGES_COMMENT,
+          mode: 'instant_resume',
+          recommended: true,
+        },
         {
           id: 'retry-with-details',
           label: 'Уточнить правку для кодера',
           comment: `Task ${taskId?.trim() || '1'}: внеси конкретные правки по замечанию и прогони проверки.`,
           mode: 'fill_comment',
-          recommended: true,
         },
       ],
     };

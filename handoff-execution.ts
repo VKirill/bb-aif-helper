@@ -33,7 +33,7 @@ export function coderEffect(run:HandoffRun,m:Manifest,t:Task,c:GroupContext,grou
     `Task ${t.id} details:\n${t.detail}`,
     `Base snapshot: ${group.sha ?? run.base ?? 'workspace snapshot'}`,
     copy ? `Work inside the assigned BB worker copy: ${copy.name}.` : `Workspace directory: ${c.root ?? 'current BB environment'}.`,
-    'Execution rules: `Files` is a hint — modify only the files needed for this task, run the task\'s local verification command, and report the command, its result, and modified files.',
+    'Execution rules: `Files` is a hint — modify only the files needed for this task, run the task\'s local verification command non-interactively (e.g. `< /dev/null` or `CI=1` if a test might read stdin) as your final step after all edits, and report the command, its result, and modified files.',
     c.settings.git ? 'Keep the current Git branch.' : 'Git is disabled.',
   ].join('\n');
   return {role:'coder',taskId:String(t.id),round:1,selection:c.settings.coder,message,resume:copy?'never':'resume_if_available',copy};

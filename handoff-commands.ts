@@ -248,20 +248,71 @@ function unwrapShellPayload(actual: string): string | null {
   return payload;
 }
 
+const SAFE_ENV_PREFIX = /^(?:(?:CI|NO_COLOR|FORCE_COLOR|TERM|PYTHONUNBUFFERED)=[^\s;&|'"]+[ \t]+)+/;
+const SAFE_TRAILING_REDIR = /(?:[ \t]+(?:<\s*\/dev\/null|2>&1))+$/;
+const TEST_RUNNER_CMD = /^(?:(?:uv[ \t]+run[ \t]+)?pytest|(?:\S*python[0-9.]*[ \t]+-m[ \t]+(?:pytest|unittest))|(?:cargo|go)[ \t]+test|(?:npm|pnpm|yarn|bun)(?:[ \t]+run)?[ \t]+test)\b/;
+const HARMLESS_VERBOSITY_FLAG = /(?:^|[ \t]+)(?:-[qv]|--quiet|--verbose|--tb=(?:short|line|no)|--no-header)(?=[ \t]|$)/g;
+
+function hasUnquotedPipeOrChain(cmd: string): boolean {
+  let inSingle = false, inDouble = false, escaped = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (escaped) { escaped = false; continue; }
+    if (ch === '\\' && !inSingle) { escaped = true; continue; }
+    if (ch === "'" && !inDouble) { inSingle = !inSingle; continue; }
+    if (ch === '"' && !inSingle) { inDouble = !inDouble; continue; }
+    if (inSingle || inDouble) continue;
+    if (ch === '|' || ch === ';' || ch === '&' || ch === '\n' || ch === '\r') return true;
+  }
+  return false;
+}
+
+function normalizeSafeCommand(cmd: string): string {
+  let s = cmd.trim();
+  // Strip harmless non-exit-masking redirections (< /dev/null, trailing 2>&1) ONLY when no pipes/chains exist.
+  let prev: string;
+  do {
+    prev = s;
+    const strippedRedir = s.replace(SAFE_TRAILING_REDIR, '').trim();
+    if (strippedRedir !== s && !hasUnquotedPipeOrChain(strippedRedir)) s = strippedRedir;
+  } while (s !== prev);
+  if (!hasUnquotedPipeOrChain(s)) {
+    s = s.replace(SAFE_ENV_PREFIX, '').trim();
+    if (TEST_RUNNER_CMD.test(s)) {
+      s = s.replace(HARMLESS_VERBOSITY_FLAG, ' ').replace(/[ \t]{2,}/g, ' ').trim();
+    }
+  }
+  return s;
+}
+
+function commandEquivalent(actual: string, expected: string): boolean {
+  if (actual === expected) return true;
+  if (hasUnquotedPipeOrChain(actual) || hasUnquotedPipeOrChain(expected)) {
+    // Allow only stripping trailing `< /dev/null` / `2>&1` when actual itself has no pipes/chains besides those.
+    const normA = normalizeSafeCommand(actual);
+    const normE = normalizeSafeCommand(expected);
+    return normA === normE && !hasUnquotedPipeOrChain(normA) && !hasUnquotedPipeOrChain(normE);
+  }
+  return normalizeSafeCommand(actual) === normalizeSafeCommand(expected);
+}
+
 export function matchesCheckCommand(actual: string, expected: string, root?: string) {
   const doubleQuoted = '"' + expected.replace(/["\\$`]/g, '\\$&') + '"';
-  if (actual === expected) return true;
+  if (commandEquivalent(actual, expected)) return true;
   if (root) {
     const stripped = unwrapCdToRoot(actual, root);
-    if (stripped !== null && stripped === expected) return true;
+    if (stripped !== null && commandEquivalent(stripped, expected)) return true;
   }
   const posix = /^(?:(?:\/bin\/|\/usr\/bin\/)?(?:ba|z)?sh) -(?:lc|c) (.+)$/s.exec(actual);
   if (posix) {
     if (posix[1] === shellArg(expected) || posix[1] === doubleQuoted) return true;
-    if (root) {
-      const inner = unwrapShellPayload(actual);
-      const stripped = inner ? unwrapCdToRoot(inner, root) : null;
-      if (stripped !== null && stripped === expected) return true;
+    const inner = unwrapShellPayload(actual);
+    if (inner !== null) {
+      if (commandEquivalent(inner, expected)) return true;
+      if (root) {
+        const stripped = unwrapCdToRoot(inner, root);
+        if (stripped !== null && commandEquivalent(stripped, expected)) return true;
+      }
     }
     return false;
   }
@@ -277,10 +328,13 @@ export function matchesCheckCommand(actual: string, expected: string, root?: str
   const quotedArg='"'+expected.replace(/(\\*)"/g,'$1$1\\"').replace(/\\+$/,'$&$&')+'"';
   if (payload===quotedArg || payload==="'"+expected.replaceAll("'","''")+"'"
     || payload==='"'+expected.replace(/[`"$]/g,'`$&')+'"') return true;
-  if (root) {
-    const inner = unwrapShellPayload(actual);
-    const stripped = inner ? unwrapCdToRoot(inner, root) : null;
-    if (stripped !== null && stripped === expected) return true;
+  const inner = unwrapShellPayload(actual);
+  if (inner !== null) {
+    if (commandEquivalent(inner, expected)) return true;
+    if (root) {
+      const stripped = unwrapCdToRoot(inner, root);
+      if (stripped !== null && commandEquivalent(stripped, expected)) return true;
+    }
   }
   return false;
 }
@@ -332,7 +386,18 @@ export function matchCommandEvidence<T extends { seq: number; command: string; e
   root?: string,
 ): T | undefined {
   const ordered = [...facts].sort((a, b) => a.seq - b.seq);
-  const matches = (fact: T, target: string) => matchesCheckCommand(fact.command, target, root ?? fact.cwd);
+  const matches = (fact: T, target: string) => {
+    const effectiveRoot = root ?? fact.cwd;
+    if (matchesCheckCommand(fact.command, target, effectiveRoot)) return true;
+    // When a pure top-level `&&` chain exited 0, every segment in that chain mathematically exited 0.
+    if (fact.exit === 0) {
+      const unwrapped = unwrapShellPayload(fact.command) ?? fact.command;
+      const body = (effectiveRoot ? unwrapCdToRoot(unwrapped, effectiveRoot) : null) ?? unwrapped;
+      const chained = splitChainedCheckCommands(body);
+      if (chained && chained.some(seg => matchesCheckCommand(seg, target, effectiveRoot))) return true;
+    }
+    return false;
+  };
   const direct = ordered.reduce<T | undefined>((last, fact) => matches(fact, expected) ? fact : last, undefined);
   const parts = splitChainedCheckCommands(expected);
   if (!parts) return direct;

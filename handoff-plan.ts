@@ -9,7 +9,7 @@ import { markdownOutsideFences, parseCheckCommands, taskCheckCommands } from './
 export { taskCheckCommands };
 import { parsePlanTasksWithDetails } from './parallel-plan.ts';
 import { handoffWorkspace } from './handoff-workspace.ts';
-import type { Destination, Manifest, PlanOptions, evidenceSchema } from './handoff-plan-model.ts';
+import { slugifyPlanTitle, type Destination, type Manifest, type PlanOptions, type evidenceSchema } from './handoff-plan-model.ts';
 
 type Input = { root: string; options: PlanOptions };
 const exec = promisify(execFile);
@@ -53,6 +53,85 @@ export async function planDestination({ root, options: o }: Input): Promise<Dest
   // Reject symlink aliases for writable plan paths, even when both names are inside the checkout.
   await read.resolve(entry);
   return { ...ws, entry, plan, plans, base, branch, prepared, layout: config.workflow?.plan_structure === 'task-based' ? 'task-based' : 'classic' };
+}
+
+export async function resolveExistingPlan({ root, options: o, ref }: Input & { ref: string }): Promise<
+  | { found: false; reason?: string }
+  | { found: true; destination: Destination; mode: PlanOptions['mode']; slug: string; manifest: Manifest }
+> {
+  const checkout = await realpath(root);
+  const read = new Reader(checkout);
+  const config = parseYaml(await read.read('.ai-factory/config.yaml') ?? '');
+  const plan = safeRelative(config.paths?.plan ?? '.ai-factory/PLAN.md');
+  const plans = safeRelative(config.paths?.plans ?? '.ai-factory/plans');
+  const cleanRef = ref.trim().replace(/^@+/, '').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!cleanRef) return { found: false };
+  const rawCandidates = [
+    cleanRef,
+    cleanRef + '/index.md',
+    plans + '/' + cleanRef,
+    ...(cleanRef.endsWith('.md') ? [] : [plans + '/' + cleanRef + '.md', plans + '/' + cleanRef + '/index.md']),
+    ...(cleanRef.toLowerCase() === 'plan.md' || cleanRef === plan ? [plan] : []),
+  ];
+  const seen = new Set<string>();
+  let entry: string | null = null;
+  let content: string | null = null;
+  for (const candidate of rawCandidates) {
+    let rel: string;
+    try { rel = safeRelative(candidate); } catch { continue; }
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    let text: string | null = null;
+    try { text = await read.read(rel); } catch { continue; }
+    if (text?.trim()) {
+      entry = rel;
+      content = text;
+      break;
+    }
+  }
+  if (!entry || !content) return { found: false };
+  await read.resolve(entry);
+  const mode: PlanOptions['mode'] =
+    path.posix.basename(entry) === 'index.md' && content.includes('<!-- aif:plan-mode:ultra -->')
+      ? 'ultra'
+      : entry === plan
+        ? 'fast'
+        : 'full';
+  const branch = o.git ? ((await git(checkout, 'branch', '--show-current')) || o.sourceBranch) : o.sourceBranch;
+  const base = o.git ? await git(checkout, 'rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}') : null;
+  const ws = await handoffWorkspace({ root: checkout, artifact: mode === 'ultra' ? path.posix.dirname(entry) : entry });
+  const rawSlug = mode === 'ultra'
+    ? path.posix.basename(path.posix.dirname(entry))
+    : path.posix.basename(entry, '.md');
+  const slug = slugifyPlanTitle(rawSlug) || o.slug;
+  const layout: Destination['layout'] = config.workflow?.plan_structure === 'task-based' ? 'task-based' : 'classic';
+  const destination: Destination = { ...ws, entry, plan, plans, base, branch, prepared: false, layout, adopted: true };
+  const adoptedOptions: PlanOptions = { ...o, mode, slug };
+  const brief = {
+    slug,
+    goal: `Execute existing plan ${entry}`,
+    constraints: [],
+    criteria: [],
+    outOfScope: [],
+    decisions: [],
+    references: [],
+    facts: [],
+    proposals: [],
+    unknowns: [],
+    research: null,
+    reconciliation: false,
+  };
+  try {
+    const manifest = await loadManifest({
+      root: checkout,
+      options: adoptedOptions,
+      entry,
+      evidence: { brief, request: `Execute existing plan ${entry}`, layout, adopted: true },
+    });
+    return { found: true, destination, mode, slug, manifest };
+  } catch (error) {
+    return { found: false, reason: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 export async function preparePlanBranch({ root, options: o, destination: d }: Input & { destination: Destination }) {
@@ -121,7 +200,13 @@ async function installedFormat(read: Reader) {
 type ManifestInput = Input & { entry: string; evidence: z.infer<typeof evidenceSchema> };
 export async function loadManifest({ root, options, entry, evidence }: ManifestInput, overlay?: Map<string,string | null>): Promise<Manifest> {
   const read = new Reader(await realpath(root));
-  const format = await installedFormat(read);
+  const adopted = !!evidence.adopted;
+  let format: string;
+  try { format = await installedFormat(read); }
+  catch (err) {
+    if (!adopted) throw err;
+    format = 'adopted/1.0.0';
+  }
   entry = safeRelative(entry);
   const documents: Manifest['documents'] = [];
   const fail = (file: string, rule: string): never => { throw new Error(file + ' — ' + rule); };
@@ -134,31 +219,34 @@ export async function loadManifest({ root, options, entry, evidence }: ManifestI
   }
   const doc = await add(entry);
   const lines = doc.split(/\r?\n/);
-  if (lines[0] !== '<!-- handoff:task:' + options.runId + ' -->') fail(entry,'отсутствует первая строка привязки Run.');
-  if (!lines.some(l => /^# \S/.test(l)) || !lines.some(l => /^(?:Branch|Ветка): .+/.test(l)) || !lines.some(l => /^(?:Created|Создан[оа]?): .+/.test(l))) fail(entry,'нужны заголовок, ветка и дата плана.');
-  const settings = section(doc,/^## Settings$/);
-  for (const field of [/^- Testing: (yes|no)$/m,/^- Logging: (verbose|standard|minimal)$/m,/^- Docs: (yes|no)$/m,
-    /^- Commit strategy: (incremental|incremental-at-end|single-commit)$/m,/^- Development methodology: (implementation-first|tdd)$/m]) {
-    if (!field.test(settings)) fail(entry,'не заполнено поле настроек ' + field.source);
+  if (!adopted) {
+    if (lines[0] !== '<!-- handoff:task:' + options.runId + ' -->') fail(entry,'отсутствует первая строка привязки Run.');
+    if (!lines.some(l => /^# \S/.test(l)) || !lines.some(l => /^(?:Branch|Ветка): .+/.test(l)) || !lines.some(l => /^(?:Created|Создан[оа]?): .+/.test(l))) fail(entry,'нужны заголовок, ветка и дата плана.');
+    const settings = section(doc,/^## Settings$/);
+    for (const field of [/^- Testing: (yes|no)$/m,/^- Logging: (verbose|standard|minimal)$/m,/^- Docs: (yes|no)$/m,
+      /^- Commit strategy: (incremental|incremental-at-end|single-commit)$/m,/^- Development methodology: (implementation-first|tdd)$/m]) {
+      if (!field.test(settings)) fail(entry,'не заполнено поле настроек ' + field.source);
+    }
+    if (settings.includes('methodology: tdd') && !/^- TDD granularity: (task-based|feature-based)$/m.test(settings)) fail(entry,'TDD granularity');
+    if (!originalRequestMatches(doc, evidence.request)) fail(entry,'исходный запрос изменился.');
+    if (evidence.brief.reconciliation && !section(doc,/^## Requirements Reconciliation$/)) fail(entry,'нет Requirements Reconciliation.');
+    if (evidence.brief.research && !section(doc,/^## (Research Context|Контекст исследования)$/).includes(evidence.brief.research)) fail(entry,'нет ссылки на выбранный RESEARCH.md.');
+    if (evidence.layout === 'task-based' && /^## Commit Plan$/m.test(doc)) fail(entry,'совмещены варианты оформления коммитов.');
   }
-  if (settings.includes('methodology: tdd') && !/^- TDD granularity: (task-based|feature-based)$/m.test(settings)) fail(entry,'TDD granularity');
-  if (!originalRequestMatches(doc, evidence.request)) fail(entry,'исходный запрос изменился.');
-  if (evidence.brief.reconciliation && !section(doc,/^## Requirements Reconciliation$/)) fail(entry,'нет Requirements Reconciliation.');
-  if (evidence.brief.research && !section(doc,/^## (Research Context|Контекст исследования)$/).includes(evidence.brief.research)) fail(entry,'нет ссылки на выбранный RESEARCH.md.');
-  if (evidence.layout === 'task-based' && /^## Commit Plan$/m.test(doc)) fail(entry,'совмещены варианты оформления коммитов.');
   const verification = section(doc,/^## (Definition of Done|Verification|Критерии готовности|Проверки|Приёмка)(?: .*)?$/i,true);
-  if (!verification || !section(doc,/^## (Scope|Goal|Цель|Границы)(?: .*)?$/i) || !/(?:out of scope|за границ|вне (?:скоупа|объёма|границ))/i.test(doc)) fail(entry,'нужны цель, границы и наблюдаемая проверка.');
-  if (parseCheckCommands(verification,true).ambiguous) fail(entry,'Оформите отдельные проверки отдельными shell-блоками или запишите общий скрипт без объявления отдельных проверок.');
-  if (!section(doc,/^## Tasks$/)) fail(entry,'нет раздела Tasks.');
+  if (!adopted && (!verification || !section(doc,/^## (Scope|Goal|Цель|Границы)(?: .*)?$/i) || !/(?:out of scope|за границ|вне (?:скоупа|объёма|границ))/i.test(doc))) fail(entry,'нужны цель, границы и наблюдаемая проверка.');
+  if (verification && parseCheckCommands(verification,true).ambiguous) fail(entry,'Оформите отдельные проверки отдельными shell-блоками или запишите общий скрипт без объявления отдельных проверок.');
+  if (!section(doc,/^## (?:Tasks|Задачи)$/)) fail(entry,'нет раздела Tasks.');
   const parsed = parsePlanTasksWithDetails(doc);
   const ids = new Set(parsed.map(t => t.id));
   if (!parsed.length || ids.size !== parsed.length) fail(entry,'пустой список задач или повтор Task ID.');
   const details = new Map<number,{ source: string; detail: string }>();
   if (options.mode === 'ultra') {
     const marker = '<!-- aif:plan-mode:ultra -->';
-    if (path.basename(entry) !== 'index.md' || lines[1] !== marker || lines.filter(l => l === marker).length !== 1) fail(entry,'неверный маркер Ultra.');
-    if (!section(doc,/^## (?:Architecture and Decisions|Архитектура и решения)$/) ||
-        !section(doc,/^## (?:Cross-Phase Dependencies|Межфазные зависимости|Зависимости между фазами)$/)) fail(entry,'нет архитектуры или зависимостей между фазами.');
+    const markerOk = adopted ? (lines[0] === marker || lines[1] === marker) : lines[1] === marker;
+    if (path.basename(entry) !== 'index.md' || !markerOk || lines.filter(l => l === marker).length !== 1) fail(entry,'неверный маркер Ultra.');
+    if (!adopted && (!section(doc,/^## (?:Architecture and Decisions|Архитектура и решения)$/) ||
+        !section(doc,/^## (?:Cross-Phase Dependencies|Межфазные зависимости|Зависимости между фазами)$/))) fail(entry,'нет архитектуры или зависимостей между фазами.');
     const links = [...section(doc,/^## Phase Index$/).matchAll(/\]\(([^)]+)\)/g)].map(m => m[1]);
     if (!links.length || links.length !== new Set(links).size) fail(entry,'Phase Index пуст или содержит повтор.');
     const dir = path.posix.dirname(entry);
@@ -173,11 +261,14 @@ export async function loadManifest({ root, options, entry, evidence }: ManifestI
         const id = Number(m[1]);
         const anchor = m[0].slice(3).toLowerCase().replace(/[^\p{L}\p{N}_ -]/gu,'').replaceAll(' ','-');
         const task = parsed.find(t => t.id === id);
-        if (!task || details.has(id) || !task.title.includes('](' + link + '#' + anchor + ')')) fail(file,'неверная связь Task ' + id);
+        const linkMatches = adopted
+          ? !!task && !details.has(id) && task.title.includes(link)
+          : !!task && !details.has(id) && task.title.includes('](' + link + '#' + anchor + ')');
+        if (!linkMatches) fail(file,'неверная связь Task ' + id);
         const next = sections[i + 1]?.index ?? phase.length;
         const boundary = phaseStructure.slice(m.index,next).search(/\n## (?!Task )/);
         const detail = phase.slice(m.index,boundary < 0 ? next : m.index + boundary);
-        if (!/(?:acceptance|приёмк|критерии)/i.test(detail) || !/(?:verification|проверк|провероч)/i.test(detail)) fail(file,'нет проверки или ожидаемого результата Task ' + id);
+        if (!adopted && (!/(?:acceptance|приёмк|критерии)/i.test(detail) || !/(?:verification|проверк|провероч)/i.test(detail))) fail(file,'нет проверки или ожидаемого результата Task ' + id);
         details.set(id,{ source: file, detail });
       }
     }
@@ -186,19 +277,22 @@ export async function loadManifest({ root, options, entry, evidence }: ManifestI
     }
     if (details.size !== parsed.length) fail(entry,'отсутствует раздел Task в фазах.');
   }
+  const globalChecks = verification ? parseCheckCommands(verification, true).commands : [];
   const tasks = parsed.map(({markdown,...task}) => {
     const phaseDetail = details.get(task.id);
     const detail = phaseDetail ?? { source: entry, detail: task.detail };
-    if (!task.title.includes('Files:') || task.dependsOn === null) return fail(entry,'Files или Depends on для Task ' + task.id);
+    if (!adopted && (!task.title.includes('Files:') || task.dependsOn === null)) return fail(entry,'Files или Depends on для Task ' + task.id);
     const checks = parseCheckCommands(phaseDetail?.detail ?? markdown);
     if (checks.ambiguous) fail(detail.source,'Оформите отдельные проверки Task ' + task.id + ' отдельными shell-блоками или запишите общий скрипт без объявления отдельных проверок.');
-    if (task.kind === 'code') {
+    if (!adopted && task.kind === 'code') {
       if (!/(?:ожида|критер|приёмк|результат|expected|acceptance)/i.test(detail.detail)) fail(detail.source,'нет ожидаемого результата Task ' + task.id);
       if (!checks.commands.length) fail(detail.source,'нет исполняемой команды проверки Task ' + task.id);
+    } else if (adopted && task.kind === 'code' && !checks.commands.length && !globalChecks.length) {
+      fail(detail.source,'нет исполняемой команды проверки Task ' + task.id);
     }
-    return { ...task, ...detail, files: task.files ?? [], dependsOn: task.dependsOn === 'none' ? [] : task.dependsOn };
+    return { ...task, ...detail, files: task.files ?? [], dependsOn: task.dependsOn === 'none' || task.dependsOn === null ? [] : task.dependsOn };
   });
-  return { entry, format, version: digest(JSON.stringify([format,documents])), documents, tasks, verification };
+  return { entry, format, version: digest(JSON.stringify([format,documents])), documents, tasks, verification: verification || 'Verification from task checks.' };
 }
 
 export async function updatePlanBundle(input: ManifestInput & { before: Manifest; after: Manifest['documents'] }) {

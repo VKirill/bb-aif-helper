@@ -40,7 +40,7 @@ import { GATE_EVIDENCE_COMMAND, gateEvidenceCommandAvailable } from './gate-evid
 import { registerWorktreeProvider, WORKTREE_PROVIDER_ID } from './worktree-provider.ts';
 import { requiredPreparationComplete } from './project-preparation.ts';
 import { waitWorker } from './worker-wait.ts';
-import { isWorkspaceDriftReason } from './lib/handoff-recovery.ts';
+import { isAcceptNoChangesComment, isWorkspaceDriftReason } from './lib/handoff-recovery.ts';
 export { rpcContract } from './contract.ts';
 type DraftRoute = 'draft' | 'factory' | 'system';
 const handoffPreparing = 'Дождитесь подготовки Handoff и отправьте задачу ещё раз.';
@@ -171,8 +171,17 @@ export default async function plugin(bb: BbPluginApi) {
   }
   const planning = new HandoffPlanning(handoff,bb,{
     async destination(run,options) { const {root,hostId} = await planHost(run); return host.call('planDestination',{ root,options },{ hostId }); },
+    async adoptExisting(run,options,ref) {
+      const {root,hostId} = await planHost(run);
+      const res = await host.call('resolveExistingPlan',{ root,options,ref },{ hostId });
+      if (!res.found) {
+        if (res.reason) bb.log.warn(`handoff adoptExisting ref=${ref} skipped: ${res.reason}`);
+        return null;
+      }
+      return { destination: res.destination, mode: res.mode, slug: res.slug, manifest: res.manifest };
+    },
     async prepare(run,options,destination) { const {root,hostId} = await planHost(run); return host.call('preparePlanBranch',{ root,options,destination },{ hostId }); },
-    async load(run,options,d,brief) { const {root,hostId} = await planHost(run); return host.call('loadManifest',{ root,options,entry:d.entry,evidence:{ brief,request:run.request,layout:d.layout } },{ hostId }); },
+    async load(run,options,d,brief) { const {root,hostId} = await planHost(run); return host.call('loadManifest',{ root,options,entry:d.entry,evidence:{ brief,request:run.request,layout:d.layout,...(d.adopted?{adopted:true}:{}) } },{ hostId }); },
   });
   const entry = new HandoffInput(bb, handoff, runtime, async (threadId, researchPatch, systemDraft) => {
     const { thread, environment } = await context(threadId);
@@ -198,7 +207,7 @@ export default async function plugin(bb: BbPluginApi) {
   function improveContext(run: HandoffRun) {
     const context=planning.improveContext(run,async (p,before,after) => {
       const {root,hostId} = await planHost(run);
-      return host.call('updatePlanBundle',{root,entry:p.destination.entry,options:p.options,evidence:{ brief:p.brief,request:run.request,layout:p.destination.layout },before,after},{hostId});
+      return host.call('updatePlanBundle',{root,entry:p.destination.entry,options:p.options,evidence:{ brief:p.brief,request:run.request,layout:p.destination.layout,...(p.destination.adopted?{adopted:true}:{}) },before,after},{hostId});
     });
     const scope={root:context.root,runId:run.id};
     return {...context,
@@ -267,6 +276,15 @@ export default async function plugin(bb: BbPluginApi) {
   }
   async function resumeRun(run: HandoffRun, comment: string, options?: { afterRecoveryFix?: boolean }) {
     const recovery = handoff.recovery(run);
+    if (
+      recovery?.attemptId &&
+      run.phase === 'implementing' &&
+      /не содержит изменений/i.test(recovery.reason) &&
+      isAcceptNoChangesComment(comment)
+    ) {
+      handoff.acceptNoChanges(run, comment);
+      return;
+    }
     if (
       recovery &&
       !recovery.attemptId &&

@@ -176,6 +176,33 @@ export class HandoffRuntime {
     try { await this.threads.stop({ threadId }); } catch {}
   }
 
+  private async findRunningCommand(threadId: string, turnId: string | null): Promise<string | null> {
+    try {
+      const recent = await this.threads.events.list({
+        threadId,
+        order: 'desc',
+        limit: '40',
+        types: ['item/started', 'item/completed'],
+      });
+      const completedIds = new Set<string>();
+      for (const row of recent) {
+        if (row.type === 'item/completed' && row.data.item.type === 'commandExecution' && row.data.item.id) {
+          completedIds.add(row.data.item.id);
+        }
+      }
+      for (const row of recent) {
+        if (turnId && row.scope.kind === 'turn' && row.scope.turnId !== turnId) continue;
+        if (row.type === 'item/started' && row.data.item.type === 'commandExecution') {
+          if (!row.data.item.id || !completedIds.has(row.data.item.id)) {
+            const cmd = row.data.item.command?.trim();
+            if (cmd) return cmd;
+          }
+        }
+      }
+    } catch {}
+    return null;
+  }
+
   private async lastActivityAt(t: Thread, rows: Events): Promise<number | null> {
     let latestCreatedAt = 0;
     for (const row of rows) {
@@ -665,6 +692,8 @@ export class HandoffRuntime {
     const inFlight = !trace.status && isInFlightStatus(currentThread.status);
     const activityAt = inFlight && this.stallTimeoutMs > 0 ? await this.lastActivityAt(currentThread, rows) : null;
     const stalled = inFlight && this.stallTimeoutMs > 0 && activityAt !== null && Date.now() - activityAt > this.stallTimeoutMs;
+    const hungCmd = stalled ? await this.findRunningCommand(currentThread.id, trace.turnId) : null;
+    const stallDetail = hungCmd ? ` (зависла команда: \`${hungCmd.replace(/\s+/g, ' ').slice(0, 120)}\`)` : '';
     const emptyOutput = trace.status === 'completed' && !trace.output?.trim();
     const errorWithoutCompletion = !trace.status && !owned.length && currentThread.status === 'error';
     let idleWithoutCompletion = false;
@@ -688,7 +717,7 @@ export class HandoffRuntime {
       emptyOutput ? 'Завершённый turn не содержит отчёта.' :
       errorWithoutCompletion ? 'Исполнитель завершился с ошибкой без отчёта.' :
       idleWithoutCompletion ? 'BB ожидает. Завершение этой попытки не подтверждено.' :
-      stalled ? `Исполнитель не проявляет активности дольше ${Math.round(this.stallTimeoutMs / 60_000)} мин. Попытка остановлена.` : null;
+      stalled ? `Исполнитель не проявляет активности дольше ${Math.round(this.stallTimeoutMs / 60_000)} мин${stallDetail}. Попытка остановлена.` : null;
     this.db.prepare(`UPDATE handoff_attempts SET state='sent',threadId=?,environmentId=?,turnId=?,requestId=?,sessionId=?,effective=?,reportedModel=?,fallback=?,reason=? WHERE id=?`)
       .run(currentThread.id,a.environmentId, trace.turnId, trace.requestId, trace.sessionId, trace.execution ? JSON.stringify({ ...trace.execution, providerId: currentThread.providerId }) : null,
         trace.fallback?.to ?? null, trace.fallback ? JSON.stringify(trace.fallback) : null, reason, a.id);

@@ -8,6 +8,7 @@ import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRuntime } from './handoff-runtime.ts';
 import type { HandoffRun } from './model.ts';
 import { briefInstructions } from './handoff-planning.ts';
+import { extractRequestedPlanRef } from './handoff-plan-model.ts';
 import grillingText from './lib/grilling-text.json' with { type: 'json' };
 import { skillPrefix, type Research, type Settings } from './handoff-settings.ts';
 
@@ -381,13 +382,14 @@ export class HandoffInput {
           }
         }
         turns.add(row.scope.turnId);
+        const directExistingPlan = !m.runId && !!extractRequestedPlanRef(text);
         if (!m.runId) {
           const run = this.store.start({ threadId, environmentId: m.environmentId, projectId: m.projectId, hostId: m.hostId, branch: m.branch,
-            initialPhase: m.settings.explore === false ? 'planning' : 'grilling', request: text, messageId: request.data.requestId, contextRefs: refs, constraints: [], settings: m.settings, limits: m.settings });
+            initialPhase: m.settings.explore === false || directExistingPlan ? 'planning' : 'grilling', request: text, messageId: request.data.requestId, contextRefs: refs, constraints: [], settings: m.settings, limits: m.settings });
           m.runId = run.id; m.mode = 'active';
           this.db.prepare("DELETE FROM handoff_profiles WHERE scope='task' AND owner=?").run(threadId);
         }
-        if (m.settings.explore === false) { turns.delete(row.scope.turnId); continue; }
+        if (m.settings.explore === false || directExistingPlan) { turns.delete(row.scope.turnId); continue; }
         const attemptId = m.activation + '/' + request.data.requestId;
         this.db.prepare(`INSERT OR IGNORE INTO handoff_attempts(id,runId,role,round,state,environmentId,resume,threadId,turnId,requestId,sessionId,requested,effective,message)
           VALUES (?,?,'grilling',1,'sent',?,'resume_if_available',?,?,?,?,?,?,?)`).run(attemptId,m.runId,m.environmentId,threadId,row.scope.turnId,

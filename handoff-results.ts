@@ -4,7 +4,7 @@ import { type Group, type GroupContext, type Task,prepareGroup,reserveGroup,waiv
 import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
 import type { Manifest } from './handoff-plan-model.ts';
-import { matchCommandEvidence, sameWorkspaceDir, taskCheckCommands } from './handoff-commands.ts';
+import { checkCommandsInMarkdown, checksByPhase, matchCommandEvidence, matchesCheckCommand, sameWorkspaceDir, splitPostPushChecks, taskCheckCommands } from './handoff-commands.ts';
 import {gateFacts,verifyCriteria,verifyOutcome,type GateAttempt} from './handoff-gates.ts';
 import { handoffWorkerHeader, selectFixModel, skillPrefix } from './handoff-settings.ts';
 import { compactReviewDiff, diffStatSummary, reviewVerdict, type ReviewPacket, type SavedReview } from './handoff-review.ts';
@@ -13,7 +13,12 @@ type Attempt={rowid:number;id:string;state:string;threadId:string;turnId:string;
 type Evidence={seq:number;command:string;cwd:string;exitCode:number;outputRef:string;report:{file:string;hash:string}|null};
 export type Rework={source:'verify'|'review'|'owner';candidate:string;reason:string;verify:number;review:number;taskIds?:number[]};
 type CoordinatorReceipt={result:string;candidate:string;planVersion:string;waived:boolean};
-type Receipt={startSnapshot?:string;patch?:string;applied?:boolean;checked?:Evidence[];writeIntent?:boolean;candidate?:string;inCheckoutFix?:boolean};
+type Receipt={startSnapshot?:string;patch?:string;applied?:boolean;checked?:Evidence[];writeIntent?:boolean;candidate?:string;inCheckoutFix?:boolean;allowNoChanges?:boolean};
+const READ_ONLY_VERIFICATION_TASK_RE=/\bread-only\b|сквозн\p{L}*\s+проверк|сравнен\p{L}*\s+с\s+эталон|golden[\s_-]*snapshot|smoke[\s_-]*test|e2e[\s_-]*check|verification[\s_-]*only|только\s+проверк/iu;
+const READ_ONLY_INSPECT_CMD_RE=/^(?:git[ \t]+(?:status|diff|log|rev-parse|branch)\b|ls\b|pwd\b)/;
+function isReadOnlyVerificationTask(t:Task):boolean{
+  return READ_ONLY_VERIFICATION_TASK_RE.test(t.title+'\n'+t.detail);
+}
 type TaskFixRecord={attemptId:string;fixNo:number;tier:'L1'|'L2';model:string;failedCommand:string;exitCode:number;outputRef:string;summary:string};
 type TaskFixHistory={planVersion:string;reworkCandidate:string|null;attempts:TaskFixRecord[]};
 function compactFixSummary(text:string,maxChars=240):string{
@@ -67,6 +72,52 @@ export class HandoffResults {
       const hit=matchCommandEvidence(recorded,command,root);
       return hit?[{seq:hit.seq,command,cwd:root,exitCode:hit.exit,outputRef:a.threadId+'#msg='+hit.seq,report:null}]:[];
     });
+  }
+  /** Reuse BB command execution evidence from a main-checkout coder turn when every required command exited 0 strictly after the coder's last mutation. */
+  private async coderProvenEvidence(coder:Attempt,root:string,commands:string[]):Promise<Evidence[]|null>{
+    if(!coder.threadId||!coder.turnId||!commands.length)return null;
+    try {
+      const recorded:{seq:number;command:string;exit:number}[]=[];
+      let lastMutationSeq=0;
+      let cursor=0;
+      for(;;){
+        const rows=await this.bb.sdk.threads.events.list({threadId:coder.threadId,afterSeq:String(cursor),order:'asc',types:['item/completed'],limit:'100'});
+        for(const row of rows){
+          if(row.type!=='item/completed'||row.scope.kind!=='turn'||row.scope.turnId!==coder.turnId)continue;
+          const item=row.data.item;
+          if(item.type==='fileChange'){
+            lastMutationSeq=Math.max(lastMutationSeq,row.seq);
+            continue;
+          }
+          if(item.type==='toolCall'){
+            lastMutationSeq=Math.max(lastMutationSeq,row.seq);
+            continue;
+          }
+          if(item.type!=='commandExecution'||typeof item.exitCode!=='number'||item.approvalStatus||!['completed','failed'].includes(item.status))continue;
+          const exitCode=item.exitCode;
+          const inRoot=!item.cwd||sameWorkspaceDir(item.cwd,root);
+          const isRequired=inRoot && commands.some(cmd=>matchesCheckCommand(item.command,cmd,root)||Boolean(matchCommandEvidence([{seq:row.seq,command:item.command,exit:exitCode,cwd:item.cwd??root}],cmd,root)));
+          if(isRequired){
+            recorded.push({seq:row.seq,command:item.command,exit:exitCode});
+          } else if(!READ_ONLY_INSPECT_CMD_RE.test(item.command.trim())){
+            lastMutationSeq=Math.max(lastMutationSeq,row.seq);
+          }
+        }
+        if(rows.length<100)break;
+        const last=rows.at(-1)!.seq;if(last<=cursor)return null;cursor=last;
+      }
+      const postMutation=recorded.filter(r=>r.seq>lastMutationSeq);
+      if(!postMutation.length)return null;
+      const matched:Evidence[]=[];
+      for(const command of commands){
+        const hit=matchCommandEvidence(postMutation,command,root);
+        if(!hit||hit.exit!==0)return null;
+        matched.push({seq:hit.seq,command,cwd:root,exitCode:0,outputRef:coder.threadId+'#msg='+hit.seq,report:null});
+      }
+      return matched.length===commands.length?matched:null;
+    } catch {
+      return null;
+    }
   }
   private coordinatorTask(run:HandoffRun) {
     if(run.phase!=='implementing'||run.stopping||this.artifact(run,'execution','rework'))return;
@@ -170,9 +221,10 @@ export class HandoffResults {
     const selected=rework?.taskIds??[t.id];
     const criteria=taskCheckCommands(current,current.tasks.filter(task=>selected.includes(task.id)));
     if(criteria.length!==selected.length)throw new Error('В сохранённом плане не найдены задачи для проверки.');
+    const fallbackChecks=splitPostPushChecks(checkCommandsInMarkdown(checksByPhase(current.verification).verify,true)).local;
     const missing=criteria.find(criterion=>!criterion.commands.length);
-    if(!receipt.checked&&missing)throw new Error('В плане отсутствует исполняемая команда проверки Task '+missing.task.id);
-    const commands=[...new Set(criteria.flatMap(criterion=>criterion.commands))];
+    if(!receipt.checked&&missing&&!fallbackChecks.length)throw new Error('В плане отсутствует исполняемая команда проверки Task '+missing.task.id);
+    const commands=[...new Set(criteria.flatMap(criterion=>criterion.commands.length?criterion.commands:fallbackChecks))];
     if(group.ids.length>1&&!receipt.applied&&coder.environmentId!==run.environmentId){
       const recover=!!receipt.patch;
       try {
@@ -189,7 +241,14 @@ export class HandoffResults {
     if(!group.snapshot)throw new Error('Нет исходного снимка группы для проверки изменений.');
     if(!receipt.checked){
       if(!receipt.candidate){receipt.candidate=await c.capture(m);record();}
-      if(receipt.inCheckoutFix && receipt.startSnapshot && receipt.candidate===receipt.startSnapshot){
+      const existingCheck=attempts.find(a=>a.role==='task_check'&&a.taskId===String(t.id)&&a.rowid>coder.rowid&&a.state!=='cancelled');
+      const coderFacts=!existingCheck && coder.environmentId===run.environmentId
+        ? await this.coderProvenEvidence(coder,c.root,commands)
+        : null;
+      const allowZeroDiff=Boolean(receipt.allowNoChanges)
+        || Boolean(rework && receipt.candidate===rework.candidate && await this.warningOnly(run,m,c,rework))
+        || (isReadOnlyVerificationTask(t) && (!rework || !!coderFacts));
+      if(receipt.inCheckoutFix && receipt.startSnapshot && receipt.candidate===receipt.startSnapshot && !allowZeroDiff){
         const escalated=this.scheduleTaskAutoFix(run,m,t,coder,receipt,c,commands,
           {command:commands[0]??'verification',exitCode:1,outputRef:coder.id},
           'Previous auto-fix attempt made no file changes.',rework);
@@ -197,40 +256,44 @@ export class HandoffResults {
         throw new HandoffAttemptError(coder.id,'Task '+t.id+' не содержит изменений.',!!receipt.applied);
       }
       const delta=await c.diff(run.candidate??group.snapshot,receipt.candidate);
-      if(!delta.files.length && !(rework && receipt.candidate===rework.candidate && await this.warningOnly(run,m,c,rework)))
+      if(!delta.files.length && !allowZeroDiff)
         throw new HandoffAttemptError(coder.id,'Task '+t.id+' не содержит изменений.',!!receipt.applied);
-      const check=attempts.find(a=>a.role==='task_check'&&a.taskId===String(t.id)&&a.rowid>coder.rowid&&a.state!=='cancelled');
-      if(!check){
-        if(!c.settings.coder)throw new Error('Не выбрана модель кодера.');
-        const checkRound=attempts.filter(a=>a.role==='task_check'&&a.taskId===String(t.id)).length+1;
-        this.store.transition(this.event(run,'local_check',coder.id),{reason:null},{role:'task_check',taskId:String(t.id),round:checkRound,
-          selection:c.settings.coder,resume:'resume_if_available',message:[
-            `Verify the result of Task ${t.id} in ${c.root}. Read-only check: preserve code and plan files.`,
-            ...handoffWorkerHeader(run.id, c.root, { readOnly: true }),
-            'Inspect the changes and run each required plan command VERBATIM as its own shell call — WITHOUT pipes (| tail, | grep), WITHOUT redirects (> /tmp/...), and WITHOUT chaining commands via ; or &&, so the BB command log can verify every exit code.',
-            ...commands,
-            ...criteria.map(({task}) => `Task ${task.id} criteria: ${task.detail}`),
-            'Changed files: ' + delta.files.join(', '),
-            c.settings.git
-              ? 'Changed summary (inspect details on demand with git diff / Read):\n' + diffStatSummary(delta.diff, delta.files, 4_000)
-              : (delta.diff.length <= 8_000 ? delta.diff : compactReviewDiff(delta.diff, delta.files, 16_000)),
-            'If a standard report file was written, end your reply with `HANDOFF_REPORT <relative-path>`.',
-          ].join('\n')});
-        return;
+      if(coderFacts){
+        receipt.checked=coderFacts;record();
+      } else {
+        const check=existingCheck;
+        if(!check){
+          if(!c.settings.coder)throw new Error('Не выбрана модель кодера.');
+          const checkRound=attempts.filter(a=>a.role==='task_check'&&a.taskId===String(t.id)).length+1;
+          this.store.transition(this.event(run,'local_check',coder.id),{reason:null},{role:'task_check',taskId:String(t.id),round:checkRound,
+            selection:c.settings.coder,resume:'resume_if_available',message:[
+              `Verify the result of Task ${t.id} in ${c.root}. Read-only check: preserve code and plan files.`,
+              ...handoffWorkerHeader(run.id, c.root, { readOnly: true }),
+              'Inspect the changes and run each required plan command VERBATIM as its own shell call — WITHOUT pipes (| tail, | grep), WITHOUT redirects (> /tmp/...), and WITHOUT chaining commands via ; or &&, so the BB command log can verify every exit code.',
+              ...commands,
+              ...criteria.map(({task}) => `Task ${task.id} criteria: ${task.detail}`),
+              'Changed files: ' + (delta.files.length ? delta.files.join(', ') : '(без изменений файлов в репозитории)'),
+              c.settings.git
+                ? 'Changed summary (inspect details on demand with git diff / Read):\n' + diffStatSummary(delta.diff, delta.files, 4_000)
+                : (delta.diff.length <= 8_000 ? delta.diff : compactReviewDiff(delta.diff, delta.files, 16_000)),
+              'If a standard report file was written, end your reply with `HANDOFF_REPORT <relative-path>`.',
+            ].join('\n')});
+          return;
+        }
+        if(check.state==='failed')throw new HandoffAttemptError(check.id,'Проверка задачи прервана.');
+        if(check.state!=='completed')return;
+        const facts=await this.evidence(check,c.root,commands);
+        if(facts.length!==commands.length)throw new HandoffAttemptError(check.id,'Task '+t.id+': не все команды подтверждены журналом BB.');
+        const output=this.db.prepare('SELECT value FROM handoff_results WHERE attemptId=?').get(check.id) as {value:string};
+        const file=output.value.trimEnd().match(/(?:^|\n)HANDOFF_REPORT ([^\n]+)$/)?.[1];
+        if(file && c.report){
+          let report: Awaited<ReturnType<NonNullable<ResultContext['report']>>>;
+          try { report=await c.report(file); }
+          catch (error) { throw new HandoffAttemptError(check.id, error); }
+          for(const fact of facts)fact.report=report;
+        }
+        receipt.checked=facts;record();
       }
-      if(check.state==='failed')throw new HandoffAttemptError(check.id,'Проверка задачи прервана.');
-      if(check.state!=='completed')return;
-      const facts=await this.evidence(check,c.root,commands);
-      if(facts.length!==commands.length)throw new HandoffAttemptError(check.id,'Task '+t.id+': не все команды подтверждены журналом BB.');
-      const output=this.db.prepare('SELECT value FROM handoff_results WHERE attemptId=?').get(check.id) as {value:string};
-      const file=output.value.trimEnd().match(/(?:^|\n)HANDOFF_REPORT ([^\n]+)$/)?.[1];
-      if(file && c.report){
-        let report: Awaited<ReturnType<NonNullable<ResultContext['report']>>>;
-        try { report=await c.report(file); }
-        catch (error) { throw new HandoffAttemptError(check.id, error); }
-        for(const fact of facts)fact.report=report;
-      }
-      receipt.checked=facts;record();
     }
     const failed=receipt.checked.find(f=>f.exitCode!==0);
     if(failed){

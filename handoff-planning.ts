@@ -1,6 +1,6 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { briefSchema, reportBlock, type Brief, type Destination, type PlanOptions, type Manifest } from './handoff-plan-model.ts';
+import { briefSchema, extractRequestedPlanRef, reportBlock, slugifyPlanTitle, type Brief, type Destination, type PlanOptions, type Manifest } from './handoff-plan-model.ts';
 import { handoffWorkerHeader, parseStoredSettings, skillPrefix, type Settings } from './handoff-settings.ts';
 import { HandoffAttemptError, type HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
@@ -8,6 +8,7 @@ import { threadTag } from './live-updates.ts';
 
 export type PlanningOperations = {
   destination(run: HandoffRun, options: PlanOptions): Promise<Destination>;
+  adoptExisting?(run: HandoffRun, options: PlanOptions, ref: string): Promise<{ destination: Destination; mode: PlanOptions['mode']; slug: string; manifest: Manifest } | null>;
   prepare(run: HandoffRun, options: PlanOptions, destination: Destination): Promise<unknown>;
   load(run: HandoffRun, options: PlanOptions, destination: Destination, brief: Brief): Promise<Manifest>;
 };
@@ -77,8 +78,36 @@ export class HandoffPlanning {
     }
     try {
       if (run.phase === 'grilling') await this.interview(run,settings);
-      else if (!settings.explore && !this.value(run,'planning','packet')) {
-        const brief: Brief = { slug: 'task-' + run.id, goal: run.request.trim() || run.contextRefs[0],
+      else if (!this.value(run,'planning','packet')) {
+        const planRef = extractRequestedPlanRef(run.request);
+        if (planRef && this.ops.adoptExisting) {
+          const fallbackSlug = slugifyPlanTitle(planRef) || ('task-' + run.id.slice(0, 8));
+          const probeOptions: PlanOptions = { runId: run.id, mode: settings.planMode, slug: fallbackSlug, git: settings.git,
+            createBranch: false, baseBranch: settings.baseBranch, prefix: settings.branchPrefix, sourceBranch: run.branch };
+          const adopted = await this.ops.adoptExisting(run, probeOptions, planRef);
+          if (adopted) {
+            const brief: Brief = { slug: adopted.slug, goal: run.request.trim() || planRef,
+              constraints: run.constraints, criteria: [], outOfScope: [], decisions: [], references: [], facts: [],
+              proposals: [], unknowns: [], research: null, reconciliation: false };
+            const adoptedOptions: PlanOptions = { ...probeOptions, mode: adopted.mode, slug: adopted.slug };
+            this.db.transaction(() => {
+              const next = this.store.transition(
+                this.event(run, 'adopt_plan', adopted.destination.entry),
+                { phase: 'plan_ready', base: adopted.destination.base, planVersion: adopted.manifest.version, reason: null },
+                undefined,
+                adopted.destination,
+              );
+              if (next.phase === 'plan_ready' && !next.reason) {
+                this.save(run, 'planning', 'packet', { brief, options: adoptedOptions, destination: adopted.destination });
+                this.save(run, 'plan', adopted.manifest.version, adopted.manifest);
+              }
+            }).immediate();
+            if (run.revision !== this.store.get(run.id).revision) this.bb.rpc.experimental_invalidate([threadTag(threadId)]);
+            return;
+          }
+        }
+        const slug = slugifyPlanTitle(run.request) || ('task-' + run.id.slice(0, 8));
+        const brief: Brief = { slug, goal: run.request.trim() || run.contextRefs[0],
           constraints: run.constraints, criteria: [], outOfScope: [], decisions: [], references: [], facts: [],
           proposals: [], unknowns: [], research: null, reconciliation: false };
         await this.preparePlan(run,settings,brief);

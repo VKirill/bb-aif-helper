@@ -8,7 +8,11 @@ import plugin, { legacyMigrations } from '../server.ts';
 import { HandoffAttemptError, HandoffStore, handoffMigration } from '../handoff-store.ts';
 import { HandoffRuntime } from '../handoff-runtime.ts';
 import { handoffWorkspace } from '../host.ts';
-import { isWorkspaceDriftReason } from '../lib/handoff-recovery.ts';
+import { ACCEPT_NO_CHANGES_COMMENT, handoffRecoveryGuidance, isAcceptNoChangesComment, isWorkspaceDriftReason } from '../lib/handoff-recovery.ts';
+import { extractRequestedPlanRef, slugifyPlanTitle } from '../handoff-plan-model.ts';
+import { resolveExistingPlan } from '../handoff-plan.ts';
+import { matchCommandEvidence, matchesCheckCommand } from '../handoff-commands.ts';
+import { HandoffResults } from '../handoff-results.ts';
 import { snapshot } from './fixtures.ts';
 
 const origin = { threadId: 'owner', projectId: 'project', hostId: 'host', environmentId: 'env', request: '  Второй\nвариант. ',
@@ -1570,4 +1574,161 @@ test('Wave 1 P0-1, P0-2, P1-1 & Variant 1: rebaseline keeps review_base/base and
   assert.equal(deletedRun.phase, 'stopped', 'deleted owner thread must stop active Run');
   const remainingRes = store.db.prepare('SELECT count(*) as c FROM handoff_reservations WHERE runId=?').get(runDel.id) as { c: number };
   assert.equal(remainingRes.c, 0, 'deleted owner thread must release workspace reservations');
+});
+
+test('Handoff 4-point reliability: existing-plan adoption + slugify, 0-diff verification & acceptNoChanges, hung-command stall + relaxed command matching, and coder evidence reuse', async t => {
+  // 1) Readable slugify & existing-plan ref extraction
+  assert.equal(slugifyPlanTitle('Рефакторинг архитектуры модулей'), 'refaktoring-arkhitektury-moduley');
+  assert.equal(slugifyPlanTitle('@Handoff /aif-implement refactor-structured-modules-architecture.md'), 'refactor-structured-modules-architecture');
+  assert.equal(extractRequestedPlanRef('@Handoff /aif-implement refactor-structured-modules-architecture.md'), 'refactor-structured-modules-architecture.md');
+  assert.equal(extractRequestedPlanRef('@Handoff/aif-implement feature-structured-modules-refactor'), 'feature-structured-modules-refactor');
+  assert.equal(extractRequestedPlanRef('.ai-factory/plans/my-plan.md'), '.ai-factory/plans/my-plan.md');
+  assert.equal(extractRequestedPlanRef('Добавь кнопку экспорта'), null);
+
+  // 1b) resolveExistingPlan adopts both full single-file plan and ultra folder plan without creating duplicates
+  const dir = await mkdtemp(join(tmpdir(), 'aif-adopt-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, '.ai-factory/plans/feature-ultra'), { recursive: true });
+  await writeFile(join(dir, '.ai-factory/plans/my-refactor.md'), [
+    '# Рефакторинг',
+    'Branch: main',
+    'Created: 2026-12-08',
+    '## Tasks',
+    '- [ ] Task 1: Базовая настройка.',
+    '  - Files: `src/a.ts`',
+    '- [ ] Task 2: Провести полную сквозную проверку и сравнение с эталоном. (depends on 1)',
+    '  - Files: `scripts/golden.py` (read-only)',
+    '## Definition of Done',
+    '- Verification: `uv run pytest`',
+  ].join('\n'));
+  await writeFile(join(dir, '.ai-factory/plans/feature-ultra/index.md'), [
+    '<!-- aif:plan-mode:ultra -->',
+    '# Ultra Plan',
+    '## Phase Index',
+    '1. [Phase 1](phase-01-core.md) — Tasks 1-1',
+    '## Tasks',
+    '- [ ] Task 1: Core ([details](phase-01-core.md#task-1-core)) — Files: `src/core.ts`',
+    '## Definition of Done',
+    '- Verification: `npm test`',
+  ].join('\n'));
+  await writeFile(join(dir, '.ai-factory/plans/feature-ultra/phase-01-core.md'), [
+    '# Phase 1',
+    '## Task 1: Core',
+    '- Verification: `npm test`',
+    '- Expected: passes',
+  ].join('\n'));
+  const baseOpts = { runId: '00000000-0000-4000-8000-000000000001', mode: 'full' as const, slug: 'my-refactor', git: false, createBranch: false, baseBranch: 'main', prefix: 'feature/', sourceBranch: null };
+  const fullRes = await resolveExistingPlan({ root: dir, options: baseOpts, ref: 'my-refactor.md' });
+  assert.equal(fullRes.found, true, `must adopt existing full plan: ${!fullRes.found ? fullRes.reason : ''}`);
+  if (fullRes.found) {
+    assert.equal(fullRes.mode, 'full');
+    assert.equal(fullRes.destination.adopted, true);
+    assert.equal(fullRes.manifest.tasks.length, 2);
+    assert.deepEqual(fullRes.manifest.tasks[1].dependsOn, [1]);
+  }
+  const ultraRes = await resolveExistingPlan({ root: dir, options: baseOpts, ref: 'feature-ultra' });
+  assert.equal(ultraRes.found, true, 'must adopt existing ultra folder plan even when setting mode is full');
+  if (ultraRes.found) {
+    assert.equal(ultraRes.mode, 'ultra');
+    assert.equal(ultraRes.destination.entry, '.ai-factory/plans/feature-ultra/index.md');
+    assert.equal(ultraRes.manifest.documents.length, 2);
+  }
+
+  // 3a) Relaxed command evidence matching (harmless flags / < /dev/null / CI=1 / passing && chain) while preserving safety
+  assert.equal(matchesCheckCommand('uv run pytest -q', 'uv run pytest'), true);
+  assert.equal(matchesCheckCommand('make ci VENV=.venv < /dev/null', 'make ci VENV=.venv'), true);
+  assert.equal(matchesCheckCommand('CI=1 npm test 2>&1', 'npm test'), true);
+  assert.equal(matchesCheckCommand('npm test 2>&1 | tail -20', 'npm test'), false, 'pipes masking exit code must stay rejected');
+  assert.equal(matchesCheckCommand('npm test && echo extra', 'npm test'), false, 'single-command matcher stays strict');
+  const chainedFacts = [{ seq: 5, command: 'uv run pytest -q && cargo test', exit: 0, cwd: dir }];
+  assert.equal(matchCommandEvidence(chainedFacts, 'uv run pytest', dir)?.seq, 5);
+  assert.equal(matchCommandEvidence(chainedFacts, 'cargo test', dir)?.seq, 5);
+  assert.equal(matchCommandEvidence([{ seq: 6, command: 'uv run pytest && cargo test', exit: 1, cwd: dir }], 'uv run pytest', dir), undefined);
+
+  // 3b) Hung command appears in stall watchdog message
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb, 1_000, 30, 0);
+  const runStall = store.start({ ...origin, threadId: 'parent-stall-cmd', messageId: 'msg-stall-cmd' });
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'10','{}')").run(runStall.id);
+  store.transition({ runId: runStall.id, eventId: 'st-d', phase: runStall.phase, revision: runStall.revision, decision: 'dispatch', basis: 'coder' }, {}, { ...effect, taskId: '10' });
+  const attStall = runtime.attempts(runStall.id)[0];
+  const msgStall = (store.db.prepare('SELECT message FROM handoff_attempts WHERE id=?').get(attStall.id) as { message: string }).message;
+  store.db.prepare("UPDATE handoff_attempts SET state='sent', threadId='thr-stall-cmd' WHERE id=?").run(attStall.id);
+  let stallStatus: 'active' | 'idle' = 'active';
+  h.harness.sdk.stub('threads.get', () => makeThreadResponse({ id: 'thr-stall-cmd', providerId: 'codex', projectId: origin.projectId, parentThreadId: 'parent-stall-cmd', environmentId: origin.environmentId, status: stallStatus, runtime: { displayStatus: stallStatus } }));
+  h.harness.sdk.stub('threads.stop', () => { stallStatus = 'idle'; return { ok: true }; });
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  const oldTs = Date.now() - 20 * 60_000;
+  h.harness.sdk.stub('threads.events.list', ({ types }: { types?: string[] }) => {
+    if (types?.includes('item/started')) {
+      return [
+        { seq: 10, createdAt: oldTs + 500, type: 'item/started', scope: { kind: 'turn', turnId: 't-hung' }, data: { item: { id: 'cmd-1', type: 'commandExecution', command: 'make ci VENV=.venv' } } },
+      ];
+    }
+    return [
+      { seq: 1, createdAt: oldTs, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'req-h', input: [{ type: 'text', text: msgStall }], execution: { model: effect.selection.model, reasoningLevel: effect.selection.reasoningLevel } } },
+      { seq: 2, createdAt: oldTs + 100, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 't-hung' }, data: { clientRequestId: 'req-h', providerThreadId: 's-h' } },
+    ];
+  });
+  await runtime.sweep();
+  const stallRec = store.recovery(store.get(runStall.id));
+  assert.ok(stallRec && stallRec.reason.includes('make ci VENV=.venv'), `expected hung command in stall reason, got: ${stallRec?.reason}`);
+
+  // 2 & 4) Coder proven BB command evidence skips redundant task_check, stale evidence before fileChange does NOT, and 0-diff verification / acceptNoChanges works
+  const guidance = handoffRecoveryGuidance('Task 21 не содержит изменений.', 'implementing', '21', { isRecovery: true });
+  assert.equal(guidance.options[0].id, 'accept-no-changes');
+  assert.equal(guidance.options[0].mode, 'instant_resume');
+  assert.equal(isAcceptNoChangesComment(ACCEPT_NO_CHANGES_COMMENT), true);
+
+  const results = new HandoffResults(store, h.bb);
+  const runEv = store.start({ ...origin, threadId: 'parent-ev', messageId: 'msg-ev' });
+  const planManifest = fullRes.found ? fullRes.manifest : (() => { throw new Error('expected fullRes'); })();
+  store.transition(
+    { runId: runEv.id, eventId: 'ev-impl', phase: runEv.phase, revision: runEv.revision, decision: 'impl', basis: 'test' },
+    { phase: 'implementing', planVersion: planManifest.version, taskId: '1' },
+    undefined,
+    { checkout: dir, artifact: join(dir, '.ai-factory/plans/my-refactor.md'), exists: true, adopted: true },
+  );
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'plan',?,?)").run(runEv.id, planManifest.version, JSON.stringify(planManifest));
+  store.db.prepare("INSERT INTO handoff_versions VALUES (?,'execution','group',?)").run(runEv.id, JSON.stringify({ ids: [1, 2], sha: null, root: dir, snapshot: 'snap-0', sequential: true, reason: null }));
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,'1','{}'),(?,'2','{}')").run(runEv.id, runEv.id);
+  store.db.prepare(`INSERT INTO handoff_attempts (id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,turnId,message) VALUES
+    ('c-ev-1',?,'coder','1',1,'completed','{}',?,'never','thr-c-ev-1','turn-c1','msg')`).run(runEv.id, origin.environmentId);
+  let curManifest = planManifest;
+  const ctx = {
+    root: dir,
+    settings: { coder: effect.selection, git: false, fixLimit: 0, parallel: 1 } as any,
+    brief: {},
+    read: async () => curManifest,
+    write: async (m: typeof planManifest, docs: typeof planManifest.documents) => {
+      curManifest = { ...m, version: m.version + '-next', documents: docs, tasks: m.tasks.map(t => docs[0].text.includes(`[x] Task ${t.id}:`) ? { ...t, done: true } : t) };
+      return curManifest;
+    },
+    capture: async () => 'snap-1',
+    diff: async () => ({ files: ['src/a.ts'], diff: '+a' }),
+    patch: async () => ({ id: 'p' }),
+    apply: async () => ({}),
+  };
+
+  // Case 4a: coder ran fileChange (seq 1) THEN uv run pytest -q exit 0 (seq 2) -> skips task_check!
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'item/completed', scope: { kind: 'turn', turnId: 'turn-c1' }, data: { item: { type: 'fileChange', status: 'completed' } } },
+    { seq: 2, type: 'item/completed', scope: { kind: 'turn', turnId: 'turn-c1' }, data: { item: { type: 'commandExecution', command: 'uv run pytest -q', exitCode: 0, status: 'completed', cwd: dir } } },
+  ]);
+  await results.advance(store.get(runEv.id), ctx);
+  const checksAfterProven = store.db.prepare("SELECT count(*) as c FROM handoff_attempts WHERE runId=? AND role='task_check'").get(runEv.id) as { c: number };
+  assert.equal(checksAfterProven.c, 0, 'proven post-mutation coder command evidence must skip redundant task_check');
+  assert.equal(curManifest.tasks[0].done, true, 'Task 1 must complete directly using proven coder evidence');
+
+  // Case 2a: Task 2 is a read-only verification task with 0 repo diff + proven coder command evidence -> completes without pausing!
+  store.db.prepare(`INSERT INTO handoff_attempts (id,runId,role,taskId,round,state,requested,environmentId,resume,threadId,turnId,message) VALUES
+    ('c-ev-2',?,'coder','2',1,'completed','{}',?,'never','thr-c-ev-2','turn-c2','msg')`).run(runEv.id, origin.environmentId);
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'item/completed', scope: { kind: 'turn', turnId: 'turn-c2' }, data: { item: { type: 'commandExecution', command: 'uv run pytest', exitCode: 0, status: 'completed', cwd: dir } } },
+  ]);
+  await results.advance(store.get(runEv.id), { ...ctx, diff: async () => ({ files: [], diff: '' }) });
+  assert.equal(curManifest.tasks[1].done, true, 'read-only verification Task 2 with 0 repo diff and passing evidence must complete without false pause');
 });

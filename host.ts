@@ -4,7 +4,7 @@ import { checkpointGroup } from './handoff-checkpoint.ts';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { handoffWorkspace, resolveSkillFile } from './handoff-workspace.ts';
-import { planDestination, preparePlanBranch, loadManifest, updatePlanBundle } from './handoff-plan.ts';
+import { planDestination, resolveExistingPlan, preparePlanBranch, loadManifest, updatePlanBundle } from './handoff-plan.ts';
 import { experimental_defineHostEntry } from '@get-bb/plugin-sdk';
 import type { ExperimentalHostRpcContext, ExperimentalHostWatchEvent } from '@get-bb/plugin-sdk';
 import { hostContract, hostSignals } from './contract.ts';
@@ -92,7 +92,7 @@ export default experimental_defineHostEntry({
     },
     markPlanVerified: input => markPlanVerified(input),
     createWorktree: input => createWorktree(input),
-    planDestination, preparePlanBranch, loadManifest: input => loadManifest(input), updatePlanBundle,
+    planDestination, resolveExistingPlan, preparePlanBranch, loadManifest: input => loadManifest(input), updatePlanBundle,
     commitCandidate:input=>commitCandidate(input),
     reviewHelper,
     saveTaskReport:input=>saveTaskReport(input),
