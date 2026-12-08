@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
 import Database from "better-sqlite3";
 import {
   classifyByHttpStatus,
@@ -50,10 +52,11 @@ async function setupDbForErrorTests(t: test.TestContext) {
   });
 
   initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  const testRootPath = path.join(os.tmpdir(), "err-test");
   bindProject({
     projectId: "proj-err-test",
     hostId: "host-local",
-    rootPath: "/tmp/err-test",
+    rootPath: testRootPath,
     pathFlavor: process.platform === "win32" ? "win32" : "posix",
   });
   setHandoffHostClient({
@@ -62,7 +65,7 @@ async function setupDbForErrorTests(t: test.TestContext) {
       return handler(input) as never;
     },
   });
-  const project = createProject({ name: "Error Test", rootPath: "/tmp/err-test" });
+  const project = createProject({ name: "Error Test", rootPath: testRootPath });
   assert.ok(project);
   const task = await createTask({ projectId: project.id, title: "Err Task", description: "Desc" });
   assert.ok(task);
