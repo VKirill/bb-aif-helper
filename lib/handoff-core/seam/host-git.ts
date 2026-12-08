@@ -7,6 +7,7 @@ import type {
 } from "../shared/gitIsolation.js";
 import { callHost } from "./host-client.js";
 import type { HwaGitStatus } from "./host-contract.js";
+import { resolveGitOverride, toHostGitOverride } from "./settings-overlay.js";
 
 export {
   BranchIsolationError,
@@ -57,12 +58,20 @@ export function describeDirtyWorkingTree(projectRoot: string): Promise<string | 
   return callHost("hwaDescribeDirtyWorkingTree", projectRoot, { projectRoot });
 }
 
-export function projectUsesSharedBranchIsolation(projectRoot: string): Promise<boolean> {
-  return callHost("hwaProjectUsesSharedBranchIsolation", projectRoot, { projectRoot });
+export async function projectUsesSharedBranchIsolation(projectRoot: string): Promise<boolean> {
+  const gitOverride = toHostGitOverride(await resolveGitOverride({ projectRoot }));
+  return callHost("hwaProjectUsesSharedBranchIsolation", projectRoot, {
+    projectRoot,
+    ...(gitOverride ? { gitOverride } : {}),
+  });
 }
 
-export function projectSupportsTaskWorktrees(projectRoot: string): Promise<boolean> {
-  return callHost("hwaProjectSupportsTaskWorktrees", projectRoot, { projectRoot });
+export async function projectSupportsTaskWorktrees(projectRoot: string): Promise<boolean> {
+  const gitOverride = toHostGitOverride(await resolveGitOverride({ projectRoot }));
+  return callHost("hwaProjectSupportsTaskWorktrees", projectRoot, {
+    projectRoot,
+    ...(gitOverride ? { gitOverride } : {}),
+  });
 }
 
 export async function assertWorkingTreeClean(
@@ -89,7 +98,13 @@ export async function validateBranchName(
 export async function ensureFeatureBranch(
   input: EnsureFeatureBranchInput,
 ): Promise<EnsureFeatureBranchResult> {
-  const res = await callHost("hwaEnsureFeatureBranch", input.projectRoot, input);
+  const gitOverride =
+    input.gitOverride ??
+    toHostGitOverride(await resolveGitOverride({ taskId: input.taskId, projectRoot: input.projectRoot }));
+  const res = await callHost("hwaEnsureFeatureBranch", input.projectRoot, {
+    ...input,
+    ...(gitOverride ? { gitOverride } : {}),
+  });
   return {
     action: res.action,
     branchName: res.branchName,
@@ -106,7 +121,13 @@ export async function restorePersistedBranch(
 export async function ensureTaskWorktree(
   input: EnsureTaskWorktreeInput,
 ): Promise<EnsureTaskWorktreeResult> {
-  const res = await callHost("hwaEnsureTaskWorktree", input.projectRoot, input);
+  const gitOverride =
+    input.gitOverride ??
+    toHostGitOverride(await resolveGitOverride({ taskId: input.taskId, projectRoot: input.projectRoot }));
+  const res = await callHost("hwaEnsureTaskWorktree", input.projectRoot, {
+    ...input,
+    ...(gitOverride ? { gitOverride } : {}),
+  });
   return {
     action: res.action,
     branchName: res.branchName,

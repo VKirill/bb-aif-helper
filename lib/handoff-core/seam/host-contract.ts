@@ -8,6 +8,18 @@ const defineRpcContract: typeof DefineRpcContract = (contract) => contract;
 const pathSchema = z.string().min(1).max(4096);
 const projectRootInputSchema = z.object({ projectRoot: pathSchema }).strict();
 
+export const hwaGitOverrideSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    base_branch: z.string().min(1).optional(),
+    create_branches: z.boolean().optional(),
+    branch_prefix: z.string().optional(),
+    skip_push_after_commit: z.boolean().optional(),
+    strict_base_update: z.boolean().optional(),
+  })
+  .strict();
+export type HwaGitOverride = z.infer<typeof hwaGitOverrideSchema>;
+
 export const dirtyFileEntrySchema = z.object({
   path: z.string(),
   staged: z.boolean(),
@@ -186,12 +198,22 @@ export const hwaHostContract = defineRpcContract({
     experimental_retryable: true,
   },
   hwaProjectUsesSharedBranchIsolation: {
-    input: projectRootInputSchema,
+    input: z
+      .object({
+        projectRoot: pathSchema,
+        gitOverride: hwaGitOverrideSchema.optional(),
+      })
+      .strict(),
     output: hwaResultSchema(z.boolean()),
     experimental_retryable: true,
   },
   hwaProjectSupportsTaskWorktrees: {
-    input: projectRootInputSchema,
+    input: z
+      .object({
+        projectRoot: pathSchema,
+        gitOverride: hwaGitOverrideSchema.optional(),
+      })
+      .strict(),
     output: hwaResultSchema(z.boolean()),
     experimental_retryable: true,
   },
@@ -233,6 +255,7 @@ export const hwaHostContract = defineRpcContract({
         title: z.string(),
         explicitBranchName: z.string().nullable().optional(),
         switchOnly: z.boolean().optional(),
+        gitOverride: hwaGitOverrideSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(hwaEnsureFeatureBranchResultSchema),
@@ -257,6 +280,7 @@ export const hwaHostContract = defineRpcContract({
         title: z.string(),
         explicitBranchName: z.string().nullable().optional(),
         explicitWorktreePath: z.string().nullable().optional(),
+        gitOverride: hwaGitOverrideSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(hwaEnsureTaskWorktreeResultSchema),

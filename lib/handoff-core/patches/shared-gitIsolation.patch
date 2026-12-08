@@ -1,6 +1,22 @@
 --- a/packages/shared/src/gitIsolation.ts
 +++ b/lib/handoff-core/shared/gitIsolation.ts
-@@ -126,6 +126,7 @@
+@@ -55,6 +55,7 @@
+   title: string;
+   explicitBranchName?: string | null;
+   switchOnly?: boolean;
++  gitOverride?: Partial<AifProjectGit>;
+ }
+ 
+ export interface EnsureFeatureBranchResult {
+@@ -69,6 +70,7 @@
+   title: string;
+   explicitBranchName?: string | null;
+   explicitWorktreePath?: string | null;
++  gitOverride?: Partial<AifProjectGit>;
+ }
+ 
+ export interface EnsureTaskWorktreeResult {
+@@ -126,6 +128,7 @@
      cwd,
      encoding: "utf8",
      stdio: ["ignore", "pipe", "pipe"],
@@ -8,3 +24,82 @@
    };
    try {
      const stdout = execFileSync("git", args, options);
+@@ -289,8 +292,12 @@
+   }
+ }
+ 
+-function resolveGitConfig(projectRoot: string): AifProjectGit {
+-  return getProjectConfig(projectRoot).git;
++function resolveGitConfig(
++  projectRoot: string,
++  gitOverride?: Partial<AifProjectGit>,
++): AifProjectGit {
++  const base = getProjectConfig(projectRoot).git;
++  return gitOverride ? { ...base, ...gitOverride } : base;
+ }
+ 
+ function hasProjectConfigFile(projectRoot: string): boolean {
+@@ -434,13 +441,19 @@
+   });
+ }
+ 
+-export function projectUsesSharedBranchIsolation(projectRoot: string): boolean {
+-  const config = resolveGitConfig(projectRoot);
++export function projectUsesSharedBranchIsolation(
++  projectRoot: string,
++  gitOverride?: Partial<AifProjectGit>,
++): boolean {
++  const config = resolveGitConfig(projectRoot, gitOverride);
+   return config.enabled && config.create_branches && isGitRepo(projectRoot);
+ }
+ 
+-export function projectSupportsTaskWorktrees(projectRoot: string): boolean {
+-  return projectUsesSharedBranchIsolation(projectRoot);
++export function projectSupportsTaskWorktrees(
++  projectRoot: string,
++  gitOverride?: Partial<AifProjectGit>,
++): boolean {
++  return projectUsesSharedBranchIsolation(projectRoot, gitOverride);
+ }
+ 
+ function copyPathIfExists(source: string, destination: string): void {
+@@ -537,8 +550,8 @@
+ }
+ 
+ export function ensureTaskWorktree(input: EnsureTaskWorktreeInput): EnsureTaskWorktreeResult {
+-  const { projectRoot, taskId, title, explicitBranchName, explicitWorktreePath } = input;
+-  const config = resolveGitConfig(projectRoot);
++  const { projectRoot, taskId, title, explicitBranchName, explicitWorktreePath, gitOverride } = input;
++  const config = resolveGitConfig(projectRoot, gitOverride);
+ 
+   if (!config.enabled) {
+     return { action: "skipped", branchName: null, worktreePath: null, reason: "git.enabled=false" };
+@@ -585,7 +598,7 @@
+   const resolvedBaseBranch = resolveBaseBranch(
+     projectRoot,
+     config.base_branch,
+-    hasProjectConfigFile(projectRoot),
++    hasProjectConfigFile(projectRoot) || Boolean(gitOverride?.base_branch),
+   );
+   const baseRef = resolvedBaseBranch.createFromRemote
+     ? `origin/${resolvedBaseBranch.branchName}`
+@@ -630,8 +643,8 @@
+ }
+ 
+ export function ensureFeatureBranch(input: EnsureFeatureBranchInput): EnsureFeatureBranchResult {
+-  const { projectRoot, title, explicitBranchName, taskId, switchOnly } = input;
+-  const config = resolveGitConfig(projectRoot);
++  const { projectRoot, title, explicitBranchName, taskId, switchOnly, gitOverride } = input;
++  const config = resolveGitConfig(projectRoot, gitOverride);
+ 
+   if (!config.enabled) {
+     return { action: "skipped", branchName: null, reason: "git.enabled=false" };
+@@ -690,7 +703,7 @@
+   const resolvedBaseBranch = resolveBaseBranch(
+     projectRoot,
+     config.base_branch,
+-    hasProjectConfigFile(projectRoot),
++    hasProjectConfigFile(projectRoot) || Boolean(gitOverride?.base_branch),
+   );
+   const baseBranch = resolvedBaseBranch.branchName;
+   if (current !== baseBranch) {

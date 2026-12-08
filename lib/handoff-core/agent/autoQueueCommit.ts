@@ -12,6 +12,7 @@ import {
 } from "@aif/shared";
 import { executeSubagentQuery } from "./subagentQuery.js";
 import { StageManualBlockError } from "./stageErrorHandler.js";
+import { resolveGitOverride } from "../seam/settings-overlay.js";
 
 const log = logger("auto-queue-commit");
 const PROJECT_SCOPE_APPEND =
@@ -114,8 +115,16 @@ export async function ensureAutoQueueTaskCommit(input: {
     return { status: task.autoQueueCommitStatus, commitSha: null };
   }
 
+  const gitOverride = await resolveGitOverride({
+    taskId: task.id,
+    projectRoot: input.projectRoot,
+  });
+  if (gitOverride && !gitOverride.enabled) {
+    return { status: "not_applicable", commitSha: null };
+  }
+  const uiAutoCommit = Boolean(gitOverride && gitOverride.enabled && gitOverride.commitMode !== "none");
   const autoQueueEnabled = getAutoQueueMode(task.projectId);
-  if (!autoQueueEnabled && task.autoQueueCommitStatus == null) {
+  if (!autoQueueEnabled && !uiAutoCommit && task.autoQueueCommitStatus == null) {
     return { status: "not_required", commitSha: null };
   }
 
@@ -174,7 +183,8 @@ export async function ensureAutoQueueTaskCommit(input: {
     updatedAt: new Date().toISOString(),
   });
 
-  const prompt = buildCommitPrompt(false);
+  const shouldPush = gitOverride?.commitMode === "commit_and_push";
+  const prompt = buildCommitPrompt(shouldPush);
   const workflowSpec = createRuntimeWorkflowSpec({
     workflowKind: "commit",
     prompt,

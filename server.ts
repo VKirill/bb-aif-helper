@@ -1582,6 +1582,136 @@ export default async function plugin(bb: BbPluginApi) {
         useSubagents: bundle.effective.useSubagents,
       };
     },
+    resolveVerifyMaxFixAttempts: async (taskId) => {
+      const task = findTaskById(taskId);
+      const taskCtx = handoffCore.threadBridge.resolveTaskThreadContext(taskId);
+      const binding = task ? getProjectBinding(task.projectId) : null;
+      const bbProjectId = taskCtx?.projectId ?? binding?.bbProjectId ?? '';
+      const hostId = taskCtx?.hostId ?? binding?.hostId ?? null;
+      const rootPath = taskCtx?.rootPath ?? binding?.rootPath ?? null;
+      const parentThreadId = taskCtx?.parentThreadId ?? null;
+
+      let scopeKey = bbProjectId ? projectScopeKey(bbProjectId) : '';
+      let sectionId: string | null = null;
+      if (parentThreadId) {
+        sectionId = threadSectionIds.get(parentThreadId) ?? null;
+        if (!sectionId) {
+          const parentThread = await bb.sdk.threads.get({ threadId: parentThreadId }).catch(() => null);
+          sectionId = parentThread?.sectionId ?? null;
+        }
+      }
+      if (bbProjectId) {
+        const proj = await bb.sdk.projects.get({ projectId: bbProjectId }).catch(() => null);
+        const sources = proj?.sources?.map(s => ({ hostId: s.hostId, path: s.path })) ?? null;
+        const resolvedScope = resolveCanonicalScope({ projectId: bbProjectId, hostId, path: rootPath, sectionId }, sources);
+        scopeKey =
+          resolvedScope.projectId === 'proj_personal' && resolvedScope.scopeLevel === 'project' && hostId && rootPath
+            ? folderScopeKey(resolvedScope.projectId, hostId, rootPath)
+            : resolvedScope.scopeKey;
+      }
+
+      const globalProfile = readStoredProfile(db, 'global', ['']);
+      const projectKeys = bbProjectId
+        ? (scopeKey === projectScopeKey(bbProjectId)
+            ? [scopeKey, bbProjectId]
+            : [scopeKey, projectScopeKey(bbProjectId), bbProjectId])
+        : [];
+      const projectProfile = bbProjectId ? readStoredProfile(db, 'project', projectKeys) : {};
+      const preTaskKey = parentThreadId
+        ? (() => {
+            const b = handoffCore.threadBridge.view(parentThreadId);
+            return b.activation ? `thread:${parentThreadId}:${b.activation}` : `thread:${parentThreadId}`;
+          })()
+        : null;
+      const taskProfile = preTaskKey
+        ? promotePreTaskProfile(db, preTaskKey, taskId)
+        : readStoredProfile(db, 'task', [taskId]);
+
+      const effective = resolveEffectiveSettings({
+        global: globalProfile,
+        project: projectProfile,
+        task: taskProfile,
+      });
+      return effective.verifyMaxFixAttempts;
+    },
+    resolveGitOverride: async ({ taskId, projectRoot }) => {
+      const task = taskId ? findTaskById(taskId) : undefined;
+      const taskCtx = taskId ? handoffCore.threadBridge.resolveTaskThreadContext(taskId) : null;
+      const binding = task
+        ? getProjectBinding(task.projectId)
+        : (() => {
+            const row = db
+              .prepare('SELECT project_id FROM aifh_project_bindings WHERE root_key = ? LIMIT 1')
+              .get(canonicalCheckoutKey(projectRoot)) as { project_id: string } | undefined;
+            return row ? getProjectBinding(row.project_id) : null;
+          })();
+
+      const bbProjectId = taskCtx?.projectId ?? binding?.bbProjectId ?? '';
+      const hostId = taskCtx?.hostId ?? binding?.hostId ?? null;
+      const rootPath = taskCtx?.rootPath ?? binding?.rootPath ?? projectRoot;
+      const parentThreadId = taskCtx?.parentThreadId ?? null;
+
+      let scopeKey = bbProjectId ? projectScopeKey(bbProjectId) : '';
+      let sectionId: string | null = null;
+      if (parentThreadId) {
+        sectionId = threadSectionIds.get(parentThreadId) ?? null;
+        if (!sectionId) {
+          const parentThread = await bb.sdk.threads.get({ threadId: parentThreadId }).catch(() => null);
+          sectionId = parentThread?.sectionId ?? null;
+        }
+      }
+      if (bbProjectId) {
+        const proj = await bb.sdk.projects.get({ projectId: bbProjectId }).catch(() => null);
+        const sources = proj?.sources?.map(s => ({ hostId: s.hostId, path: s.path })) ?? null;
+        const resolvedScope = resolveCanonicalScope({ projectId: bbProjectId, hostId, path: rootPath, sectionId }, sources);
+        scopeKey =
+          resolvedScope.projectId === 'proj_personal' && resolvedScope.scopeLevel === 'project' && hostId && rootPath
+            ? folderScopeKey(resolvedScope.projectId, hostId, rootPath)
+            : resolvedScope.scopeKey;
+      }
+
+      const globalProfile = readStoredProfile(db, 'global', ['']);
+      const projectKeys = bbProjectId
+        ? (scopeKey === projectScopeKey(bbProjectId)
+            ? [scopeKey, bbProjectId]
+            : [scopeKey, projectScopeKey(bbProjectId), bbProjectId])
+        : [];
+      const projectProfile = bbProjectId ? readStoredProfile(db, 'project', projectKeys) : {};
+      const preTaskKey = parentThreadId
+        ? (() => {
+            const b = handoffCore.threadBridge.view(parentThreadId);
+            return b.activation ? `thread:${parentThreadId}:${b.activation}` : `thread:${parentThreadId}`;
+          })()
+        : null;
+      const taskProfile = taskId
+        ? (preTaskKey ? promotePreTaskProfile(db, preTaskKey, taskId) : readStoredProfile(db, 'task', [taskId]))
+        : {};
+
+      if (isGitInherited(globalProfile) && isGitInherited(projectProfile) && isGitInherited(taskProfile)) {
+        return null;
+      }
+
+      const cfgRes = rootPath && hostId
+        ? await host.call('hwaGetProjectConfig', { projectRoot: rootPath }, { hostId }).catch(() => null)
+        : null;
+      const projectConfigLayer = cfgRes?.ok ? projectConfigToHandoffLayer(cfgRes.value) : null;
+
+      const effective = resolveEffectiveSettings({
+        global: globalProfile,
+        projectConfig: projectConfigLayer,
+        project: projectProfile,
+        task: taskProfile,
+      });
+
+      return {
+        enabled: effective.git,
+        base_branch: effective.baseBranch,
+        branch_prefix: effective.branchPrefix,
+        create_branches: effective.createBranches,
+        skip_push_after_commit: effective.commitMode !== 'commit_and_push',
+        commitMode: effective.commitMode,
+      };
+    },
     resolveSkillFile: async ({ hostId, root, skill }) => {
       const res = await host.call('resolveSkillFile', { root, skill }, { hostId }).catch(() => null);
       return res?.path ? { path: res.path } : null;

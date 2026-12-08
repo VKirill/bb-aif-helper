@@ -5,6 +5,7 @@ import { assertCurrentBranch, getCurrentBranch, restorePersistedBranch } from ".
 import { logActivity } from "../hooks.js";
 import { StageManualBlockError } from "../stageErrorHandler.js";
 import { executeSubagentQuery } from "../subagentQuery.js";
+import { resolveVerifyMaxFixAttemptsOverride } from "../../seam/settings-overlay.js";
 
 const log = logger("verifier");
 
@@ -96,7 +97,8 @@ export async function runVerifier(taskId: string, projectRoot: string): Promise<
 
   const project = findProjectById(task.projectId);
   const sidecarBudget = project?.reviewSidecarMaxBudgetUsd ?? null;
-  const maxFixAttempts = getEnv().AGENT_VERIFY_MAX_FIX_ATTEMPTS;
+  const maxFixAttempts =
+    (await resolveVerifyMaxFixAttemptsOverride(taskId)) ?? getEnv().AGENT_VERIFY_MAX_FIX_ATTEMPTS;
   const verifySlashCommand = "/aif-verify";
   const verificationScope = `IMPORTANT: Your working directory is ${projectRoot}
 All file reads, searches, and verification commands must stay within this directory. Do NOT navigate to parent directories or other projects.`;

@@ -967,9 +967,20 @@ test('HandoffSettingsForm respects granular permissions flags, shows lockReason,
       assert.equal(btn.disabled, true);
     }
 
+    fireEvent.click(cycle.getByRole('button', { name: /^Explore/ }));
+    assert.equal(cycle.queryByRole('button', { name: 'Модель исследования' }), null, 'Explore must not render a dead model picker');
+    assert.ok(
+      cycle.getByText(/выполняются прямо в текущем чате на выбранной в нём модели/),
+      'Explore must explain that it runs in the current chat on its selected model',
+    );
+
     fireEvent.click(cycle.getByRole('button', { name: /^Improve/ }));
     const improveToggle = cycle.getByRole('checkbox', { name: /Включить Improve/ }) as HTMLInputElement;
     assert.equal(improveToggle.disabled, true);
+    assert.ok(
+      cycle.getByRole('checkbox', { name: /Субагенты на этапах цикла/ }),
+      'useSubagents toggle must accurately describe full-cycle subagents',
+    );
 
     fireEvent.click(cycle.getByRole('button', { name: /^Git/ }));
     const gitGroup = within(cycle.getByRole('group', { name: 'Источник настроек Git' }));

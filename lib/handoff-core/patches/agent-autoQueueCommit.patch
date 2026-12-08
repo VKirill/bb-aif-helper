@@ -1,6 +1,14 @@
 --- a/packages/agent/src/autoQueueCommit.ts
 +++ b/lib/handoff-core/agent/autoQueueCommit.ts
-@@ -62,14 +62,14 @@
+@@ -12,6 +12,7 @@
+ } from "@aif/shared";
+ import { executeSubagentQuery } from "./subagentQuery.js";
+ import { StageManualBlockError } from "./stageErrorHandler.js";
++import { resolveGitOverride } from "../seam/settings-overlay.js";
+ 
+ const log = logger("auto-queue-commit");
+ const PROJECT_SCOPE_APPEND =
+@@ -62,14 +63,14 @@
    throw new StageManualBlockError(reason);
  }
  
@@ -18,7 +26,22 @@
  }
  
  function reconcileCleanTree(input: {
-@@ -120,20 +120,20 @@
+@@ -114,26 +115,34 @@
+     return { status: task.autoQueueCommitStatus, commitSha: null };
+   }
+ 
++  const gitOverride = await resolveGitOverride({
++    taskId: task.id,
++    projectRoot: input.projectRoot,
++  });
++  if (gitOverride && !gitOverride.enabled) {
++    return { status: "not_applicable", commitSha: null };
++  }
++  const uiAutoCommit = Boolean(gitOverride && gitOverride.enabled && gitOverride.commitMode !== "none");
+   const autoQueueEnabled = getAutoQueueMode(task.projectId);
+-  if (!autoQueueEnabled && task.autoQueueCommitStatus == null) {
++  if (!autoQueueEnabled && !uiAutoCommit && task.autoQueueCommitStatus == null) {
+     return { status: "not_required", commitSha: null };
    }
  
    const executionRoot = task.worktreePath ?? input.projectRoot;
@@ -42,7 +65,7 @@
    const baseSha = task.autoQueueCommitStatus == null ? currentSha : task.autoQueueCommitBaseSha;
    if (task.autoQueueCommitStatus == null) {
      setTaskFields(task.id, {
-@@ -146,7 +146,7 @@
+@@ -146,7 +155,7 @@
      });
    }
  
@@ -51,7 +74,17 @@
    log.info(
      {
        taskId: task.id,
-@@ -215,7 +215,7 @@
+@@ -174,7 +183,8 @@
+     updatedAt: new Date().toISOString(),
+   });
+ 
+-  const prompt = buildCommitPrompt(false);
++  const shouldPush = gitOverride?.commitMode === "commit_and_push";
++  const prompt = buildCommitPrompt(shouldPush);
+   const workflowSpec = createRuntimeWorkflowSpec({
+     workflowKind: "commit",
+     prompt,
+@@ -215,7 +225,7 @@
  
    if (task.branchName && !task.isFix) {
      try {
@@ -60,7 +93,7 @@
      } catch (err) {
        return blockForCommitFailure(
          task.id,
-@@ -225,11 +225,14 @@
+@@ -225,11 +235,14 @@
      }
    }
  

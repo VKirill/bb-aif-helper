@@ -43,6 +43,7 @@ import { configureHandoffEnv, resetHandoffEnv } from "../lib/handoff-core/seam/e
 import { setHandoffHostClient } from "../lib/handoff-core/seam/host-client.ts";
 import { hwaHandlers } from "../lib/handoff-core/seam/host-handlers.ts";
 import { setHandoffLogSink } from "../lib/handoff-core/seam/log-sink.ts";
+import { setHandoffRuntimeSettingsResolver } from "../lib/handoff-core/seam/settings-overlay.ts";
 import { setBbRuntimeAdapterDeps } from "../lib/handoff-core/seam/runtime-bootstrap.ts";
 import { unbindDb } from "../lib/handoff-core/shared/db.ts";
 
@@ -811,6 +812,33 @@ test("runVerifier runs /aif-verify FAIL -> /aif-fix -> /aif-verify PASS remediat
       err instanceof StageManualBlockError &&
       err.blockedReason.includes("Remediation limit (1) reached"),
   );
+});
+
+test("runVerifier honors per-task verifyMaxFixAttempts override from Handoff UI settings (including 0 = no auto-fix)", async (t) => {
+  const { project, projectRoot, spawnedCalls } = setupStageEnv(t, [
+    { type: "ok", text: BLOCKING_VERIFY },
+  ]);
+  t.after(() => setHandoffRuntimeSettingsResolver(null));
+  setHandoffRuntimeSettingsResolver({
+    resolveVerifyMaxFixAttempts: () => 0,
+  });
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Zero Fix Limit",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(task);
+
+  await assert.rejects(
+    () => runVerifier(task.id, projectRoot),
+    (err) =>
+      err instanceof StageManualBlockError &&
+      err.blockedReason.includes("Remediation limit (0) reached"),
+  );
+  assert.equal(spawnedCalls.length, 1, "must not spawn /aif-fix when verifyMaxFixAttempts=0");
+  assert.ok(spawnedCalls[0]!.promptText.startsWith("/aif-verify"));
 });
 
 // ---------------------------------------------------------------------------

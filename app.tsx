@@ -1379,13 +1379,12 @@ function StageModelRow({
   );
 }
 
-function ResearchControls({ value, environmentId, hostId = null, thread = false, disabled = false, change }: {
-  value: Research; environmentId: string | null; hostId?: string | null; thread?: boolean; disabled?: boolean; change: (patch: Partial<Research>) => void;
+function ResearchControls({ value, thread = false, disabled = false, change }: {
+  value: Research; environmentId?: string | null; hostId?: string | null; thread?: boolean; disabled?: boolean; change: (patch: Partial<Research>) => void;
 }) {
   const [help, setHelp] = useState(false);
   const exploreId = useId();
   const grillingId = useId();
-  const current = value.exploreModel;
   return <div className="mt-1.5 flex min-w-0 flex-col divide-y divide-border/70 border-t border-border/70 pt-1">
     <div className="flex min-h-8 min-w-0 items-center justify-between gap-3 py-1">
       <label htmlFor={exploreId} className="cursor-pointer text-xs font-medium text-foreground">
@@ -1401,31 +1400,6 @@ function ResearchControls({ value, environmentId, hostId = null, thread = false,
       />
     </div>
     {value.explore && <>
-      {!thread && <div className="flex min-h-8 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1.5">
-        <span className="text-xs text-muted-foreground">Модель исследования</span>
-        <div className="aif-model-picker aif-model-picker-inline">
-          <ProviderModelPicker
-            className="max-w-full"
-            align="start"
-            disabled={disabled}
-            value={current ? {
-              providerId: current.providerId,
-              model: current.model,
-              reasoningLevel: current.reasoningLevel as PickerValue['reasoningLevel'],
-              ...(current.serviceTier ? { serviceTier: current.serviceTier as PickerValue['serviceTier'] } : {}),
-            } : pickerSeed}
-            routing={pickerRouting(environmentId, hostId)}
-            onChange={pick => change({
-              exploreModel: {
-                providerId: pick.providerId,
-                model: pick.model,
-                reasoningLevel: pick.reasoningLevel ?? null,
-                serviceTier: pick.serviceTier ?? null,
-              },
-            })}
-          />
-        </div>
-      </div>}
       <div className="flex min-w-0 flex-col py-1">
         <div className="flex min-h-7 min-w-0 items-center justify-between gap-3">
           <span className="inline-flex min-w-0 items-center gap-1">
@@ -1737,7 +1711,6 @@ function HandoffSettingsForm({
               disabled={cycleDisabled}
               onChange={v => change('explore', v)}
             />
-            {modelRow('exploreModel', 'Модель исследования', { emptyLabel: 'Как Планировщик', clearable: true })}
             {s.explore && (
               <FlagToggleRow
                 id={formId + 'grilling'}
@@ -1748,6 +1721,9 @@ function HandoffSettingsForm({
                 onChange={v => change('grilling', v)}
               />
             )}
+            <p className="m-0 py-2 text-xs text-muted-foreground">
+              Исследование (Explore) и прожарка (Grilling) выполняются прямо в текущем чате на выбранной в нём модели.
+            </p>
           </div>
         </DisclosureRow>
 
@@ -1773,8 +1749,8 @@ function HandoffSettingsForm({
             {modelRow('improveModel', undefined, { emptyLabel: 'Как Планировщик', clearable: true })}
             <FlagToggleRow
               id={formId + 'useSubagents'}
-              label="Субагенты при планировании"
-              description="Разделять разведку при составлении плана"
+              label="Субагенты на этапах цикла"
+              description="Включает нативных субагентов на планировании, реализации и параллельном ревью + аудите безопасности; отключает отдельные стадии Improve, Post-Verify и авто-фикс Verify."
               checked={s.useSubagents}
               disabled={cycleDisabled}
               onChange={v => change('useSubagents', v)}

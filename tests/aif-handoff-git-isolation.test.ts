@@ -17,6 +17,7 @@ import {
   type BranchIsolationErrorWithMetadata,
 } from "../lib/handoff-core/seam/host-client.ts";
 import { getProjectConfig } from "../lib/handoff-core/seam/host-config.ts";
+import { setHandoffRuntimeSettingsResolver } from "../lib/handoff-core/seam/settings-overlay.ts";
 import { existsSync as hostExistsSync, readFileSync as hostReadFileSync } from "../lib/handoff-core/seam/host-fs.ts";
 import {
   BranchIsolationError,
@@ -339,6 +340,68 @@ test("getProjectConfig reads .ai-factory/config.yaml and syncPlanTextToCanonical
     await hostReadFileSync(canonicalPlan, "utf8"),
     "# Canonical Plan\n\n- [ ] Step 1\n",
   );
+});
+
+test("Handoff UI Git overrides overlay getProjectConfig and ensureFeatureBranch over config.yaml", async (t) => {
+  const { repoDir } = setupHostEnv(t);
+  t.after(() => setHandoffRuntimeSettingsResolver(null));
+
+  fs.mkdirSync(path.join(repoDir, ".ai-factory"), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoDir, ".ai-factory", "config.yaml"),
+    [
+      "git:",
+      "  enabled: true",
+      "  base_branch: main",
+      "  create_branches: true",
+      "  branch_prefix: aif/",
+      "  skip_push_after_commit: true",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+
+  // 1. Custom prefix + commit_and_push overrides config.yaml
+  setHandoffRuntimeSettingsResolver({
+    resolveGitOverride: () => ({
+      enabled: true,
+      base_branch: "main",
+      branch_prefix: "custom/",
+      create_branches: true,
+      skip_push_after_commit: false,
+      commitMode: "commit_and_push",
+    }),
+  });
+  const cfg = await getProjectConfig(repoDir);
+  assert.equal(cfg.git.branch_prefix, "custom/");
+  assert.equal(cfg.git.skip_push_after_commit, false);
+
+  const created = await ensureFeatureBranch({
+    projectRoot: repoDir,
+    taskId: "task-override-1",
+    title: "Overlay Test",
+  });
+  assert.equal(created.action, "created");
+  assert.ok(created.branchName?.startsWith("custom/overlay-test-"));
+
+  // 2. create_branches: false skips branch creation
+  setHandoffRuntimeSettingsResolver({
+    resolveGitOverride: () => ({
+      enabled: true,
+      base_branch: "main",
+      branch_prefix: "custom/",
+      create_branches: false,
+      skip_push_after_commit: true,
+      commitMode: "none",
+    }),
+  });
+  const skipped = await ensureFeatureBranch({
+    projectRoot: repoDir,
+    taskId: "task-override-2",
+    title: "No Branch",
+  });
+  assert.equal(skipped.action, "skipped");
+  assert.equal(skipped.reason, "git.create_branches=false");
 });
 
 test("hwaFileExists and hwaReadTextFile block path traversal and symlinks outside projectRoot", async (t) => {

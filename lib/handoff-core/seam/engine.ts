@@ -38,6 +38,10 @@ import { setHandoffHostClient, type HandoffHostClient } from "./host-client.js";
 import { setHandoffLogSink, writeHandoffLog, type HandoffLogSink } from "./log-sink.js";
 import { setBbRuntimeAdapterDeps } from "./runtime-bootstrap.js";
 import {
+  setHandoffRuntimeSettingsResolver,
+  type HandoffRuntimeSettingsResolver,
+} from "./settings-overlay.js";
+import {
   confirmRuntimeCallStop,
   createHandoffThreadBridge,
   ensureThreadBridgeTables,
@@ -65,6 +69,8 @@ export interface HandoffCoreDeps {
   resolveStageSelection?: BbRuntimeAdapterDeps["resolveStageSelection"];
   resolveSkillFile?: BbRuntimeAdapterDeps["resolveSkillFile"];
   resolveIntakeSettings?: ThreadBridgeDeps["resolveIntakeSettings"];
+  resolveVerifyMaxFixAttempts?: HandoffRuntimeSettingsResolver["resolveVerifyMaxFixAttempts"];
+  resolveGitOverride?: HandoffRuntimeSettingsResolver["resolveGitOverride"];
   invalidateThread?: ThreadBridgeDeps["invalidateThread"];
   registerBackgroundService?: (
     name: string,
@@ -172,6 +178,15 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
 
   if (deps.broadcastHandler !== undefined) {
     setHandoffBroadcastHandler(deps.broadcastHandler);
+  }
+
+  if (deps.resolveVerifyMaxFixAttempts !== undefined || deps.resolveGitOverride !== undefined) {
+    setHandoffRuntimeSettingsResolver({
+      resolveVerifyMaxFixAttempts: deps.resolveVerifyMaxFixAttempts,
+      resolveGitOverride: deps.resolveGitOverride,
+    });
+  } else {
+    setHandoffRuntimeSettingsResolver(null);
   }
 
   let stopped = false;
@@ -548,6 +563,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     stopped = true;
     scheduler?.stop();
     scheduler = null;
+    setHandoffRuntimeSettingsResolver(null);
     flushAllActivityQueues();
     writeHandoffLog("info", LOG_PREFIX, "Stopped handoff coordinator engine", {
       coordinatorId: COORDINATOR_ID,

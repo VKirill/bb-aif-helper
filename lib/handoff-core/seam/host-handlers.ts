@@ -265,13 +265,13 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
   hwaProjectUsesSharedBranchIsolation: (input) =>
     runGuarded("hwaProjectUsesSharedBranchIsolation", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
-      return projectUsesSharedBranchIsolation(input.projectRoot);
+      return projectUsesSharedBranchIsolation(input.projectRoot, input.gitOverride);
     }),
 
   hwaProjectSupportsTaskWorktrees: (input) =>
     runGuarded("hwaProjectSupportsTaskWorktrees", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
-      return projectSupportsTaskWorktrees(input.projectRoot);
+      return projectSupportsTaskWorktrees(input.projectRoot, input.gitOverride);
     }),
 
   hwaAssertWorkingTreeClean: (input) =>

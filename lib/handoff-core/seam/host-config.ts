@@ -1,5 +1,6 @@
 import type { AifProjectConfig } from "../shared/projectConfig.js";
 import { callHost } from "./host-client.js";
+import { resolveGitOverride, toHostGitOverride } from "./settings-overlay.js";
 
 export type {
   AifProjectConfig,
@@ -11,11 +12,15 @@ export type {
 } from "../shared/projectConfig.js";
 
 export async function getProjectConfig(projectRoot: string): Promise<AifProjectConfig> {
-  const raw = await callHost("hwaGetProjectConfig", projectRoot, { projectRoot });
+  const [raw, gitOverride] = await Promise.all([
+    callHost("hwaGetProjectConfig", projectRoot, { projectRoot }),
+    resolveGitOverride({ projectRoot }),
+  ]);
+  const hostGitOverride = toHostGitOverride(gitOverride);
   return {
     paths: raw.paths,
     workflow: raw.workflow,
-    git: raw.git,
+    git: hostGitOverride ? { ...raw.git, ...hostGitOverride } : raw.git,
     language: raw.language,
     task_defaults: {
       autoMode: raw.task_defaults.autoMode ?? undefined,
