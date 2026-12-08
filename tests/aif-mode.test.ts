@@ -6,6 +6,7 @@ import { snapshot } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
 import { childModel } from '../child-model.ts';
 import { aifMentionItems, normalizeScopePath, resolveCanonicalScope, resolveEffectiveWorkflowMode } from '../aif-mode.ts';
+import { preThreadInstallPrompt } from '../basic-workflow.ts';
 
 async function setup() {
   const value = snapshot(); value.actions = workflowActions(value);
@@ -351,7 +352,16 @@ test('systemInstructionsPreview returns exact tools, skills and instructions mat
   try {
     const provider = h.harness.inspection.registrations.agentConfigurationProvider!;
     await h.harness.behavior.callRpc('setAifMode', { projectId: 'proj_test', on: true });
-    const liveAif = provider(makePluginAgentConfigurationContext({ project: { id: 'proj_test' }, thread: { id: 'thr_preview', parentThreadId: null } }));
+    const liveAif = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_test' },
+      thread: { id: 'thr_preview', parentThreadId: null },
+      provider: { id: 'claude-code', model: 'claude-opus', capabilities: { supportsNativeUserQuestion: true } },
+    }));
+    const liveNonNativeAif = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_test' },
+      thread: { id: 'thr_preview', parentThreadId: null },
+      provider: { id: 'antigravity-pool', model: 'gemini-4-neon', capabilities: { supportsNativeUserQuestion: false } },
+    }));
     const preview = await h.harness.behavior.callRpc('systemInstructionsPreview', {}) as any;
     assert.equal(preview.enabled, true);
     assert.deepEqual(preview.modes.off.tools, []);
@@ -360,6 +370,9 @@ test('systemInstructionsPreview returns exact tools, skills and instructions mat
     assert.deepEqual(preview.modes.aif.tools, liveAif.tools);
     assert.deepEqual(preview.modes.aif.skills, liveAif.skills);
     assert.equal(preview.modes.aif.instructions, liveAif.instructions);
+    assert.match(liveNonNativeAif.instructions ?? '', /bb-bridge:AskUserQuestion/);
+    assert.equal(liveAif.instructions?.includes('bb-bridge:AskUserQuestion'), false);
+    assert.match(preThreadInstallPrompt({ providerId: 'antigravity-pool' }), /--agents universal/);
     assert.deepEqual(preview.modes.handoff.tools, ['handoff_start']);
     assert.deepEqual(preview.modes.handoff.skills, []);
     assert.match(preview.modes.handoff.instructions, /handoff_start/);

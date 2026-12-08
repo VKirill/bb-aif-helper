@@ -110,7 +110,7 @@ function aifInitAgentTarget(providerId?: string | null): string | null {
   if (id === 'claude' || id === 'claude-code' || id.startsWith('claude-')) return 'claude';
   if (id === 'codex' || id === 'codex-app' || id.startsWith('codex-')) return 'codex';
   if (id === 'cursor' || id === 'opencode' || id === 'gemini' || id === 'devin' || id === 'windsurf') return id;
-  if (id === 'acp-antigravity' || id === 'antigravity' || id.startsWith('acp-')) return 'universal';
+  if (id === 'acp-antigravity' || id === 'antigravity' || id === 'antigravity-pool' || id.startsWith('antigravity-') || id.startsWith('acp-')) return 'universal';
   return null;
 }
 

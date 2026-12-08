@@ -1011,7 +1011,8 @@ export default async function plugin(bb: BbPluginApi) {
         });
         try {
           let providerSkills: string[] | undefined;
-          if (config.runtime === 'auto' && runtime.startsWith('acp-')) {
+          const isAcpLikeRuntime = runtime.startsWith('acp-') || runtime === 'antigravity-pool' || runtime.startsWith('antigravity-');
+          if (config.runtime === 'auto' && isAcpLikeRuntime) {
             try {
               const { commands } = await bb.sdk.projects.commands({ projectId: thread.projectId, environmentId: environment.id, provider: runtime });
               providerSkills = [...new Set(commands.filter(c => c.source === 'skill' && c.origin === 'project' && !c.pluginId
@@ -1970,7 +1971,7 @@ export default async function plugin(bb: BbPluginApi) {
           tools: ['aif_chat_status'],
           skills: [...PLUGIN_SKILLS],
           instructions: AIF_SYSTEM_INSTRUCTIONS,
-          stageNote: 'Встраивается в первое системное сообщение новых верхнеуровневых тредов (дочерние воркеры и разведчики её не получают).',
+          stageNote: 'Встраивается в первое системное сообщение новых верхнеуровневых тредов (дочерние воркеры и разведчики её не получают). Для провайдеров без нативных кнопок вопросов (Antigravity, Pi, Devin и др.) дополнительно добавляется правило использовать bb-bridge:AskUserQuestion.',
         },
         handoff: {
           tools: ['handoff_start'],
@@ -2517,6 +2518,11 @@ export default async function plugin(bb: BbPluginApi) {
       });
     }
   });
+  const NON_NATIVE_QUESTION_HINT = 'Когда задаёшь пользователю вопросы с вариантами выбора, вызывай MCP-тул `bb-bridge:AskUserQuestion` (если доступен), вместо встроенного `ask_question` или нумерованного текстового списка.';
+  const withQuestionHint = (base: string, ctx: { provider?: { id?: string; capabilities?: { supportsNativeUserQuestion?: boolean } } }) =>
+    base && ctx.provider?.id && ctx.provider.capabilities?.supportsNativeUserQuestion === false
+      ? `${base}\n${NON_NATIVE_QUESTION_HINT}`
+      : base;
   bb.agents.configure(ctx => {
     if (!enabled) return { tools: [], skills: [], instructions: '' };
     const binding = draftByThread.get(ctx.thread.id) as DraftBinding | undefined;
@@ -2528,7 +2534,7 @@ export default async function plugin(bb: BbPluginApi) {
       (active.activation === binding.id && entry.suppressesAif(ctx.thread.id))))
       return {tools:['handoff_start'],skills:[],instructions:HANDOFF_NEW_THREAD_SYSTEM_INSTRUCTIONS};
     if (entry.suppressesAif(ctx.thread.id)) {
-      return { tools: [], skills: [], instructions: entry.instructions(ctx.thread.id) };
+      return { tools: [], skills: [], instructions: withQuestionHint(entry.instructions(ctx.thread.id), ctx) };
     }
     let modeOn = false;
     try {
@@ -2553,14 +2559,14 @@ export default async function plugin(bb: BbPluginApi) {
         return {
           tools: ['aif_chat_status'],
           skills: [...PLUGIN_SKILLS],
-          instructions: threadExplicitAifMention.has(ctx.thread.id) ? AIF_SYSTEM_INSTRUCTIONS : '',
+          instructions: threadExplicitAifMention.has(ctx.thread.id) ? withQuestionHint(AIF_SYSTEM_INSTRUCTIONS, ctx) : '',
         };
       }
       return { tools: [], skills: [], instructions: '' };
     }
     addBounded(threadHasAifContext, ctx.thread.id);
     threadNeedsActivation.delete(ctx.thread.id);
-    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: AIF_SYSTEM_INSTRUCTIONS };
+    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: withQuestionHint(AIF_SYSTEM_INSTRUCTIONS, ctx) };
   });
   bb.ui.registerMentionProvider({
     id: 'handoff', label: 'Handoff', search: () => [],
