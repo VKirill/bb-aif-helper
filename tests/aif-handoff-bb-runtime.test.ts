@@ -2328,3 +2328,27 @@ test("Block 7: maps BB failures to RuntimeExecutionError with exact categories a
       err.retryAfterSeconds === 120,
   );
 });
+
+test("reduceCallEvents clears tentative foreign mark and records activity when BB emits turn/started BEFORE turn/input/accepted", () => {
+  const marker = "aifh_order_test";
+  let state = createInitialCallReducerState({ marker, bbThreadId: "thr_order" });
+
+  // Live BB providers emit turn/started (seq 5) BEFORE turn/input/accepted (seq 6)
+  state = reduceCallEvents(state, [
+    evRequested("thr_order", 1, {
+      requestId: "creq_1",
+      text: `Run planner\n[aifh-call:${marker}]`,
+    }),
+    evTurnStarted("thr_order", 5, "turn_real_1"),
+    evAccepted("thr_order", 6, "creq_1", "turn_real_1"),
+    evAgentMessage("thr_order", 11, "turn_real_1", "Plan written cleanly"),
+    evTurnCompleted("thr_order", 12, "turn_real_1", "completed"),
+  ]);
+
+  assert.equal(state.activeForeignTurnId, null);
+  assert.equal(state.foreignActivityDetected, false);
+  assert.equal(state.hasProviderActivity, true);
+  assert.equal(state.lastActivitySeq, 11);
+  assert.equal(state.finalResultTurnId, "turn_real_1");
+  assert.equal(state.finalResultText, "Plan written cleanly");
+});

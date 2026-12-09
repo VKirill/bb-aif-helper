@@ -833,6 +833,7 @@ export interface CallReducerState {
   ambiguousRoot: boolean;
   cycleDetected: boolean;
   foreignActivityDetected: boolean;
+  confirmedForeignActivity: boolean;
   foreignTurnCompletedAfterLastOwned: boolean;
   activeForeignTurnId: string | null;
   failures: BbFailure[];
@@ -884,6 +885,7 @@ export function createInitialCallReducerState(input: {
     ambiguousRoot: false,
     cycleDetected: false,
     foreignActivityDetected: false,
+    confirmedForeignActivity: false,
     foreignTurnCompletedAfterLastOwned: false,
     activeForeignTurnId: null,
     failures: [],
@@ -1057,6 +1059,7 @@ export function reduceCallEvents(
           }
         } else if (state.rootRequestId) {
           state.foreignActivityDetected = true;
+          state.confirmedForeignActivity = true;
         }
         break;
       }
@@ -1100,6 +1103,16 @@ export function reduceCallEvents(
             state.turnId = scope.turnId;
             state.activeTurnId = scope.turnId;
             state.pendingThreadScopeRequestId = null;
+            state.hasProviderActivity = true;
+            state.lastActivitySeq = event.seq;
+            // Real BB providers emit `turn/started` (seq N) immediately before `turn/input/accepted` (seq N+1).
+            // Retroactively clear the tentative foreign-turn mark once `turn/input/accepted` proves ownership.
+            if (state.activeForeignTurnId === scope.turnId) {
+              state.activeForeignTurnId = null;
+              if (!state.confirmedForeignActivity) {
+                state.foreignActivityDetected = false;
+              }
+            }
           } else {
             state.pendingThreadScopeRequestId = clientRequestId;
           }
@@ -1127,6 +1140,9 @@ export function reduceCallEvents(
             state.hasProviderActivity = true;
             state.lastActivitySeq = event.seq;
           } else if (state.rootRequestId) {
+            if (state.activeForeignTurnId && state.activeForeignTurnId !== turnId) {
+              state.confirmedForeignActivity = true;
+            }
             state.activeForeignTurnId = turnId;
             state.foreignActivityDetected = true;
           }
@@ -1327,6 +1343,7 @@ export function reduceCallEvents(
             });
           }
         } else {
+          state.confirmedForeignActivity = true;
           if (turnId && state.activeForeignTurnId === turnId) {
             state.activeForeignTurnId = null;
           }
