@@ -637,6 +637,78 @@ async function isWorktreeRegisteredInBasePath(
   return (await findRegisteredEntry(entries, targetRoot)) !== null;
 }
 
+/**
+ * Removes the git registration of exactly one copy: the admin folder in `<common>/worktrees/` whose `gitdir` file
+ * points at `<targetRoot>/.git`. Unlike `git worktree prune`, registrations of other copies stay, even those whose
+ * folders are unreachable for a while (an unmounted disk). A locked registration, or one whose copy still has its
+ * `.git`, is refused. The registration is checked to be gone afterwards.
+ */
+async function unregisterWorktreePath(common: string, targetRoot: string): Promise<void> {
+  const adminRoot = path.join(common, 'worktrees');
+  const names = await readdir(adminRoot).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return [] as string[];
+    throw err;
+  });
+  const canonicalTarget = caseFoldPath(await resolveCanonicalPath(targetRoot));
+  for (const name of names) {
+    const adminDir = path.join(adminRoot, name);
+    const info = await lstat(adminDir).catch(() => null);
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) continue;
+    const gitdir = await readBoundedRegularFile(path.join(adminDir, 'gitdir'), 4096);
+    if (gitdir.status !== 'ok' || !gitdir.content) continue;
+    // `worktree.useRelativePaths` writes the path relative to the admin folder; resolve covers both forms.
+    const linkedGit = path.resolve(adminDir, gitdir.content);
+    if (caseFoldPath(await resolveCanonicalPath(path.dirname(linkedGit))) !== canonicalTarget) continue;
+    if (await pathExistsLstat(path.join(adminDir, 'locked'))) {
+      throw new Error(`Копия ${targetRoot} заблокирована в git`);
+    }
+    if (await pathExistsLstat(linkedGit)) {
+      throw new Error(`Копия ${targetRoot} ещё содержит .git: регистрация оставлена без изменений`);
+    }
+    await removePath(adminDir);
+  }
+  const entries = await listRegisteredWorktreesInGitDir({ flag: '--git-dir', dir: common });
+  if ((await findRegisteredEntry(entries, targetRoot)) !== null) {
+    throw new Error(`Не удалось удалить копию ${targetRoot}: git сохранил регистрацию`);
+  }
+}
+
+/** Removes only `targetRoot`'s registration in the repository of `basePath`; nothing to do when the base is gone. */
+async function unregisterWorktreeFromBase(basePath: string | undefined, targetRoot: string): Promise<void> {
+  if (!basePath || !(await pathExistsLstat(basePath))) return;
+  const common = await git(basePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (!common) {
+    throw new Error(`Не удалось определить общий git-каталог для ${basePath}`);
+  }
+  await unregisterWorktreePath(common, targetRoot);
+}
+
+/**
+ * Final copy folders a pathKey could have made (`<repoDir>/<name>-<hash12>`), found without its record. Staging
+ * folders (`.stage-…`) are not counted: they never become a copy without a record.
+ */
+async function findPathKeyCandidateRoots(pathKey: string): Promise<string[]> {
+  const suffix = `-${createHash('sha256').update(pathKey).digest('hex').slice(0, 12)}`;
+  const wtRoot = worktreesRoot();
+  const repoDirs = await readdir(wtRoot).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return [] as string[];
+    throw err;
+  });
+  const found: string[] = [];
+  for (const repoName of repoDirs) {
+    if (repoName === '.path-keys' || repoName === '.legacy-cleanup') continue;
+    const repoDir = path.join(wtRoot, repoName);
+    const info = await lstat(repoDir).catch(() => null);
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) continue;
+    for (const entry of await readdir(repoDir)) {
+      if (!entry.endsWith(suffix) || entry.startsWith('.stage-')) continue;
+      const name = entry.slice(0, -suffix.length);
+      if (name && WORKTREE_NAME.test(name)) found.push(path.join(repoDir, entry));
+    }
+  }
+  return found;
+}
+
 async function isRegisteredLinkedWorktree(
   targetRoot: string,
   basePath?: string,
@@ -1175,11 +1247,7 @@ async function deleteExistingWorktree(
   await removeDirectorySafely(targetRoot, expectedIdentity);
 
   if (reg.registered && reg.common) {
-    await run('git', ['--git-dir', reg.common, 'worktree', 'prune'], { timeout: 120_000 });
-    const entries = await listRegisteredWorktreesInGitDir({ flag: '--git-dir', dir: reg.common });
-    if ((await findRegisteredEntry(entries, targetRoot)) !== null) {
-      throw new Error(`Не удалось удалить копию ${targetRoot}: git сохранил регистрацию`);
-    }
+    await unregisterWorktreePath(reg.common, targetRoot);
   }
 }
 
@@ -1391,9 +1459,7 @@ export async function createWorktree(input: {
             throw new Error(`Копия ${existing.root} всё ещё зарегистрирована в git`);
           }
           await removeDirectorySafely(existing.root, existing.dirIdentity);
-          if (existing.basePath) {
-            await git(existing.basePath, ['worktree', 'prune']).catch(() => '');
-          }
+          await unregisterWorktreeFromBase(existing.basePath, existing.root).catch(() => undefined);
           await removePathKeyRecord(pathKey);
         } else if (existingPresent && existing.legacyCleanup) {
           throw new Error(`Копия ${existing.root} уже существует`);
@@ -1481,9 +1547,7 @@ export async function createWorktree(input: {
               expectedDirIdentity: existing.dirIdentity,
             });
           }
-          if (existing.basePath) {
-            await git(existing.basePath, ['worktree', 'prune']).catch(() => '');
-          }
+          await unregisterWorktreeFromBase(existing.basePath, existing.root).catch(() => undefined);
           await removePathKeyRecord(pathKey);
         }
       }
@@ -1545,7 +1609,7 @@ export async function createWorktree(input: {
         basePath: input.basePath,
         expectedDirIdentity: createdDirIdentity,
       });
-      await git(top, ['worktree', 'prune']).catch(() => '');
+      await unregisterWorktreeFromBase(input.basePath, root).catch(() => undefined);
       await removePathKeyRecord(pathKey);
     };
     const runDiscard = async (primaryError: unknown): Promise<never> => {
@@ -1561,8 +1625,9 @@ export async function createWorktree(input: {
 
     try {
       const reserveOwnerPath = path.join(root, WORKTREE_RESERVE_OWNER);
-      // A copy deleted earlier without git may still be registered and would block `worktree add` for this name.
-      await git(top, ['worktree', 'prune']).catch(() => '');
+      // A copy deleted earlier without git may still be registered and would block `worktree add` for this name;
+      // only that one registration is cleared, other copies' registrations stay.
+      await unregisterWorktreeFromBase(input.basePath, root).catch(() => undefined);
       if (pathKey) {
         await unlink(reserveOwnerPath).catch((err: NodeJS.ErrnoException) => {
           if (err?.code !== 'ENOENT') throw err;
@@ -1631,6 +1696,14 @@ export async function removeWorktree(input: {
       } else if (input.root) {
         throw new Error(`Нет записи pathKey ${pathKey}: для удаления копии ${input.root} нужно указать и basePath, и root`);
       } else {
+        // A ready copy can outlive its record. Without the record there is no saved directory identity, so an
+        // existing folder of this pathKey cannot be proven ours: it stays as is and removal is not reported.
+        const leftovers = await findPathKeyCandidateRoots(pathKey);
+        if (leftovers.length > 0) {
+          throw new Error(
+            `Нет записи pathKey ${pathKey}, но каталог копии ${leftovers.join(', ')} существует: принадлежность не подтверждена, каталог оставлен без изменений; для удаления укажите basePath и root`,
+          );
+        }
         return { removed: true };
       }
       // Without a saved directory identity, git registration proves only what sits at the path now, not that
@@ -1641,7 +1714,7 @@ export async function removeWorktree(input: {
       await assertDirectChildWorktreeRoot(targetRoot, expectedRepoDir);
 
       if (!(await pathExistsLstat(targetRoot))) {
-        if (targetBasePath) await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+        await unregisterWorktreeFromBase(targetBasePath, targetRoot).catch(() => undefined);
         await removePathKeyRecord(pathKey);
         return { removed: true };
       }
@@ -1654,7 +1727,7 @@ export async function removeWorktree(input: {
           throw new Error(`Копия ${targetRoot} всё ещё зарегистрирована в git`);
         }
         await removeDirectorySafely(targetRoot, record.dirIdentity);
-        if (targetBasePath) await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+        await unregisterWorktreeFromBase(targetBasePath, targetRoot).catch(() => undefined);
         await removePathKeyRecord(pathKey);
         return { removed: true };
       }
@@ -1667,7 +1740,7 @@ export async function removeWorktree(input: {
           const stillRegistered = await isWorktreeRegisteredInBasePath(targetRoot, targetBasePath);
           if (!stillRegistered) {
             await removeDirectorySafely(targetRoot, record.dirIdentity);
-            await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+            await unregisterWorktreeFromBase(targetBasePath, targetRoot).catch(() => undefined);
             await removePathKeyRecord(pathKey);
             return { removed: true };
           }
@@ -1677,7 +1750,7 @@ export async function removeWorktree(input: {
           expectedDirIdentity: record.dirIdentity,
           requireRegistered: true,
         });
-        if (targetBasePath) await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+        await unregisterWorktreeFromBase(targetBasePath, targetRoot).catch(() => undefined);
         await removePathKeyRecord(pathKey);
         return { removed: true };
       }
@@ -1696,7 +1769,7 @@ export async function removeWorktree(input: {
           (await matchesDirIdentity(targetRoot, record.dirIdentity))
         ) {
           await removeDirectorySafely(targetRoot, record.dirIdentity);
-          await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+          await unregisterWorktreeFromBase(targetBasePath, targetRoot).catch(() => undefined);
           await removePathKeyRecord(pathKey);
           return { removed: true };
         }
@@ -1770,7 +1843,7 @@ export async function removeWorktree(input: {
         expectedDirIdentity: confirmedIdentity,
         requireRegistered: legacyOwned,
       });
-      if (targetBasePath) await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+      await unregisterWorktreeFromBase(targetBasePath, targetRoot).catch(() => undefined);
       await removePathKeyRecord(pathKey);
       return { removed: true };
     }
@@ -1783,7 +1856,7 @@ export async function removeWorktree(input: {
     const expectedRepoDir = await expectedRepoDirForBasePath(targetBasePath);
     await assertDirectChildWorktreeRoot(targetRoot, expectedRepoDir);
     if (!(await pathExistsLstat(targetRoot))) {
-      await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+      await unregisterWorktreeFromBase(targetBasePath, targetRoot).catch(() => undefined);
       await removeLegacyCleanupRecord(targetRoot);
       return { removed: true };
     }
@@ -1800,7 +1873,14 @@ export async function removeWorktree(input: {
         if (legacyRecord.gitUnregistered) {
           throw new Error(`Копия ${targetRoot} всё ещё зарегистрирована в git`);
         }
-        if (!(await confirmLegacyWorktreeOwnership(targetRoot, targetBasePath))) {
+        // An earlier attempt may have deleted `.git` and stopped on a busy file. The copy then proves itself by the
+        // saved directory identity (checked above) and by its registration in the original repository; the lock is
+        // read there too, inside deleteExistingWorktree. With `.git` still present, ownership is checked through it.
+        const gitFilePresent = await hasGitEntry(targetRoot);
+        const ownershipConfirmed = gitFilePresent
+          ? await confirmLegacyWorktreeOwnership(targetRoot, targetBasePath)
+          : await pathExistsLstat(targetBasePath);
+        if (!ownershipConfirmed) {
           throw new Error(`Не удалось подтвердить принадлежность копии ${targetRoot}`);
         }
         await deleteExistingWorktree(targetRoot, {
@@ -1811,7 +1891,7 @@ export async function removeWorktree(input: {
       } else {
         await removeDirectorySafely(targetRoot, legacyRecord.dirIdentity);
       }
-      await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+      await unregisterWorktreeFromBase(targetBasePath, targetRoot).catch(() => undefined);
       await removeLegacyCleanupRecord(targetRoot);
       await removeOwnedMarkerRecord(legacyRecord.markerKey, targetRoot, legacyRecord.dirIdentity);
       return { removed: true };
@@ -1844,7 +1924,7 @@ export async function removeWorktree(input: {
       expectedDirIdentity: legacyIdentity,
       requireRegistered: true,
     });
-    await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+    await unregisterWorktreeFromBase(targetBasePath, targetRoot).catch(() => undefined);
     await removeLegacyCleanupRecord(targetRoot);
     await removeOwnedMarkerRecord(markerKey, targetRoot, legacyIdentity);
     return { removed: true };

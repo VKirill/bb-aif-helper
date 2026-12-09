@@ -1764,3 +1764,108 @@ test('rework round 6 regressions: missing pathKey record refusal, unregistered r
   unlinkSync(pkForeignReuseFile);
   sh(r6Repo, 'worktree', 'remove', '--force', foreignReuseCopy.root);
 });
+
+test('rework round 7 regressions: cleanup unregisters only its own copy, pathKey-only removal without a record keeps an existing folder, legacy retry after .git was deleted', async () => {
+  const { createHash } = await import('node:crypto');
+  const r7Repo = path.join(sandbox, 'review-r7-repo');
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(path.join(r7Repo, 'sub'), { recursive: true });
+  writeFileSync(path.join(r7Repo, 'sub', 'a.txt'), 'v1\n');
+  sh(r7Repo, 'init', '-q'); sh(r7Repo, 'add', '-A'); sh(r7Repo, 'commit', '-qm', 'c1');
+  const base = path.join(r7Repo, 'sub');
+  // git prints `C:/…` on Windows; compare resolved, case-folded paths.
+  const norm = (p: string) => {
+    const resolved = path.resolve(p);
+    return process.platform === 'win32' || process.platform === 'darwin' ? resolved.toLowerCase() : resolved;
+  };
+  const registered = (root: string) => sh(r7Repo, 'worktree', 'list', '--porcelain')
+    .split(/\r?\n/)
+    .filter(line => line.startsWith('worktree '))
+    .some(line => norm(line.slice('worktree '.length)) === norm(root));
+
+  // 1. A second unlocked copy whose folder is unreachable for a while (an unmounted disk) keeps its registration while
+  // other copies are created and removed: no repository-wide `git worktree prune`.
+  const offline = await createWorktree({ basePath: base, name: 'r7-offline' });
+  const offlineAside = path.join(sandbox, 'r7-offline-aside');
+  renameSync(offline.root, offlineAside);
+  assert.equal(registered(offline.root), true, 'setup: the offline copy is registered');
+
+  const byPathKey = await createWorktree({ basePath: base, name: 'r7-pk', pathKey: 'pk-r7-own-only' });
+  assert.equal(registered(offline.root), true, 'creating another copy keeps the offline copy registered');
+  assert.deepEqual(await removeWorktree({ pathKey: 'pk-r7-own-only' }), { removed: true });
+  assert.equal(existsSync(byPathKey.root), false);
+  assert.equal(registered(byPathKey.root), false, 'the removed copy is unregistered');
+  assert.equal(registered(offline.root), true, 'pathKey removal keeps the offline copy registered');
+
+  const legacyPair = await createWorktree({ basePath: base, name: 'r7-legacy' });
+  assert.deepEqual(await removeWorktree({ basePath: base, root: legacyPair.root }), { removed: true });
+  assert.equal(registered(legacyPair.root), false);
+  assert.equal(registered(offline.root), true, 'legacy removal keeps the offline copy registered');
+
+  // A copy whose folder is already gone: only its own registration is cleared.
+  const gone = await createWorktree({ basePath: base, name: 'r7-gone' });
+  const goneAside = path.join(sandbox, 'r7-gone-aside');
+  renameSync(gone.root, goneAside);
+  assert.deepEqual(await removeWorktree({ basePath: base, root: gone.root }), { removed: true });
+  assert.equal(registered(gone.root), false, 'the missing copy is unregistered');
+  assert.equal(registered(offline.root), true, 'removing a missing copy keeps the offline copy registered');
+  rmSync(goneAside, { recursive: true, force: true });
+
+  renameSync(offlineAside, offline.root);
+  assert.deepEqual(await removeWorktree({ basePath: base, root: offline.root }), { removed: true });
+  assert.equal(registered(offline.root), false);
+
+  // 2. pathKey-only removal with no record: an existing folder of that pathKey is never reported as removed.
+  const pkLost = 'pk-r7-lost-record';
+  const pkLostFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkLost).digest('hex')}.json`);
+  const lostCopy = await createWorktree({ basePath: base, name: 'r7-lost', pathKey: pkLost });
+  writeFileSync(path.join(lostCopy.path, 'wip.txt'), 'keep-me\n');
+  const lostBefore = statSync(lostCopy.root, { bigint: true });
+  unlinkSync(pkLostFile);
+  await assert.rejects(removeWorktree({ pathKey: pkLost }), /Нет записи pathKey .* существует: принадлежность не подтверждена, каталог оставлен без изменений/);
+  await assert.rejects(removeWorktree({ pathKey: pkLost, basePath: base }), /принадлежность не подтверждена/);
+  const lostAfter = statSync(lostCopy.root, { bigint: true });
+  assert.equal(lostAfter.ino, lostBefore.ino, 'the folder is the same one');
+  assert.equal(text(path.join(lostCopy.path, 'wip.txt')), 'keep-me\n', 'uncommitted files stay');
+  assert.equal(registered(lostCopy.root), true, 'its registration stays');
+  assert.equal(existsSync(pkLostFile), false, 'no record is written on refusal');
+  // An explicit { basePath, root } pair removes it; then the pathKey has nothing left and counts as removed.
+  assert.deepEqual(await removeWorktree({ basePath: base, root: lostCopy.root }), { removed: true });
+  assert.equal(existsSync(lostCopy.root), false);
+  assert.deepEqual(await removeWorktree({ pathKey: pkLost }), { removed: true });
+
+  // 3. Legacy { basePath, root } retry after an earlier attempt deleted `.git` but stopped on a busy file: the saved
+  // directory identity and the original repository's registration and lock decide, without the copy's `.git`.
+  const partial = await createWorktree({ basePath: base, name: 'r7-partial' });
+  sh(r7Repo, 'worktree', 'lock', partial.root);
+  // The first attempt writes the cleanup record and stops on the lock.
+  await assert.rejects(removeWorktree({ basePath: base, root: partial.root }), /заблокирована в git/);
+  const legacyDir = path.join(worktreesRoot(), '.legacy-cleanup');
+  const partialRecord = readdirSync(legacyDir)
+    .map(name => path.join(legacyDir, name))
+    .find(file => (JSON.parse(readFileSync(file, 'utf8')) as { root?: string }).root === partial.root);
+  assert.ok(partialRecord, 'a cleanup record is saved for the partial copy');
+  // Simulate a partial deletion: `.git` is gone, a busy file is left.
+  unlinkSync(path.join(partial.root, '.git'));
+  writeFileSync(path.join(partial.root, 'busy-left.txt'), 'left\n');
+  assert.equal(registered(partial.root), true, 'setup: the original repository still registers the copy');
+  // Still locked in the original repository: refused, files kept.
+  await assert.rejects(removeWorktree({ basePath: base, root: partial.root }), /заблокирована в git/);
+  assert.equal(text(path.join(partial.root, 'busy-left.txt')), 'left\n');
+  assert.equal(registered(partial.root), true);
+  // A different folder at the same path is refused by the saved identity.
+  const partialAside = path.join(sandbox, 'r7-partial-aside');
+  renameSync(partial.root, partialAside);
+  mkdirSync(partial.root);
+  writeFileSync(path.join(partial.root, 'foreign.txt'), 'foreign\n');
+  sh(r7Repo, 'worktree', 'unlock', partial.root);
+  await assert.rejects(removeWorktree({ basePath: base, root: partial.root }), /не совпадает с сохранённой записью очистки/);
+  assert.equal(text(path.join(partial.root, 'foreign.txt')), 'foreign\n');
+  rmSync(partial.root, { recursive: true, force: true });
+  renameSync(partialAside, partial.root);
+  // Unlocked, the same folder: cleanup finishes and removes only this registration.
+  assert.deepEqual(await removeWorktree({ basePath: base, root: partial.root }), { removed: true });
+  assert.equal(existsSync(partial.root), false);
+  assert.equal(registered(partial.root), false, 'the registration is removed through the original repository');
+  assert.equal(existsSync(partialRecord), false, 'the cleanup record is removed');
+});
