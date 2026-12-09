@@ -1764,6 +1764,19 @@ test('threads.list paginates past 100 children via offset and logs a warning at 
     assert.ok(h.harness.inspection.logEntries.some(
       e => e.level === 'warn' && e.message.includes('threads.list pagination limit reached label=delegationView'),
     ));
+
+    // When page 2 fails, page 1 children are preserved with a warning instead of returning an empty list
+    mockChildrenCount = totalChildren;
+    h.harness.sdk.stub('threads.list', async (args: { limit?: number; offset?: number }) => {
+      const offset = args?.offset ?? 0;
+      if (offset > 0) throw new Error('transient page 2 error');
+      return Array.from({ length: 100 }, (_, idx) => makeChild(idx));
+    });
+    const partialView = await h.harness.behavior.callRpc('delegation', { threadId: 'thr_parent' }) as any;
+    assert.equal(partialView.children.length, 100);
+    assert.ok(h.harness.inspection.logEntries.some(
+      e => e.level === 'warn' && e.message.includes('threads.list failed on page 1'),
+    ));
   } finally {
     await h.harness.lifecycle.dispose();
   }

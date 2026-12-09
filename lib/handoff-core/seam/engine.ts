@@ -505,25 +505,26 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         }
 
         if (threadDeleted || threadProvisioningFailed || threadError || reducerState.failures.length > 0) {
-          const failure: BbFailure =
-            reducerState.failures.at(-1) ??
-            (threadDeleted
+          const latestFailure = reducerState.failures.at(-1);
+          const failure: BbFailure = threadDeleted
+            ? {
+                op: "thread_get",
+                httpStatus: 404,
+                providerCode: "thread_not_found",
+                message: `BB child thread "${bbThreadId}" was deleted while coordinator was offline`,
+              }
+            : threadProvisioningFailed
               ? {
-                  op: "thread_get",
-                  httpStatus: 404,
-                  providerCode: "thread_not_found",
-                  message: `BB child thread "${bbThreadId}" was deleted while coordinator was offline`,
+                  op: "spawn",
+                  providerCode: "environment_provisioning_failed",
+                  message:
+                    latestFailure?.message ??
+                    `BB environment provisioning failed for child thread "${bbThreadId}" while coordinator was offline`,
                 }
-              : threadProvisioningFailed
-                ? {
-                    op: "spawn",
-                    providerCode: "environment_provisioning_failed",
-                    message: `BB environment provisioning failed for child thread "${bbThreadId}" while coordinator was offline`,
-                  }
-                : {
-                    op: "turn_completed",
-                    message: `BB child thread "${bbThreadId}" ended in error while coordinator was offline`,
-                  });
+              : (latestFailure ?? {
+                  op: "turn_completed",
+                  message: `BB child thread "${bbThreadId}" ended in error while coordinator was offline`,
+                });
           const { blockInfo } = mapBbFailureToRuntimeError(failure, {
             providerId: call.providerId,
             nowMs: nowFn(),

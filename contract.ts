@@ -114,7 +114,7 @@ export const hostContract = defineRpcContract({
       name: z.string().regex(/^[A-Za-z0-9._-]{1,120}$/),
       ref: z.string().max(200).optional(),
       seed: z.boolean().optional(),
-      pathKey: z.string().min(1).max(500).optional(),
+      pathKey: z.string().trim().min(1).max(500).optional(),
     }).strict(),
     output: z.object({
       root: z.string(),
@@ -126,9 +126,9 @@ export const hostContract = defineRpcContract({
   },
   removeWorktree: {
     input: z.object({
-      basePath: z.string().min(1).max(4096).optional(),
-      root: z.string().min(1).max(4096).optional(),
-      pathKey: z.string().min(1).max(500).optional(),
+      basePath: z.string().trim().min(1).max(4096).optional(),
+      root: z.string().trim().min(1).max(4096).optional(),
+      pathKey: z.string().trim().min(1).max(500).optional(),
     }).strict().refine(
       value => Boolean(value.pathKey || (value.basePath && value.root)),
       'Either pathKey or both basePath and root are required',

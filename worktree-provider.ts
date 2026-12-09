@@ -37,12 +37,15 @@ export const worktreeInputs = z.object({
   // Absolute on the folder's machine, which may be Windows while BB runs elsewhere: `/x`, `C:\x`, `C:/x`, `\\server\share`.
   // The machine checks the path again with its own rules before calling git.
   basePath: z.string().max(4096).regex(/^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\])/, 'An absolute path is required'),
-  name: z.string().regex(/^[A-Za-z0-9._-]{1,120}$/),
+  name: z.string().regex(/^(?!\.\.?$)[A-Za-z0-9._-]{1,120}$/),
   ref: z.string().max(200).regex(/^[^-]/, 'A ref may not start with "-"').optional(),
   // Copy the coordinator's uncommitted work into the copy as well (parallel workers): no checkpoint commit needed.
   seed: z.boolean().optional(),
 }).strict();
-const resourceSchema = z.object({ basePath: z.string(), root: z.string() });
+const resourceSchema = z.object({
+  basePath: z.string().min(1).max(4096),
+  root: z.string().min(1).max(4096),
+});
 
 type Log = { info(message: string): void; warn(message: string): void };
 type WorktreeProviderDefinition = PluginEnvironmentProviderDeclaration<{ projectCheckout: true }, typeof worktreeInputs>;
@@ -122,7 +125,14 @@ export function registerWorktreeProvider(
     },
     async remove(context) {
       const resource = resourceSchema.safeParse(context.resource);
-      const pathKey = context.pathKey?.trim() || undefined;
+      const rawPathKey = context.pathKey;
+      if (typeof rawPathKey === 'string' && !rawPathKey.trim()) {
+        bb.log.warn(
+          `aif-chat: worktree remove failed pathKey=empty hostId=${context.hostId ?? 'null'} cleanup=failed reason=empty-pathKey`,
+        );
+        return { status: 'failed', message: 'Недопустимый pathKey копии' };
+      }
+      const pathKey = typeof rawPathKey === 'string' ? rawPathKey.trim() : undefined;
       const hostId = context.hostId;
       const rootLabel = resource.success ? resource.data.root : (context.path ?? 'none');
       if (!resource.success && context.resource !== null && context.resource !== undefined) {
@@ -137,16 +147,10 @@ export function registerWorktreeProvider(
         return { status: 'removed' };
       }
       if (hostId === null) {
-        if (resource.success) {
-          bb.log.warn(
-            `aif-chat: worktree remove failed pathKey=${pathKey ?? 'none'} hostId=null root=${rootLabel} cleanup=failed reason=missing-hostId`,
-          );
-          return { status: 'failed', message: 'The worktree machine is unknown' };
-        }
         bb.log.warn(
-          `aif-chat: worktree remove skipped pathKey=${pathKey ?? 'none'} hostId=null cleanup=skipped reason=missing-hostId-and-resource`,
+          `aif-chat: worktree remove failed pathKey=${pathKey ?? 'none'} hostId=null root=${rootLabel} cleanup=failed reason=missing-hostId`,
         );
-        return { status: 'removed' };
+        return { status: 'failed', message: 'The worktree machine is unknown' };
       }
       const cleanupMode = resource.success ? 'by-resource' : 'by-path-key';
       try {

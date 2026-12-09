@@ -341,7 +341,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     catch (e) { setError(e instanceof Error ? e.message : String(e)); return; }
     await refresh();
   };
-  const busy = !!snapshot && (!['idle', 'error'].includes(snapshot.threadState) || !!snapshot.pendingQuestions || snapshot.pendingConfirmation !== false);
+  const busy = isSnapshotBusy(snapshot);
   const tasks = snapshot?.target?.tasks ?? [];
   const completed = tasks.filter(t => t.done).length;
   const canLaunchPlanInHandoff = Boolean(
@@ -3048,6 +3048,9 @@ function CardVisibility({ cardId, threadId, initialTarget, phase, openFile, onSu
   useEffect(() => { if (state === 'superseded') onSuperseded(); }, [state, onSuperseded]);
   return state === 'current' ? <WorkflowCard threadId={threadId} initialTarget={initialTarget} phase={phase} openFile={openFile} inline /> : null;
 }
+function isSnapshotBusy(snapshot: Snapshot | null | undefined): boolean {
+  return !!snapshot && (!['idle', 'error'].includes(snapshot.threadState) || !!snapshot.pendingQuestions || snapshot.pendingConfirmation !== false);
+}
 function useContextBannerStatus(threadId: string) {
   return experimental_useRpcQuery({
     contract: rpcContract,
@@ -3075,7 +3078,7 @@ function useContextBannerVisible({ threadId }: ExperimentalThreadContextSegmentI
 function ContextBannerSummary({ threadId, isExpanded, onToggle, toggleRef }: ExperimentalThreadContextSegmentProps) {
   const query = useContextBannerStatus(threadId);
   const snapshot = query.data;
-  if (query.error && !snapshot) {
+  if (query.error) {
     return (
       <button ref={toggleRef} type="button" className="aif-context-banner-toggle" aria-expanded={isExpanded} onClick={onToggle}>
         <StatusDot tone="error" />
@@ -3091,7 +3094,7 @@ function ContextBannerSummary({ threadId, isExpanded, onToggle, toggleRef }: Exp
       </button>
     );
   }
-  const busy = ['active', 'starting', 'stopping', 'pending'].includes(snapshot.threadState) || (snapshot.pendingQuestions ?? 0) > 0;
+  const busy = isSnapshotBusy(snapshot);
   const tone: Tone = busy
     ? 'live'
     : snapshot.threadState === 'error' || snapshot.profile === 'invalid' || sessionBriefBlocked(snapshot)
@@ -3119,7 +3122,7 @@ function ContextBannerAction({ threadId, isExpanded, onToggle }: ExperimentalThr
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const snapshot = query.data;
-  if (query.error && !snapshot) {
+  if (query.error) {
     return (
       <Button type="button" size="sm" variant="outline" className="aif-context-banner-action" onClick={() => void query.refetch()}>
         Повторить
@@ -3127,7 +3130,7 @@ function ContextBannerAction({ threadId, isExpanded, onToggle }: ExperimentalThr
     );
   }
   if (!snapshot) return null;
-  const busy = ['active', 'starting', 'stopping', 'pending'].includes(snapshot.threadState) || (snapshot.pendingQuestions ?? 0) > 0;
+  const busy = isSnapshotBusy(snapshot);
   const steps = snapshot.actions.filter(action => action.group === 'next');
   const primary = steps.find(action => action.available) ?? steps[0];
   const openPanel = () => panel.openTab({ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } });
@@ -3153,8 +3156,8 @@ function ContextBannerAction({ threadId, isExpanded, onToggle }: ExperimentalThr
         setError(res.message);
         if (res.stale) await query.refetch();
       }
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+    } catch {
+      setError('Не удалось выполнить действие. Откройте панель AI Factory и попробуйте ещё раз.');
     } finally {
       setSending(false);
     }

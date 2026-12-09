@@ -100,6 +100,8 @@ test('the provider registers as apiVersion 2 via createFakePluginHost, forwards 
       assert.equal(await validateInputs({ basePath, name: 'x' }), false, basePath);
     }
     assert.equal(await validateInputs({ basePath: '/repo', name: 'x', ref: '--output=y' }), false);
+    assert.equal(await validateInputs({ basePath: '/repo', name: '.' }), false);
+    assert.equal(await validateInputs({ basePath: '/repo', name: '..' }), false);
 
     const inputs = { basePath: '/repo/plugins/s', name: 'plan-1', ref: 'abc' };
     const made = await provider.create(createContext({ inputs, pathKey: 'pk_1' }) as never);
@@ -188,6 +190,124 @@ test('create and remove failures log bb.log.warn with pathKey and hostId without
     );
 
     assert.equal(registerWorktreeProvider({ log }, host), false);
+  } finally {
+    await h.harness.lifecycle.dispose();
+  }
+});
+
+test('provider.remove cleans up legacy pre-0.51 { basePath, root } worktree when BB passes pathKey and fails when ownership cannot be confirmed', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const { createWorktree, removeWorktree, WORKTREE_READY, worktreesRoot } = await import('../worktree.ts');
+
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  const sandbox = realpathSync(mkdtempSync(path.join(tmpdir(), 'aif-wtp-legacy-')));
+  process.env.HOME = process.env.USERPROFILE = path.join(sandbox, 'home');
+  const h = createFakePluginHost({ pluginId: 'aif-chat' });
+
+  try {
+    const repo = path.join(sandbox, 'repo');
+    const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
+    mkdirSync(path.join(repo, 'sec'), { recursive: true });
+    writeFileSync(path.join(repo, 'sec', 'file.txt'), 'v1\n');
+    sh(repo, 'init', '-q'); sh(repo, 'add', '-A'); sh(repo, 'commit', '-qm', 'init');
+    const basePath = path.join(repo, 'sec');
+
+    const host = {
+      call: async (method: string, input: unknown) => {
+        if (method === 'createWorktree') return createWorktree(input as Parameters<typeof createWorktree>[0]);
+        return removeWorktree(input as Parameters<typeof removeWorktree>[0]);
+      },
+    } as unknown as Host;
+    assert.equal(registerWorktreeProvider(h.bb, host), true);
+    const provider = h.harness.inspection.registrations.environmentProviders.get(WORKTREE_PROVIDER_ID)!;
+
+    // Simulate a legacy pre-0.51 worktree: created without pathKey, and without WORKTREE_READY / WORKTREE_OWNER markers
+    const legacy = await createWorktree({ basePath, name: 'legacy-provider-wt' });
+    const legacyReady = sh(legacy.root, 'rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY);
+    unlinkSync(legacyReady);
+
+    const removed = await provider.remove(
+      removeContext({
+        pathKey: 'bb-051-legacy-remove-pk',
+        resource: { basePath, root: legacy.root },
+      }) as never,
+    );
+    assert.deepEqual(removed, { status: 'removed' });
+    assert.equal(existsSync(legacy.root), false);
+    assert.equal(sh(repo, 'worktree', 'list', '--porcelain').split('\n').filter(l => l.startsWith('worktree ')).length, 1);
+
+    // An unowned folder inside worktreesRoot cannot be confirmed and must fail instead of returning { status: 'removed' }
+    const unconfirmedRoot = path.join(worktreesRoot(), 'fake-repo-12345678', 'unconfirmed-wt');
+    mkdirSync(unconfirmedRoot, { recursive: true });
+    writeFileSync(path.join(unconfirmedRoot, 'keep.txt'), 'precious\n');
+    const failed = await provider.remove(
+      removeContext({
+        pathKey: 'bb-051-unconfirmed-pk',
+        resource: { basePath, root: unconfirmedRoot },
+      }) as never,
+    );
+    assert.equal(failed.status, 'failed');
+    assert.equal(existsSync(path.join(unconfirmedRoot, 'keep.txt')), true);
+  } finally {
+    await h.harness.lifecycle.dispose();
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile;
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('provider.remove returns failed when hostId is null and pathKey is present without resource, and falls back to pathKey on empty root', async () => {
+  const calls: Array<{ method: string; input: unknown; hostId: string }> = [];
+  const warns: string[] = [];
+  const h = createFakePluginHost({ pluginId: 'aif-chat' });
+  const log = {
+    ...h.bb.log,
+    warn(message: string) { warns.push(message); h.bb.log.warn(message); },
+  };
+  const host = {
+    call: async (method: string, input: unknown, options: { hostId: string }) => {
+      calls.push({ method, input, hostId: options.hostId });
+      return { removed: true };
+    },
+  } as unknown as Host;
+
+  try {
+    assert.equal(registerWorktreeProvider({ ...h.bb, log }, host), true);
+    const provider = h.harness.inspection.registrations.environmentProviders.get(WORKTREE_PROVIDER_ID)!;
+
+    // hostId: null with pathKey and missing resource cannot verify removal -> must return failed for retry
+    const unverified = await provider.remove(
+      removeContext({ hostId: null, pathKey: 'pk_missing_host', resource: null }) as never,
+    );
+    assert.deepEqual(unverified, { status: 'failed', message: 'The worktree machine is unknown' });
+    assert.ok(warns.some(line => line.includes('pathKey=pk_missing_host') && line.includes('cleanup=failed')));
+    assert.equal(calls.length, 0);
+
+    // hostId: null without resource AND without pathKey still returns removed
+    const skipped = await provider.remove(
+      removeContext({ hostId: null, pathKey: null, resource: null }) as never,
+    );
+    assert.deepEqual(skipped, { status: 'removed' });
+
+    // Empty root in resource is rejected by resourceSchema and falls back cleanly to pathKey
+    const emptyRoot = await provider.remove(
+      removeContext({ hostId: 'host_1', pathKey: 'pk_empty_root', resource: { basePath: '/repo', root: '' } }) as never,
+    );
+    assert.deepEqual(emptyRoot, { status: 'removed' });
+    assert.deepEqual(calls, [{ method: 'removeWorktree', input: { pathKey: 'pk_empty_root' }, hostId: 'host_1' }]);
+    assert.ok(warns.some(line => line.includes('pathKey=pk_empty_root') && line.includes('invalid-resource')));
+
+    // Whitespace-only pathKey must fail instead of falling back to legacy resource removal
+    const blankKey = await provider.remove(
+      removeContext({ hostId: 'host_1', pathKey: '   ', resource: { basePath: '/repo', root: '/r/wt' } }) as never,
+    );
+    assert.equal(blankKey.status, 'failed');
+    assert.equal(calls.length, 1);
+    assert.ok(warns.some(line => line.includes('reason=empty-pathKey')));
   } finally {
     await h.harness.lifecycle.dispose();
   }

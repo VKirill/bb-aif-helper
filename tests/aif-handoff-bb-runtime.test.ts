@@ -2633,6 +2633,68 @@ test("BbRuntimeAdapter classifies runtime.failure='provisioning' cleanly with ma
   } finally {
     await engine.stop();
   }
+
+  // Offline reconciliation when event journal ALSO contains a provider/error still preserves bb_environment_provisioning_failed + manualHold
+  createRuntimeCall(sqlite, {
+    callId: "call_prov_with_provider_err",
+    taskId: "task_prov",
+    stageAttemptId: "sa_prov_offline_err",
+    workflowKind: "implementer",
+    logicalSlot: "implementer:offline_err",
+    iteration: 3,
+    providerId: "codex",
+    model: "gpt-5.4",
+    environmentId: "env_1",
+    marker: "m_prov_with_err",
+    bbThreadId: childId,
+    state: "running",
+    now: "2026-08-18T10:06:00.000Z",
+  });
+  const engineWithErrJournal = startHandoffCore({
+    sqlite,
+    sdk: {
+      ...sdk,
+      threads: {
+        ...sdk.threads,
+        events: {
+          list: async () => [
+            {
+              seq: 1,
+              type: "client/turn/requested",
+              scope: { kind: "thread" },
+              data: {
+                requestId: "req_prov_err_1",
+                input: [{ type: "text", text: "[aifh-call:m_prov_with_err]" }],
+              },
+            } as any,
+            {
+              seq: 2,
+              type: "provider/error",
+              scope: { kind: "thread" },
+              data: {
+                message: "Provider transport error after provisioning failed",
+                errorInfo: { category: "connection-failed", httpStatusCode: 503, providerCode: "upstream_503" },
+              },
+            } as any,
+          ],
+        },
+        archive: async ({ threadId }) => ({ archivedThreadIds: [threadId], ok: true }),
+      },
+    },
+    autoStart: false,
+    pollIntervalMs: 50,
+  });
+  try {
+    await engineWithErrJournal.reconcileNow();
+    const row = getRuntimeCallById(sqlite, "call_prov_with_provider_err");
+    assert.equal(row?.state, "failed");
+    const block = row?.blockInfoJson ? JSON.parse(row.blockInfoJson) : null;
+    assert.equal(block?.adapterCode, "bb_environment_provisioning_failed");
+    assert.equal(block?.category, "transport");
+    assert.equal(block?.manualHold, true);
+  } finally {
+    await engineWithErrJournal.stop();
+  }
 });
 
 test("confirmStopProtocol fast-confirms on threads.stop().progress='complete' and keeps polling on 'in-progress'", async (t) => {
@@ -2790,6 +2852,229 @@ test("confirmStopProtocol fast-confirms on threads.stop().progress='complete' an
     (err: unknown) => err instanceof RuntimeExecutionError && err.adapterCode === "bb_stopped",
   );
   assert.ok(pollChecks >= 2, `Expected polling confirmation checks when progress='in-progress', got ${pollChecks}`);
+
+  // Case C: stop() returns progress: 'complete', status: 'idle', but owned queued message remains -> stays stop_pending
+  let capturedMarkerQueue = "";
+  const acQueued = new AbortController();
+  const sdkQueued: BbRuntimeSdk = {
+    ...sdkFast,
+    threads: {
+      ...sdkFast.threads,
+      spawn: async (args) => {
+        const m = JSON.stringify(args.input).match(/\[aifh-call:([^\]]+)\]/);
+        capturedMarkerQueue = m ? m[1]! : "";
+        return makeThreadResponse({
+          id: "thr_stop_queued",
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_stop_3",
+          environmentId: "env_1",
+          status: "active",
+          runtime: threadRuntime("active"),
+        });
+      },
+      get: async () =>
+        makeThreadResponse({
+          id: "thr_stop_queued",
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_stop_3",
+          environmentId: "env_1",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      stop: async () => ({ ok: true, progress: "complete", status: "idle" }),
+      events: {
+        list: async () => {
+          acQueued.abort(new Error("owner_stop"));
+          return [];
+        },
+      },
+      queuedMessages: {
+        list: async () => [
+          {
+            id: "qm_still_queued",
+            state: "queued",
+            payload: { kind: "message" },
+            content: [{ type: "text", text: `[aifh-call:${capturedMarkerQueue}]` }],
+          } as any,
+        ],
+        delete: async () => {
+          throw new Error("delete failed");
+        },
+      },
+    },
+  };
+  const adapterQueued = createBbRuntimeAdapter({
+    sdk: sdkQueued,
+    sqlite,
+    pollIntervalMs: 5,
+    stopConfirmTimeoutMs: 40,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_stop_3",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+  });
+  await assert.rejects(
+    () =>
+      adapterQueued.run({
+        runtimeId: "codex",
+        providerId: "codex",
+        transport: RuntimeTransport.SDK,
+        projectRoot: tmpRoot,
+        workflowKind: "implementer",
+        prompt: "Stop with queued job",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "task_stop_queued" },
+        execution: { abortController: acQueued },
+      }),
+    (err: unknown) => err instanceof RuntimeExecutionError && err.adapterCode === "bb_stop_pending",
+  );
+  const queuedCallRow = sqlite
+    .prepare("SELECT state FROM aifh_runtime_calls WHERE task_id = 'task_stop_queued'")
+    .get() as { state: string } | undefined;
+  assert.equal(queuedCallRow?.state, "stop_pending");
+
+  // Case D: stop() returns progress: 'complete', status: 'idle', but queuedMessages.list fails -> stays stop_pending
+  const acQueueErr = new AbortController();
+  const sdkQueueErr: BbRuntimeSdk = {
+    ...sdkFast,
+    threads: {
+      ...sdkFast.threads,
+      spawn: async () =>
+        makeThreadResponse({
+          id: "thr_stop_queue_err",
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_stop_4",
+          environmentId: "env_1",
+          status: "active",
+          runtime: threadRuntime("active"),
+        }),
+      get: async () =>
+        makeThreadResponse({
+          id: "thr_stop_queue_err",
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_stop_4",
+          environmentId: "env_1",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      stop: async () => ({ ok: true, progress: "complete", status: "idle" }),
+      events: {
+        list: async () => {
+          acQueueErr.abort(new Error("owner_stop"));
+          return [];
+        },
+      },
+      queuedMessages: {
+        list: async () => {
+          throw new Error("queue unavailable");
+        },
+      },
+    },
+  };
+  const adapterQueueErr = createBbRuntimeAdapter({
+    sdk: sdkQueueErr,
+    sqlite,
+    pollIntervalMs: 5,
+    stopConfirmTimeoutMs: 40,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_stop_4",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+  });
+  await assert.rejects(
+    () =>
+      adapterQueueErr.run({
+        runtimeId: "codex",
+        providerId: "codex",
+        transport: RuntimeTransport.SDK,
+        projectRoot: tmpRoot,
+        workflowKind: "implementer",
+        prompt: "Stop with unreadable queue",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "task_stop_queue_err" },
+        execution: { abortController: acQueueErr },
+      }),
+    (err: unknown) => err instanceof RuntimeExecutionError && err.adapterCode === "bb_stop_pending",
+  );
+  const queueErrRow = sqlite
+    .prepare("SELECT state FROM aifh_runtime_calls WHERE task_id = 'task_stop_queue_err'")
+    .get() as { state: string } | undefined;
+  assert.equal(queueErrRow?.state, "stop_pending");
+
+  // Case E: confirmRuntimeCallStop keeps stop_pending when stop().progress='complete' but owned queue remains or list fails, and fast-confirms once queue is empty
+  const { confirmRuntimeCallStop } = await import("../lib/handoff-core/seam/thread-bridge.ts");
+  const bridgeCall = createRuntimeCall(sqlite, {
+    callId: "call_bridge_stop_queue",
+    taskId: "task_bridge_stop_queue",
+    stageAttemptId: "sa_bridge_stop_queue",
+    workflowKind: "implementer",
+    logicalSlot: "implementer:bridge_queue",
+    iteration: 1,
+    providerId: "codex",
+    model: "gpt-5.4",
+    environmentId: "env_1",
+    marker: "m_bridge_stop_queue",
+    bbThreadId: "thr_bridge_stop_queue",
+    state: "stop_pending",
+    stopRequested: true,
+    now: "2026-08-18T10:10:00.000Z",
+  });
+  let bridgeMode: "queue_remains" | "queue_error" | "queue_empty" = "queue_remains";
+  let bridgeGetCalls = 0;
+  const bridgeSdk: any = {
+    threads: {
+      get: async () => {
+        bridgeGetCalls += 1;
+        return makeThreadResponse({
+          id: "thr_bridge_stop_queue",
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_bridge",
+          environmentId: "env_1",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        });
+      },
+      stop: async () => ({ ok: true, progress: "complete", status: "idle" }),
+      events: { list: async () => [] },
+      queuedMessages: {
+        list: async () => {
+          if (bridgeMode === "queue_error") throw new Error("queue read error");
+          if (bridgeMode === "queue_remains") {
+            return [
+              {
+                id: "qm_bridge_1",
+                state: "queued",
+                payload: { kind: "message" },
+                content: [{ type: "text", text: "[aifh-call:m_bridge_stop_queue]" }],
+              },
+            ];
+          }
+          return [];
+        },
+        delete: async () => {
+          throw new Error("delete failed");
+        },
+      },
+    },
+  };
+
+  assert.equal(await confirmRuntimeCallStop({ sqlite, sdk: bridgeSdk, call: bridgeCall }), false);
+  assert.equal(getRuntimeCallById(sqlite, bridgeCall.callId)?.state, "stop_pending");
+
+  bridgeMode = "queue_error";
+  assert.equal(await confirmRuntimeCallStop({ sqlite, sdk: bridgeSdk, call: bridgeCall }), false);
+  assert.equal(getRuntimeCallById(sqlite, bridgeCall.callId)?.state, "stop_pending");
+
+  bridgeMode = "queue_empty";
+  assert.equal(await confirmRuntimeCallStop({ sqlite, sdk: bridgeSdk, call: bridgeCall }), true);
+  assert.equal(getRuntimeCallById(sqlite, bridgeCall.callId)?.state, "cancelled");
+  assert.equal(bridgeGetCalls, 0);
 });
 
 test("BbRuntimeAdapter wakes observeUntilDone immediately via subscribeThreadSettled (experimental_thread.settled)", async (t) => {

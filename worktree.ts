@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, rmdir, stat, unlink, utimes, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
+import { constants } from 'node:fs';
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -11,7 +13,6 @@ import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 const git = async (cwd: string, args: string[]) => (await run('git', ['-C', cwd, ...args], { timeout: 120_000, maxBuffer: 4 << 20 })).stdout.trim();
-const exists = (p: string) => stat(p).then(() => true, () => false);
 const present = (p: string) => lstat(p).then(() => true, () => false);
 
 /**
@@ -38,7 +39,7 @@ export async function removePath(p: string): Promise<void> {
 
 /** Every copy lives here, so removal never touches a folder this plugin did not make. */
 export const worktreesRoot = () => path.join(homedir(), '.bb-aif-helper', 'worktrees');
-export const WORKTREE_NAME = /^[A-Za-z0-9._-]{1,120}$/;
+export const WORKTREE_NAME = /^(?!\.\.?$)[A-Za-z0-9._-]{1,120}$/;
 const caseFoldPath = (p: string) => process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p;
 /** True for a path inside a copy made here: such a folder belongs to a parallel worker. */
 export function insideWorktrees(p: string): boolean {
@@ -52,6 +53,25 @@ export type CreatedWorktree = { root: string; path: string; sha: string; reused?
 export const BROUGHT_BACK = 'aif-brought-back';
 /** In a copy's own git folder: marker written only after createWorktree completes cleanly. */
 export const WORKTREE_READY = 'aif-worktree-ready';
+/** In a copy's own git folder: owner pathKey written right after git worktree add. */
+export const WORKTREE_OWNER = 'aif-worktree-owner';
+/** Inside a newly reserved directory before `git worktree add` runs: owner pathKey proof. */
+export const WORKTREE_RESERVE_OWNER = '.aif-worktree-owner';
+const MAX_MARKER_BYTES = 1024;
+
+type DirIdentity = {
+  dev: string;
+  ino: string;
+  birthtimeNs?: string;
+};
+
+type LegacyCleanupRecord = {
+  root: string;
+  basePath: string;
+  dirIdentity: DirIdentity;
+  gitUnregistered: boolean;
+  markerKey?: string;
+};
 
 type PathKeyRecord = {
   pathKey: string;
@@ -60,6 +80,12 @@ type PathKeyRecord = {
   path: string;
   sha: string;
   ready: boolean;
+  gitUnregistered?: boolean;
+  legacyCleanup?: boolean;
+  dirIdentity?: DirIdentity;
+  name?: string;
+  ref?: string | null;
+  seed?: boolean;
 };
 
 const pathKeyQueues = new Map<string, Promise<unknown>>();
@@ -81,70 +107,1080 @@ function pathKeyFile(pathKey: string): string {
   return path.join(worktreesRoot(), '.path-keys', `${hash}.json`);
 }
 
-async function readPathKeyRecord(pathKey: string): Promise<PathKeyRecord | null> {
-  try {
-    const raw = await readFile(pathKeyFile(pathKey), 'utf8');
-    const parsed = JSON.parse(raw) as Partial<PathKeyRecord>;
-    if (typeof parsed.root === 'string' && typeof parsed.basePath === 'string' && typeof parsed.path === 'string' && typeof parsed.sha === 'string') {
-      return {
-        pathKey,
-        root: parsed.root,
-        basePath: parsed.basePath,
-        path: parsed.path,
-        sha: parsed.sha,
-        ready: parsed.ready === true,
-      };
+function repoDirForTop(top: string): string {
+  const repoKey = `${path.basename(top)}-${createHash('sha256').update(top).digest('hex').slice(0, 8)}`;
+  return path.join(worktreesRoot(), repoKey);
+}
+
+function worktreeDirName(name: string, pathKey: string | undefined): string {
+  if (!pathKey) return name;
+  const suffix = createHash('sha256').update(pathKey).digest('hex').slice(0, 12);
+  return `${name}-${suffix}`;
+}
+
+async function resolveCanonicalPath(target: string): Promise<string> {
+  const resolved = path.resolve(target);
+  const direct = await realpath(resolved).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (direct) return direct;
+  const suffix: string[] = [path.basename(resolved)];
+  let parent = path.dirname(resolved);
+  while (true) {
+    const canonicalParent = await realpath(parent).catch((err: NodeJS.ErrnoException) => {
+      if (err?.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (canonicalParent) {
+      return path.join(canonicalParent, ...suffix);
     }
-    return null;
-  } catch {
-    return null;
+    const nextParent = path.dirname(parent);
+    if (nextParent === parent) {
+      return resolved;
+    }
+    suffix.unshift(path.basename(parent));
+    parent = nextParent;
   }
+}
+
+async function pathExistsLstat(target: string): Promise<boolean> {
+  try {
+    await lstat(target);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+async function hasGitEntry(root: string): Promise<boolean> {
+  return pathExistsLstat(path.join(root, '.git'));
+}
+
+function isValidDirIdentity(value: unknown): value is DirIdentity {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<DirIdentity>;
+  return (
+    typeof candidate.dev === 'string' &&
+    candidate.dev.length > 0 &&
+    typeof candidate.ino === 'string' &&
+    candidate.ino.length > 0 &&
+    (candidate.birthtimeNs === undefined || typeof candidate.birthtimeNs === 'string')
+  );
+}
+
+function identityFromStats(info: BigIntStats): DirIdentity {
+  return {
+    dev: info.dev.toString(),
+    ino: info.ino.toString(),
+    ...(info.birthtimeNs > 0n ? { birthtimeNs: info.birthtimeNs.toString() } : {}),
+  };
+}
+
+async function readDirIdentity(target: string): Promise<DirIdentity> {
+  const info = await lstat(target, { bigint: true });
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error(`Копия ${target} не является каталогом`);
+  }
+  return identityFromStats(info);
+}
+
+function sameDirIdentity(info: BigIntStats, expected: DirIdentity): boolean {
+  if (info.isSymbolicLink() || !info.isDirectory()) return false;
+  if (info.dev.toString() !== expected.dev || info.ino.toString() !== expected.ino) return false;
+  if (expected.birthtimeNs && info.birthtimeNs > 0n && info.birthtimeNs.toString() !== expected.birthtimeNs) {
+    return false;
+  }
+  return true;
+}
+
+function sameIdentityValue(a: DirIdentity, b: DirIdentity): boolean {
+  if (a.dev !== b.dev || a.ino !== b.ino) return false;
+  if (a.birthtimeNs && b.birthtimeNs && a.birthtimeNs !== b.birthtimeNs) return false;
+  return true;
+}
+
+async function matchesDirIdentity(target: string, expected: DirIdentity): Promise<boolean> {
+  const info = await lstat(target, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  return info ? sameDirIdentity(info, expected) : false;
+}
+
+async function readPathKeyRecord(pathKey: string): Promise<PathKeyRecord | null> {
+  const file = pathKeyFile(pathKey);
+  let raw: string;
+  try {
+    raw = await readFile(file, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw err;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Повреждённая запись pathKey ${file}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const candidate = parsed as Partial<PathKeyRecord>;
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    candidate.pathKey !== pathKey ||
+    typeof candidate.root !== 'string' ||
+    !candidate.root ||
+    typeof candidate.basePath !== 'string' ||
+    typeof candidate.path !== 'string' ||
+    typeof candidate.sha !== 'string' ||
+    typeof candidate.ready !== 'boolean' ||
+    (candidate.gitUnregistered !== undefined && typeof candidate.gitUnregistered !== 'boolean') ||
+    (candidate.legacyCleanup !== undefined && typeof candidate.legacyCleanup !== 'boolean') ||
+    (candidate.dirIdentity !== undefined && !isValidDirIdentity(candidate.dirIdentity)) ||
+    (candidate.name !== undefined && typeof candidate.name !== 'string') ||
+    (candidate.ref !== undefined && candidate.ref !== null && typeof candidate.ref !== 'string') ||
+    (candidate.seed !== undefined && typeof candidate.seed !== 'boolean')
+  ) {
+    throw new Error(`Повреждённая запись pathKey ${file}: неверный формат метаданных`);
+  }
+
+  return {
+    pathKey,
+    root: candidate.root,
+    basePath: candidate.basePath,
+    path: candidate.path,
+    sha: candidate.sha,
+    ready: candidate.ready,
+    ...(candidate.gitUnregistered !== undefined ? { gitUnregistered: candidate.gitUnregistered } : {}),
+    ...(candidate.legacyCleanup !== undefined ? { legacyCleanup: candidate.legacyCleanup } : {}),
+    ...(candidate.dirIdentity !== undefined ? { dirIdentity: candidate.dirIdentity } : {}),
+    ...(candidate.name !== undefined ? { name: candidate.name } : {}),
+    ...(candidate.ref !== undefined ? { ref: candidate.ref } : {}),
+    ...(candidate.seed !== undefined ? { seed: candidate.seed } : {}),
+  };
 }
 
 async function writePathKeyRecord(record: PathKeyRecord): Promise<void> {
   const file = pathKeyFile(record.pathKey);
-  await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, JSON.stringify(record), 'utf8');
+  const dir = path.dirname(file);
+  await mkdir(dir, { recursive: true });
+  const tmpFile = path.join(dir, `.tmp-${path.basename(file)}-${process.pid}-${randomUUID()}`);
+  try {
+    await writeFile(tmpFile, JSON.stringify(record), 'utf8');
+    await rename(tmpFile, file);
+  } catch (cause) {
+    await unlink(tmpFile).catch(() => undefined);
+    throw cause;
+  }
 }
 
 async function removePathKeyRecord(pathKey: string | undefined): Promise<void> {
   if (!pathKey) return;
-  await unlink(pathKeyFile(pathKey)).catch(() => undefined);
+  await unlink(pathKeyFile(pathKey)).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code !== 'ENOENT') throw err;
+  });
+}
+
+async function removeOwnedMarkerRecord(
+  markerKey: string | undefined,
+  root: string,
+  identity: DirIdentity,
+): Promise<void> {
+  if (!markerKey) return;
+  const record = await readPathKeyRecord(markerKey).catch(() => null);
+  if (!record?.dirIdentity) return;
+  if (!sameIdentityValue(record.dirIdentity, identity)) return;
+  const canonicalRecordRoot = await resolveCanonicalPath(record.root).catch(() => null);
+  const canonicalTargetRoot = await resolveCanonicalPath(root).catch(() => null);
+  if (!canonicalRecordRoot || !canonicalTargetRoot) return;
+  if (caseFoldPath(canonicalRecordRoot) !== caseFoldPath(canonicalTargetRoot)) return;
+  await removePathKeyRecord(markerKey);
+}
+
+async function legacyCleanupFile(targetRoot: string): Promise<string> {
+  const resolved = path.resolve(targetRoot);
+  const canonicalParent = await resolveCanonicalPath(path.dirname(resolved));
+  const canonicalKey = caseFoldPath(path.join(canonicalParent, path.basename(resolved)));
+  const hash = createHash('sha256').update(canonicalKey).digest('hex');
+  return path.join(worktreesRoot(), '.legacy-cleanup', `${hash}.json`);
+}
+
+async function readLegacyCleanupRecord(targetRoot: string): Promise<LegacyCleanupRecord | null> {
+  const file = await legacyCleanupFile(targetRoot);
+  let raw: string;
+  try {
+    raw = await readFile(file, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw err;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Повреждённая запись очистки ${file}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const candidate = parsed as Partial<LegacyCleanupRecord>;
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    typeof candidate.root !== 'string' ||
+    !candidate.root ||
+    typeof candidate.basePath !== 'string' ||
+    !isValidDirIdentity(candidate.dirIdentity) ||
+    typeof candidate.gitUnregistered !== 'boolean' ||
+    (candidate.markerKey !== undefined && typeof candidate.markerKey !== 'string')
+  ) {
+    throw new Error(`Повреждённая запись очистки ${file}: неверный формат метаданных`);
+  }
+
+  return {
+    root: candidate.root,
+    basePath: candidate.basePath,
+    dirIdentity: candidate.dirIdentity,
+    gitUnregistered: candidate.gitUnregistered,
+    ...(candidate.markerKey !== undefined ? { markerKey: candidate.markerKey } : {}),
+  };
+}
+
+async function writeLegacyCleanupRecord(record: LegacyCleanupRecord): Promise<void> {
+  const file = await legacyCleanupFile(record.root);
+  const dir = path.dirname(file);
+  await mkdir(dir, { recursive: true });
+  const tmpFile = path.join(dir, `.tmp-${path.basename(file)}-${process.pid}-${randomUUID()}`);
+  try {
+    await writeFile(tmpFile, JSON.stringify(record), 'utf8');
+    await rename(tmpFile, file);
+  } catch (cause) {
+    await unlink(tmpFile).catch(() => undefined);
+    throw cause;
+  }
+}
+
+async function removeLegacyCleanupRecord(targetRoot: string): Promise<void> {
+  const file = await legacyCleanupFile(targetRoot);
+  await unlink(file).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code !== 'ENOENT') throw err;
+  });
+}
+
+async function readBoundedRegularFile(
+  filePath: string,
+  maxBytes: number,
+): Promise<{ status: 'missing' } | { status: 'invalid' } | { status: 'ok'; content: string }> {
+  const info = await lstat(filePath).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (!info) return { status: 'missing' };
+  if (info.isSymbolicLink() || !info.isFile() || info.size > maxBytes) {
+    return { status: 'invalid' };
+  }
+
+  // O_NONBLOCK: a named pipe swapped in after lstat must not block open(); the handle check below rejects it.
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  const handle = await open(filePath, flags).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return 'missing' as const;
+    if (err?.code === 'ELOOP' || err?.code === 'EISDIR') return 'invalid' as const;
+    throw err;
+  });
+  if (handle === 'missing') return { status: 'missing' };
+  if (handle === 'invalid') return { status: 'invalid' };
+
+  try {
+    const statInfo = await handle.stat();
+    if (!statInfo.isFile() || statInfo.size > maxBytes) {
+      return { status: 'invalid' };
+    }
+    const buf = Buffer.alloc(maxBytes + 1);
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+    if (bytesRead > maxBytes) {
+      return { status: 'invalid' };
+    }
+    return { status: 'ok', content: buf.subarray(0, bytesRead).toString('utf8').trim() };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+async function readGitMarker(root: string, markerName: string): Promise<string | null> {
+  if (!(await hasGitEntry(root))) return null;
+  const rawMarkerPath = await git(root, ['rev-parse', '--git-path', markerName]);
+  if (!rawMarkerPath) {
+    throw new Error(`Не удалось определить путь метки ${markerName} для ${root}`);
+  }
+  const markerPath = path.resolve(root, rawMarkerPath);
+  const result = await readBoundedRegularFile(markerPath, MAX_MARKER_BYTES);
+  if (result.status === 'missing') return null;
+  if (result.status === 'invalid') {
+    throw new Error(`Метка ${markerName} копии ${root} не является обычным файлом`);
+  }
+  return result.content;
 }
 
 async function readReadyMarker(root: string): Promise<string | null> {
-  try {
-    const markerPath = await git(root, ['rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY]);
-    return (await readFile(markerPath, 'utf8')).trim();
-  } catch {
-    return null;
-  }
+  return readGitMarker(root, WORKTREE_READY);
 }
 
-async function assertInsideWorktreesRoot(targetRoot: string): Promise<void> {
-  const wtRoot = await realpath(worktreesRoot()).catch(() => worktreesRoot());
-  const canonicalTarget = await realpath(targetRoot).catch(() => targetRoot);
-  const inside = path.relative(caseFoldPath(wtRoot), caseFoldPath(canonicalTarget));
-  // `..demo-1a2b3c4d` (a repository named `..demo`) is inside; only `..` itself or `../…` leaves the folder.
-  if (!inside || inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside)) {
+async function readOwnerMarker(root: string): Promise<string | null> {
+  return readGitMarker(root, WORKTREE_OWNER);
+}
+
+async function readReserveOwnerMarker(root: string): Promise<{ value: string; exclusive: boolean } | null> {
+  const rootInfo = await lstat(root).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return null;
+  if (await hasGitEntry(root)) return null;
+
+  const entries = await readdir(root).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return null;
+    throw err;
+  });
+  if (!entries || entries.length !== 1 || entries[0] !== WORKTREE_RESERVE_OWNER) return null;
+
+  const result = await readBoundedRegularFile(path.join(root, WORKTREE_RESERVE_OWNER), MAX_MARKER_BYTES);
+  if (result.status !== 'ok' || !result.content) return null;
+  return { value: result.content, exclusive: true };
+}
+
+async function assertDirectChildWorktreeRoot(targetRoot: string, expectedRepoDir?: string): Promise<void> {
+  const resolvedTarget = path.resolve(targetRoot);
+  const targetInfo = await lstat(resolvedTarget).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (targetInfo?.isSymbolicLink()) {
     throw new Error(`${targetRoot} не копия AI Factory`);
   }
+
+  const wtRoot = await resolveCanonicalPath(worktreesRoot());
+  const canonicalTarget = await resolveCanonicalPath(resolvedTarget);
+  const rel = path.relative(caseFoldPath(wtRoot), caseFoldPath(canonicalTarget));
+  if (!rel || path.isAbsolute(rel)) {
+    throw new Error(`${targetRoot} не копия AI Factory`);
+  }
+  const parts = rel.split(path.sep);
+  // Expect exact `<repoDir>/<worktreeDir>` child under worktreesRoot() (`..demo-1a2b3c4d` is allowed; `.`, `..`, `.path-keys`, `.legacy-cleanup` are not).
+  if (
+    parts.length !== 2 ||
+    !parts[0] ||
+    !parts[1] ||
+    parts[0] === '.' ||
+    parts[0] === '..' ||
+    parts[0] === '.path-keys' ||
+    parts[0] === '.legacy-cleanup' ||
+    parts[1] === '.' ||
+    parts[1] === '..'
+  ) {
+    throw new Error(`${targetRoot} не копия AI Factory`);
+  }
+  if (expectedRepoDir) {
+    const canonicalExpectedRepo = await resolveCanonicalPath(expectedRepoDir);
+    if (caseFoldPath(path.dirname(canonicalTarget)) !== caseFoldPath(canonicalExpectedRepo)) {
+      throw new Error(`${targetRoot} не копия AI Factory`);
+    }
+  }
 }
 
-async function deleteExistingWorktree(targetRoot: string, basePath?: string): Promise<void> {
-  // The copy names its main repository, so a renamed or deleted base folder does not leak it. The removing git runs
-  // with --git-dir, not inside the copy: on Windows a git whose folder is the copy cannot delete it (Permission denied).
-  const common = await git(targetRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']).catch(() => null);
-  if (common) {
-    await run('git', ['--git-dir', common, 'worktree', 'remove', '--force', targetRoot], { timeout: 120_000 }).catch(async cause => {
-      // git may drop the registration and fail on a file it cannot delete; a later retry would get
-      // "is not a working tree". Once git no longer knows the folder, it is ours to delete.
-      if (await git(targetRoot, ['rev-parse', '--git-dir']).then(() => true, () => false)) throw cause;
-    });
-  } else if (basePath) {
-    await git(basePath, ['worktree', 'remove', '--force', targetRoot]).catch(() => '');
+async function expectedRepoDirForBasePath(basePath: string | undefined): Promise<string | undefined> {
+  if (!basePath) return undefined;
+  const top = await git(basePath, ['rev-parse', '--show-toplevel']).catch(() => null);
+  return top ? repoDirForTop(top) : undefined;
+}
+
+async function assertWorkerPathInsideCopy(verifiedRoot: string, expectedWorker: string): Promise<string> {
+  const resolvedRoot = path.resolve(verifiedRoot);
+  const resolvedExpected = path.resolve(expectedWorker);
+  const rootInfo = await lstat(resolvedRoot);
+  if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+    throw new Error(`Корень копии ${resolvedRoot} не является каталогом`);
   }
-  await removePath(targetRoot);
+  const relWorker = path.relative(resolvedRoot, resolvedExpected);
+  if (relWorker === '..' || relWorker.startsWith('..' + path.sep) || path.isAbsolute(relWorker)) {
+    throw new Error(`Папка исполнителя ${resolvedExpected} выходит за пределы копии ${resolvedRoot}`);
+  }
+  if (relWorker) {
+    let cursor = resolvedRoot;
+    for (const segment of relWorker.split(path.sep)) {
+      cursor = path.join(cursor, segment);
+      const segInfo = await lstat(cursor);
+      if (segInfo.isSymbolicLink() || !segInfo.isDirectory()) {
+        throw new Error(`Папка исполнителя ${resolvedExpected} выходит за пределы копии ${resolvedRoot}`);
+      }
+    }
+  }
+  const canonicalRoot = await realpath(resolvedRoot);
+  const canonicalWorker = await realpath(resolvedExpected);
+  const canonicalExpected = relWorker ? path.resolve(canonicalRoot, relWorker) : canonicalRoot;
+  if (caseFoldPath(canonicalWorker) !== caseFoldPath(canonicalExpected)) {
+    throw new Error(`Папка исполнителя ${resolvedExpected} не совпадает с фактическим путём внутри копии ${resolvedRoot}`);
+  }
+  return resolvedExpected;
+}
+
+async function isSymbolicRef(top: string, ref: string): Promise<boolean> {
+  const symbolic = await git(top, ['rev-parse', '--symbolic-full-name', ref]).catch(() => '');
+  return symbolic.length > 0;
+}
+
+async function confirmLegacyWorktreeOwnership(targetRoot: string, basePath: string | undefined): Promise<boolean> {
+  if (!basePath) return false;
+  if (!(await hasGitEntry(targetRoot))) return false;
+  const worktreeCommon = await git(targetRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (!worktreeCommon) return false;
+  const canonicalWorktreeCommon = await resolveCanonicalPath(worktreeCommon);
+  const listOutput = (await run('git', ['--git-dir', worktreeCommon, 'worktree', 'list', '--porcelain'], {
+    timeout: 120_000,
+    maxBuffer: 4 << 20,
+  })).stdout;
+  const registeredRoots = listOutput
+    .split(/\r?\n/)
+    .filter(line => line.startsWith('worktree '))
+    .map(line => line.slice('worktree '.length));
+  if (registeredRoots.length < 2) return false;
+
+  const canonicalRegistered = await Promise.all(registeredRoots.map(entry => resolveCanonicalPath(entry)));
+  const canonicalTargetRoot = await resolveCanonicalPath(targetRoot);
+  const isRegisteredLinkedWorktree = canonicalRegistered
+    .slice(1)
+    .some(entry => caseFoldPath(entry) === caseFoldPath(canonicalTargetRoot));
+  if (!isRegisteredLinkedWorktree) return false;
+
+  const baseExists = await pathExistsLstat(basePath);
+  if (baseExists) {
+    const baseCommon = await git(basePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']).catch(() => null);
+    if (!baseCommon) return false;
+    const canonicalBaseCommon = await resolveCanonicalPath(baseCommon);
+    if (caseFoldPath(canonicalBaseCommon) !== caseFoldPath(canonicalWorktreeCommon)) return false;
+    const baseTop = await git(basePath, ['rev-parse', '--show-toplevel']).catch(() => null);
+    if (!baseTop) return false;
+    const canonicalExpectedRepo = await resolveCanonicalPath(repoDirForTop(baseTop));
+    return caseFoldPath(path.dirname(canonicalTargetRoot)) === caseFoldPath(canonicalExpectedRepo);
+  }
+
+  const mainTop = registeredRoots[0];
+  const canonicalExpectedRepo = await resolveCanonicalPath(repoDirForTop(mainTop));
+  if (caseFoldPath(path.dirname(canonicalTargetRoot)) !== caseFoldPath(canonicalExpectedRepo)) {
+    return false;
+  }
+  const canonicalMainTop = await resolveCanonicalPath(mainTop);
+  const canonicalBasePath = await resolveCanonicalPath(basePath);
+  const relBase = path.relative(caseFoldPath(canonicalMainTop), caseFoldPath(canonicalBasePath));
+  return !relBase || (relBase !== '..' && !relBase.startsWith('..' + path.sep) && !path.isAbsolute(relBase));
+}
+
+function parseWorktreeListPorcelain(listOutput: string): Array<{ worktree: string; locked: boolean }> {
+  let currentWorktree: string | null = null;
+  let currentLocked = false;
+  const entries: Array<{ worktree: string; locked: boolean }> = [];
+  for (const line of listOutput.split(/\r?\n/)) {
+    if (!line) {
+      if (currentWorktree) entries.push({ worktree: currentWorktree, locked: currentLocked });
+      currentWorktree = null;
+      currentLocked = false;
+      continue;
+    }
+    if (line.startsWith('worktree ')) {
+      if (currentWorktree) entries.push({ worktree: currentWorktree, locked: currentLocked });
+      currentWorktree = line.slice('worktree '.length);
+      currentLocked = false;
+    } else if (line === 'locked' || line.startsWith('locked ')) {
+      currentLocked = true;
+    }
+  }
+  if (currentWorktree) entries.push({ worktree: currentWorktree, locked: currentLocked });
+  return entries;
+}
+
+async function listRegisteredWorktreesInGitDir(
+  gitDirArg: { flag: '--git-dir' | '-C'; dir: string },
+): Promise<Array<{ worktree: string; locked: boolean }>> {
+  const listOutput = (await run('git', [gitDirArg.flag, gitDirArg.dir, 'worktree', 'list', '--porcelain'], {
+    timeout: 120_000,
+    maxBuffer: 4 << 20,
+  })).stdout;
+  return parseWorktreeListPorcelain(listOutput);
+}
+
+async function findRegisteredEntry(
+  entries: Array<{ worktree: string; locked: boolean }>,
+  targetRoot: string,
+): Promise<{ worktree: string; locked: boolean } | null> {
+  if (entries.length < 2) return null;
+  const canonicalTargetRoot = await resolveCanonicalPath(targetRoot);
+  for (const entry of entries.slice(1)) {
+    const canonicalEntry = await resolveCanonicalPath(entry.worktree);
+    if (caseFoldPath(canonicalEntry) === caseFoldPath(canonicalTargetRoot)) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+async function isWorktreeRegisteredInBasePath(
+  targetRoot: string,
+  basePath: string | undefined,
+): Promise<boolean> {
+  if (!basePath || !(await pathExistsLstat(basePath))) return false;
+  const common = await git(basePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (!common) {
+    throw new Error(`Не удалось определить общий git-каталог для ${basePath}`);
+  }
+  const entries = await listRegisteredWorktreesInGitDir({ flag: '--git-dir', dir: common });
+  return (await findRegisteredEntry(entries, targetRoot)) !== null;
+}
+
+async function isRegisteredLinkedWorktree(
+  targetRoot: string,
+  basePath?: string,
+): Promise<{
+  registered: boolean;
+  common: string | null;
+  gitDir: string | null;
+  locked: boolean;
+}> {
+  if (!(await hasGitEntry(targetRoot))) {
+    if (basePath && (await pathExistsLstat(basePath))) {
+      const common = await git(basePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+      if (!common) {
+        throw new Error(`Не удалось определить общий git-каталог для ${basePath}`);
+      }
+      const entries = await listRegisteredWorktreesInGitDir({ flag: '--git-dir', dir: common });
+      const match = await findRegisteredEntry(entries, targetRoot);
+      return {
+        registered: match !== null,
+        common,
+        gitDir: null,
+        locked: Boolean(match?.locked),
+      };
+    }
+    return { registered: false, common: null, gitDir: null, locked: false };
+  }
+
+  const common = await git(targetRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const gitDir = await git(targetRoot, ['rev-parse', '--path-format=absolute', '--git-dir']);
+  if (!common) {
+    throw new Error(`Не удалось определить общий git-каталог для ${targetRoot}`);
+  }
+  const entries = await listRegisteredWorktreesInGitDir({ flag: '--git-dir', dir: common });
+  const match = await findRegisteredEntry(entries, targetRoot);
+  if (!match) {
+    return { registered: false, common, gitDir: gitDir || null, locked: false };
+  }
+  const lockedByMarker = gitDir ? await pathExistsLstat(path.join(gitDir, 'locked')) : false;
+  return {
+    registered: true,
+    common,
+    gitDir: gitDir || null,
+    locked: match.locked || lockedByMarker,
+  };
+}
+
+const POSIX_BOUND_CLEANUP_SCRIPT = [
+  'import errno, os, stat, sys',
+  'parent_path, target_name, exp_dev, exp_ino, exp_birth = sys.argv[1:6]',
+  'NOFOLLOW_DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)',
+  'if not (os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd and os.stat in os.supports_follow_symlinks and os.unlink in os.supports_dir_fd and os.rmdir in os.supports_dir_fd and os.scandir in os.supports_fd):',
+  '  sys.stderr.write("UNSUPPORTED_DIR_FD\\n")',
+  '  sys.exit(42)',
+  'def same_identity(st, dev_s, ino_s, birth_s):',
+  '  if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):',
+  '    return False',
+  '  if str(st.st_dev) != dev_s or str(st.st_ino) != ino_s:',
+  '    return False',
+  '  if birth_s and hasattr(st, "st_birthtime"):',
+  '    birth_ns = int(round(st.st_birthtime * 1_000_000_000))',
+  '    if abs(birth_ns - int(birth_s)) > 10_000:',
+  '      return False',
+  '  return True',
+  'def clean_dir(dir_fd):',
+  '  with os.scandir(dir_fd) as it:',
+  '    entries = list(it)',
+  '  for entry in entries:',
+  '    if entry.name in (".", ".."):',
+  '      continue',
+  '    try:',
+  '      est = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)',
+  '    except FileNotFoundError:',
+  '      continue',
+  '    if stat.S_ISLNK(est.st_mode):',
+  '      os.unlink(entry.name, dir_fd=dir_fd)',
+  '    elif stat.S_ISDIR(est.st_mode):',
+  '      sub_fd = os.open(entry.name, NOFOLLOW_DIR, dir_fd=dir_fd)',
+  '      try:',
+  '        subst = os.fstat(sub_fd)',
+  '        if str(subst.st_dev) != str(est.st_dev) or str(subst.st_ino) != str(est.st_ino):',
+  '          sys.stderr.write("REPLACED_DIR\\n")',
+  '          sys.exit(43)',
+  '        clean_dir(sub_fd)',
+  '        cur = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)',
+  '        if str(cur.st_dev) != str(est.st_dev) or str(cur.st_ino) != str(est.st_ino) or stat.S_ISLNK(cur.st_mode) or not stat.S_ISDIR(cur.st_mode):',
+  '          sys.stderr.write("REPLACED_DIR\\n")',
+  '          sys.exit(43)',
+  '        os.rmdir(entry.name, dir_fd=dir_fd)',
+  '      finally:',
+  '        os.close(sub_fd)',
+  '    else:',
+  '      os.unlink(entry.name, dir_fd=dir_fd)',
+  'try:',
+  '  parent_fd = os.open(parent_path, NOFOLLOW_DIR)',
+  'except FileNotFoundError:',
+  '  sys.exit(0)',
+  'try:',
+  '  try:',
+  '    root_fd = os.open(target_name, NOFOLLOW_DIR, dir_fd=parent_fd)',
+  '  except FileNotFoundError:',
+  '    sys.exit(0)',
+  '  except OSError as e:',
+  '    if e.errno in (errno.ELOOP, errno.ENOTDIR):',
+  '      sys.stderr.write("REPLACED_DIR\\n")',
+  '      sys.exit(43)',
+  '    raise',
+  '  try:',
+  '    rst = os.fstat(root_fd)',
+  '    if not same_identity(rst, exp_dev, exp_ino, exp_birth):',
+  '      sys.stderr.write("REPLACED_DIR\\n")',
+  '      sys.exit(43)',
+  '    clean_dir(root_fd)',
+  '    cur = os.stat(target_name, dir_fd=parent_fd, follow_symlinks=False)',
+  '    if not same_identity(cur, exp_dev, exp_ino, exp_birth):',
+  '      sys.stderr.write("REPLACED_DIR\\n")',
+  '      sys.exit(43)',
+  '    os.rmdir(target_name, dir_fd=parent_fd)',
+  '  finally:',
+  '    os.close(root_fd)',
+  'finally:',
+  '  os.close(parent_fd)',
+].join('\n');
+
+const WINDOWS_BOUND_CLEANUP_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class AifBoundCleanup {
+  private const uint FILE_LIST_DIRECTORY = 0x00000001;
+  private const uint FILE_READ_ATTRIBUTES = 0x00000080;
+  private const uint DELETE = 0x00010000;
+  private const uint FILE_SHARE_READ = 0x00000001;
+  private const uint FILE_SHARE_WRITE = 0x00000002;
+  private const uint OPEN_EXISTING = 3;
+  private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+  private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+  private const uint FILE_ATTRIBUTE_READONLY = 0x00000001;
+  private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+  private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+  private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
+  private const int FileDispositionInfo = 4;
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct FILETIME {
+    public uint dwLowDateTime;
+    public uint dwHighDateTime;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct BY_HANDLE_FILE_INFORMATION {
+    public uint dwFileAttributes;
+    public FILETIME ftCreationTime;
+    public FILETIME ftLastAccessTime;
+    public FILETIME ftLastWriteTime;
+    public uint dwVolumeSerialNumber;
+    public uint nFileSizeHigh;
+    public uint nFileSizeLow;
+    public uint nNumberOfLinks;
+    public uint nFileIndexHigh;
+    public uint nFileIndexLow;
+  }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  private struct WIN32_FIND_DATAW {
+    public uint dwFileAttributes;
+    public FILETIME ftCreationTime;
+    public FILETIME ftLastAccessTime;
+    public FILETIME ftLastWriteTime;
+    public uint nFileSizeHigh;
+    public uint nFileSizeLow;
+    public uint dwReserved0;
+    public uint dwReserved1;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+    public string cFileName;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+    public string cAlternateFileName;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct FILE_DISPOSITION_INFO {
+    [MarshalAs(UnmanagedType.Bool)]
+    public bool DeleteFile;
+  }
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  private static extern IntPtr CreateFileW(
+    string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes,
+    uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool GetFileInformationByHandle(IntPtr hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool SetFileInformationByHandle(IntPtr hFile, int FileInformationClass, ref FILE_DISPOSITION_INFO lpFileInformation, int dwBufferSize);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool CloseHandle(IntPtr hObject);
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  private static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATAW lpFindFileData);
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  private static extern bool FindNextFileW(IntPtr hFindFile, out WIN32_FIND_DATAW lpFindFileData);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool FindClose(IntPtr hFindFile);
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  private static extern bool DeleteFileW(string lpFileName);
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  private static extern bool RemoveDirectoryW(string lpPathName);
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  private static extern bool SetFileAttributesW(string lpFileName, uint dwFileAttributes);
+
+  private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+  private static string ToExtendedPath(string p) {
+    string full = Path.GetFullPath(p);
+    if (full.StartsWith("\\\\\\\\?\\\\")) return full;
+    if (full.StartsWith("\\\\\\\\")) return "\\\\\\\\?\\\\UNC\\\\" + full.Substring(2);
+    return "\\\\\\\\?\\\\" + full;
+  }
+
+  private static IntPtr OpenLockedDirectory(string extPath, out BY_HANDLE_FILE_INFORMATION info) {
+    IntPtr handle = CreateFileW(
+      extPath,
+      FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE,
+      IntPtr.Zero,
+      OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+      IntPtr.Zero);
+    if (handle == INVALID_HANDLE_VALUE) {
+      int err = Marshal.GetLastWin32Error();
+      if (err == 2 || err == 3) {
+        info = new BY_HANDLE_FILE_INFORMATION();
+        return IntPtr.Zero;
+      }
+      throw new Win32Exception(err);
+    }
+    if (!GetFileInformationByHandle(handle, out info)) {
+      int err = Marshal.GetLastWin32Error();
+      CloseHandle(handle);
+      throw new Win32Exception(err);
+    }
+    return handle;
+  }
+
+  private static void MarkDeleteAndClose(IntPtr handle) {
+    try {
+      var disp = new FILE_DISPOSITION_INFO { DeleteFile = true };
+      if (!SetFileInformationByHandle(handle, FileDispositionInfo, ref disp, Marshal.SizeOf(typeof(FILE_DISPOSITION_INFO)))) {
+        throw new Win32Exception(Marshal.GetLastWin32Error());
+      }
+    } finally {
+      CloseHandle(handle);
+    }
+  }
+
+  private static void CleanOpenDir(string extDirPath) {
+    WIN32_FIND_DATAW data;
+    IntPtr find = FindFirstFileW(extDirPath.TrimEnd('\\\\') + "\\\\*", out data);
+    if (find == INVALID_HANDLE_VALUE) {
+      int err = Marshal.GetLastWin32Error();
+      if (err == 2 || err == 18) return;
+      throw new Win32Exception(err);
+    }
+    try {
+      do {
+        if (data.cFileName == "." || data.cFileName == "..") continue;
+        string childPath = extDirPath.TrimEnd('\\\\') + "\\\\" + data.cFileName;
+        bool isReparse = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        bool isDir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (isReparse) {
+          bool ok = isDir ? RemoveDirectoryW(childPath) : DeleteFileW(childPath);
+          if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error());
+        } else if (isDir) {
+          BY_HANDLE_FILE_INFORMATION childInfo;
+          IntPtr childHandle = OpenLockedDirectory(childPath, out childInfo);
+          if (childHandle == IntPtr.Zero) continue;
+          try {
+            if ((childInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                (childInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+              throw new InvalidOperationException("REPLACED_DIR");
+            }
+            CleanOpenDir(childPath);
+          } catch {
+            CloseHandle(childHandle);
+            throw;
+          }
+          MarkDeleteAndClose(childHandle);
+        } else {
+          if (!DeleteFileW(childPath)) {
+            int err = Marshal.GetLastWin32Error();
+            if (err == 5 && (data.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+              SetFileAttributesW(childPath, FILE_ATTRIBUTE_NORMAL);
+              if (!DeleteFileW(childPath)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            } else if (err != 2) {
+              throw new Win32Exception(err);
+            }
+          }
+        }
+      } while (FindNextFileW(find, out data));
+      int nextErr = Marshal.GetLastWin32Error();
+      if (nextErr != 18 && nextErr != 0) throw new Win32Exception(nextErr);
+    } finally {
+      FindClose(find);
+    }
+  }
+
+  public static int RemoveVerifiedRoot(string targetPath, string expDev, string expIno, string expBirthNs) {
+    string extRoot = ToExtendedPath(targetPath);
+    BY_HANDLE_FILE_INFORMATION info;
+    IntPtr rootHandle = OpenLockedDirectory(extRoot, out info);
+    if (rootHandle == IntPtr.Zero) return 0;
+    try {
+      if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+          (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        CloseHandle(rootHandle);
+        return 43;
+      }
+      string devStr = info.dwVolumeSerialNumber.ToString();
+      ulong inoVal = ((ulong)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+      if (devStr != expDev || inoVal.ToString() != expIno) {
+        CloseHandle(rootHandle);
+        return 43;
+      }
+      if (!string.IsNullOrEmpty(expBirthNs)) {
+        long fileTime = ((long)info.ftCreationTime.dwHighDateTime << 32) | info.ftCreationTime.dwLowDateTime;
+        long unixNs = (fileTime - 116444736000000000L) * 100L;
+        long expectedNs = long.Parse(expBirthNs);
+        if (unixNs > 0 && Math.Abs(unixNs - expectedNs) > 10000L) {
+          CloseHandle(rootHandle);
+          return 43;
+        }
+      }
+      CleanOpenDir(extRoot);
+    } catch (Exception ex) {
+      CloseHandle(rootHandle);
+      if (ex is InvalidOperationException && ex.Message == "REPLACED_DIR") return 43;
+      throw;
+    }
+    MarkDeleteAndClose(rootHandle);
+    return 0;
+  }
+}
+"@
+$rc = [AifBoundCleanup]::RemoveVerifiedRoot($env:AIF_CLEAN_TARGET, $env:AIF_CLEAN_DEV, $env:AIF_CLEAN_INO, $env:AIF_CLEAN_BIRTH)
+exit $rc
+`;
+
+/**
+ * Runs a PowerShell script from a temporary `.ps1` file. `-Command -` reads stdin line by line, and Windows PowerShell 5.1
+ * may skip a multi-line block (`try { } catch { }`, a here-string) that is not followed by an empty line; `-File` runs the
+ * whole script and returns its `exit` code. Paths and values go through environment variables, never the command line.
+ */
+async function runPowerShellScript(
+  script: string,
+  env: Record<string, string>,
+  timeoutMs: number,
+): Promise<{ code: number | null; stderr: string }> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aif-ps-'));
+  const file = path.join(dir, 'script.ps1');
+  try {
+    // BOM: Windows PowerShell 5.1 reads a file without it in the ANSI code page.
+    await writeFile(file, `\uFEFF${script}`, 'utf8');
+    try {
+      const res = await run(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file],
+        { timeout: timeoutMs, maxBuffer: 4 << 20, env: { ...process.env, ...env } },
+      );
+      return { code: 0, stderr: res.stderr };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') throw err;
+      const code = typeof (err as { code?: unknown })?.code === 'number' ? (err as { code: number }).code : null;
+      return { code, stderr: String((err as { stderr?: unknown })?.stderr ?? err) };
+    }
+  } finally {
+    await removePath(dir).catch(() => undefined);
+  }
+}
+
+class DirectoryReplacedError extends Error {
+  constructor(dirPath: string) {
+    super(`Каталог копии ${dirPath} был заменён при очистке`);
+  }
+}
+
+class UnboundCleanupError extends Error {
+  constructor(dirPath: string, detail: string) {
+    super(`Не удалось гарантировать безопасную очистку ${dirPath}: ${detail}`);
+  }
+}
+
+async function removeDirectoryOnce(dirPath: string, expectedIdentity: DirIdentity): Promise<void> {
+  const preInfo = await lstat(dirPath, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (!preInfo) return;
+  if (!sameDirIdentity(preInfo, expectedIdentity)) {
+    throw new DirectoryReplacedError(dirPath);
+  }
+
+  if (process.platform === 'win32') {
+    const child = await runPowerShellScript(
+      WINDOWS_BOUND_CLEANUP_SCRIPT,
+      {
+        AIF_CLEAN_TARGET: path.resolve(dirPath),
+        AIF_CLEAN_DEV: expectedIdentity.dev,
+        AIF_CLEAN_INO: expectedIdentity.ino,
+        AIF_CLEAN_BIRTH: expectedIdentity.birthtimeNs ?? '',
+      },
+      120_000,
+    ).catch((err: NodeJS.ErrnoException): never => {
+      if (err?.code === 'ENOENT') throw new UnboundCleanupError(dirPath, 'powershell.exe недоступен');
+      throw err;
+    });
+    if (child.code === 43) throw new DirectoryReplacedError(dirPath);
+    if (child.code !== 0) {
+      throw new Error(child.stderr.trim() || `Не удалось очистить ${dirPath} (код ${child.code})`);
+    }
+    return;
+  }
+
+  const resolvedTarget = path.resolve(dirPath);
+  const canonicalParent = await realpath(path.dirname(resolvedTarget)).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (!canonicalParent) return;
+  const targetName = path.basename(resolvedTarget);
+
+  try {
+    await run(
+      'python3',
+      [
+        '-c',
+        POSIX_BOUND_CLEANUP_SCRIPT,
+        canonicalParent,
+        targetName,
+        expectedIdentity.dev,
+        expectedIdentity.ino,
+        expectedIdentity.birthtimeNs ?? '',
+      ],
+      { timeout: 120_000, maxBuffer: 4 << 20 },
+    );
+  } catch (err) {
+    const code = (err as { code?: unknown })?.code;
+    const stderr = String((err as { stderr?: unknown })?.stderr ?? '');
+    if (code === 'ENOENT') {
+      throw new UnboundCleanupError(dirPath, 'python3 недоступен');
+    }
+    if (code === 42 || stderr.includes('UNSUPPORTED_DIR_FD')) {
+      throw new UnboundCleanupError(dirPath, 'не поддерживается удаление по дескриптору каталога');
+    }
+    if (code === 43 || stderr.includes('REPLACED_DIR')) {
+      throw new DirectoryReplacedError(dirPath);
+    }
+    throw err;
+  }
+}
+
+async function removeDirectorySafely(dirPath: string, expectedIdentity: DirIdentity): Promise<void> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const info = await lstat(dirPath, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+      if (err?.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (!info) return;
+    if (!sameDirIdentity(info, expectedIdentity)) {
+      throw new DirectoryReplacedError(dirPath);
+    }
+    try {
+      await removeDirectoryOnce(dirPath, expectedIdentity);
+      if (!(await present(dirPath))) return;
+    } catch (err) {
+      if (err instanceof DirectoryReplacedError || err instanceof UnboundCleanupError) {
+        throw err;
+      }
+      lastError = err;
+    }
+    if (await present(dirPath)) {
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+  }
+  const finalInfo = await lstat(dirPath, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (!finalInfo) return;
+  if (!sameDirIdentity(finalInfo, expectedIdentity)) {
+    throw new DirectoryReplacedError(dirPath);
+  }
+  if (lastError instanceof Error) throw lastError;
+  throw new Error(`Не удалось удалить ${dirPath}: его держит другой процесс`);
+}
+
+async function deleteExistingWorktree(
+  targetRoot: string,
+  options: {
+    basePath?: string;
+    expectedDirIdentity: DirIdentity;
+    requireRegistered?: boolean;
+  },
+): Promise<void> {
+  const rootInfo = await lstat(targetRoot, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (!rootInfo) return;
+  if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+    throw new Error(`Копия ${targetRoot} была заменена или не является каталогом`);
+  }
+  const expectedIdentity = options.expectedDirIdentity;
+  if (!sameDirIdentity(rootInfo, expectedIdentity)) {
+    throw new Error(`Каталог копии ${targetRoot} был заменён`);
+  }
+
+  const reg = await isRegisteredLinkedWorktree(targetRoot, options.basePath);
+  if (options.requireRegistered && !reg.registered) {
+    throw new Error(`Копия ${targetRoot} не зарегистрирована как рабочая копия git`);
+  }
+  if (reg.registered && reg.locked) {
+    throw new Error(`Копия ${targetRoot} заблокирована в git`);
+  }
+
+  await removeDirectorySafely(targetRoot, expectedIdentity);
+
+  if (reg.registered && reg.common) {
+    await run('git', ['--git-dir', reg.common, 'worktree', 'prune'], { timeout: 120_000 });
+    const entries = await listRegisteredWorktreesInGitDir({ flag: '--git-dir', dir: reg.common });
+    if ((await findRegisteredEntry(entries, targetRoot)) !== null) {
+      throw new Error(`Не удалось удалить копию ${targetRoot}: git сохранил регистрацию`);
+    }
+  }
 }
 
 /**
@@ -211,6 +1247,109 @@ async function dirtySubmodules(repo: string, prefix = ''): Promise<string[]> {
   return found;
 }
 
+const WINDOWS_EXCLUSIVE_MOVE_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+try {
+  [System.IO.Directory]::Move($env:AIF_MOVE_SRC, $env:AIF_MOVE_DST)
+  exit 0
+} catch {
+  if (Test-Path -LiteralPath $env:AIF_MOVE_DST) {
+    exit 17
+  }
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
+}
+`;
+
+export async function moveExclusiveDir(src: string, dst: string): Promise<void> {
+  if (await pathExistsLstat(dst)) {
+    throw new Error(`Копия ${dst} уже существует`);
+  }
+  const failMove = (reason: string, cause?: unknown): never => {
+    throw new Error(
+      `Не удалось атомарно перенести каталог копии в ${dst}: ${reason}; создание прервано`,
+      cause !== undefined ? { cause } : undefined,
+    );
+  };
+
+  if (process.platform === 'darwin' || process.platform === 'linux') {
+    const py = process.platform === 'darwin'
+      ? [
+          'import ctypes, ctypes.util, errno, os, sys',
+          'src, dst = sys.argv[1], sys.argv[2]',
+          'libc = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True)',
+          'fn = getattr(libc, "renamex_np", None)',
+          'if fn is None:',
+          '  sys.exit(42)',
+          'fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]',
+          'fn.restype = ctypes.c_int',
+          'rc = fn(os.fsencode(src), os.fsencode(dst), 4)',
+          'if rc != 0:',
+          '  err = ctypes.get_errno()',
+          '  if err == errno.EEXIST:',
+          '    sys.exit(17)',
+          '  if err in (errno.ENOSYS, getattr(errno, "ENOTSUP", -1)):',
+          '    sys.exit(42)',
+          '  raise OSError(err, os.strerror(err))',
+        ].join('\n')
+      : [
+          'import ctypes, ctypes.util, errno, os, sys',
+          'src, dst = sys.argv[1], sys.argv[2]',
+          'libc = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True)',
+          'fn = getattr(libc, "renameat2", None)',
+          'if fn is None:',
+          '  sys.exit(42)',
+          'fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]',
+          'fn.restype = ctypes.c_int',
+          'rc = fn(-100, os.fsencode(src), -100, os.fsencode(dst), 1)',
+          'if rc != 0:',
+          '  err = ctypes.get_errno()',
+          '  if err == errno.EEXIST:',
+          '    sys.exit(17)',
+          '  if err in (errno.ENOSYS, errno.EINVAL, getattr(errno, "ENOTSUP", -1)):',
+          '    sys.exit(42)',
+          '  raise OSError(err, os.strerror(err))',
+        ].join('\n');
+    try {
+      await run('python3', ['-c', py, src, dst], { timeout: 30_000 });
+      return;
+    } catch (err) {
+      const code = (err as { code?: unknown })?.code;
+      const stderr = String((err as { stderr?: unknown })?.stderr ?? '').trim();
+      if (code === 17) throw new Error(`Копия ${dst} уже существует`);
+      if (code === 'ENOENT') failMove('python3 недоступен', err);
+      if (code === 42) failMove('не поддерживается атомарный неперезаписывающий перенос', err);
+      failMove(stderr || (err instanceof Error ? err.message : String(err)), err);
+    }
+  }
+
+  if (process.platform === 'win32') {
+    const child = await runPowerShellScript(
+      WINDOWS_EXCLUSIVE_MOVE_SCRIPT,
+      { AIF_MOVE_SRC: path.resolve(src), AIF_MOVE_DST: path.resolve(dst) },
+      30_000,
+    ).catch((err: unknown): never => {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return failMove('powershell.exe недоступен', err);
+      return failMove(err instanceof Error ? err.message : String(err), err);
+    });
+    if (child.code === 17) throw new Error(`Копия ${dst} уже существует`);
+    if (child.code !== 0) {
+      failMove(child.stderr.trim() || `код ${child.code}`);
+    }
+    return;
+  }
+
+  failMove(`неподдерживаемая платформа ${process.platform}`);
+}
+
+async function confirmInterruptedOwnership(
+  targetRoot: string,
+  record: PathKeyRecord | null,
+): Promise<boolean> {
+  if (!record?.dirIdentity) return false;
+  return await matchesDirIdentity(targetRoot, record.dirIdentity);
+}
+
 export async function createWorktree(input: {
   basePath: string;
   name: string;
@@ -218,7 +1357,9 @@ export async function createWorktree(input: {
   seed?: boolean;
   pathKey?: string;
 }): Promise<CreatedWorktree> {
-  if (!WORKTREE_NAME.test(input.name)) throw new Error(`Недопустимое имя копии: ${input.name}`);
+  if (input.name === '.' || input.name === '..' || !WORKTREE_NAME.test(input.name)) {
+    throw new Error(`Недопустимое имя копии: ${input.name}`);
+  }
   if (!path.isAbsolute(input.basePath)) throw new Error(`Нужен абсолютный путь: ${input.basePath}`);
   if (input.ref?.startsWith('-')) throw new Error(`Недопустимая ссылка: ${input.ref}`);
   const pathKey = input.pathKey?.trim() || undefined;
@@ -230,80 +1371,234 @@ export async function createWorktree(input: {
     });
     // `git` trims its answer; a section name may start with a space, so the prefix is read untrimmed.
     const prefix = (await run('git', ['-C', input.basePath, 'rev-parse', '--show-prefix'], { timeout: 120_000 })).stdout.replace(/\r?\n$/, '');
-    const sha = await git(top, ['rev-parse', '--verify', `${input.ref || 'HEAD'}^{commit}`]);
-    const repoKey = `${path.basename(top)}-${createHash('sha256').update(top).digest('hex').slice(0, 8)}`;
-    const root = path.join(worktreesRoot(), repoKey, input.name);
+    const repoDir = repoDirForTop(top);
+    const root = path.join(repoDir, worktreeDirName(input.name, pathKey));
+    await assertDirectChildWorktreeRoot(root, repoDir);
     const worker = path.resolve(root, prefix);
+    const canonicalInputBase = await resolveCanonicalPath(input.basePath);
 
     if (pathKey) {
       const existing = await readPathKeyRecord(pathKey);
       if (existing) {
-        await assertInsideWorktreesRoot(existing.root);
-        const readyValue = existing.ready && await exists(existing.root) && await exists(existing.path)
-          ? await readReadyMarker(existing.root)
-          : null;
-        if (readyValue !== null && (!input.ref || existing.sha === sha)) {
-          return { root: existing.root, path: existing.path, sha: existing.sha, reused: true };
+        const existingRepoDir = await expectedRepoDirForBasePath(existing.basePath);
+        await assertDirectChildWorktreeRoot(existing.root, existingRepoDir);
+        const existingPresent = await pathExistsLstat(existing.root);
+        if (existingPresent && existing.gitUnregistered) {
+          if (!existing.dirIdentity || !(await matchesDirIdentity(existing.root, existing.dirIdentity))) {
+            throw new Error(`Копия ${existing.root} уже существует`);
+          }
+          if (await isWorktreeRegisteredInBasePath(existing.root, existing.basePath)) {
+            throw new Error(`Копия ${existing.root} всё ещё зарегистрирована в git`);
+          }
+          await removeDirectorySafely(existing.root, existing.dirIdentity);
+          if (existing.basePath) {
+            await git(existing.basePath, ['worktree', 'prune']).catch(() => '');
+          }
+          await removePathKeyRecord(pathKey);
+        } else if (existingPresent && existing.legacyCleanup) {
+          throw new Error(`Копия ${existing.root} уже существует`);
+        } else {
+          const readyValue = existingPresent ? await readReadyMarker(existing.root) : null;
+          const ownerValue = existingPresent ? await readOwnerMarker(existing.root) : null;
+          const reserveMarker = existingPresent ? await readReserveOwnerMarker(existing.root) : null;
+
+          if (
+            (readyValue !== null && readyValue !== pathKey) ||
+            (ownerValue !== null && ownerValue !== pathKey) ||
+            (reserveMarker !== null && reserveMarker.value !== pathKey)
+          ) {
+            throw new Error(`Копия ${existing.root} принадлежит другому pathKey`);
+          }
+
+          if (existingPresent && readyValue === pathKey) {
+            if (!existing.dirIdentity || !(await matchesDirIdentity(existing.root, existing.dirIdentity))) {
+              throw new Error(`Каталог копии ${existing.root} был заменён`);
+            }
+            if (caseFoldPath(path.resolve(existing.root)) !== caseFoldPath(path.resolve(root))) {
+              throw new Error(`Параметры готовой копии ${existing.root} не совпадают: указано другое имя или репозиторий`);
+            }
+            const canonicalExistingBase = await resolveCanonicalPath(existing.basePath);
+            if (caseFoldPath(canonicalExistingBase) !== caseFoldPath(canonicalInputBase)) {
+              throw new Error(`Параметры готовой копии ${existing.root} не совпадают: указана другая рабочая папка`);
+            }
+            if (existing.name !== undefined && existing.name !== input.name) {
+              throw new Error(`Параметры готовой копии ${existing.root} не совпадают: указано другое имя копии`);
+            }
+            if (existing.ref !== undefined) {
+              if ((input.ref ?? null) !== existing.ref) {
+                throw new Error(`Параметры готовой копии ${existing.root} не совпадают: указана другая ссылка`);
+              }
+            } else if (input.ref) {
+              const requestedSha = await git(top, ['rev-parse', '--verify', `${input.ref}^{commit}`]);
+              if (existing.sha !== requestedSha && !(await isSymbolicRef(top, input.ref))) {
+                throw new Error(`Параметры готовой копии ${existing.root} не совпадают: указан другой коммит`);
+              }
+            }
+            if (existing.seed !== undefined && Boolean(input.seed) !== existing.seed) {
+              throw new Error(`Параметры готовой копии ${existing.root} не совпадают: изменился режим переноса изменений`);
+            }
+
+            const expectedExistingWorker = path.resolve(existing.root, prefix);
+            if (caseFoldPath(path.resolve(existing.path)) !== caseFoldPath(expectedExistingWorker)) {
+              throw new Error(`Папка исполнителя ${existing.path} не совпадает с ожидаемым путём ${expectedExistingWorker}`);
+            }
+            const verifiedWorker = await assertWorkerPathInsideCopy(existing.root, expectedExistingWorker);
+            if (!(await isWorktreeRegisteredInBasePath(existing.root, existing.basePath))) {
+              throw new Error(`Копия ${existing.root} не зарегистрирована в исходном репозитории`);
+            }
+            if (!existing.ready) {
+              await writePathKeyRecord({
+                pathKey,
+                root: existing.root,
+                basePath: existing.basePath,
+                path: verifiedWorker,
+                sha: existing.sha,
+                ready: true,
+                dirIdentity: existing.dirIdentity,
+                name: existing.name ?? input.name,
+                ref: existing.ref !== undefined ? existing.ref : (input.ref ?? null),
+                seed: existing.seed !== undefined ? existing.seed : Boolean(input.seed),
+              });
+            }
+            return { root: existing.root, path: verifiedWorker, sha: existing.sha, reused: true };
+          }
+
+          if (existingPresent) {
+            const confirmedExistingOwner = existing.ready
+              ? Boolean(
+                  existing.dirIdentity &&
+                  (await matchesDirIdentity(existing.root, existing.dirIdentity)) &&
+                  ownerValue === pathKey,
+                )
+              : await confirmInterruptedOwnership(existing.root, existing);
+            if (!confirmedExistingOwner || !existing.dirIdentity) {
+              throw new Error(`Копия ${existing.root} уже существует`);
+            }
+            await deleteExistingWorktree(existing.root, {
+              basePath: existing.basePath,
+              expectedDirIdentity: existing.dirIdentity,
+            });
+          }
+          if (existing.basePath) {
+            await git(existing.basePath, ['worktree', 'prune']).catch(() => '');
+          }
+          await removePathKeyRecord(pathKey);
         }
-        if (await present(existing.root)) {
-          await deleteExistingWorktree(existing.root, existing.basePath || input.basePath);
-        }
-        if (existing.basePath) {
-          await git(existing.basePath, ['worktree', 'prune']).catch(() => '');
-        }
-        await removePathKeyRecord(pathKey);
       }
 
-      if (await present(root)) {
-        const readyValue = await readReadyMarker(root);
-        if (readyValue === pathKey && await exists(worker)) {
-          await writePathKeyRecord({ pathKey, root, basePath: input.basePath, path: worker, sha, ready: true });
-          return { root, path: worker, sha, reused: true };
-        }
-        if (readyValue !== null && readyValue !== pathKey) {
-          throw new Error(`Копия ${root} уже существует`);
-        }
-        await deleteExistingWorktree(root, input.basePath);
-        await git(top, ['worktree', 'prune']).catch(() => '');
+      if (await pathExistsLstat(root)) {
+        throw new Error(`Копия ${root} уже существует: нет записи pathKey с идентификатором каталога, каталог оставлен без изменений`);
       }
-
-      await writePathKeyRecord({ pathKey, root, basePath: input.basePath, path: worker, sha, ready: false });
     }
 
+    const sha = await git(top, ['rev-parse', '--verify', `${input.ref || 'HEAD'}^{commit}`]);
     await mkdir(path.dirname(root), { recursive: true });
-    // mkdir without `recursive` claims the name atomically: of two launches with one name only one gets past here,
-    // so the cleanup below never removes a copy another launch made.
-    await mkdir(root).catch(async (cause: NodeJS.ErrnoException) => {
-      if (pathKey) await removePathKeyRecord(pathKey);
-      throw cause.code === 'EEXIST' ? new Error(`Копия ${root} уже существует`) : cause;
-    });
-    // A copy deleted earlier without git may still be registered and would block `worktree add` for this name.
-    await git(top, ['worktree', 'prune']).catch(() => '');
-    // A copy that fails after git registered it (a post-checkout hook, a full disk, a missing section) is removed:
-    // nothing else would ever remove it, and the next try with the same name would say it already exists.
-    const discard = async () => {
-      await git(top, ['worktree', 'remove', '--force', root]).catch(() => '');
-      await removePath(root).catch(() => undefined);
+    let createdDirIdentity: DirIdentity;
+    if (pathKey) {
+      // Create a staging directory, persist its dirIdentity and ownership marker, and only then
+      // move it exclusively to the final path so no empty directory can exist without ownership proof.
+      const stageRoot = await mkdtemp(path.join(path.dirname(root), `.stage-${worktreeDirName(input.name, pathKey)}-`));
+      let stageIdentity: DirIdentity | undefined;
+      let stageMoved = false;
+      try {
+        stageIdentity = await readDirIdentity(stageRoot);
+        await writeFile(path.join(stageRoot, WORKTREE_RESERVE_OWNER), `${pathKey}\n`, 'utf8');
+        await writePathKeyRecord({
+          pathKey,
+          root,
+          basePath: input.basePath,
+          path: worker,
+          sha,
+          ready: false,
+          dirIdentity: stageIdentity,
+          name: input.name,
+          ref: input.ref ?? null,
+          seed: Boolean(input.seed),
+        });
+        await moveExclusiveDir(stageRoot, root);
+        stageMoved = true;
+      } catch (cause) {
+        if (!stageMoved) {
+          if (stageIdentity) {
+            await removeDirectorySafely(stageRoot, stageIdentity).catch(() => undefined);
+          }
+          if (!stageIdentity || !(await matchesDirIdentity(root, stageIdentity).catch(() => false))) {
+            await removePathKeyRecord(pathKey).catch(() => undefined);
+          }
+        }
+        throw cause;
+      }
+      createdDirIdentity = stageIdentity;
+    } else {
+      await mkdir(root).catch((cause: NodeJS.ErrnoException) => {
+        throw cause.code === 'EEXIST' ? new Error(`Копия ${root} уже существует`) : cause;
+      });
+      createdDirIdentity = await readDirIdentity(root);
+    }
+
+    // A copy that fails before completion is removed; if cleanup itself fails, keep the pathKey record
+    // so a subsequent removeWorktree({ pathKey }) can retry, and surface the cleanup error.
+    const discard = async (): Promise<void> => {
+      await deleteExistingWorktree(root, {
+        basePath: input.basePath,
+        expectedDirIdentity: createdDirIdentity,
+      });
       await git(top, ['worktree', 'prune']).catch(() => '');
       await removePathKeyRecord(pathKey);
     };
+    const runDiscard = async (primaryError: unknown): Promise<never> => {
+      try {
+        await discard();
+      } catch (cleanupErr) {
+        const primaryMsg = primaryError instanceof Error ? primaryError.message : String(primaryError);
+        const cleanupMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+        throw new Error(`${primaryMsg}; не удалось очистить ${root}: ${cleanupMsg}`, { cause: cleanupErr });
+      }
+      throw primaryError;
+    };
+
     try {
+      const reserveOwnerPath = path.join(root, WORKTREE_RESERVE_OWNER);
+      // A copy deleted earlier without git may still be registered and would block `worktree add` for this name.
+      await git(top, ['worktree', 'prune']).catch(() => '');
+      if (pathKey) {
+        await unlink(reserveOwnerPath).catch((err: NodeJS.ErrnoException) => {
+          if (err?.code !== 'ENOENT') throw err;
+        });
+      }
       await git(top, ['worktree', 'add', '--detach', root, sha]);
+      if (pathKey) {
+        const ownerPath = await git(root, ['rev-parse', '--path-format=absolute', '--git-path', WORKTREE_OWNER]);
+        await writeFile(ownerPath, `${pathKey}\n`, 'utf8');
+      }
       if (input.seed) await seed(top, root, sha);
-    } catch (cause) { await discard(); throw cause; }
-    // git prints the prefix with `/` and a trailing slash; resolve gives the machine's own separators without it.
-    if (!(await stat(worker).then(s => s.isDirectory(), () => false))) {
-      await discard();
-      throw new Error(input.seed
-        ? `Папки ${prefix} нет ни в коммите ${sha.slice(0, 12)}, ни среди незакоммиченных файлов: в ней нет ни одного файла, который видит git`
-        : `Папки ${prefix} нет в коммите ${sha.slice(0, 12)}: закоммитьте раздел перед запуском исполнителей`);
+      // git prints the prefix with `/` and a trailing slash; resolve gives the machine's own separators without it.
+      if (!(await stat(worker).then(s => s.isDirectory(), () => false))) {
+        throw new Error(input.seed
+          ? `Папки ${prefix} нет ни в коммите ${sha.slice(0, 12)}, ни среди незакоммиченных файлов: в ней нет ни одного файла, который видит git`
+          : `Папки ${prefix} нет в коммите ${sha.slice(0, 12)}: закоммитьте раздел перед запуском исполнителей`);
+      }
+      const verifiedWorker = await assertWorkerPathInsideCopy(root, worker);
+      const readyPath = await git(root, ['rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY]);
+      await writeFile(readyPath, `${pathKey ?? 'ready'}\n`, 'utf8');
+      if (pathKey) {
+        await writePathKeyRecord({
+          pathKey,
+          root,
+          basePath: input.basePath,
+          path: verifiedWorker,
+          sha,
+          ready: true,
+          dirIdentity: createdDirIdentity,
+          name: input.name,
+          ref: input.ref ?? null,
+          seed: Boolean(input.seed),
+        });
+      }
+      return { root, path: verifiedWorker, sha };
+    } catch (cause) {
+      return await runDiscard(cause);
     }
-    const readyPath = await git(root, ['rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY]);
-    await writeFile(readyPath, `${pathKey ?? 'ready'}\n`, 'utf8');
-    if (pathKey) {
-      await writePathKeyRecord({ pathKey, root, basePath: input.basePath, path: worker, sha, ready: true });
-    }
-    return { root, path: worker, sha };
   });
 }
 
@@ -313,33 +1608,233 @@ export async function removeWorktree(input: {
   root?: string;
   pathKey?: string;
 }): Promise<{ removed: true }> {
-  const pathKey = input.pathKey?.trim() || undefined;
+  const rawPathKey = input.pathKey;
+  const pathKey = rawPathKey?.trim() || undefined;
+  if (rawPathKey !== undefined && !pathKey) {
+    throw new Error('Недопустимый pathKey копии');
+  }
   return serializeByPathKey(pathKey, async () => {
-    let targetRoot = input.root ? path.resolve(input.root) : undefined;
-    let targetBasePath = input.basePath;
-
-    if (!targetRoot) {
-      if (!pathKey) throw new Error('Нужно указать root или pathKey для удаления копии');
+    if (pathKey) {
       const record = await readPathKeyRecord(pathKey);
-      if (!record) return { removed: true };
-      targetRoot = path.resolve(record.root);
-      targetBasePath = targetBasePath ?? record.basePath;
-    }
+      let targetRoot: string;
+      let targetBasePath = input.basePath ?? record?.basePath;
 
-    await assertInsideWorktreesRoot(targetRoot);
-    if (!(await present(targetRoot))) {
+      if (record) {
+        if (input.root && caseFoldPath(path.resolve(input.root)) !== caseFoldPath(path.resolve(record.root))) {
+          throw new Error(`Копия ${input.root} не принадлежит pathKey ${pathKey}`);
+        }
+        targetRoot = path.resolve(record.root);
+      } else if (input.root) {
+        targetRoot = path.resolve(input.root);
+      } else {
+        return { removed: true };
+      }
+
+      const expectedRepoDir = await expectedRepoDirForBasePath(targetBasePath);
+      await assertDirectChildWorktreeRoot(targetRoot, expectedRepoDir);
+
+      if (!(await pathExistsLstat(targetRoot))) {
+        if (targetBasePath) await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+        await removePathKeyRecord(pathKey);
+        return { removed: true };
+      }
+
+      if (record?.gitUnregistered) {
+        if (!record.dirIdentity || !(await matchesDirIdentity(targetRoot, record.dirIdentity))) {
+          throw new Error(`Не удалось подтвердить принадлежность копии ${targetRoot}`);
+        }
+        if (await isWorktreeRegisteredInBasePath(targetRoot, targetBasePath)) {
+          throw new Error(`Копия ${targetRoot} всё ещё зарегистрирована в git`);
+        }
+        await removeDirectorySafely(targetRoot, record.dirIdentity);
+        if (targetBasePath) await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+        await removePathKeyRecord(pathKey);
+        return { removed: true };
+      }
+
+      if (record?.legacyCleanup) {
+        if (!record.dirIdentity || !(await matchesDirIdentity(targetRoot, record.dirIdentity))) {
+          throw new Error(`Не удалось подтвердить принадлежность копии ${targetRoot}`);
+        }
+        if (targetBasePath && (await pathExistsLstat(targetBasePath))) {
+          const stillRegistered = await isWorktreeRegisteredInBasePath(targetRoot, targetBasePath);
+          if (!stillRegistered) {
+            await removeDirectorySafely(targetRoot, record.dirIdentity);
+            await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+            await removePathKeyRecord(pathKey);
+            return { removed: true };
+          }
+        }
+        await deleteExistingWorktree(targetRoot, {
+          basePath: targetBasePath,
+          expectedDirIdentity: record.dirIdentity,
+          requireRegistered: true,
+        });
+        if (targetBasePath) await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+        await removePathKeyRecord(pathKey);
+        return { removed: true };
+      }
+
+      let readyValue: string | null = null;
+      let ownerValue: string | null = null;
+      try {
+        readyValue = await readReadyMarker(targetRoot);
+        ownerValue = await readOwnerMarker(targetRoot);
+      } catch (markerErr) {
+        if (
+          record?.dirIdentity &&
+          targetBasePath &&
+          (await pathExistsLstat(targetBasePath)) &&
+          !(await isWorktreeRegisteredInBasePath(targetRoot, targetBasePath)) &&
+          (await matchesDirIdentity(targetRoot, record.dirIdentity))
+        ) {
+          await removeDirectorySafely(targetRoot, record.dirIdentity);
+          await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+          await removePathKeyRecord(pathKey);
+          return { removed: true };
+        }
+        throw markerErr;
+      }
+
+      const reserveMarker = await readReserveOwnerMarker(targetRoot);
+      const foreignMarker =
+        (readyValue !== null && readyValue !== pathKey && readyValue !== 'ready') ||
+        (ownerValue !== null && ownerValue !== pathKey) ||
+        (reserveMarker !== null && reserveMarker.value !== pathKey);
+      if (foreignMarker) {
+        throw new Error(`Копия ${targetRoot} принадлежит другому pathKey`);
+      }
+
+      let confirmedOwner = false;
+      let legacyOwned = false;
+      let confirmedIdentity: DirIdentity | undefined;
+      if (record?.dirIdentity) {
+        if (record.ready) {
+          // A ready worktree must carry matching ownership markers and preserve its directory identity;
+          // only if a partial git removal already removed `.git` does it rely on the saved identity.
+          const identityMatches = await matchesDirIdentity(targetRoot, record.dirIdentity);
+          confirmedOwner =
+            identityMatches &&
+            (readyValue === pathKey ||
+              ownerValue === pathKey ||
+              !(await hasGitEntry(targetRoot)));
+        } else {
+          confirmedOwner = await confirmInterruptedOwnership(targetRoot, record);
+        }
+        if (confirmedOwner) confirmedIdentity = record.dirIdentity;
+      } else {
+        legacyOwned =
+          reserveMarker === null &&
+          await confirmLegacyWorktreeOwnership(targetRoot, targetBasePath);
+        confirmedOwner = legacyOwned;
+      }
+
+      if (!confirmedOwner) {
+        throw new Error(`Не удалось подтвердить принадлежность копии ${targetRoot}`);
+      }
+
+      if (legacyOwned) {
+        const legacyIdentity = await readDirIdentity(targetRoot);
+        const legacySha = await git(targetRoot, ['rev-parse', 'HEAD']).catch(() => '');
+        await writePathKeyRecord({
+          pathKey,
+          root: targetRoot,
+          basePath: targetBasePath ?? input.basePath ?? '',
+          path: targetRoot,
+          sha: legacySha,
+          ready: false,
+          legacyCleanup: true,
+          dirIdentity: legacyIdentity,
+        });
+        confirmedIdentity = legacyIdentity;
+      }
+
+      if (!confirmedIdentity) {
+        throw new Error(`Не удалось подтвердить принадлежность копии ${targetRoot}`);
+      }
+
+      await deleteExistingWorktree(targetRoot, {
+        basePath: targetBasePath,
+        expectedDirIdentity: confirmedIdentity,
+        requireRegistered: legacyOwned,
+      });
       if (targetBasePath) await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
       await removePathKeyRecord(pathKey);
       return { removed: true };
     }
 
-    const markerValue = await readReadyMarker(targetRoot);
-    await deleteExistingWorktree(targetRoot, targetBasePath);
-    if (targetBasePath) await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
-    await removePathKeyRecord(pathKey);
-    if (markerValue && markerValue !== 'ready' && markerValue !== pathKey) {
-      await removePathKeyRecord(markerValue);
+    if (!input.root || !input.basePath) {
+      throw new Error('Нужно указать pathKey или пару basePath и root для удаления копии');
     }
+    const targetRoot = path.resolve(input.root);
+    const targetBasePath = input.basePath;
+    const expectedRepoDir = await expectedRepoDirForBasePath(targetBasePath);
+    await assertDirectChildWorktreeRoot(targetRoot, expectedRepoDir);
+    if (!(await pathExistsLstat(targetRoot))) {
+      await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+      await removeLegacyCleanupRecord(targetRoot);
+      return { removed: true };
+    }
+
+    const legacyRecord = await readLegacyCleanupRecord(targetRoot);
+    if (legacyRecord) {
+      if (!(await matchesDirIdentity(targetRoot, legacyRecord.dirIdentity))) {
+        throw new Error(`Каталог ${targetRoot} не совпадает с сохранённой записью очистки; каталог и запись оставлены без изменений`);
+      }
+      const stillRegistered = (await pathExistsLstat(targetBasePath))
+        ? await isWorktreeRegisteredInBasePath(targetRoot, targetBasePath)
+        : (await isRegisteredLinkedWorktree(targetRoot)).registered;
+      if (stillRegistered) {
+        if (legacyRecord.gitUnregistered) {
+          throw new Error(`Копия ${targetRoot} всё ещё зарегистрирована в git`);
+        }
+        if (!(await confirmLegacyWorktreeOwnership(targetRoot, targetBasePath))) {
+          throw new Error(`Не удалось подтвердить принадлежность копии ${targetRoot}`);
+        }
+        await deleteExistingWorktree(targetRoot, {
+          basePath: targetBasePath,
+          expectedDirIdentity: legacyRecord.dirIdentity,
+          requireRegistered: true,
+        });
+      } else {
+        await removeDirectorySafely(targetRoot, legacyRecord.dirIdentity);
+      }
+      await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+      await removeLegacyCleanupRecord(targetRoot);
+      await removeOwnedMarkerRecord(legacyRecord.markerKey, targetRoot, legacyRecord.dirIdentity);
+      return { removed: true };
+    }
+
+    const confirmedLegacy = await confirmLegacyWorktreeOwnership(targetRoot, targetBasePath);
+    if (!confirmedLegacy) {
+      throw new Error(`Не удалось подтвердить принадлежность копии ${targetRoot}`);
+    }
+
+    const legacyIdentity = await readDirIdentity(targetRoot);
+    const readyValue = await readReadyMarker(targetRoot);
+    const ownerValue = await readOwnerMarker(targetRoot);
+    const markerKey = readyValue && readyValue !== 'ready'
+      ? readyValue
+      : ownerValue && ownerValue !== 'ready'
+        ? ownerValue
+        : undefined;
+    const newLegacyRecord: LegacyCleanupRecord = {
+      root: targetRoot,
+      basePath: targetBasePath,
+      dirIdentity: legacyIdentity,
+      gitUnregistered: false,
+      ...(markerKey ? { markerKey } : {}),
+    };
+    await writeLegacyCleanupRecord(newLegacyRecord);
+
+    await deleteExistingWorktree(targetRoot, {
+      basePath: targetBasePath,
+      expectedDirIdentity: legacyIdentity,
+      requireRegistered: true,
+    });
+    await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+    await removeLegacyCleanupRecord(targetRoot);
+    await removeOwnedMarkerRecord(markerKey, targetRoot, legacyIdentity);
     return { removed: true };
   });
 }

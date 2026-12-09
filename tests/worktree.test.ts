@@ -771,3 +771,938 @@ test('pathKey idempotency: reuses ready copy, serializes parallel attempts, recr
     t.diagnostic('read-only deletion error check skipped on Windows/root');
   }
 });
+
+test('pathKey isolation, dot-name rejection, ownership boundary, and strict ENOENT record handling', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const { WORKTREE_READY, WORKTREE_OWNER } = await import('../worktree.ts');
+  const isoRepo = path.join(sandbox, 'iso-repo');
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(path.join(isoRepo, 'sub'), { recursive: true });
+  writeFileSync(path.join(isoRepo, 'sub', 'a.txt'), 'A\n');
+  sh(isoRepo, 'init', '-q'); sh(isoRepo, 'add', '-A'); sh(isoRepo, 'commit', '-qm', 'init');
+  const base = path.join(isoRepo, 'sub');
+
+  // 1. `.` and `..` names are rejected; removeWorktree rejects repo dir, nested subdirs, .path-keys, and symlinks
+  await assert.rejects(createWorktree({ basePath: base, name: '.' }), /Недопустимое имя/);
+  await assert.rejects(createWorktree({ basePath: base, name: '..' }), /Недопустимое имя/);
+  await assert.rejects(createWorktree({ basePath: base, name: '.', pathKey: 'pk-dot' }), /Недопустимое имя/);
+  await assert.rejects(createWorktree({ basePath: base, name: '..', pathKey: 'pk-dotdot' }), /Недопустимое имя/);
+
+  // 2. Two distinct pathKeys with the exact same `name` get separate directories and never interfere
+  const [copyA, copyB] = await Promise.all([
+    createWorktree({ basePath: base, name: 'shared-name', pathKey: 'pk-iso-a' }),
+    createWorktree({ basePath: base, name: 'shared-name', pathKey: 'pk-iso-b' }),
+  ]);
+  assert.notEqual(copyA.root, copyB.root);
+  assert.equal(path.dirname(copyA.root), path.dirname(copyB.root));
+  writeFileSync(path.join(copyA.path, 'owner.txt'), 'A\n');
+  writeFileSync(path.join(copyB.path, 'owner.txt'), 'B\n');
+
+  // Direct-child boundary checks: repo parent dir, nested subdirs, .path-keys, and symlinks are refused
+  await assert.rejects(removeWorktree({ basePath: base, root: path.dirname(copyA.root) }), /не копия AI Factory/);
+  await assert.rejects(removeWorktree({ basePath: base, root: copyA.path }), /не копия AI Factory/);
+  const pkHashA = createHash('sha256').update('pk-iso-a').digest('hex');
+  const pkFileA = path.join(worktreesRoot(), '.path-keys', `${pkHashA}.json`);
+  await assert.rejects(removeWorktree({ basePath: base, root: pkFileA }), /не копия AI Factory/);
+
+  if (process.platform !== 'win32') {
+    const linkTarget = mkdtempSync(path.join(sandbox, 'sym-target-'));
+    const symWorktree = path.join(path.dirname(copyA.root), 'sym-wt');
+    symlinkSync(linkTarget, symWorktree);
+    await assert.rejects(removeWorktree({ basePath: base, root: symWorktree }), /не копия AI Factory/);
+    assert.equal(existsSync(linkTarget), true);
+    unlinkSync(symWorktree);
+    rmSync(linkTarget, { recursive: true, force: true });
+  }
+
+  // 3. Passed `root` must not bypass `pathKey` ownership check on remove
+  await assert.rejects(
+    removeWorktree({ basePath: base, pathKey: 'pk-iso-a', root: copyB.root }),
+    /не принадлежит pathKey/,
+  );
+  assert.equal(existsSync(copyB.root), true);
+  assert.equal(text(path.join(copyB.path, 'owner.txt')), 'B\n');
+
+  // Remove copyA, then simulate a late retry passing copyB.root under pk-iso-a: copyB and its record survive untouched
+  assert.deepEqual(await removeWorktree({ basePath: base, pathKey: 'pk-iso-a', root: copyA.root }), { removed: true });
+  assert.equal(existsSync(copyA.root), false);
+  assert.equal(existsSync(pkFileA), false);
+
+  await assert.rejects(
+    removeWorktree({ basePath: base, pathKey: 'pk-iso-a', root: copyB.root }),
+    /принадлежит другому pathKey/,
+  );
+  assert.equal(existsSync(copyB.root), true);
+  const pkHashB = createHash('sha256').update('pk-iso-b').digest('hex');
+  const pkFileB = path.join(worktreesRoot(), '.path-keys', `${pkHashB}.json`);
+  assert.equal(existsSync(pkFileB), true);
+  const reusedB = await createWorktree({ basePath: base, name: 'shared-name', pathKey: 'pk-iso-b' });
+  assert.equal(reusedB.reused, true);
+  assert.equal(text(path.join(reusedB.path, 'owner.txt')), 'B\n');
+
+  // Unowned directory at expected pathKey root without matching marker is neither deleted on remove nor clobbered on create
+  const pkUnownedHash = createHash('sha256').update('pk-unowned').digest('hex').slice(0, 12);
+  const unownedDir = path.join(path.dirname(copyB.root), `unowned-${pkUnownedHash}`);
+  mkdirSync(unownedDir, { recursive: true });
+  writeFileSync(path.join(unownedDir, 'precious.txt'), 'keep\n');
+  await assert.rejects(
+    removeWorktree({ basePath: base, pathKey: 'pk-unowned', root: unownedDir }),
+    /Не удалось подтвердить принадлежность/,
+  );
+  assert.equal(text(path.join(unownedDir, 'precious.txt')), 'keep\n');
+  await assert.rejects(createWorktree({ basePath: base, name: 'unowned', pathKey: 'pk-unowned' }), /уже существует/);
+  assert.equal(text(path.join(unownedDir, 'precious.txt')), 'keep\n');
+  rmSync(unownedDir, { recursive: true, force: true });
+
+  // Foreign marker inside copyB prevents pk-iso-b from reusing or deleting it if tampered
+  const readyPathB = sh(copyB.root, 'rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY);
+  const ownerPathB = sh(copyB.root, 'rev-parse', '--path-format=absolute', '--git-path', WORKTREE_OWNER);
+  writeFileSync(readyPathB, 'pk-foreign\n');
+  writeFileSync(ownerPathB, 'pk-foreign\n');
+  await assert.rejects(createWorktree({ basePath: base, name: 'shared-name', pathKey: 'pk-iso-b' }), /принадлежит другому pathKey/);
+  await assert.rejects(
+    removeWorktree({ basePath: base, pathKey: 'pk-iso-b', root: copyB.root }),
+    /принадлежит другому pathKey/,
+  );
+  assert.equal(existsSync(copyB.root), true, 'foreign marker leaves directory untouched');
+  writeFileSync(readyPathB, 'pk-iso-b\n');
+  writeFileSync(ownerPathB, 'pk-iso-b\n');
+  await removeWorktree({ basePath: base, pathKey: 'pk-iso-b' });
+  assert.equal(existsSync(copyB.root), false);
+
+  // 4. Corrupted JSON or permission error in .path-keys throws an error instead of returning { removed: true }
+  const copyCorrupt = await createWorktree({ basePath: base, name: 'corrupt-rec', pathKey: 'pk-corrupt' });
+  const pkFileCorrupt = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update('pk-corrupt').digest('hex')}.json`);
+  const savedRecord = readFileSync(pkFileCorrupt, 'utf8');
+  writeFileSync(pkFileCorrupt, '{not-valid-json', 'utf8');
+  await assert.rejects(removeWorktree({ pathKey: 'pk-corrupt' }), /Повреждённая запись pathKey/);
+  await assert.rejects(createWorktree({ basePath: base, name: 'corrupt-rec', pathKey: 'pk-corrupt' }), /Повреждённая запись pathKey/);
+  assert.equal(existsSync(copyCorrupt.root), true);
+
+  writeFileSync(pkFileCorrupt, JSON.stringify({ pathKey: 'wrong-key', root: copyCorrupt.root, basePath: base, path: copyCorrupt.path, sha: copyCorrupt.sha, ready: true }), 'utf8');
+  await assert.rejects(removeWorktree({ pathKey: 'pk-corrupt' }), /Повреждённая запись pathKey/);
+
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    writeFileSync(pkFileCorrupt, savedRecord, 'utf8');
+    chmodSync(pkFileCorrupt, 0o000);
+    try {
+      await assert.rejects(removeWorktree({ pathKey: 'pk-corrupt' }), /EACCES|permission/i);
+      assert.equal(existsSync(copyCorrupt.root), true);
+    } finally {
+      chmodSync(pkFileCorrupt, 0o644);
+    }
+  } else {
+    t.diagnostic('unreadable pathKey EACCES check skipped on Windows/root');
+  }
+
+  writeFileSync(pkFileCorrupt, savedRecord, 'utf8');
+  await removeWorktree({ pathKey: 'pk-corrupt' });
+  assert.equal(existsSync(copyCorrupt.root), false);
+});
+
+test('rework safeguards: moved branch ref reuse, pre-git ownership persistence, legacy removal with pathKey, worker path verification, and git rev-parse error handling', async () => {
+  const { createHash } = await import('node:crypto');
+  const { WORKTREE_OWNER, WORKTREE_READY } = await import('../worktree.ts');
+  const rwRepo = path.join(sandbox, 'rework-repo');
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(path.join(rwRepo, 'sub'), { recursive: true });
+  writeFileSync(path.join(rwRepo, 'sub', 'a.txt'), 'v1\n');
+  sh(rwRepo, 'init', '-q'); sh(rwRepo, 'add', '-A'); sh(rwRepo, 'commit', '-qm', 'c1');
+  const branchName = sh(rwRepo, 'rev-parse', '--abbrev-ref', 'HEAD');
+  const sha1 = sh(rwRepo, 'rev-parse', 'HEAD');
+  const base = path.join(rwRepo, 'sub');
+
+  // 1. Ready copy with branch ref is preserved and returns saved sha even after branch moves; incompatible params fail without deleting
+  const pkBranch = 'pk-branch-move';
+  const readyCopy = await createWorktree({ basePath: base, name: 'branch-wt', ref: branchName, pathKey: pkBranch });
+  assert.equal(readyCopy.sha, sha1);
+  writeFileSync(path.join(readyCopy.path, 'worker-wip.txt'), 'unsaved-work\n');
+  writeFileSync(path.join(base, 'a.txt'), 'v2\n');
+  sh(rwRepo, 'add', '-A'); sh(rwRepo, 'commit', '-qm', 'c2');
+  const sha2 = sh(rwRepo, 'rev-parse', 'HEAD');
+  assert.notEqual(sha1, sha2);
+
+  const reusedMoved = await createWorktree({ basePath: base, name: 'branch-wt', ref: branchName, pathKey: pkBranch });
+  assert.equal(reusedMoved.reused, true);
+  assert.equal(reusedMoved.sha, sha1);
+  assert.equal(text(path.join(reusedMoved.path, 'worker-wip.txt')), 'unsaved-work\n');
+
+  await assert.rejects(createWorktree({ basePath: base, name: 'branch-wt', ref: sha2, pathKey: pkBranch }), /не совпадают/);
+  await assert.rejects(createWorktree({ basePath: base, name: 'other-wt', ref: branchName, pathKey: pkBranch }), /не совпадают/);
+  await assert.rejects(createWorktree({ basePath: rwRepo, name: 'branch-wt', ref: branchName, pathKey: pkBranch }), /не совпадают/);
+  assert.equal(existsSync(readyCopy.root), true);
+  assert.equal(text(path.join(readyCopy.path, 'worker-wip.txt')), 'unsaved-work\n');
+
+  // 2. Worker path validation: corrupted existing.path or symlink escape fails without deleting the ready copy
+  const pkFileBranch = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkBranch).digest('hex')}.json`);
+  const originalBranchRecord = readFileSync(pkFileBranch, 'utf8');
+  const parsedBranchRecord = JSON.parse(originalBranchRecord) as Record<string, unknown>;
+  writeFileSync(pkFileBranch, JSON.stringify({ ...parsedBranchRecord, path: base }), 'utf8');
+  await assert.rejects(createWorktree({ basePath: base, name: 'branch-wt', ref: branchName, pathKey: pkBranch }), /не совпадает с ожидаемым путём/);
+  assert.equal(existsSync(readyCopy.root), true);
+  writeFileSync(pkFileBranch, originalBranchRecord, 'utf8');
+
+  if (process.platform !== 'win32') {
+    const escapedTarget = mkdtempSync(path.join(sandbox, 'escape-target-'));
+    const backupSub = path.join(readyCopy.root, 'sub-backup');
+    renameSync(readyCopy.path, backupSub);
+    symlinkSync(escapedTarget, readyCopy.path);
+    await assert.rejects(createWorktree({ basePath: base, name: 'branch-wt', ref: branchName, pathKey: pkBranch }), /выходит за пределы копии|не совпадает/);
+    assert.equal(existsSync(readyCopy.root), true);
+    unlinkSync(readyCopy.path);
+    renameSync(backupSub, readyCopy.path);
+    rmSync(escapedTarget, { recursive: true, force: true });
+  }
+
+  // 3. readGitMarker failure (corrupt .git pointer) preserves record and directory and rejects removeWorktree
+  const gitFileInCopy = path.join(readyCopy.root, '.git');
+  const savedGitPointer = readFileSync(gitFileInCopy, 'utf8');
+  writeFileSync(gitFileInCopy, 'gitdir: /nonexistent-bb-git-dir\n', 'utf8');
+  await assert.rejects(removeWorktree({ pathKey: pkBranch }));
+  assert.equal(existsSync(readyCopy.root), true);
+  assert.equal(existsSync(pkFileBranch), true);
+  writeFileSync(gitFileInCopy, savedGitPointer, 'utf8');
+  assert.deepEqual(await removeWorktree({ pathKey: pkBranch }), { removed: true });
+  assert.equal(existsSync(readyCopy.root), false);
+
+  // 4. Ownership confirmation is persisted BEFORE git worktree add; crash between git worktree add and WORKTREE_OWNER recovers & cleans
+  const pkPreGit = 'pk-pre-git';
+  const pkFilePreGit = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkPreGit).digest('hex')}.json`);
+  if (process.platform !== 'win32') {
+    const hooksDir = path.join(sandbox, 'pre-git-hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    const hookSawRecord = path.join(sandbox, 'hook-saw-record.txt');
+    writeFileSync(
+      path.join(hooksDir, 'post-checkout'),
+      `#!/bin/sh\nif [ -f "${pkFilePreGit}" ]; then echo yes > "${hookSawRecord}"; else echo no > "${hookSawRecord}"; fi\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    sh(rwRepo, 'config', 'core.hooksPath', hooksDir);
+    const preGitCopy = await createWorktree({ basePath: base, name: 'pre-git-wt', pathKey: pkPreGit });
+    sh(rwRepo, 'config', '--unset', 'core.hooksPath');
+    assert.equal(text(hookSawRecord), 'yes\n', 'pathKey record exists before git worktree add runs');
+    assert.equal(existsSync(preGitCopy.path), true);
+  } else {
+    await createWorktree({ basePath: base, name: 'pre-git-wt', pathKey: pkPreGit });
+  }
+  const preGitCopyRoot = JSON.parse(readFileSync(pkFilePreGit, 'utf8')).root as string;
+
+  // Simulate crash right after git worktree add and before writing WORKTREE_OWNER / WORKTREE_READY
+  const ownerPreGit = sh(preGitCopyRoot, 'rev-parse', '--path-format=absolute', '--git-path', WORKTREE_OWNER);
+  const readyPreGit = sh(preGitCopyRoot, 'rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY);
+  unlinkSync(ownerPreGit);
+  unlinkSync(readyPreGit);
+  const preGitRec = JSON.parse(readFileSync(pkFilePreGit, 'utf8')) as Record<string, unknown>;
+  writeFileSync(pkFilePreGit, JSON.stringify({ ...preGitRec, ready: false }), 'utf8');
+
+  // Retry createWorktree recovers cleanly
+  const recovered = await createWorktree({ basePath: base, name: 'pre-git-wt', pathKey: pkPreGit });
+  assert.equal(Boolean(recovered.reused), false);
+  assert.equal(existsSync(recovered.path), true);
+
+  // Simulate the exact same post-git / pre-owner crash again, then verify removeWorktree removes directory AND git registration
+  const ownerPreGit2 = sh(recovered.root, 'rev-parse', '--path-format=absolute', '--git-path', WORKTREE_OWNER);
+  const readyPreGit2 = sh(recovered.root, 'rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY);
+  unlinkSync(ownerPreGit2);
+  unlinkSync(readyPreGit2);
+  const preGitRec2 = JSON.parse(readFileSync(pkFilePreGit, 'utf8')) as Record<string, unknown>;
+  writeFileSync(pkFilePreGit, JSON.stringify({ ...preGitRec2, ready: false }), 'utf8');
+
+  assert.deepEqual(await removeWorktree({ pathKey: pkPreGit }), { removed: true });
+  assert.equal(existsSync(recovered.root), false);
+  assert.equal(existsSync(pkFilePreGit), false);
+  assert.equal(sh(rwRepo, 'worktree', 'list', '--porcelain').split('\n').filter(l => l.startsWith('worktree ')).length, 1);
+
+  // 5. Legacy pre-0.51 copy (no pathKey record, no markers) is confirmed by { basePath, root } + git registration even when pathKey is passed
+  const legacyCopy = await createWorktree({ basePath: base, name: 'legacy-wt' });
+  const legacyReady = sh(legacyCopy.root, 'rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY);
+  unlinkSync(legacyReady);
+  await assert.rejects(
+    removeWorktree({ basePath: repo, root: legacyCopy.root, pathKey: 'pk-wrong-repo' }),
+    /не копия AI Factory/,
+  );
+  assert.equal(existsSync(legacyCopy.root), true);
+  assert.deepEqual(await removeWorktree({ basePath: base, root: legacyCopy.root, pathKey: 'pk-legacy-cleanup' }), { removed: true });
+  assert.equal(existsSync(legacyCopy.root), false);
+  assert.equal(sh(rwRepo, 'worktree', 'list', '--porcelain').split('\n').filter(l => l.startsWith('worktree ')).length, 1);
+});
+
+test('review round 3 regressions: git lock preserves files, discard surfaces errors & retains pathKey, reservation proof, deleted branch reuse, and markerless ownership refusal', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const { WORKTREE_RESERVE_OWNER } = await import('../worktree.ts');
+  const r3Repo = path.join(sandbox, 'review-r3-repo');
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(path.join(r3Repo, 'sub'), { recursive: true });
+  writeFileSync(path.join(r3Repo, 'sub', 'a.txt'), 'v1\n');
+  sh(r3Repo, 'init', '-q'); sh(r3Repo, 'add', '-A'); sh(r3Repo, 'commit', '-qm', 'c1');
+  const base = path.join(r3Repo, 'sub');
+
+  // 1. [614cae1f7483] Locked worktree: Git refuses removal BEFORE deleting any uncommitted files or registration
+  const lockedCopy = await createWorktree({ basePath: base, name: 'locked-wt', pathKey: 'pk-git-locked' });
+  const wipFile = path.join(lockedCopy.path, 'uncommitted-wip.txt');
+  writeFileSync(wipFile, 'must-survive\n');
+  sh(r3Repo, 'worktree', 'lock', '--reason', 'active worker', lockedCopy.root);
+  await assert.rejects(removeWorktree({ pathKey: 'pk-git-locked' }));
+  await assert.rejects(removeWorktree({ basePath: base, root: lockedCopy.root }));
+  assert.equal(text(wipFile), 'must-survive\n', 'uncommitted file remains intact when Git refuses removal');
+  assert.equal(
+    sh(r3Repo, 'worktree', 'list', '--porcelain').split('\n').some(l => l.startsWith('worktree ') && l.endsWith(path.basename(lockedCopy.root))),
+    true,
+    'locked worktree stays registered in Git',
+  );
+  sh(r3Repo, 'worktree', 'unlock', lockedCopy.root);
+  assert.deepEqual(await removeWorktree({ pathKey: 'pk-git-locked' }), { removed: true });
+  assert.equal(existsSync(lockedCopy.root), false);
+
+  // 2. [0de1cc415fa1] Ready worktree retry works even after source branch is renamed or deleted
+  sh(r3Repo, 'checkout', '-qb', 'ephemeral-branch');
+  writeFileSync(path.join(base, 'a.txt'), 'branch-commit\n');
+  sh(r3Repo, 'add', '-A'); sh(r3Repo, 'commit', '-qm', 'c-branch');
+  const branchSha = sh(r3Repo, 'rev-parse', 'HEAD');
+  sh(r3Repo, 'checkout', '-q', '-');
+  const pkDeletedBranch = 'pk-deleted-branch';
+  const branchCopy = await createWorktree({ basePath: base, name: 'del-branch-wt', ref: 'ephemeral-branch', pathKey: pkDeletedBranch });
+  assert.equal(branchCopy.sha, branchSha);
+  writeFileSync(path.join(branchCopy.path, 'local-edit.txt'), 'keep\n');
+  sh(r3Repo, 'branch', '-D', 'ephemeral-branch');
+  const retriedAfterDelete = await createWorktree({ basePath: base, name: 'del-branch-wt', ref: 'ephemeral-branch', pathKey: pkDeletedBranch });
+  assert.equal(retriedAfterDelete.reused, true);
+  assert.equal(retriedAfterDelete.sha, branchSha);
+  assert.equal(text(path.join(retriedAfterDelete.path, 'local-edit.txt')), 'keep\n');
+  await assert.rejects(createWorktree({ basePath: base, name: 'del-branch-wt', ref: 'HEAD', pathKey: pkDeletedBranch }), /не совпадают/);
+  await removeWorktree({ pathKey: pkDeletedBranch });
+
+  // 3. [01ba6527c9d6] Directory reservation with durable ownership proof: requires saved dirIdentity; markers alone are never sufficient
+  const pkRes = 'pk-reserve-proof';
+  const pkResHash = createHash('sha256').update(pkRes).digest('hex');
+  const pkResFile = path.join(worktreesRoot(), '.path-keys', `${pkResHash}.json`);
+  const resSuffix = pkResHash.slice(0, 12);
+  const tempCopy = await createWorktree({ basePath: base, name: 'res-wt', pathKey: pkRes });
+  const resRoot = tempCopy.root;
+  const resRecord = JSON.parse(readFileSync(pkResFile, 'utf8')) as Record<string, unknown>;
+  await removeWorktree({ pathKey: pkRes });
+  // Case 3a: reservation directory + record WITHOUT dirIdentity refuses cleanup; WITH matching dirIdentity cleans up cleanly
+  mkdirSync(resRoot, { recursive: true });
+  writeFileSync(path.join(resRoot, WORKTREE_RESERVE_OWNER), `${pkRes}\n`, 'utf8');
+  mkdirSync(path.dirname(pkResFile), { recursive: true });
+  const { dirIdentity: _prevDirId, ...preDirRecord } = resRecord;
+  writeFileSync(pkResFile, JSON.stringify({ ...preDirRecord, ready: false }), 'utf8');
+  await assert.rejects(removeWorktree({ pathKey: pkRes }), /Не удалось подтвердить принадлежность/);
+  assert.equal(existsSync(resRoot), true);
+  const resStat = statSync(resRoot, { bigint: true });
+  writeFileSync(
+    pkResFile,
+    JSON.stringify({
+      ...preDirRecord,
+      ready: false,
+      dirIdentity: {
+        dev: resStat.dev.toString(),
+        ino: resStat.ino.toString(),
+        ...(resStat.birthtimeNs > 0n ? { birthtimeNs: resStat.birthtimeNs.toString() } : {}),
+      },
+    }),
+    'utf8',
+  );
+  assert.deepEqual(await removeWorktree({ pathKey: pkRes }), { removed: true });
+  assert.equal(existsSync(resRoot), false);
+  assert.equal(existsSync(pkResFile), false);
+  // Case 3b: reservation directory with WORKTREE_RESERVE_OWNER but NO pathKey record refuses createWorktree and leaves dir intact
+  assert.ok(resRoot.endsWith(`res-wt-${resSuffix}`));
+  mkdirSync(resRoot, { recursive: true });
+  writeFileSync(path.join(resRoot, WORKTREE_RESERVE_OWNER), `${pkRes}\n`, 'utf8');
+  await assert.rejects(createWorktree({ basePath: base, name: 'res-wt', pathKey: pkRes }), /нет записи pathKey с идентификатором каталога/);
+  assert.equal(existsSync(pkResFile), false);
+  assert.equal(text(path.join(resRoot, WORKTREE_RESERVE_OWNER)), `${pkRes}\n`);
+  rmSync(resRoot, { recursive: true, force: true });
+
+  // 4. [7b465b6dacee] Saved record alone never permits deleting an unowned replacement directory (ready or interrupted)
+  const pkReplaced = 'pk-replaced-dir';
+  const pkReplacedFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkReplaced).digest('hex')}.json`);
+  const originalCopy = await createWorktree({ basePath: base, name: 'replaced-wt', pathKey: pkReplaced });
+  const savedReadyRecord = readFileSync(pkReplacedFile, 'utf8');
+  const movedAside = path.join(sandbox, 'moved-aside-wt');
+  renameSync(originalCopy.root, movedAside);
+  mkdirSync(originalCopy.root, { recursive: true });
+  writeFileSync(path.join(originalCopy.root, 'foreign-user-file.txt'), 'do-not-delete\n');
+  // Ready record with missing markers: refuse both removeWorktree and createWorktree
+  await assert.rejects(removeWorktree({ pathKey: pkReplaced }), /Не удалось подтвердить принадлежность/);
+  await assert.rejects(createWorktree({ basePath: base, name: 'replaced-wt', pathKey: pkReplaced }), /уже существует/);
+  assert.equal(text(path.join(originalCopy.root, 'foreign-user-file.txt')), 'do-not-delete\n');
+  // Interrupted record (ready: false) with non-empty foreign folder: refuse both removeWorktree and createWorktree
+  const parsedReadyRecord = JSON.parse(savedReadyRecord) as Record<string, unknown>;
+  writeFileSync(pkReplacedFile, JSON.stringify({ ...parsedReadyRecord, ready: false }), 'utf8');
+  await assert.rejects(removeWorktree({ pathKey: pkReplaced }), /Не удалось подтвердить принадлежность/);
+  await assert.rejects(createWorktree({ basePath: base, name: 'replaced-wt', pathKey: pkReplaced }), /уже существует/);
+  assert.equal(text(path.join(originalCopy.root, 'foreign-user-file.txt')), 'do-not-delete\n');
+  // Restore original copy to clean up git registration properly
+  rmSync(originalCopy.root, { recursive: true, force: true });
+  renameSync(movedAside, originalCopy.root);
+  writeFileSync(pkReplacedFile, savedReadyRecord, 'utf8');
+  await removeWorktree({ pathKey: pkReplaced });
+
+  // 5. [9d97d7d68f57] discard surfaces cleanup errors and retains pathKey record for retry
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    const pkDiscard = 'pk-discard-fail';
+    const pkDiscardHash = createHash('sha256').update(pkDiscard).digest('hex');
+    const pkDiscardFile = path.join(worktreesRoot(), '.path-keys', `${pkDiscardHash}.json`);
+    const hooksDir = path.join(sandbox, 'discard-fail-hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    writeFileSync(
+      path.join(hooksDir, 'post-checkout'),
+      '#!/bin/sh\nmkdir -p stuck-dir\necho x > stuck-dir/f.txt\nchmod 555 stuck-dir\nchmod 555 .\nexit 1\n',
+      { mode: 0o755 },
+    );
+    sh(r3Repo, 'config', 'core.hooksPath', hooksDir);
+    try {
+      await assert.rejects(
+        createWorktree({ basePath: base, name: 'discard-wt', pathKey: pkDiscard }),
+        /не удалось очистить/,
+      );
+    } finally {
+      sh(r3Repo, 'config', '--unset', 'core.hooksPath');
+    }
+    assert.equal(existsSync(pkDiscardFile), true, 'pathKey record stays on disk when discard fails');
+    const retained = JSON.parse(readFileSync(pkDiscardFile, 'utf8')) as { root: string; ready: boolean };
+    assert.equal(retained.ready, false);
+    assert.equal(existsSync(retained.root), true);
+    chmodSync(retained.root, 0o755);
+    chmodSync(path.join(retained.root, 'stuck-dir'), 0o755);
+    assert.deepEqual(await removeWorktree({ pathKey: pkDiscard }), { removed: true });
+    assert.equal(existsSync(retained.root), false);
+    assert.equal(existsSync(pkDiscardFile), false);
+    assert.equal(sh(r3Repo, 'worktree', 'list', '--porcelain').split('\n').filter(l => l.startsWith('worktree ')).length, 1);
+  } else {
+    t.diagnostic('discard cleanup failure check skipped on Windows/root');
+  }
+});
+
+test('review round 4 regressions: legacy registration check, blank pathKey rejection, dirIdentity proof, symlink-safe discard, and repo .aif-worktree-owner file', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const { lstatSync } = await import('node:fs');
+  const { hostContract } = await import('../contract.ts');
+  const { WORKTREE_RESERVE_OWNER } = await import('../worktree.ts');
+  const r4Repo = path.join(sandbox, 'review-r4-repo');
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(path.join(r4Repo, 'sub'), { recursive: true });
+  writeFileSync(path.join(r4Repo, 'sub', 'a.txt'), 'v1\n');
+  // 1. [303fd131364c] Tracked .aif-worktree-owner file in source repo (foreign content + >1024 bytes) does not block reuse or removal
+  writeFileSync(path.join(r4Repo, WORKTREE_RESERVE_OWNER), `foreign-owner-${'x'.repeat(2048)}\n`);
+  sh(r4Repo, 'init', '-q'); sh(r4Repo, 'add', '-A'); sh(r4Repo, 'commit', '-qm', 'c1');
+  const base = path.join(r4Repo, 'sub');
+
+  const pkRepoOwnerFile = 'pk-repo-has-reserve-file';
+  const createdWithRepoFile = await createWorktree({ basePath: base, name: 'owner-file-wt', pathKey: pkRepoOwnerFile });
+  assert.equal(existsSync(path.join(createdWithRepoFile.root, WORKTREE_RESERVE_OWNER)), true);
+  writeFileSync(path.join(createdWithRepoFile.path, 'wip.txt'), 'keep\n');
+  const reusedWithRepoFile = await createWorktree({ basePath: base, name: 'owner-file-wt', pathKey: pkRepoOwnerFile });
+  assert.equal(reusedWithRepoFile.reused, true);
+  assert.equal(text(path.join(reusedWithRepoFile.path, 'wip.txt')), 'keep\n');
+  assert.deepEqual(await removeWorktree({ pathKey: pkRepoOwnerFile }), { removed: true });
+  assert.equal(existsSync(createdWithRepoFile.root), false);
+
+  // 2. [acdc403b1194] Blank/whitespace pathKey is rejected instead of falling back to legacy removal
+  const tmpCopyForBlank = await createWorktree({ basePath: base, name: 'blank-pk-wt', pathKey: 'pk-blank-setup' });
+  const blankTargetRoot = tmpCopyForBlank.root;
+  await removeWorktree({ pathKey: 'pk-blank-setup' });
+  const standaloneRepo = path.join(path.dirname(blankTargetRoot), 'standalone-wt');
+  mkdirSync(standaloneRepo, { recursive: true });
+  writeFileSync(path.join(standaloneRepo, 'uncommitted.txt'), 'must-not-be-deleted\n');
+  sh(standaloneRepo, 'init', '-q'); sh(standaloneRepo, 'add', 'uncommitted.txt'); sh(standaloneRepo, 'commit', '-qm', 'init');
+  writeFileSync(path.join(standaloneRepo, 'uncommitted.txt'), 'dirty-wip\n');
+
+  await assert.rejects(removeWorktree({ pathKey: '   ', root: standaloneRepo }), /Недопустимый pathKey/);
+  await assert.rejects(removeWorktree({ pathKey: '', root: standaloneRepo, basePath: base }), /Недопустимый pathKey/);
+  assert.equal(hostContract.removeWorktree.input.safeParse({ pathKey: '   ', root: standaloneRepo }).success, false);
+  assert.equal(hostContract.removeWorktree.input.safeParse({ pathKey: '   ', root: standaloneRepo, basePath: base }).success, false);
+  assert.equal(hostContract.createWorktree.input.safeParse({ basePath: base, name: 'x', pathKey: '   ' }).success, false);
+  assert.equal(text(path.join(standaloneRepo, 'uncommitted.txt')), 'dirty-wip\n');
+
+  // 3. [41871e19cc63] Legacy { basePath, root } removal checks registration BEFORE deleting any files
+  await assert.rejects(removeWorktree({ basePath: base, root: standaloneRepo }), /Не удалось подтвердить принадлежность/);
+  assert.equal(text(path.join(standaloneRepo, 'uncommitted.txt')), 'dirty-wip\n');
+  rmSync(standaloneRepo, { recursive: true, force: true });
+
+  // 4. [49f9792ed983] Incomplete pathKey attempt verifies saved dirIdentity and refuses a foreign linked worktree of the same repo
+  const pkForeignWt = 'pk-foreign-linked-wt';
+  const pkForeignHash = createHash('sha256').update(pkForeignWt).digest('hex');
+  const pkForeignFile = path.join(worktreesRoot(), '.path-keys', `${pkForeignHash}.json`);
+  const probeCopy = await createWorktree({ basePath: base, name: 'foreign-linked', pathKey: pkForeignWt });
+  const savedProbeRecord = JSON.parse(readFileSync(pkForeignFile, 'utf8')) as { dirIdentity?: { dev: string; ino: string } } & Record<string, unknown>;
+  assert.ok(savedProbeRecord.dirIdentity?.dev && savedProbeRecord.dirIdentity?.ino, 'dirIdentity is persisted on create');
+  const savedStat = lstatSync(probeCopy.root, { bigint: true });
+  assert.equal(savedProbeRecord.dirIdentity.ino, savedStat.ino.toString());
+  await removeWorktree({ pathKey: pkForeignWt });
+
+  // Place a foreign linked worktree of the SAME repository (without plugin markers) at probeCopy.root
+  sh(r4Repo, 'worktree', 'add', '--detach', probeCopy.root, 'HEAD');
+  writeFileSync(path.join(probeCopy.root, 'sub', 'foreign-wip.txt'), 'do-not-delete\n');
+  mkdirSync(path.dirname(pkForeignFile), { recursive: true });
+  writeFileSync(pkForeignFile, JSON.stringify({ ...savedProbeRecord, ready: false }), 'utf8');
+
+  await assert.rejects(removeWorktree({ pathKey: pkForeignWt }), /Не удалось подтвердить принадлежность/);
+  await assert.rejects(createWorktree({ basePath: base, name: 'foreign-linked', pathKey: pkForeignWt }), /уже существует/);
+  assert.equal(text(path.join(probeCopy.root, 'sub', 'foreign-wip.txt')), 'do-not-delete\n');
+
+  // Clean up the foreign linked worktree using git directly
+  sh(r4Repo, 'worktree', 'remove', '--force', probeCopy.root);
+  unlinkSync(pkForeignFile);
+
+  // 5. [a5fb65126aa0] Cleanup after failed createWorktree aborts immediately if root is replaced by a symlink or another dir
+  if (process.platform !== 'win32') {
+    const outsideTarget = mkdtempSync(path.join(sandbox, 'symlink-discard-target-'));
+    writeFileSync(path.join(outsideTarget, 'precious.txt'), 'must-survive\n');
+    const pkSymDiscard = 'pk-sym-discard';
+    const symHash = createHash('sha256').update(pkSymDiscard).digest('hex').slice(0, 12);
+    const expectedSymRoot = path.join(path.dirname(probeCopy.root), `sym-discard-${symHash}`);
+    const hooksDir = path.join(sandbox, 'sym-discard-hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    // Replace the worktree directory with a symlink to `outsideTarget` during post-checkout and fail
+    writeFileSync(
+      path.join(hooksDir, 'post-checkout'),
+      `#!/bin/sh\nrm -rf "${expectedSymRoot}"\nln -s "${outsideTarget}" "${expectedSymRoot}"\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    sh(r4Repo, 'config', 'core.hooksPath', hooksDir);
+    try {
+      await assert.rejects(
+        createWorktree({ basePath: base, name: 'sym-discard', pathKey: pkSymDiscard }),
+        /не удалось очистить.*(?:заменена|заменён|не является каталогом)/,
+      );
+    } finally {
+      sh(r4Repo, 'config', '--unset', 'core.hooksPath');
+    }
+    assert.equal(text(path.join(outsideTarget, 'precious.txt')), 'must-survive\n', 'symlink target files are never deleted');
+    unlinkSync(expectedSymRoot);
+    const pkSymFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkSymDiscard).digest('hex')}.json`);
+    if (existsSync(pkSymFile)) unlinkSync(pkSymFile);
+    rmSync(outsideTarget, { recursive: true, force: true });
+  } else {
+    t.diagnostic('symlink discard check skipped on Windows');
+  }
+});
+
+test('review round 5 regressions: directory-bound cleanup, failed git check preservation, staging dirIdentity, legacy partial retry, and reuse dirIdentity check', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const { lstatSync } = await import('node:fs');
+  const r5Repo = path.join(sandbox, 'review-r5-repo');
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(path.join(r5Repo, 'sub'), { recursive: true });
+  writeFileSync(path.join(r5Repo, 'sub', 'a.txt'), 'v1\n');
+  sh(r5Repo, 'init', '-q'); sh(r5Repo, 'add', '-A'); sh(r5Repo, 'commit', '-qm', 'c1');
+  const base = path.join(r5Repo, 'sub');
+
+  // 1. [d6af94c7abbc] Empty directory at pathKey target is never treated as proof of ownership; staging persists dirIdentity before move
+  const pkEmpty = 'pk-empty-not-owned';
+  const pkEmptyHash = createHash('sha256').update(pkEmpty).digest('hex');
+  const pkEmptyFile = path.join(worktreesRoot(), '.path-keys', `${pkEmptyHash}.json`);
+  const probeEmpty = await createWorktree({ basePath: base, name: 'empty-wt', pathKey: pkEmpty });
+  const savedEmptyRec = JSON.parse(readFileSync(pkEmptyFile, 'utf8')) as Record<string, unknown>;
+  assert.ok(savedEmptyRec.dirIdentity, 'dirIdentity is persisted during create');
+  await removeWorktree({ pathKey: pkEmpty });
+
+  mkdirSync(probeEmpty.root, { recursive: true });
+  mkdirSync(path.dirname(pkEmptyFile), { recursive: true });
+  const { dirIdentity: _dropId, ...emptyRecNoId } = savedEmptyRec;
+  writeFileSync(pkEmptyFile, JSON.stringify({ ...emptyRecNoId, ready: false }), 'utf8');
+  await assert.rejects(removeWorktree({ pathKey: pkEmpty }), /Не удалось подтвердить принадлежность/);
+  assert.equal(existsSync(probeEmpty.root), true, 'empty directory without dirIdentity/marker is not deleted');
+  await assert.rejects(createWorktree({ basePath: base, name: 'empty-wt', pathKey: pkEmpty }), /уже существует/);
+  assert.equal(existsSync(probeEmpty.root), true, 'empty directory is not overwritten by staging move');
+  rmSync(probeEmpty.root, { recursive: true, force: true });
+  unlinkSync(pkEmptyFile);
+
+  // Also verify dirIdentity is already persisted in pathKey record before git worktree add runs
+  if (process.platform !== 'win32') {
+    const pkStage = 'pk-stage-id';
+    const pkStageFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkStage).digest('hex')}.json`);
+    const hooksDir = path.join(sandbox, 'r5-stage-hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    const hookCheckFile = path.join(sandbox, 'r5-hook-dirid.txt');
+    writeFileSync(
+      path.join(hooksDir, 'post-checkout'),
+      `#!/bin/sh\ncat "${pkStageFile}" > "${hookCheckFile}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    sh(r5Repo, 'config', 'core.hooksPath', hooksDir);
+    const stageCopy = await createWorktree({ basePath: base, name: 'stage-wt', pathKey: pkStage });
+    sh(r5Repo, 'config', '--unset', 'core.hooksPath');
+    const hookRec = JSON.parse(readFileSync(hookCheckFile, 'utf8')) as { dirIdentity?: { dev: string; ino: string } };
+    const actualStat = lstatSync(stageCopy.root, { bigint: true });
+    assert.equal(hookRec.dirIdentity?.dev, actualStat.dev.toString());
+    assert.equal(hookRec.dirIdentity?.ino, actualStat.ino.toString());
+    await removeWorktree({ pathKey: pkStage });
+  }
+
+  // 2. [cbd31e534355] reused: true requires matching dirIdentity even when WORKTREE_READY marker matches
+  const pkReuseId = 'pk-reuse-dirid';
+  const pkReuseFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkReuseId).digest('hex')}.json`);
+  const origReuse = await createWorktree({ basePath: base, name: 'reuse-id-wt', pathKey: pkReuseId });
+  const savedReuseRec = readFileSync(pkReuseFile, 'utf8');
+  const asideReuse = path.join(sandbox, 'r5-reuse-aside');
+  renameSync(origReuse.root, asideReuse);
+  mkdirSync(path.join(origReuse.root, 'sub'), { recursive: true });
+  writeFileSync(path.join(origReuse.root, '.git'), readFileSync(path.join(asideReuse, '.git'), 'utf8'), 'utf8');
+  writeFileSync(path.join(origReuse.root, 'sub', 'foreign.txt'), 'do-not-reuse\n');
+
+  await assert.rejects(
+    createWorktree({ basePath: base, name: 'reuse-id-wt', pathKey: pkReuseId }),
+    /был заменён/,
+  );
+  assert.equal(text(path.join(origReuse.root, 'sub', 'foreign.txt')), 'do-not-reuse\n');
+
+  // Restore original directory, then verify missing dirIdentity in record also blocks reuse
+  rmSync(origReuse.root, { recursive: true, force: true });
+  renameSync(asideReuse, origReuse.root);
+  const parsedReuseRec = JSON.parse(savedReuseRec) as Record<string, unknown>;
+  const { dirIdentity: _strippedId, ...reuseRecNoId } = parsedReuseRec;
+  writeFileSync(pkReuseFile, JSON.stringify(reuseRecNoId), 'utf8');
+  await assert.rejects(
+    createWorktree({ basePath: base, name: 'reuse-id-wt', pathKey: pkReuseId }),
+    /был заменён/,
+  );
+  writeFileSync(pkReuseFile, savedReuseRec, 'utf8');
+  await removeWorktree({ pathKey: pkReuseId });
+
+  if (process.platform !== 'win32') {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const prevPath = process.env.PATH ?? '';
+
+    // 3. [5e677f2eb155] If directory-bound cleanup cannot be guaranteed (python3 missing), stop without deleting anything
+    const pkNoBound = 'pk-no-bound-cleanup';
+    const pkNoBoundFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkNoBound).digest('hex')}.json`);
+    const boundCopy = await createWorktree({ basePath: base, name: 'bound-wt', pathKey: pkNoBound });
+    writeFileSync(path.join(boundCopy.path, 'keep.txt'), 'must-survive\n');
+    // Unregister in git and mark gitUnregistered so removeDirectorySafely is triggered
+    const boundCommon = sh(boundCopy.root, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+    const boundGitDir = sh(boundCopy.root, 'rev-parse', '--path-format=absolute', '--git-dir');
+    rmSync(boundGitDir, { recursive: true, force: true });
+    sh(r5Repo, 'worktree', 'prune');
+    const boundRec = JSON.parse(readFileSync(pkNoBoundFile, 'utf8')) as Record<string, unknown>;
+    writeFileSync(pkNoBoundFile, JSON.stringify({ ...boundRec, ready: false, gitUnregistered: true }), 'utf8');
+    assert.ok(boundCommon);
+
+    const gitOnlyBin = path.join(sandbox, 'r5-git-only-bin');
+    mkdirSync(gitOnlyBin, { recursive: true });
+    symlinkSync(realGit, path.join(gitOnlyBin, 'git'));
+    process.env.PATH = gitOnlyBin;
+    try {
+      await assert.rejects(
+        removeWorktree({ pathKey: pkNoBound }),
+        /Не удалось гарантировать безопасную очистку/,
+      );
+      assert.equal(text(path.join(boundCopy.path, 'keep.txt')), 'must-survive\n');
+      assert.equal(existsSync(pkNoBoundFile), true);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+    assert.deepEqual(await removeWorktree({ pathKey: pkNoBound }), { removed: true });
+    assert.equal(existsSync(boundCopy.root), false);
+
+    // 4. [73ce88a7293f] Failed Git registration check preserves locked worktree, uncommitted files, and pathKey record
+    const pkGitErr = 'pk-git-check-err';
+    const pkGitErrFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkGitErr).digest('hex')}.json`);
+    const gitErrCopy = await createWorktree({ basePath: base, name: 'git-err-wt', pathKey: pkGitErr });
+    writeFileSync(path.join(gitErrCopy.path, 'wip.txt'), 'uncommitted-wip\n');
+    sh(r5Repo, 'worktree', 'lock', '--reason', 'protected', gitErrCopy.root);
+
+    const failListBin = path.join(sandbox, 'r5-fail-list-bin');
+    mkdirSync(failListBin, { recursive: true });
+    writeFileSync(
+      path.join(failListBin, 'git'),
+      `#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "list" ]; then echo "simulated git worktree list error" >&2; exit 128; fi\ndone\nexec "${realGit}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    process.env.PATH = `${failListBin}:${prevPath}`;
+    try {
+      await assert.rejects(removeWorktree({ pathKey: pkGitErr }));
+      assert.equal(text(path.join(gitErrCopy.path, 'wip.txt')), 'uncommitted-wip\n');
+      assert.equal(existsSync(pkGitErrFile), true);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+    sh(r5Repo, 'worktree', 'unlock', gitErrCopy.root);
+    assert.deepEqual(await removeWorktree({ pathKey: pkGitErr }), { removed: true });
+    assert.equal(existsSync(gitErrCopy.root), false);
+
+    // 5. Legacy worktree interrupted cleanup persists dirIdentity before deletion and retries safely only on identity match
+    // 5a. Legacy worktree removed without pathKey ({ basePath, root }) when bound cleanup fails (python3 missing)
+    const legacyNoPk = await createWorktree({ basePath: base, name: 'legacy-nopk' });
+    unlinkSync(sh(legacyNoPk.root, 'rev-parse', '--path-format=absolute', '--git-path', 'aif-worktree-ready'));
+    writeFileSync(path.join(legacyNoPk.path, 'leftover.txt'), 'left\n');
+    process.env.PATH = gitOnlyBin;
+    try {
+      await assert.rejects(
+        removeWorktree({ basePath: base, root: legacyNoPk.root }),
+        /Не удалось гарантировать безопасную очистку/,
+      );
+    } finally {
+      process.env.PATH = prevPath;
+    }
+    assert.equal(existsSync(legacyNoPk.root), true);
+
+    // If directory is swapped before retry, retry refuses without deleting replacement
+    const asideLegacy = path.join(sandbox, 'r5-legacy-aside');
+    renameSync(legacyNoPk.root, asideLegacy);
+    mkdirSync(legacyNoPk.root, { recursive: true });
+    writeFileSync(path.join(legacyNoPk.root, 'foreign.txt'), 'keep\n');
+    await assert.rejects(
+      removeWorktree({ basePath: base, root: legacyNoPk.root }),
+      /не совпадает с сохранённой записью очистки/,
+    );
+    assert.equal(text(path.join(legacyNoPk.root, 'foreign.txt')), 'keep\n');
+    rmSync(legacyNoPk.root, { recursive: true, force: true });
+    renameSync(asideLegacy, legacyNoPk.root);
+
+    // Matching saved identity completes cleanup cleanly
+    assert.deepEqual(await removeWorktree({ basePath: base, root: legacyNoPk.root }), { removed: true });
+    assert.equal(existsSync(legacyNoPk.root), false);
+
+    // 5b. Legacy worktree removed with pathKey when bound cleanup fails (python3 missing)
+    const legacyWithPk = await createWorktree({ basePath: base, name: 'legacy-withpk' });
+    unlinkSync(sh(legacyWithPk.root, 'rev-parse', '--path-format=absolute', '--git-path', 'aif-worktree-ready'));
+    process.env.PATH = gitOnlyBin;
+    try {
+      await assert.rejects(
+        removeWorktree({ basePath: base, root: legacyWithPk.root, pathKey: 'pk-legacy-partial' }),
+        /Не удалось гарантировать безопасную очистку/,
+      );
+    } finally {
+      process.env.PATH = prevPath;
+    }
+    assert.equal(existsSync(legacyWithPk.root), true);
+    assert.deepEqual(await removeWorktree({ basePath: base, root: legacyWithPk.root, pathKey: 'pk-legacy-partial' }), { removed: true });
+    assert.equal(existsSync(legacyWithPk.root), false);
+  } else {
+    t.diagnostic('POSIX PATH shim checks skipped on Windows');
+  }
+});
+
+test('rework round 6 regressions: missing pathKey record refusal, unregistered reuse refusal, moveExclusiveDir, legacy gitUnregistered:false swap, markerKey identity guard, locked/normal removal, and bounded git markers', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const { WORKTREE_READY, WORKTREE_OWNER, moveExclusiveDir } = await import('../worktree.ts');
+  const r6Repo = path.join(sandbox, 'review-r6-repo');
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(path.join(r6Repo, 'sub'), { recursive: true });
+  writeFileSync(path.join(r6Repo, 'sub', 'a.txt'), 'v1\n');
+  sh(r6Repo, 'init', '-q'); sh(r6Repo, 'add', '-A'); sh(r6Repo, 'commit', '-qm', 'c1');
+  const base = path.join(r6Repo, 'sub');
+
+  // 1. Deleted pathKey record file while ready copy exists -> createWorktree throws; directory, identity, and files intact; no record written
+  const pkMissingRec = 'pk-deleted-record-file';
+  const pkMissingFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkMissingRec).digest('hex')}.json`);
+  const copyMissingRec = await createWorktree({ basePath: base, name: 'missing-rec-wt', pathKey: pkMissingRec });
+  writeFileSync(path.join(copyMissingRec.path, 'wip.txt'), 'preserve-me\n');
+  const beforeMissingStat = statSync(copyMissingRec.root, { bigint: true });
+  unlinkSync(pkMissingFile);
+  await assert.rejects(
+    createWorktree({ basePath: base, name: 'missing-rec-wt', pathKey: pkMissingRec }),
+    /нет записи pathKey с идентификатором каталога/,
+  );
+  assert.equal(existsSync(pkMissingFile), false, 'no pathKey record file is written on refusal');
+  const afterMissingStat = statSync(copyMissingRec.root, { bigint: true });
+  assert.equal(afterMissingStat.dev, beforeMissingStat.dev);
+  assert.equal(afterMissingStat.ino, beforeMissingStat.ino);
+  assert.equal(text(path.join(copyMissingRec.path, 'wip.txt')), 'preserve-me\n');
+  // Clean up via git-confirmed legacy path
+  assert.deepEqual(await removeWorktree({ basePath: base, root: copyMissingRec.root }), { removed: true });
+  assert.equal(existsSync(copyMissingRec.root), false);
+
+  // 2. Reuse refused when source repo no longer registers the path (admin dir deleted, and also when gitdir points elsewhere)
+  const pkUnregReuse = 'pk-unreg-reuse';
+  const pkUnregReuseFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkUnregReuse).digest('hex')}.json`);
+  const unregCopy = await createWorktree({ basePath: base, name: 'unreg-reuse-wt', pathKey: pkUnregReuse });
+  writeFileSync(path.join(unregCopy.path, 'keep.txt'), 'keep\n');
+  const savedUnregRecord = readFileSync(pkUnregReuseFile);
+  const unregGitDir = sh(unregCopy.root, 'rev-parse', '--path-format=absolute', '--git-dir');
+  // 2a. Admin dir still exists so readReadyMarker succeeds, but gitdir points to another path -> isWorktreeRegisteredInBasePath refuses
+  const savedAdminGitdir = readFileSync(path.join(unregGitDir, 'gitdir'), 'utf8');
+  writeFileSync(path.join(unregGitDir, 'gitdir'), path.join(sandbox, 'other-nonexistent-wt', '.git') + '\n', 'utf8');
+  await assert.rejects(
+    createWorktree({ basePath: base, name: 'unreg-reuse-wt', pathKey: pkUnregReuse }),
+    /не зарегистрирована в исходном репозитории/,
+  );
+  assert.equal(text(path.join(unregCopy.path, 'keep.txt')), 'keep\n');
+  assert.ok(readFileSync(pkUnregReuseFile).equals(savedUnregRecord));
+  writeFileSync(path.join(unregGitDir, 'gitdir'), savedAdminGitdir, 'utf8');
+  // 2b. Admin dir deleted completely -> createWorktree refuses and leaves directory & record untouched
+  rmSync(unregGitDir, { recursive: true, force: true });
+  await assert.rejects(
+    createWorktree({ basePath: base, name: 'unreg-reuse-wt', pathKey: pkUnregReuse }),
+  );
+  assert.equal(text(path.join(unregCopy.path, 'keep.txt')), 'keep\n');
+  assert.ok(readFileSync(pkUnregReuseFile).equals(savedUnregRecord));
+  rmSync(unregCopy.root, { recursive: true, force: true });
+  unlinkSync(pkUnregReuseFile);
+
+  // 3. moveExclusiveDir throws "уже существует" when destination is an existing empty directory; both remain
+  const moveTestDir = mkdtempSync(path.join(sandbox, 'move-excl-'));
+  const moveSrc = path.join(moveTestDir, 'src');
+  const moveDst = path.join(moveTestDir, 'dst');
+  mkdirSync(moveSrc);
+  writeFileSync(path.join(moveSrc, 'payload.txt'), 'ok\n');
+  mkdirSync(moveDst);
+  await assert.rejects(moveExclusiveDir(moveSrc, moveDst), /уже существует/);
+  assert.equal(text(path.join(moveSrc, 'payload.txt')), 'ok\n');
+  assert.equal(existsSync(moveDst), true);
+  assert.deepEqual(readdirSync(moveDst), []);
+  rmSync(moveTestDir, { recursive: true, force: true });
+
+  // 4. Legacy { basePath, root } with gitUnregistered: false record replaced by a different copy registered in the same repo
+  const legSwapOrig = await createWorktree({ basePath: base, name: 'leg-swap-wt' });
+  const legSwapGitDir = sh(legSwapOrig.root, 'rev-parse', '--path-format=absolute', '--git-dir');
+  sh(r6Repo, 'worktree', 'lock', legSwapOrig.root);
+  await assert.rejects(removeWorktree({ basePath: base, root: legSwapOrig.root }), /заблокирована в git/);
+  const legacyDir = path.join(worktreesRoot(), '.legacy-cleanup');
+  const legacyFile = readdirSync(legacyDir)
+    .map(name => path.join(legacyDir, name))
+    .find(file => (JSON.parse(readFileSync(file, 'utf8')) as { root?: string }).root === legSwapOrig.root);
+  assert.ok(legacyFile, 'legacy cleanup record exists for legSwapOrig.root');
+  const legacyBytesBefore = readFileSync(legacyFile);
+  assert.equal((JSON.parse(legacyBytesBefore.toString('utf8')) as { gitUnregistered: boolean }).gitUnregistered, false);
+  sh(r6Repo, 'worktree', 'unlock', legSwapOrig.root);
+
+  // Hold original directory aside on disk so OS cannot recycle its inode, unregister old copy, and register a new one at the exact same path
+  const legAside = path.join(sandbox, 'r6-leg-aside');
+  renameSync(legSwapOrig.root, legAside);
+  rmSync(legSwapGitDir, { recursive: true, force: true });
+  sh(r6Repo, 'worktree', 'prune');
+  sh(r6Repo, 'worktree', 'add', '--detach', legSwapOrig.root, 'HEAD');
+  writeFileSync(path.join(legSwapOrig.root, 'sub', 'new-copy.txt'), 'do-not-delete\n');
+
+  await assert.rejects(
+    removeWorktree({ basePath: base, root: legSwapOrig.root }),
+    /не совпадает с сохранённой записью очистки/,
+  );
+  assert.equal(text(path.join(legSwapOrig.root, 'sub', 'new-copy.txt')), 'do-not-delete\n');
+  assert.ok(readFileSync(legacyFile).equals(legacyBytesBefore), 'legacy record file remains byte-identical');
+  sh(r6Repo, 'worktree', 'remove', '--force', legSwapOrig.root);
+  rmSync(legAside, { recursive: true, force: true });
+  unlinkSync(legacyFile);
+
+  // 4b. Existing legacy record with gitUnregistered: true (written by earlier versions) still validates dirIdentity and cleans up when unregistered
+  const legUnreg = await createWorktree({ basePath: base, name: 'leg-unreg-read' });
+  const legUnregGitDir = sh(legUnreg.root, 'rev-parse', '--path-format=absolute', '--git-dir');
+  sh(r6Repo, 'worktree', 'lock', legUnreg.root);
+  await assert.rejects(removeWorktree({ basePath: base, root: legUnreg.root }), /заблокирована в git/);
+  const legUnregFile = readdirSync(legacyDir)
+    .map(name => path.join(legacyDir, name))
+    .find(file => (JSON.parse(readFileSync(file, 'utf8')) as { root?: string }).root === legUnreg.root);
+  assert.ok(legUnregFile);
+  const legUnregParsed = JSON.parse(readFileSync(legUnregFile, 'utf8')) as Record<string, unknown>;
+  writeFileSync(legUnregFile, JSON.stringify({ ...legUnregParsed, gitUnregistered: true }), 'utf8');
+  sh(r6Repo, 'worktree', 'unlock', legUnreg.root);
+  await assert.rejects(removeWorktree({ basePath: base, root: legUnreg.root }), /всё ещё зарегистрирована в git/);
+  assert.equal(existsSync(legUnreg.root), true);
+  rmSync(legUnregGitDir, { recursive: true, force: true });
+  sh(r6Repo, 'worktree', 'prune');
+  assert.deepEqual(await removeWorktree({ basePath: base, root: legUnreg.root }), { removed: true });
+  assert.equal(existsSync(legUnreg.root), false);
+  assert.equal(existsSync(legUnregFile), false);
+
+  // 5. markerKey: legacy removal leaves pathKey record untouched when root or dirIdentity differs
+  // 5a. Different root
+  const mkTarget = await createWorktree({ basePath: base, name: 'mk-target', pathKey: 'pk-mk-target' });
+  const mkOther = await createWorktree({ basePath: base, name: 'mk-other', pathKey: 'pk-mk-other' });
+  assert.equal(existsSync(mkOther.root), true);
+  const pkMkTargetFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update('pk-mk-target').digest('hex')}.json`);
+  const pkMkOtherFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update('pk-mk-other').digest('hex')}.json`);
+  writeFileSync(sh(mkTarget.root, 'rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY), 'pk-mk-other\n', 'utf8');
+  writeFileSync(sh(mkTarget.root, 'rev-parse', '--path-format=absolute', '--git-path', WORKTREE_OWNER), 'pk-mk-other\n', 'utf8');
+  const otherBytes = readFileSync(pkMkOtherFile);
+  assert.deepEqual(await removeWorktree({ basePath: base, root: mkTarget.root }), { removed: true });
+  assert.equal(existsSync(mkTarget.root), false);
+  assert.ok(readFileSync(pkMkOtherFile).equals(otherBytes), 'foreign-root markerKey pathKey record stays unchanged');
+  await removeWorktree({ pathKey: 'pk-mk-other' });
+  if (existsSync(pkMkTargetFile)) unlinkSync(pkMkTargetFile);
+
+  // 5b. Same root, different dirIdentity
+  const mkSameRoot = await createWorktree({ basePath: base, name: 'mk-sameroot', pathKey: 'pk-mk-sameroot' });
+  const pkSameRootFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update('pk-mk-sameroot').digest('hex')}.json`);
+  const sameRootParsed = JSON.parse(readFileSync(pkSameRootFile, 'utf8')) as Record<string, unknown>;
+  writeFileSync(
+    pkSameRootFile,
+    JSON.stringify({ ...sameRootParsed, dirIdentity: { dev: '999999999', ino: '999999999' } }),
+    'utf8',
+  );
+  const sameRootBytes = readFileSync(pkSameRootFile);
+  assert.deepEqual(await removeWorktree({ basePath: base, root: mkSameRoot.root }), { removed: true });
+  assert.equal(existsSync(mkSameRoot.root), false);
+  assert.ok(readFileSync(pkSameRootFile).equals(sameRootBytes), 'different-dirIdentity markerKey pathKey record stays unchanged');
+  unlinkSync(pkSameRootFile);
+
+  // 6. Locked worktree blocks deletion and preserves identity; normal registered removal cleans dir + git registration
+  const lockCheckCopy = await createWorktree({ basePath: base, name: 'lock-check', pathKey: 'pk-lock-check' });
+  writeFileSync(path.join(lockCheckCopy.path, 'wip.txt'), 'locked-wip\n');
+  const lockedStat = statSync(lockCheckCopy.root, { bigint: true });
+  sh(r6Repo, 'worktree', 'lock', '--reason', 'busy', lockCheckCopy.root);
+  await assert.rejects(removeWorktree({ pathKey: 'pk-lock-check' }), /заблокирована в git/);
+  assert.equal(statSync(lockCheckCopy.root, { bigint: true }).ino, lockedStat.ino);
+  assert.equal(text(path.join(lockCheckCopy.path, 'wip.txt')), 'locked-wip\n');
+  sh(r6Repo, 'worktree', 'unlock', lockCheckCopy.root);
+  assert.deepEqual(await removeWorktree({ pathKey: 'pk-lock-check' }), { removed: true });
+  assert.equal(existsSync(lockCheckCopy.root), false);
+  assert.equal(
+    sh(r6Repo, 'worktree', 'list', '--porcelain').split(/\r?\n/).some(line => line.endsWith(path.basename(lockCheckCopy.root))),
+    false,
+  );
+
+  // 7. Bounded git marker check: oversize or symlink WORKTREE_READY throws and leaves copy & record untouched
+  const markerCopy = await createWorktree({ basePath: base, name: 'marker-check', pathKey: 'pk-marker-check' });
+  const markerReadyPath = sh(markerCopy.root, 'rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY);
+  const pkMarkerFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update('pk-marker-check').digest('hex')}.json`);
+  const savedMarkerContent = readFileSync(markerReadyPath, 'utf8');
+  writeFileSync(markerReadyPath, 'x'.repeat(2048), 'utf8');
+  await assert.rejects(createWorktree({ basePath: base, name: 'marker-check', pathKey: 'pk-marker-check' }), /не является обычным файлом/);
+  await assert.rejects(removeWorktree({ pathKey: 'pk-marker-check' }), /не является обычным файлом/);
+  assert.equal(existsSync(markerCopy.root), true);
+  assert.equal(existsSync(pkMarkerFile), true);
+  if (process.platform !== 'win32') {
+    const symTarget = path.join(sandbox, 'r6-marker-target.txt');
+    writeFileSync(symTarget, 'pk-marker-check\n', 'utf8');
+    unlinkSync(markerReadyPath);
+    symlinkSync(symTarget, markerReadyPath);
+    await assert.rejects(createWorktree({ basePath: base, name: 'marker-check', pathKey: 'pk-marker-check' }), /не является обычным файлом/);
+    await assert.rejects(removeWorktree({ pathKey: 'pk-marker-check' }), /не является обычным файлом/);
+    unlinkSync(markerReadyPath);
+    rmSync(symTarget, { force: true });
+  } else {
+    t.diagnostic('symlink marker check skipped on Windows');
+  }
+  writeFileSync(markerReadyPath, savedMarkerContent, 'utf8');
+  assert.deepEqual(await removeWorktree({ pathKey: 'pk-marker-check' }), { removed: true });
+  assert.equal(existsSync(markerCopy.root), false);
+
+  // 8. Markers alone never confirm ownership in removeWorktree({ pathKey }); ready:true without dirIdentity requires git-confirmed legacy path
+  const pkNoIdRemove = 'pk-noid-remove';
+  const pkNoIdFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkNoIdRemove).digest('hex')}.json`);
+  const noIdCopy = await createWorktree({ basePath: base, name: 'noid-remove-wt', pathKey: pkNoIdRemove });
+  const savedNoIdRec = JSON.parse(readFileSync(pkNoIdFile, 'utf8')) as Record<string, unknown>;
+  const { dirIdentity: _dropNoId, ...noIdRec } = savedNoIdRec;
+  // Unregistered standalone dir with matching marker & no dirIdentity -> refused
+  const noIdGitDir = sh(noIdCopy.root, 'rev-parse', '--path-format=absolute', '--git-dir');
+  const asideGitDir = path.join(sandbox, 'r6-noid-gitdir');
+  renameSync(noIdGitDir, asideGitDir);
+  // Point .git file to an independent git dir so readReadyMarker succeeds while source repo does NOT register it
+  const fakeGitRepo = path.join(sandbox, 'r6-fake-gitdir');
+  mkdirSync(fakeGitRepo, { recursive: true });
+  sh(fakeGitRepo, 'init', '-q');
+  writeFileSync(path.join(fakeGitRepo, '.git', WORKTREE_READY), `${pkNoIdRemove}\n`, 'utf8');
+  writeFileSync(path.join(fakeGitRepo, '.git', WORKTREE_OWNER), `${pkNoIdRemove}\n`, 'utf8');
+  const savedGitPtr = readFileSync(path.join(noIdCopy.root, '.git'), 'utf8');
+  writeFileSync(path.join(noIdCopy.root, '.git'), `gitdir: ${path.join(fakeGitRepo, '.git')}\n`, 'utf8');
+  writeFileSync(pkNoIdFile, JSON.stringify(noIdRec), 'utf8');
+  await assert.rejects(removeWorktree({ pathKey: pkNoIdRemove }), /Не удалось подтвердить принадлежность/);
+  assert.equal(existsSync(noIdCopy.root), true);
+  // Also refused when pathKey record is completely absent and not registered in source repo
+  unlinkSync(pkNoIdFile);
+  await assert.rejects(removeWorktree({ pathKey: pkNoIdRemove, root: noIdCopy.root, basePath: base }), /Не удалось подтвердить принадлежность/);
+  assert.equal(existsSync(noIdCopy.root), true);
+  // Restore real git registration and ready:true record without dirIdentity -> git-confirmed legacy path succeeds
+  writeFileSync(path.join(noIdCopy.root, '.git'), savedGitPtr, 'utf8');
+  renameSync(asideGitDir, noIdGitDir);
+  writeFileSync(pkNoIdFile, JSON.stringify(noIdRec), 'utf8');
+  assert.deepEqual(await removeWorktree({ pathKey: pkNoIdRemove }), { removed: true });
+  assert.equal(existsSync(noIdCopy.root), false);
+  assert.equal(existsSync(pkNoIdFile), false);
+  rmSync(fakeGitRepo, { recursive: true, force: true });
+});

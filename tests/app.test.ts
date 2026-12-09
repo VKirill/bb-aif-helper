@@ -289,6 +289,90 @@ test('threadContextItem registers InfoSection card and compact banner without du
   } finally { expandedDetails.lifecycle.unmount(); }
 });
 
+test('threadContextItem banner respects all busy states and hides raw run exception details', async () => {
+  const item = app.threadContextItems.find(entry => entry.id === 'workflow')!;
+  const bannerProps = {
+    threadId: 'thr_banner_busy',
+    projectId: 'proj_test',
+    environment: null,
+    segments: [{ key: 'aif-chat/workflow', pluginId: 'aif-chat' }],
+    isExpanded: false,
+    onToggle: () => {},
+    toggleRef: () => {},
+    collapseRef: () => {},
+  };
+
+  const busyCases = [
+    { threadState: 'provisioning' as const },
+    { threadState: 'waiting-for-host' as const },
+    { threadState: 'awaiting_input' as const },
+    { threadState: 'idle' as const, pendingConfirmation: true },
+  ];
+  for (const overrides of busyCases) {
+    let blockedRuns = 0;
+    const busySnapshot = { ...data(), ...overrides };
+    const slot: ReturnType<typeof renderSlot> = renderSlot({ component: item.banner!.action! }, bannerProps, {
+      rpc: {
+        status: () => busySnapshot,
+        run: () => { blockedRuns++; return { sent: true, message: 'Отправлено' }; },
+      },
+    });
+    try {
+      const btn = await slot.findByRole('button', { name: 'Выполнить план' });
+      assert.equal((btn as HTMLButtonElement).disabled, true);
+      fireEvent.click(btn);
+      assert.equal(blockedRuns, 0);
+    } finally { slot.lifecycle.unmount(); }
+  }
+
+  const errorSlot = renderSlot({ component: item.banner!.action! }, bannerProps, {
+    rpc: {
+      status: () => data(),
+      run: () => { throw new Error('EACCES /secret/internal/server/path HTTP 500'); },
+    },
+  });
+  try {
+    const btn = await errorSlot.findByRole('button', { name: 'Выполнить план' });
+    fireEvent.click(btn);
+    const alert = await errorSlot.findByRole('alert');
+    assert.doesNotMatch(alert.textContent!, /EACCES|\/secret\/internal|HTTP 500/);
+    assert.match(alert.textContent!, /Не удалось выполнить действие/);
+  } finally { errorSlot.lifecycle.unmount(); }
+
+  let shouldFailRefetch = false;
+  const staleBannerSummary = renderSlot({ component: item.banner!.summary }, bannerProps, {
+    rpc: {
+      status: () => {
+        if (shouldFailRefetch) throw new Error('refresh failed');
+        return data();
+      },
+    },
+  });
+  try {
+    await staleBannerSummary.findByRole('button', { name: /Планирование/ });
+    shouldFailRefetch = true;
+    await staleBannerSummary.behavior.experimental_invalidateRpc(['thread:thr_banner_busy']);
+    await staleBannerSummary.findByText('AI Factory · ошибка');
+  } finally { staleBannerSummary.lifecycle.unmount(); }
+
+  shouldFailRefetch = false;
+  const staleBannerAction = renderSlot({ component: item.banner!.action! }, bannerProps, {
+    rpc: {
+      status: () => {
+        if (shouldFailRefetch) throw new Error('refresh failed');
+        return data();
+      },
+    },
+  });
+  try {
+    await staleBannerAction.findByRole('button', { name: 'Выполнить план' });
+    shouldFailRefetch = true;
+    await staleBannerAction.behavior.experimental_invalidateRpc(['thread:thr_banner_busy']);
+    await staleBannerAction.findByRole('button', { name: 'Повторить' });
+    assert.equal(staleBannerAction.queryByRole('button', { name: 'Выполнить план' }), null);
+  } finally { staleBannerAction.lifecycle.unmount(); }
+});
+
 test('legacy cards without an identity render nothing and perform no workflow reads', async () => {
   let reads = 0;
   const legacy = renderSlot(app.messageDirectives[0], { ...props, attributes: { phase: 'plan' } }, { rpc: {

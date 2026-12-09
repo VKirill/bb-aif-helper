@@ -805,19 +805,59 @@ export async function confirmRuntimeCallStop(input: {
     stopResult?.progress === "complete" &&
     (stopResult.status === "idle" || stopResult.status === "error")
   ) {
-    writeHandoffLog("info", LOG_PREFIX, "Fast-confirmed child stop via stop().progress", {
+    let queuedRows: Awaited<ReturnType<ThreadBridgeSdk["threads"]["queuedMessages"]["list"]>>;
+    try {
+      queuedRows = await sdk.threads.queuedMessages.list({ threadId: bbThreadId });
+    } catch (queueErr) {
+      const details = readSdkErrorDetails(queueErr);
+      writeHandoffLog("warn", LOG_PREFIX, "queuedMessages.list after stop().progress=complete failed; keeping stop_pending", {
+        callId: call.callId,
+        taskId: call.taskId,
+        bbThreadId,
+        httpStatus: details.httpStatus,
+        error: details.message,
+      });
+      updateRuntimeCall(sqlite, call.callId, {
+        state: details.httpStatus === 404 ? "uncertain" : "stop_pending",
+        stopRequested: true,
+        now: nowIso,
+      });
+      return false;
+    }
+
+    const hasOwnedLiveQueue = queuedRows.some(
+      (row) => isLiveQueuedRow(row) && isOwnedQueuedRow(row, knownRequestIds, call.marker),
+    );
+    if (!hasOwnedLiveQueue) {
+      writeHandoffLog("info", LOG_PREFIX, "Fast-confirmed child stop via stop().progress", {
+        callId: call.callId,
+        taskId: call.taskId,
+        bbThreadId,
+        progress: stopResult.progress,
+        status: stopResult.status,
+      });
+      updateRuntimeCall(sqlite, call.callId, {
+        state: "cancelled",
+        stopRequested: true,
+        now: nowIso,
+      });
+      return true;
+    }
+
+    writeHandoffLog("warn", LOG_PREFIX, "Child stop().progress=complete but owned queued messages remain; keeping stop_pending", {
       callId: call.callId,
       taskId: call.taskId,
       bbThreadId,
       progress: stopResult.progress,
       status: stopResult.status,
+      hasOwnedLiveQueue,
     });
     updateRuntimeCall(sqlite, call.callId, {
-      state: "cancelled",
+      state: "stop_pending",
       stopRequested: true,
       now: nowIso,
     });
-    return true;
+    return false;
   }
 
   try {

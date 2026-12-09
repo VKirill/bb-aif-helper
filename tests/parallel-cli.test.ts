@@ -387,3 +387,59 @@ test('panel run for check-review appends direct-execution note in agent-only con
     assert.match(sends[0].input[1].text, /Делегирование этой проверки временно выключено переключателем в панели — выполни команду напрямую в текущем чате без вызова spawn-checker\./);
   } finally { await h.harness.lifecycle.dispose(); }
 });
+
+test('spawn-worker refuses to launch when threads.list fails on a later page', async () => {
+  const { h, spawns, threads } = await setup();
+  try {
+    h.harness.sdk.stub('threads.list', async (args: { limit?: number; offset?: number }) => {
+      if ((args?.offset ?? 0) > 0) throw new Error('transient page 2 error');
+      return Array.from({ length: args?.limit ?? 100 }, (_, idx) => ({
+        ...threads.thr_test,
+        id: `thr_nonworker_${idx}`,
+        parentThreadId: 'thr_test',
+        originPluginId: 'aif-chat',
+        environmentId: 'env_test',
+      }));
+    });
+    const res = await h.harness.behavior.runCli(['spawn-worker', '--thread', 'thr_test', '--target', 'demo', '--task', '1', '--brief', 'C:\\Temp\\brief.md', '--json']);
+    assert.equal(res.exitCode, 1);
+    assert.match(res.stderr ?? '', /Не удалось подтвердить число запущенных исполнителей:.*transient page 2 error/);
+    assert.equal(spawns.length, 0);
+    assert.ok(h.harness.inspection.logEntries.some(
+      e => e.level === 'warn' && e.message.includes('threads.list failed on page 1') && e.message.includes('label=spawn-worker'),
+    ));
+    assert.ok(h.harness.inspection.logEntries.some(
+      e => e.level === 'warn' && e.message.includes('incomplete thread list') && e.message.includes('threadId=thr_test') && e.message.includes('transient page 2 error'),
+    ));
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('spawn-worker refuses to launch when threads.list reaches the pagination page cap', async () => {
+  const { h, spawns, threads } = await setup();
+  let listCalls = 0;
+  try {
+    h.harness.sdk.stub('threads.list', async (args: { limit?: number; offset?: number }) => {
+      listCalls += 1;
+      const offset = args?.offset ?? 0;
+      const limit = args?.limit ?? 100;
+      return Array.from({ length: limit }, (_, idx) => ({
+        ...threads.thr_test,
+        id: `thr_nonworker_${offset + idx}`,
+        parentThreadId: 'thr_test',
+        originPluginId: 'aif-chat',
+        environmentId: 'env_test',
+      }));
+    });
+    const res = await h.harness.behavior.runCli(['spawn-worker', '--thread', 'thr_test', '--target', 'demo', '--task', '1', '--brief', 'C:\\Temp\\brief.md', '--json']);
+    assert.equal(res.exitCode, 1);
+    assert.match(res.stderr ?? '', /Не удалось подтвердить число запущенных исполнителей:.*достигнут предел страниц/);
+    assert.equal(spawns.length, 0);
+    assert.equal(listCalls, 20);
+    assert.ok(h.harness.inspection.logEntries.some(
+      e => e.level === 'warn' && e.message.includes('threads.list pagination limit reached label=spawn-worker'),
+    ));
+    assert.ok(h.harness.inspection.logEntries.some(
+      e => e.level === 'warn' && e.message.includes('incomplete thread list') && e.message.includes('threadId=thr_test'),
+    ));
+  } finally { await h.harness.lifecycle.dispose(); }
+});

@@ -1444,14 +1444,34 @@ export function createBbRuntimeAdapter(
       stopResult?.progress === "complete" &&
       (stopResult.status === "idle" || stopResult.status === "error")
     ) {
-      writeHandoffLog("info", LOG_PREFIX, "Fast-confirmed child thread stop via stop().progress", {
+      let ownedQueueEmpty = false;
+      try {
+        const queuedRows = await deps.sdk.threads.queuedMessages.list({ threadId: bbThreadId });
+        ownedQueueEmpty = !queuedRows.some(
+          (row) => isLiveQueuedRow(row) && isOwnedQueuedRow(row, knownRequestIds, call.marker),
+        );
+      } catch {
+        ownedQueueEmpty = false;
+      }
+
+      if (ownedQueueEmpty) {
+        writeHandoffLog("info", LOG_PREFIX, "Fast-confirmed child thread stop via stop().progress", {
+          callId: call.callId,
+          taskId: call.taskId,
+          bbThreadId,
+          progress: stopResult.progress,
+          status: stopResult.status,
+        });
+        return finalizeConfirmedStop();
+      }
+
+      writeHandoffLog("warn", LOG_PREFIX, "stop().progress=complete but owned queue is non-empty or unreadable; polling stop confirmation", {
         callId: call.callId,
         taskId: call.taskId,
         bbThreadId,
         progress: stopResult.progress,
         status: stopResult.status,
       });
-      return finalizeConfirmedStop();
     }
 
     // 3. Verify BOTH status and runtime.displayStatus + empty owned queue when stop progress is in-progress

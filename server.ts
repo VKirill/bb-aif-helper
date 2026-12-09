@@ -199,14 +199,26 @@ export default async function plugin(bb: BbPluginApi) {
   const THREAD_LIST_MAX_PAGES = 20;
   const listAllThreads = async (
     args: Omit<Parameters<typeof bb.sdk.threads.list>[0], 'limit' | 'offset'>,
-    options: { pageSize?: number; maxPages?: number; label?: string } = {},
+    options: { pageSize?: number; maxPages?: number; label?: string; requireComplete?: boolean } = {},
   ) => {
     const pageSize = options.pageSize ?? THREAD_LIST_PAGE_SIZE;
     const maxPages = options.maxPages ?? THREAD_LIST_MAX_PAGES;
+    const label = options.label ?? 'default';
     const rows: Awaited<ReturnType<typeof bb.sdk.threads.list>> = [];
     const seen = new Set<string>();
     for (let page = 0; page < maxPages; page += 1) {
-      const batch = await bb.sdk.threads.list({ ...args, limit: pageSize, offset: page * pageSize });
+      let batch: Awaited<ReturnType<typeof bb.sdk.threads.list>>;
+      try {
+        batch = await bb.sdk.threads.list({ ...args, limit: pageSize, offset: page * pageSize });
+      } catch (err) {
+        if (page > 0 || options.requireComplete) {
+          bb.log.warn(
+            `aif-chat: threads.list failed on page ${page} label=${label} parentThreadId=${args.parentThreadId ?? 'none'}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          if (!options.requireComplete) return rows;
+        }
+        throw err;
+      }
       for (const row of batch) {
         if (seen.has(row.id)) continue;
         seen.add(row.id);
@@ -215,8 +227,11 @@ export default async function plugin(bb: BbPluginApi) {
       if (batch.length < pageSize) return rows;
     }
     bb.log.warn(
-      `aif-chat: threads.list pagination limit reached label=${options.label ?? 'default'} maxPages=${maxPages} pageSize=${pageSize} parentThreadId=${args.parentThreadId ?? 'none'}`,
+      `aif-chat: threads.list pagination limit reached label=${label} maxPages=${maxPages} pageSize=${pageSize} parentThreadId=${args.parentThreadId ?? 'none'}`,
     );
+    if (options.requireComplete) {
+      throw new Error(`Не удалось получить полный список тредов (label=${label}): достигнут предел страниц`);
+    }
     return rows;
   };
   const threadAifOverrides = new Map<string, boolean>();
@@ -3251,10 +3266,20 @@ export default async function plugin(bb: BbPluginApi) {
       if (!choice.parallel) throw new Error('Параллельный режим выключен: перечитайте блок в .ai-factory/skill-context/aif-implement/SKILL.md и работайте одним исполнителем.');
       // BB's own record, not a list kept here: every unarchived child this plugin spawned under the chat counts — renamed,
       // restored from the archive or started by an older version — and a failed write can never lose a live worker.
-      const running = (await listAllThreads(
-        { parentThreadId: threadId, originPluginId: 'aif-chat', archived: false, includeHidden: true },
-        { label: 'spawn-worker' },
-      )).filter(t => !t.archivedAt && t.environmentId !== thread.environmentId);
+      let workers: Awaited<ReturnType<typeof bb.sdk.threads.list>>;
+      try {
+        workers = await listAllThreads(
+          { parentThreadId: threadId, originPluginId: 'aif-chat', archived: false, includeHidden: true },
+          { label: 'spawn-worker', requireComplete: true },
+        );
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        bb.log.warn(
+          `aif-chat: spawn-worker refused due to incomplete thread list threadId=${threadId} reason=${reason}`,
+        );
+        throw new Error(`Не удалось подтвердить число запущенных исполнителей: ${reason}. Запуск отменён, повторите позже.`);
+      }
+      const running = workers.filter(t => !t.archivedAt && t.environmentId !== thread.environmentId);
       if (running.length >= choice.parallel) throw new Error(`Уже запущено исполнителей: ${running.length} из ${choice.parallel}. Дождитесь их, перенесите результат и архивируйте (bb thread archive <id>), затем запускайте следующих.`);
       const { text } = await host.call('readBrief', { path: brief, root }, { hostId });
       const { sha } = await host.call('headCommit', { root }, { hostId });
