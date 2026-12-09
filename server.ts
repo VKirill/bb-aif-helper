@@ -31,6 +31,7 @@ import { waitWorker } from './worker-wait.ts';
 import {
   DEFAULT_PROJECT_GIT,
   HANDOFF_ROLE_KEYS,
+  computeFixAttemptIndex,
   computeSettingsPermissions,
   isGitInherited,
   resolveEffectiveSettings,
@@ -47,11 +48,15 @@ import {
   buildHandoffBlockInfo,
   buildHandoffRunView,
   buildSafeRecoveryFixPrompt,
+  cancelManualReviewAutoReworkTimer,
   canonicalCheckoutKey,
+  claimManualReviewAutoRework,
+  clearManualReviewAutoReworkSchedule,
   clearPausedTaskRoleOverridesForProject,
   DELEGATION_TO_HANDOFF_ROLE,
   ensureHandoffServerTables,
   hasActiveHandoffRunOnCheckout,
+  listDueManualReviewAutoReworks,
   overlayDelegationPendingSync,
   projectConfigToHandoffLayer,
   projectConfigToInheritedGit,
@@ -76,6 +81,7 @@ import {
   setTaskFields,
 } from './lib/handoff-core/data/index.ts';
 import { applyTaskAction } from './lib/handoff-core/data/taskTransitions.ts';
+import { clearProjectConfigCache } from './lib/handoff-core/seam/host-config.ts';
 import { getProjectBinding } from './lib/handoff-core/seam/bindings.ts';
 import { listCallsForTask } from './lib/handoff-core/seam/call-journal.ts';
 import { startHandoffCore, type HandoffCoreHandle } from './lib/handoff-core/seam/engine.ts';
@@ -1787,10 +1793,22 @@ export default async function plugin(bb: BbPluginApi) {
         task: taskProfile,
       });
 
-      const attemptIndex =
-        stageCtx.workflowKind === 'implementer' && task?.reworkRequested
-          ? Math.max(stageCtx.iteration, task.reviewIterationCount > 0 ? task.reviewIterationCount : 1)
-          : stageCtx.iteration;
+      const taskCalls = listCallsForTask(db, stageCtx.taskId);
+      const priorFinishedImplementerCalls = taskCalls.filter(
+        c => c.workflowKind === 'implementer' && (c.state === 'completed' || c.state === 'failed'),
+      ).length;
+      const priorFinishedVerifyFixCalls = taskCalls.filter(
+        c => c.workflowKind === 'verify-fix' && (c.state === 'completed' || c.state === 'failed'),
+      ).length;
+
+      const attemptIndex = computeFixAttemptIndex({
+        workflowKind: stageCtx.workflowKind,
+        stageIteration: stageCtx.iteration,
+        reworkRequested: Boolean(task?.reworkRequested),
+        reviewIterationCount: task?.reviewIterationCount ?? 0,
+        priorFinishedImplementerCalls,
+        priorFinishedVerifyFixCalls,
+      });
 
       const resolved = resolveRoleForStage(effective, stageCtx.workflowKind, attemptIndex, {
         seed,
@@ -1800,6 +1818,8 @@ export default async function plugin(bb: BbPluginApi) {
       writeHandoffLog('debug', '[handoff:settings]', 'Resolved role for stage', {
         taskId: stageCtx.taskId,
         workflowKind: stageCtx.workflowKind,
+        attemptIndex,
+        priorFinishedImplementerCalls,
         role: resolved.role,
         tier: resolved.tier,
         providerId: resolved.selection?.providerId ?? parentProviderId ?? null,
@@ -2241,6 +2261,30 @@ export default async function plugin(bb: BbPluginApi) {
       bb.rpc.experimental_invalidate([projectTag(scope.projectId), ...(threadId ? [threadTag(threadId)] : [])]);
       return workflowModeView(scope);
     }),
+    aifProjectConfig: async input => {
+      const target = await resolveTarget(input);
+      const { environment } = target;
+      const result = await host.call('readAifConfig', { root: environment.path }, { hostId: environment.hostId });
+      const activeHandoffLock = hasActiveHandoffRunOnCheckout(db, environment.hostId, environment.path);
+      return cleanRpcObject({ ...result, activeHandoffLock });
+    },
+    setAifProjectConfig: input => serial(`aif-config:${input.projectId ?? input.threadId ?? input.path ?? 'default'}`, async () => {
+      const target = await resolveTarget(input);
+      const { environment } = target;
+      if (hasActiveHandoffRunOnCheckout(db, environment.hostId, environment.path)) {
+        throw new Error('Нельзя изменять .ai-factory/config.yaml во время активного цикла Handoff, чтобы не вызвать dirty_worktree.');
+      }
+      const result = await host.call('writeAifConfig', { root: environment.path, patch: input.patch }, { hostId: environment.hostId });
+      clearProjectConfigCache(environment.path);
+      cache.invalidate(key => key.includes(environment.path));
+      bb.rpc.experimental_invalidate([
+        'aif-project-config',
+        'handoff-settings',
+        ...(target.projectId ? [projectTag(target.projectId)] : []),
+        ...(target.threadId ? [threadTag(target.threadId)] : []),
+      ]);
+      return cleanRpcObject({ ...result, activeHandoffLock: false });
+    }),
     handoffStatus: async ({ threadId }) => cleanRpcObject(await getHandoffStatusView(threadId)),
     handoffTaskEvent: input => serial(`handoff-task:${input.threadId}`, async () => {
       const task = findTaskById(input.taskId);
@@ -2343,6 +2387,7 @@ export default async function plugin(bb: BbPluginApi) {
         input.event === 'complete_review' ||
         input.event === 'request_review_changes'
       ) {
+        clearManualReviewAutoReworkSchedule(db, task.id);
         setTaskFields(task.id, { paused: false, manualReviewRequired: false, updatedAt: new Date().toISOString() });
       }
       writeHandoffLog('info', '[handoff:rpc]', 'Applied handoffTaskEvent', {
@@ -2477,6 +2522,18 @@ export default async function plugin(bb: BbPluginApi) {
       if (!view) throw new Error('Не удалось прочитать состояние задачи.');
       bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
       return cleanRpcObject(view);
+    }),
+    handoffCancelAutoRework: ({ threadId }) => serial(`handoff-task:${threadId}`, async () => {
+      const bridgeView = handoffCore.threadBridge.view(threadId);
+      if (bridgeView.taskId) {
+        const task = findTaskById(bridgeView.taskId);
+        if (task) {
+          cancelManualReviewAutoReworkTimer(db, task.id, threadId, task.updatedAt);
+        }
+      }
+      const view = await getHandoffStatusView(threadId);
+      bb.rpc.experimental_invalidate([threadTag(threadId)]);
+      return view ? cleanRpcObject(view) : null;
     }),
     handoffMode: async ({ threadId }) => buildHandoffModeView(threadId),
     enableHandoff: async input => {
@@ -3225,5 +3282,94 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.delete(`suggestions-dismissed:${thread.id}`);
     await bb.storage.kv.delete(`updating-versions:${thread.id}`); versionScopes.delete(thread.id);
   });
-  bb.onDispose(() => { disposed = true; void handoffCore.stop(); liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); threadExplicitAifMention.clear(); lastActiveWorkflowModes.clear(); workspaceProbeCache.clear(); });
+  async function processDueManualReviewAutoReworks(): Promise<void> {
+    if (disposed) return;
+    const due = listDueManualReviewAutoReworks(db);
+    for (const entry of due) {
+      if (disposed) return;
+      await serial(`handoff-task:${entry.parentThreadId}`, async () => {
+        const task = findTaskById(entry.taskId);
+        if (!task || task.status !== 'review' || !task.manualReviewRequired || task.paused) {
+          clearManualReviewAutoReworkSchedule(db, entry.taskId);
+          return;
+        }
+        const bridgeView = handoffCore.threadBridge.view(entry.parentThreadId);
+        if (bridgeView.mode !== 'active') {
+          clearManualReviewAutoReworkSchedule(db, entry.taskId);
+          return;
+        }
+        const bundle = await readHandoffSettingsBundle({ threadId: entry.parentThreadId, scope: 'task' }).catch(() => null);
+        if (!bundle || bundle.effective.autoReworkDelayMinutes <= 0) {
+          clearManualReviewAutoReworkSchedule(db, entry.taskId);
+          return;
+        }
+        if (!claimManualReviewAutoRework(db, task.id, bundle.effective.autoReworkMaxRounds)) {
+          return;
+        }
+        createTaskComment({
+          taskId: task.id,
+          author: 'agent',
+          message: 'Автоматическая доработка по таймеру после лимита итераций ревью: исправь все оставшиеся блокирующие замечания.',
+        });
+        const useHumanContext = task.executionOwner === 'human';
+        const actionContext = useHumanContext
+          ? {
+              participantsModeEnabled: true,
+              actor: { kind: 'participant' as const, id: 'owner', displayNameSnapshot: 'Owner' },
+              participantRole: 'admin' as const,
+              participantActive: true,
+            }
+          : {
+              participantsModeEnabled: false,
+              actor: { kind: 'anonymous' as const, id: null, displayNameSnapshot: 'Auto Rework Timer' },
+            };
+        const transition = applyTaskAction({
+          taskId: task.id,
+          event: 'request_review_changes',
+          expectedStatus: 'review',
+          ...actionContext,
+        });
+        if (!transition.ok) {
+          writeHandoffLog('warn', '[handoff:auto-rework]', 'Failed to transition due manual review to rework', {
+            taskId: task.id,
+            message: transition.message,
+          });
+          return;
+        }
+        if (useHumanContext) {
+          const refreshed = findTaskById(task.id);
+          if (refreshed && refreshed.executionOwner === 'human') {
+            handoffTaskExecution({
+              taskId: task.id,
+              executionOwner: 'ai',
+              expectedOwnershipRevision: refreshed.ownershipRevision,
+              expectedExecutionOwner: 'human',
+              actor: { kind: 'system', id: 'auto-rework-timer', displayNameSnapshot: 'Auto Rework Timer' },
+              reason: 'request_review_changes',
+            });
+          }
+        }
+        setTaskFields(task.id, { paused: false, manualReviewRequired: false, updatedAt: new Date().toISOString() });
+        writeHandoffLog('info', '[handoff:auto-rework]', 'Triggered automatic rework after manual review timeout', {
+          taskId: task.id,
+          threadId: entry.parentThreadId,
+          round: entry.autoRoundsUsed + 1,
+          maxRounds: bundle.effective.autoReworkMaxRounds,
+        });
+        await handoffCore.wake('auto_rework_timer');
+        bb.rpc.experimental_invalidate([threadTag(entry.parentThreadId)]);
+      }).catch(err => {
+        writeHandoffLog('warn', '[handoff:auto-rework]', 'Auto-rework timer tick failed', {
+          taskId: entry.taskId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
+  }
+  const manualReviewAutoReworkInterval = setInterval(() => {
+    void processDueManualReviewAutoReworks();
+  }, 15_000);
+  manualReviewAutoReworkInterval.unref?.();
+
+  bb.onDispose(() => { disposed = true; clearInterval(manualReviewAutoReworkInterval); void handoffCore.stop(); liveRoots.clear(); offFilesChanged(); offWatchLost(); offWorkerExit(); cache.dispose(); histories.clear(); historyLoads.clear(); historyEpochs.clear(); watchers.clear(); versionScopes.clear(); queues.clear(); threadEnvironments.clear(); threadSectionIds.clear(); threadAifOverrides.clear(); threadHasAifContext.clear(); threadNeedsActivation.clear(); threadPanelSkills.clear(); threadExplicitAifMention.clear(); lastActiveWorkflowModes.clear(); workspaceProbeCache.clear(); });
 }

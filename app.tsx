@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useId, useRef, useState, type ReactNo
 import { flushSync } from 'react-dom';
 import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_useThreadContextKind, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi, type PluginNewThreadPanelProps } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
+import type { AifProjectConfigPatch, AifProjectConfigView } from './aif-config.ts';
 import { CHECKER_ROLES, cleanRpcObject, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type HandoffBlockInfo, type HandoffRunView, type HandoffUiStatus, type HandoffWorkerChip, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
 import { GIT_SETTING_KEYS, HANDOFF_ROLE_KEYS, profileSchema, roleHelp, roleNames, type HandoffProfile, type HandoffRoleKey, type HandoffSelection, type HandoffSettings, type Research, type Scope } from './handoff-settings.ts';
 import { groupWorkerChipsIntoColumns, handoffBlockGuidance, handoffGrillingGuidance, type HandoffRecoveryAction } from './handoff-recovery-view.ts';
@@ -919,6 +920,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
             <WorkflowModeSection threadId={threadId} showHints={showSettingHints} />
             {snapshot.configured && <DelegationSection threadId={threadId} environmentId={environmentId} busy={busy} showPlanner={activeMode === 'handoff'} showHints={showSettingHints} />}
             {snapshot.configured && <HandoffSettings threadId={threadId} environmentId={environmentId} activeMode={activeMode} showHints={showSettingHints} />}
+            {snapshot.configured && <AifProjectConfigSection threadId={threadId} showHints={showSettingHints} />}
             <Section label="Дополнительно" title="Дополнительно">
               <div className="flex min-w-0 flex-col divide-y divide-border">
                 {snapshot.readiness.length > 0 && coreReady && (
@@ -1271,6 +1273,7 @@ const HANDOFF_CYCLE_KEYS = [
   'planMode', 'autoMode',
   'runPlanImprove', 'runPostVerify', 'skipReview',
   'maxReviewIterations', 'verifyMaxFixAttempts', 'fixEscalateAfter',
+  'autoReworkDelayMinutes', 'autoReworkMaxRounds',
   'useSubagents', 'planTests', 'planDocs',
   ...GIT_SETTING_KEYS,
 ] as const satisfies readonly (keyof HandoffSettings)[];
@@ -1622,7 +1625,7 @@ function HandoffSettingsForm({
   );
 
   const stepperRow = (
-    key: 'maxReviewIterations' | 'verifyMaxFixAttempts' | 'fixEscalateAfter',
+    key: 'maxReviewIterations' | 'verifyMaxFixAttempts' | 'fixEscalateAfter' | 'autoReworkMaxRounds',
     label: string,
     min = 1,
     max = 50,
@@ -1833,6 +1836,30 @@ function HandoffSettingsForm({
                 {stepperRow('maxReviewIterations', 'Круги Review', 1, 50)}
                 {modelRow('reviewer', undefined, { emptyLabel: 'Как Кодер', clearable: true })}
                 {modelRow('securityModel', undefined, { emptyLabel: 'Как Проверяющий (Review)', clearable: true })}
+                <label className={handoffSettingRow}>
+                  <span className="font-medium leading-snug">Автодоработка при ручном ревью</span>
+                  <select
+                    aria-label="Автодоработка при ручном ревью"
+                    disabled={cycleDisabled}
+                    value={String(s.autoReworkDelayMinutes)}
+                    onChange={e => change('autoReworkDelayMinutes', Number(e.target.value))}
+                    className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                  >
+                    <option value="0">Выкл (ждать решения)</option>
+                    <option value="3">Через 3 мин</option>
+                    <option value="5">Через 5 мин</option>
+                    <option value="10">Через 10 мин</option>
+                    <option value="15">Через 15 мин</option>
+                  </select>
+                </label>
+                {s.autoReworkDelayMinutes > 0 && (
+                  <>
+                    {stepperRow('autoReworkMaxRounds', 'Макс. авто-доработок после лимита', 1, 3)}
+                    <p className="m-0 py-1.5 text-xs text-muted-foreground">
+                      Если после {s.maxReviewIterations} кругов ревью останутся блокеры и вы не ответите за {s.autoReworkDelayMinutes} мин, Handoff автоматически отправит задачу на доработку (на Фиксере L2, если задан).
+                    </p>
+                  </>
+                )}
               </>
             )}
             <p className="m-0 py-2 text-xs text-muted-foreground">
@@ -1969,6 +1996,428 @@ function HandoffSettingsForm({
           {cycleFormContent}
         </DisclosureRow>
       ) : cycleFormContent}
+    </Section>
+  );
+}
+
+const AIF_LANG_OPTIONS = [
+  { value: 'ru', label: 'Русский (ru)' },
+  { value: 'en', label: 'English (en)' },
+  { value: 'uk', label: 'Українська (uk)' },
+  { value: 'de', label: 'Deutsch (de)' },
+  { value: 'fr', label: 'Français (fr)' },
+  { value: 'es', label: 'Español (es)' },
+  { value: 'zh', label: '中文 (zh)' },
+  { value: 'ja', label: '日本語 (ja)' },
+  { value: 'ko', label: '한국어 (ko)' },
+  { value: 'pt', label: 'Português (pt)' },
+  { value: 'it', label: 'Italiano (it)' },
+];
+
+function AifProjectConfigSection({
+  threadId,
+  target,
+  showHints = false,
+}: {
+  threadId?: string;
+  target?: SettingsTarget;
+  showHints?: boolean;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const formId = useId();
+  const scopeInput = resolveSettingsInput(threadId, target);
+  const queryInput = cleanRpcObject(scopeInput);
+  const query = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: 'aifProjectConfig',
+    input: queryInput,
+    enabled: !!(queryInput.threadId || queryInput.projectId),
+  });
+  const [written, setWritten] = useState<AifProjectConfigView | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [openGroups, setOpenGroups] = useState<{ workflow: boolean; language: boolean; git: boolean }>({
+    workflow: false,
+    language: false,
+    git: false,
+  });
+  const [baseBranchDraft, setBaseBranchDraft] = useState<string | null>(null);
+  const [branchPrefixDraft, setBranchPrefixDraft] = useState<string | null>(null);
+
+  useEffect(() => {
+    setWritten(null);
+    setBaseBranchDraft(null);
+    setBranchPrefixDraft(null);
+  }, [query.data]);
+
+  const data = written ?? query.data ?? null;
+  if (!data || (!data.configured && !data.exists)) return null;
+
+  const disabled = saving || data.activeHandoffLock || Boolean(data.error);
+  const wf = data.config.workflow;
+  const lang = data.config.language;
+  const git = data.config.git;
+
+  async function applyPatch(patch: AifProjectConfigPatch) {
+    setSaving(true);
+    setError('');
+    try {
+      const updated = await rpc.call('setAifProjectConfig', cleanRpcObject({ ...queryInput, patch }));
+      setWritten(updated);
+      setBaseBranchDraft(null);
+      setBranchPrefixDraft(null);
+      toast.success('Сохранено в .ai-factory/config.yaml.');
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const gitStatusBadge = data.activeHandoffLock
+    ? 'Заблокировано на время Handoff'
+    : !data.exists
+      ? 'Будет создан при изменении'
+      : data.gitIgnored
+        ? 'в .gitignore'
+        : data.trackedInGit === true
+          ? 'отслеживается Git'
+          : data.trackedInGit === false
+            ? 'не отслеживается Git'
+            : 'без Git';
+
+  const workflowSummary = `plan: ${wf.plan_mode} · fix: ${wf.fix_mode} · verify: ${wf.verify_mode}`;
+  const languageSummary = `ui: ${lang.ui} · artifacts: ${lang.artifacts} · terms: ${lang.technical_terms}`;
+  const gitSummary = git.enabled
+    ? `${git.base_branch} · ${git.create_branches ? 'ветки вкл' : 'текущая ветка'}${git.skip_push_after_commit ? ' · без push' : ''}`
+    : 'отключён';
+
+  const selectClass = 'h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground';
+  const langOptions = (current: string) => (
+    AIF_LANG_OPTIONS.some(o => o.value === current)
+      ? AIF_LANG_OPTIONS
+      : [{ value: current, label: current }, ...AIF_LANG_OPTIONS]
+  );
+
+  return (
+    <Section
+      label="Настройки AI Factory (config.yaml)"
+      title="Настройки AI Factory"
+      aside={<span className="text-[11px] text-muted-foreground">{gitStatusBadge}</span>}
+    >
+      <div className="flex min-w-0 flex-col gap-2">
+        {showHints && (
+          <p className="m-0 text-xs text-muted-foreground">
+            Прямое редактирование `.ai-factory/config.yaml` с сохранением комментариев (влияет на ручной режим и Handoff).
+          </p>
+        )}
+        {data.activeHandoffLock && (
+          <Callout tone="info" role="status">
+            Пока идёт цикл Handoff, правка `.ai-factory/config.yaml` заблокирована, чтобы не создавать незакоммиченные изменения.
+          </Callout>
+        )}
+        {data.error && <Callout tone="error" role="alert">{data.error}</Callout>}
+        {error && <Callout tone="error" role="alert">{error}</Callout>}
+
+        <div className="min-w-0 divide-y divide-border">
+          <DisclosureRow
+            title="Автодействия и режимы"
+            summary={workflowSummary}
+            hint="Поведение команд /aif-plan, /aif-explore, /aif-fix, /aif-improve и /aif-verify в ручном режиме"
+            showHint={showHints}
+            open={openGroups.workflow}
+            onToggle={() => setOpenGroups(prev => ({ ...prev, workflow: !prev.workflow }))}
+          >
+            <div className="flex min-w-0 flex-col divide-y divide-border">
+              <label className={handoffSettingRow}>
+                <span className="font-medium leading-snug">Режим /aif-plan</span>
+                <select
+                  aria-label="Режим /aif-plan"
+                  disabled={disabled}
+                  value={wf.plan_mode}
+                  onChange={e => void applyPatch({ workflow: { plan_mode: e.target.value as typeof wf.plan_mode } })}
+                  className={selectClass}
+                >
+                  <option value="ask">Спрашивать (ask)</option>
+                  <option value="fast">Быстрый (fast)</option>
+                  <option value="full">Полный (full)</option>
+                  <option value="ultra">Ultra-бандл (ultra)</option>
+                </select>
+              </label>
+
+              <label className={handoffSettingRow}>
+                <span className="font-medium leading-snug">Режим /aif-explore</span>
+                <select
+                  aria-label="Режим /aif-explore"
+                  disabled={disabled}
+                  value={wf.explore_mode}
+                  onChange={e => void applyPatch({ workflow: { explore_mode: e.target.value as typeof wf.explore_mode } })}
+                  className={selectClass}
+                >
+                  <option value="regular">Обычный (regular)</option>
+                  <option value="ultra">Авто-бандл без вопроса (ultra)</option>
+                </select>
+              </label>
+
+              <label className={handoffSettingRow}>
+                <span className="font-medium leading-snug">Режим /aif-fix</span>
+                <select
+                  aria-label="Режим /aif-fix"
+                  disabled={disabled}
+                  value={wf.fix_mode}
+                  onChange={e => void applyPatch({ workflow: { fix_mode: e.target.value as typeof wf.fix_mode } })}
+                  className={selectClass}
+                >
+                  <option value="ask">Спрашивать (ask)</option>
+                  <option value="now">Чинить сразу (now)</option>
+                  <option value="plan">Сначала fix-план (plan)</option>
+                </select>
+              </label>
+
+              <FlagToggleRow
+                id={formId + 'fix_patch'}
+                label="Автопатч после /aif-fix"
+                description="Сохранять обучающий патч в .ai-factory/patches/ после исправления"
+                checked={wf.fix_patch}
+                disabled={disabled}
+                onChange={v => void applyPatch({ workflow: { fix_patch: v } })}
+              />
+
+              <FlagToggleRow
+                id={formId + 'improve_check'}
+                label="Валидация +check в /aif-improve"
+                description="Запускать дополнительную проверку плана по умолчанию"
+                checked={wf.improve_check}
+                disabled={disabled}
+                onChange={v => void applyPatch({ workflow: { improve_check: v } })}
+              />
+
+              <label className={handoffSettingRow}>
+                <span className="font-medium leading-snug">Строгость /aif-verify</span>
+                <select
+                  aria-label="Строгость /aif-verify"
+                  disabled={disabled}
+                  value={wf.verify_mode}
+                  onChange={e => void applyPatch({ workflow: { verify_mode: e.target.value as typeof wf.verify_mode } })}
+                  className={selectClass}
+                >
+                  <option value="normal">Стандартная (normal)</option>
+                  <option value="strict">Строгая (strict)</option>
+                  <option value="lenient">Мягкая (lenient)</option>
+                </select>
+              </label>
+
+              <label className={handoffSettingRow}>
+                <span className="font-medium leading-snug">Структура коммитов плана</span>
+                <select
+                  aria-label="Структура коммитов плана"
+                  disabled={disabled}
+                  value={wf.plan_structure}
+                  onChange={e => void applyPatch({ workflow: { plan_structure: e.target.value as typeof wf.plan_structure } })}
+                  className={selectClass}
+                >
+                  <option value="classic">Секция Commit Plan (classic)</option>
+                  <option value="task-based">Задачи коммита (task-based)</option>
+                </select>
+              </label>
+
+              <label className={handoffSettingRow}>
+                <span className="font-medium leading-snug">Формат имён планов</span>
+                <select
+                  aria-label="Формат имён планов"
+                  disabled={disabled}
+                  value={wf.plan_id_format}
+                  onChange={e => void applyPatch({ workflow: { plan_id_format: e.target.value as typeof wf.plan_id_format } })}
+                  className={selectClass}
+                >
+                  <option value="slug">По ветке/теме (slug)</option>
+                  <option value="sequential">С номером 0001_… (sequential)</option>
+                </select>
+              </label>
+
+              <FlagToggleRow
+                id={formId + 'analyze_updates_architecture'}
+                label="Обновлять ARCHITECTURE.md из /aif"
+                description="Разрешить /aif и /aif-analyze автоматически обновлять ARCHITECTURE.md"
+                checked={wf.analyze_updates_architecture}
+                disabled={disabled}
+                onChange={v => void applyPatch({ workflow: { analyze_updates_architecture: v } })}
+              />
+
+              <FlagToggleRow
+                id={formId + 'architecture_updates_roadmap'}
+                label="Обновлять ROADMAP.md из /aif-architecture"
+                description="Разрешить /aif-architecture автоматически обновлять ROADMAP.md"
+                checked={wf.architecture_updates_roadmap}
+                disabled={disabled}
+                onChange={v => void applyPatch({ workflow: { architecture_updates_roadmap: v } })}
+              />
+
+              <FlagToggleRow
+                id={formId + 'auto_create_dirs'}
+                label="Автосоздание папок .ai-factory/*"
+                description="Создавать отсутствующие служебные каталоги автоматически"
+                checked={wf.auto_create_dirs}
+                disabled={disabled}
+                onChange={v => void applyPatch({ workflow: { auto_create_dirs: v } })}
+              />
+            </div>
+          </DisclosureRow>
+
+          <DisclosureRow
+            title="Языки"
+            summary={languageSummary}
+            hint="Язык диалога, артефактов (планов/доков) и правило для технических терминов"
+            showHint={showHints}
+            open={openGroups.language}
+            onToggle={() => setOpenGroups(prev => ({ ...prev, language: !prev.language }))}
+          >
+            <div className="flex min-w-0 flex-col divide-y divide-border">
+              <label className={handoffSettingRow}>
+                <span className="font-medium leading-snug">Язык диалога (ui)</span>
+                <select
+                  aria-label="Язык диалога (ui)"
+                  disabled={disabled}
+                  value={lang.ui}
+                  onChange={e => void applyPatch({ language: { ui: e.target.value } })}
+                  className={selectClass}
+                >
+                  {langOptions(lang.ui).map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                </select>
+              </label>
+
+              <label className={handoffSettingRow}>
+                <span className="font-medium leading-snug">Язык артефактов (artifacts)</span>
+                <select
+                  aria-label="Язык артефактов (artifacts)"
+                  disabled={disabled}
+                  value={lang.artifacts}
+                  onChange={e => void applyPatch({ language: { artifacts: e.target.value } })}
+                  className={selectClass}
+                >
+                  {langOptions(lang.artifacts).map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                </select>
+              </label>
+
+              <label className={handoffSettingRow}>
+                <span className="font-medium leading-snug">Технические термины</span>
+                <select
+                  aria-label="Технические термины"
+                  disabled={disabled}
+                  value={lang.technical_terms}
+                  onChange={e => void applyPatch({ language: { technical_terms: e.target.value as typeof lang.technical_terms } })}
+                  className={selectClass}
+                >
+                  <option value="keep">Оставлять на английском (keep)</option>
+                  <option value="mixed">Смешанный (mixed)</option>
+                  <option value="translate">Переводить (translate)</option>
+                </select>
+              </label>
+            </div>
+          </DisclosureRow>
+
+          <DisclosureRow
+            title="Git проекта (config.yaml)"
+            summary={gitSummary}
+            hint="Базовые Git-правила проекта в .ai-factory/config.yaml для ручного АиФ и Handoff"
+            showHint={showHints}
+            open={openGroups.git}
+            onToggle={() => setOpenGroups(prev => ({ ...prev, git: !prev.git }))}
+          >
+            <div className="flex min-w-0 flex-col divide-y divide-border">
+              <FlagToggleRow
+                id={formId + 'git_enabled'}
+                label="Git-workflow включён"
+                description="Использовать ветки, диффы и проверку изменений через Git"
+                checked={git.enabled}
+                disabled={disabled}
+                onChange={v => void applyPatch({ git: { enabled: v } })}
+              />
+
+              {git.enabled && (
+                <>
+                  <label className={handoffSettingRow}>
+                    <span className="font-medium leading-snug">Базовая ветка</span>
+                    <Input
+                      aria-label="Базовая ветка config.yaml"
+                      className="h-8 w-32 max-w-full"
+                      disabled={disabled}
+                      value={baseBranchDraft ?? git.base_branch}
+                      onChange={e => setBaseBranchDraft(e.target.value)}
+                      onBlur={() => {
+                        const next = (baseBranchDraft ?? git.base_branch).trim();
+                        if (next && next !== git.base_branch) void applyPatch({ git: { base_branch: next } });
+                        else setBaseBranchDraft(null);
+                      }}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          (e.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                    />
+                  </label>
+
+                  <FlagToggleRow
+                    id={formId + 'git_create_branches'}
+                    label="Автосоздание веток для планов"
+                    description="Создавать новую feature-ветку при /aif-plan full и ultra"
+                    checked={git.create_branches}
+                    disabled={disabled}
+                    onChange={v => void applyPatch({ git: { create_branches: v } })}
+                  />
+
+                  <label className={handoffSettingRow}>
+                    <span className="font-medium leading-snug">Префикс веток</span>
+                    <Input
+                      aria-label="Префикс веток config.yaml"
+                      className="h-8 w-32 max-w-full"
+                      disabled={disabled}
+                      value={branchPrefixDraft ?? git.branch_prefix}
+                      onChange={e => setBranchPrefixDraft(e.target.value)}
+                      onBlur={() => {
+                        const next = (branchPrefixDraft ?? git.branch_prefix).trim();
+                        if (next !== git.branch_prefix) void applyPatch({ git: { branch_prefix: next } });
+                        else setBranchPrefixDraft(null);
+                      }}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          (e.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                    />
+                  </label>
+
+                  <FlagToggleRow
+                    id={formId + 'git_skip_push'}
+                    label="Не предлагать push после /aif-commit"
+                    description="Локальный коммит без вопроса «Push to remote?»"
+                    checked={git.skip_push_after_commit}
+                    disabled={disabled}
+                    onChange={v => void applyPatch({ git: { skip_push_after_commit: v } })}
+                  />
+
+                  <FlagToggleRow
+                    id={formId + 'git_strict_base'}
+                    label="Строгое обновление базовой ветки"
+                    description="Требовать успешный git pull --ff-only от origin перед созданием ветки в Handoff"
+                    checked={git.strict_base_update}
+                    disabled={disabled}
+                    onChange={v => void applyPatch({ git: { strict_base_update: v } })}
+                  />
+                </>
+              )}
+            </div>
+          </DisclosureRow>
+        </div>
+
+        {data.trackedInGit === true && (
+          <p className="m-0 text-[11px] text-muted-foreground">
+            Файл `.ai-factory/config.yaml` отслеживается Git — изменения появятся в `git diff`.
+          </p>
+        )}
+      </div>
     </Section>
   );
 }
@@ -3402,12 +3851,14 @@ function HandoffRunCard() {
   }, [run?.status, run?.block?.errorCategory, run?.block?.failedRole]);
 
   const retryAfterValue = run?.block?.retryAfter ?? null;
+  const autoReworkAtValue = run?.status === 'review' && run.manualReview?.required ? (run.manualReview.autoReworkAt ?? null) : null;
+  const countdownTarget = retryAfterValue ?? autoReworkAtValue;
   useEffect(() => {
-    if (!retryAfterValue) return;
+    if (!countdownTarget) return;
     setRetryNowMs(Date.now());
     const id = window.setInterval(() => setRetryNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [retryAfterValue]);
+  }, [countdownTarget]);
 
   const draft = composer.draft;
   useEffect(() => {
@@ -3828,6 +4279,36 @@ function HandoffRunCard() {
                         </li>
                       ))}
                     </ul>
+                  )}
+                  {run.manualReview.autoReworkAt && (() => {
+                    const targetMs = Date.parse(run.manualReview.autoReworkAt);
+                    const remainingSec = Number.isFinite(targetMs) ? Math.max(0, Math.ceil((targetMs - retryNowMs) / 1000)) : 0;
+                    const mm = String(Math.floor(remainingSec / 60)).padStart(2, '0');
+                    const ss = String(remainingSec % 60).padStart(2, '0');
+                    const nextRound = (run.manualReview.autoReworkRoundsUsed ?? 0) + 1;
+                    const maxRounds = run.manualReview.autoReworkMaxRounds ?? 1;
+                    return (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs text-foreground">
+                        <span>
+                          Автоотправка на доработку через <strong className="tabular-nums">{mm}:{ss}</strong> · раунд {nextRound}/{maxRounds}
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={lock.busy}
+                          onClick={() => void lock.runLocked('cancel-auto-rework', async () => {
+                            await rpc.call('handoffCancelAutoRework', { threadId });
+                            await statusQuery.refetch();
+                          })}
+                        >
+                          Отменить автодоработку
+                        </Button>
+                      </div>
+                    );
+                  })()}
+                  {!run.manualReview.autoReworkAt && run.manualReview.autoReworkCancelled && (
+                    <p className="m-0 text-xs text-muted-foreground">Автодоработка отменена — ожидается ваше решение.</p>
                   )}
                   <Input
                     aria-label="Комментарий к ревью"
@@ -4918,6 +5399,7 @@ function NewThreadWorkflowPanel({ projectId }: PluginNewThreadPanelProps) {
                 activeMode={activeMode}
                 showHints={showHints}
               />
+              <AifProjectConfigSection target={target} showHints={showHints} />
               <Section label="Дополнительно" title="Дополнительно">
                 <ChipScoringRow showHints={showHints} />
               </Section>

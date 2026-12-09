@@ -132,7 +132,156 @@ export function ensureHandoffServerTables(db: Database.Database): void {
       revision INTEGER NOT NULL DEFAULT 0,
       state_sig TEXT NOT NULL DEFAULT ''
     );
+    CREATE TABLE IF NOT EXISTS aifh_manual_review_timers (
+      task_id TEXT PRIMARY KEY,
+      parent_thread_id TEXT NOT NULL,
+      auto_rounds_used INTEGER NOT NULL DEFAULT 0,
+      scheduled_for TEXT,
+      cancelled_for_updated_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_aifh_manual_review_timers_due
+      ON aifh_manual_review_timers (scheduled_for);
   `);
+}
+
+interface ManualReviewTimerRow {
+  task_id: string;
+  parent_thread_id: string;
+  auto_rounds_used: number;
+  scheduled_for: string | null;
+  cancelled_for_updated_at: string | null;
+  updated_at: string;
+}
+
+export interface ManualReviewTimerState {
+  autoReworkAt: string | null;
+  autoReworkRoundsUsed: number;
+  autoReworkMaxRounds: number;
+  autoReworkCancelled: boolean;
+}
+
+export function syncManualReviewAutoReworkTimer(
+  db: Database.Database,
+  input: {
+    taskId: string;
+    parentThreadId: string;
+    taskUpdatedAt: string;
+    delayMinutes: number;
+    maxRounds: number;
+    eligible: boolean;
+    nowMs?: number;
+  },
+): ManualReviewTimerState {
+  ensureHandoffServerTables(db);
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const existing = db
+    .prepare('SELECT * FROM aifh_manual_review_timers WHERE task_id = ?')
+    .get(input.taskId) as ManualReviewTimerRow | undefined;
+
+  const roundsUsed = existing?.auto_rounds_used ?? 0;
+  const maxRounds = Math.max(1, input.maxRounds);
+  const cancelledForCurrent = Boolean(
+    existing?.cancelled_for_updated_at && existing.cancelled_for_updated_at === input.taskUpdatedAt,
+  );
+
+  if (!input.eligible || input.delayMinutes <= 0 || roundsUsed >= maxRounds || cancelledForCurrent) {
+    if (existing?.scheduled_for) {
+      db.prepare('UPDATE aifh_manual_review_timers SET scheduled_for = NULL, updated_at = ? WHERE task_id = ?')
+        .run(nowIso, input.taskId);
+    }
+    return {
+      autoReworkAt: null,
+      autoReworkRoundsUsed: roundsUsed,
+      autoReworkMaxRounds: maxRounds,
+      autoReworkCancelled: cancelledForCurrent,
+    };
+  }
+
+  let scheduledFor = existing?.scheduled_for ?? null;
+  if (!scheduledFor) {
+    scheduledFor = new Date(nowMs + input.delayMinutes * 60_000).toISOString();
+    db.prepare(`
+      INSERT INTO aifh_manual_review_timers (
+        task_id, parent_thread_id, auto_rounds_used, scheduled_for, cancelled_for_updated_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(task_id) DO UPDATE SET
+        parent_thread_id = excluded.parent_thread_id,
+        scheduled_for = excluded.scheduled_for,
+        updated_at = excluded.updated_at
+    `).run(input.taskId, input.parentThreadId, roundsUsed, scheduledFor, existing?.cancelled_for_updated_at ?? null, nowIso);
+  }
+
+  return {
+    autoReworkAt: scheduledFor,
+    autoReworkRoundsUsed: roundsUsed,
+    autoReworkMaxRounds: maxRounds,
+    autoReworkCancelled: false,
+  };
+}
+
+export function cancelManualReviewAutoReworkTimer(
+  db: Database.Database,
+  taskId: string,
+  parentThreadId: string,
+  taskUpdatedAt: string,
+  nowIso = new Date().toISOString(),
+): void {
+  ensureHandoffServerTables(db);
+  db.prepare(`
+    INSERT INTO aifh_manual_review_timers (
+      task_id, parent_thread_id, auto_rounds_used, scheduled_for, cancelled_for_updated_at, updated_at
+    )
+    VALUES (?, ?, 0, NULL, ?, ?)
+    ON CONFLICT(task_id) DO UPDATE SET
+      scheduled_for = NULL,
+      cancelled_for_updated_at = excluded.cancelled_for_updated_at,
+      updated_at = excluded.updated_at
+  `).run(taskId, parentThreadId, taskUpdatedAt, nowIso);
+}
+
+export function clearManualReviewAutoReworkSchedule(
+  db: Database.Database,
+  taskId: string,
+  nowIso = new Date().toISOString(),
+): void {
+  ensureHandoffServerTables(db);
+  db.prepare('UPDATE aifh_manual_review_timers SET scheduled_for = NULL, updated_at = ? WHERE task_id = ?')
+    .run(nowIso, taskId);
+}
+
+export function listDueManualReviewAutoReworks(
+  db: Database.Database,
+  nowIso = new Date().toISOString(),
+): Array<{ taskId: string; parentThreadId: string; autoRoundsUsed: number }> {
+  ensureHandoffServerTables(db);
+  const rows = db
+    .prepare(
+      'SELECT task_id, parent_thread_id, auto_rounds_used FROM aifh_manual_review_timers WHERE scheduled_for IS NOT NULL AND scheduled_for <= ? ORDER BY scheduled_for ASC LIMIT 20',
+    )
+    .all(nowIso) as Array<{ task_id: string; parent_thread_id: string; auto_rounds_used: number }>;
+  return rows.map(r => ({
+    taskId: r.task_id,
+    parentThreadId: r.parent_thread_id,
+    autoRoundsUsed: r.auto_rounds_used,
+  }));
+}
+
+export function claimManualReviewAutoRework(
+  db: Database.Database,
+  taskId: string,
+  maxRounds: number,
+  nowIso = new Date().toISOString(),
+): boolean {
+  ensureHandoffServerTables(db);
+  const res = db
+    .prepare(
+      'UPDATE aifh_manual_review_timers SET scheduled_for = NULL, auto_rounds_used = auto_rounds_used + 1, updated_at = ? WHERE task_id = ? AND scheduled_for IS NOT NULL AND scheduled_for <= ? AND auto_rounds_used < ?',
+    )
+    .run(nowIso, taskId, nowIso, Math.max(1, maxRounds));
+  return res.changes > 0;
 }
 
 function tableExists(db: Database.Database, name: string): boolean {
@@ -1042,6 +1191,14 @@ export async function buildHandoffRunView(input: {
         : task.reviewIterationCount > 0 && (autoState?.findings.length ?? 0) > 0
           ? 'new_blockers_after_rework'
           : null;
+    const timerState = syncManualReviewAutoReworkTimer(db, {
+      taskId: task.id,
+      parentThreadId: threadId,
+      taskUpdatedAt: task.updatedAt,
+      delayMinutes: effective.autoReworkDelayMinutes,
+      maxRounds: effective.autoReworkMaxRounds,
+      eligible: !task.paused && bridgeView.mode === 'active',
+    });
     manualReview = {
       required: true,
       handoffReason,
@@ -1052,7 +1209,13 @@ export async function buildHandoffRunView(input: {
         source: f.source,
         text: f.text,
       })),
+      autoReworkAt: timerState.autoReworkAt,
+      autoReworkRoundsUsed: timerState.autoReworkRoundsUsed,
+      autoReworkMaxRounds: timerState.autoReworkMaxRounds,
+      autoReworkCancelled: timerState.autoReworkCancelled,
     };
+  } else {
+    clearManualReviewAutoReworkSchedule(db, task.id);
   }
 
   return cleanRpcObject({

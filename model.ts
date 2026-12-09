@@ -313,6 +313,10 @@ export const handoffManualReviewInfoSchema = z.object({
     source: z.enum(['code_review', 'security_audit', 'review_gate']),
     text: z.string(),
   })),
+  autoReworkAt: z.string().nullable().optional(),
+  autoReworkRoundsUsed: z.number().int().nonnegative().optional(),
+  autoReworkMaxRounds: z.number().int().positive().optional(),
+  autoReworkCancelled: z.boolean().optional(),
 });
 export type HandoffManualReviewInfo = z.infer<typeof handoffManualReviewInfoSchema>;
 

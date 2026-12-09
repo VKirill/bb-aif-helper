@@ -79,6 +79,8 @@ export const settingsSchema = z.object({
   maxReviewIterations: z.number().int().min(1).max(50),
   verifyMaxFixAttempts: z.number().int().min(0).max(10),
   fixEscalateAfter: z.number().int().min(0).max(10),
+  autoReworkDelayMinutes: z.number().int().min(0).max(60),
+  autoReworkMaxRounds: z.number().int().min(1).max(3),
   useSubagents: z.boolean(),
   planTests: z.boolean(),
   planDocs: z.boolean(),
@@ -143,6 +145,8 @@ export const DEFAULT_HANDOFF_SETTINGS: HandoffSettings = {
   maxReviewIterations: 3,
   verifyMaxFixAttempts: 2,
   fixEscalateAfter: 1,
+  autoReworkDelayMinutes: 0,
+  autoReworkMaxRounds: 1,
   useSubagents: false,
   planTests: false,
   planDocs: false,
@@ -347,6 +351,38 @@ export function selectFixModel(
     tier: isDistinctL2 ? 'L2' : 'L1',
     escalated: isDistinctL2,
   };
+}
+
+/**
+ * Computes the 1-based fix attempt index for `implementer` rework and `verify-fix` calls.
+ * Accounts for historical finished `implementer` runs so manual `request_review_changes`
+ * (which resets `reviewIterationCount` to 0) continues escalating to `fixerStrongModel` (L2)
+ * instead of reverting back to attempt 1 (L1).
+ */
+export function computeFixAttemptIndex(input: {
+  workflowKind: string;
+  stageIteration: number;
+  reworkRequested: boolean;
+  reviewIterationCount: number;
+  priorFinishedImplementerCalls: number;
+  priorFinishedVerifyFixCalls?: number;
+}): number {
+  const baseIter = Math.max(1, input.stageIteration || 1);
+  if (input.workflowKind === 'verify-fix') {
+    const priorFixes = Math.max(0, input.priorFinishedVerifyFixCalls ?? 0);
+    return Math.max(baseIter, priorFixes + 1);
+  }
+  if (
+    (input.workflowKind === 'implementer' && input.reworkRequested) ||
+    input.workflowKind === 'implementer-rework' ||
+    input.workflowKind === 'rework'
+  ) {
+    // 1st completed implementer call is the initial coding pass; any subsequent
+    // implementer rework is attempt #1, #2, #3... even after reviewIterationCount resets.
+    const priorReworks = Math.max(0, input.priorFinishedImplementerCalls - 1);
+    return Math.max(baseIter, input.reviewIterationCount > 0 ? input.reviewIterationCount : 1, priorReworks + 1);
+  }
+  return baseIter;
 }
 
 export interface StageRoleResolution {

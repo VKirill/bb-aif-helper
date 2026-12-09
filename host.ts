@@ -5,6 +5,7 @@ import type { ExperimentalHostRpcContext, ExperimentalHostWatchEvent } from '@ge
 import { hostContract, hostSignals } from './contract.ts';
 import { collectSnapshot, probeWorkspace, resolveSkillFile } from './reader.ts';
 import { readDelegation, writeDelegation } from './delegation.ts';
+import { readAifProjectConfigHost, writeAifProjectConfigHost } from './host-aif-config.ts';
 import { savePlanDocument, markPlanVerified } from './plan-document.ts';
 import { WATCH_IGNORED, relevantChange } from './live-updates.ts';
 import { createWorktree, removeWorktree } from './worktree.ts';
@@ -79,6 +80,8 @@ export default experimental_defineHostEntry({
     probeWorkspace: (input, context) => probeWorkspace(input.root, context.signal),
     delegation: input => readDelegation(input.root, { readOnly: input.readOnly }),
     setDelegation: input => writeDelegation(input.root, input.choice, input.role),
+    readAifConfig: input => readAifProjectConfigHost(input.root),
+    writeAifConfig: input => writeAifProjectConfigHost(input.root, input.patch),
     savePlan: async (input, context) => {
       const result = await savePlanDocument(input);
       await addSeparateWatches(input.root, context);

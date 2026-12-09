@@ -1,6 +1,11 @@
 import type { defineRpcContract as DefineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import {
+  aifProjectConfigHostResultSchema,
+  aifProjectConfigPatchSchema,
+  aifProjectConfigViewSchema,
+} from './aif-config.ts';
+import {
   handoffSettingsViewSchema,
   profileSchema,
   researchSchema,
@@ -94,6 +99,8 @@ export const hostContract = defineRpcContract({
   probeWorkspace: { input: rootInput, output: workspaceProbeSchema, experimental_retryable: true },
   delegation: { input: z.object({ root: z.string().min(1).max(4096), readOnly: z.boolean().optional() }).strict(), output: delegationStateSchema, experimental_retryable: true },
   setDelegation: { input: z.object({ root: z.string().min(1).max(4096), choice: delegationChoiceSchema, role: delegationRoleSchema.optional() }).strict(), output: delegationStateSchema },
+  readAifConfig: { input: rootInput, output: aifProjectConfigHostResultSchema, experimental_retryable: true },
+  writeAifConfig: { input: z.object({ root: z.string().min(1).max(4096), patch: aifProjectConfigPatchSchema }).strict(), output: aifProjectConfigHostResultSchema },
   watch: { input: z.object({ root: z.string().min(1).max(4096) }).strict(), output: z.object({ ok: z.literal(true) }) },
   unwatch: { input: z.object({ root: z.string().min(1).max(4096) }).strict(), output: z.object({ ok: z.literal(true) }) },
   savePlan: { input: z.object({ root: z.string().min(1).max(4096), threadId: z.string().regex(/^[\w-]{1,200}$/),
@@ -194,6 +201,10 @@ export const handoffRpcContract = defineRpcContract({
       revision: z.number().int().nonnegative(),
     }).strict(),
     output: handoffRunViewSchema,
+  },
+  handoffCancelAutoRework: {
+    input: suggestionRequestSchema,
+    output: handoffRunViewSchema.nullable(),
   },
   handoffMode: {
     input: suggestionRequestSchema,
@@ -304,5 +315,8 @@ export const rpcContract = defineRpcContract({
   workflowMode: { input: workflowModeScopeInput, output: workflowModeViewSchema, experimental_retryable: true,
     tags: (input, output) => [projectTag(output.projectId), ...(input.threadId ? [threadTag(input.threadId)] : [])] },
   setWorkflowMode: { input: workflowModeScopeInput.extend({ mode: workflowModeSchema.nullable(), targetScope: z.enum(['auto', 'project', 'section']).optional() }).strict(), output: workflowModeViewSchema },
+  aifProjectConfig: { input: workflowModeScopeInput, output: aifProjectConfigViewSchema, experimental_retryable: true,
+    tags: input => ['aif-project-config', ...(input.threadId ? [threadTag(input.threadId)] : input.projectId ? [projectTag(input.projectId)] : [])] },
+  setAifProjectConfig: { input: workflowModeScopeInput.extend({ patch: aifProjectConfigPatchSchema }).strict(), output: aifProjectConfigViewSchema },
   ...handoffRpcContract,
 });

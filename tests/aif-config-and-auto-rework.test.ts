@@ -1,0 +1,283 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import {
+  applyAifConfigYamlPatch,
+  DEFAULT_AIF_PROJECT_CONFIG,
+  parseAifProjectConfig,
+} from '../aif-config.ts';
+import { readAifProjectConfigHost, writeAifProjectConfigHost } from '../host-aif-config.ts';
+import {
+  computeFixAttemptIndex,
+  DEFAULT_HANDOFF_SETTINGS,
+  resolveRoleForStage,
+  selectFixModel,
+} from '../handoff-settings.ts';
+import {
+  cancelManualReviewAutoReworkTimer,
+  claimManualReviewAutoRework,
+  clearManualReviewAutoReworkSchedule,
+  listDueManualReviewAutoReworks,
+  syncManualReviewAutoReworkTimer,
+} from '../handoff-server-bridge.ts';
+
+const SAMPLE_CONFIG_YAML = `# AI Factory Configuration
+# Top comment preserved!
+
+language:
+  # UI comment
+  ui: ru
+  artifacts: ru
+  technical_terms: keep
+
+paths:
+  description: .ai-factory/DESCRIPTION.md
+  plans: .ai-factory/plans/
+
+workflow:
+  explore_mode: regular
+  plan_mode: ask
+  improve_check: false
+  fix_mode: ask
+  fix_patch: true
+  auto_create_dirs: true
+  plan_id_format: slug
+  plan_structure: classic
+  analyze_updates_architecture: true
+  architecture_updates_roadmap: true
+  verify_mode: normal
+
+git:
+  enabled: true
+  base_branch: main
+  create_branches: true
+  branch_prefix: feature/
+  skip_push_after_commit: false
+
+rules:
+  base: .ai-factory/rules/base.md
+  api: .ai-factory/rules/api.md
+`;
+
+test('parseAifProjectConfig and applyAifConfigYamlPatch preserve comments and untouched sections', () => {
+  const parsed = parseAifProjectConfig(SAMPLE_CONFIG_YAML);
+  assert.equal(parsed.error, null);
+  assert.equal(parsed.config.language.ui, 'ru');
+  assert.equal(parsed.config.workflow.plan_mode, 'ask');
+  assert.equal(parsed.config.workflow.fix_patch, true);
+
+  const updatedYaml = applyAifConfigYamlPatch(SAMPLE_CONFIG_YAML, {
+    workflow: {
+      plan_mode: 'full',
+      fix_patch: false,
+      verify_mode: 'strict',
+      analyze_updates_architecture: false,
+    },
+    language: {
+      artifacts: 'en',
+      technical_terms: 'mixed',
+    },
+    git: {
+      skip_push_after_commit: true,
+      strict_base_update: true,
+    },
+  });
+
+  assert.match(updatedYaml, /# Top comment preserved!/);
+  assert.match(updatedYaml, /# UI comment/);
+  assert.match(updatedYaml, /api: \.ai-factory\/rules\/api\.md/);
+  assert.match(updatedYaml, /description: \.ai-factory\/DESCRIPTION\.md/);
+
+  const reparsed = parseAifProjectConfig(updatedYaml);
+  assert.equal(reparsed.error, null);
+  assert.equal(reparsed.config.workflow.plan_mode, 'full');
+  assert.equal(reparsed.config.workflow.fix_patch, false);
+  assert.equal(reparsed.config.workflow.verify_mode, 'strict');
+  assert.equal(reparsed.config.workflow.analyze_updates_architecture, false);
+  assert.equal(reparsed.config.workflow.architecture_updates_roadmap, true);
+  assert.equal(reparsed.config.language.ui, 'ru');
+  assert.equal(reparsed.config.language.artifacts, 'en');
+  assert.equal(reparsed.config.language.technical_terms, 'mixed');
+  assert.equal(reparsed.config.git.skip_push_after_commit, true);
+  assert.equal(reparsed.config.git.strict_base_update, true);
+  assert.equal(reparsed.config.git.base_branch, 'main');
+});
+
+test('readAifProjectConfigHost and writeAifProjectConfigHost detect git tracking vs gitignore and write atomically', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'aif-config-host-'));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: tmp });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmp });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmp });
+    mkdirSync(path.join(tmp, '.ai-factory'), { recursive: true });
+    writeFileSync(path.join(tmp, '.ai-factory.json'), JSON.stringify({ version: '2.23.0' }));
+    writeFileSync(path.join(tmp, '.ai-factory/config.yaml'), SAMPLE_CONFIG_YAML);
+    writeFileSync(path.join(tmp, '.gitignore'), '.ai-factory/config.yaml\n');
+
+    const ignoredRead = await readAifProjectConfigHost(tmp);
+    assert.equal(ignoredRead.exists, true);
+    assert.equal(ignoredRead.configured, true);
+    assert.equal(ignoredRead.trackedInGit, false);
+    assert.equal(ignoredRead.gitIgnored, true);
+
+    const written = await writeAifProjectConfigHost(tmp, {
+      workflow: { fix_mode: 'plan', improve_check: true },
+    });
+    assert.equal(written.config.workflow.fix_mode, 'plan');
+    assert.equal(written.config.workflow.improve_check, true);
+    assert.match(readFileSync(path.join(tmp, '.ai-factory/config.yaml'), 'utf8'), /# Top comment preserved!/);
+
+    // Force-track in git and verify trackedInGit flips to true
+    execFileSync('git', ['add', '-f', '.ai-factory/config.yaml'], { cwd: tmp });
+    const trackedRead = await readAifProjectConfigHost(tmp);
+    assert.equal(trackedRead.trackedInGit, true);
+    assert.equal(trackedRead.gitIgnored, false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('computeFixAttemptIndex escalates to fixerStrongModel on 2nd auto-rework AND on manual rework after reviewIterationCount resets to 0', () => {
+  const settings = {
+    ...DEFAULT_HANDOFF_SETTINGS,
+    coder: { providerId: 'antigravity-pool', model: 'gemini-4-hydrogen', reasoningLevel: 'high', serviceTier: null },
+    fixerModel: { providerId: 'antigravity-pool', model: 'gemini-4-neon', reasoningLevel: 'high', serviceTier: null },
+    fixerStrongModel: { providerId: 'pi', model: 'openai-codex/gpt-6.2-astra', reasoningLevel: 'high', serviceTier: null },
+    fixEscalateAfter: 1,
+  };
+
+  // Initial coding pass (reworkRequested=false) -> coder
+  const initial = resolveRoleForStage(settings, 'implementer', 1, { reworkRequested: false });
+  assert.equal(initial.role, 'coder');
+  assert.equal(initial.selection?.model, 'gemini-4-hydrogen');
+
+  // Auto rework #1 (1 prior completed implementer = initial pass, reviewIterationCount=1) -> L1 fixerModel
+  const att1 = computeFixAttemptIndex({
+    workflowKind: 'implementer',
+    stageIteration: 1,
+    reworkRequested: true,
+    reviewIterationCount: 1,
+    priorFinishedImplementerCalls: 1,
+  });
+  assert.equal(att1, 1);
+  const fix1 = selectFixModel(settings, att1);
+  assert.equal(fix1?.tier, 'L1');
+  assert.equal(fix1?.selection.model, 'gemini-4-neon');
+
+  // Auto rework #2 (2 prior completed implementer calls) -> L2 fixerStrongModel
+  const att2 = computeFixAttemptIndex({
+    workflowKind: 'implementer',
+    stageIteration: 1,
+    reworkRequested: true,
+    reviewIterationCount: 2,
+    priorFinishedImplementerCalls: 2,
+  });
+  assert.equal(att2, 2);
+  const fix2 = selectFixModel(settings, att2);
+  assert.equal(fix2?.tier, 'L2');
+  assert.equal(fix2?.escalated, true);
+  assert.equal(fix2?.selection.model, 'openai-codex/gpt-6.2-astra');
+
+  // Manual rework after 3 review iterations (reviewIterationCount reset to 0, 3 prior implementer calls!) -> MUST stay L2
+  const attManual = computeFixAttemptIndex({
+    workflowKind: 'implementer',
+    stageIteration: 1,
+    reworkRequested: true,
+    reviewIterationCount: 0,
+    priorFinishedImplementerCalls: 3,
+  });
+  assert.equal(attManual, 3);
+  const fixManual = resolveRoleForStage(settings, 'implementer', attManual, { reworkRequested: true });
+  assert.equal(fixManual.role, 'fixerStrongModel');
+  assert.equal(fixManual.tier, 'L2');
+  assert.equal(fixManual.selection?.model, 'openai-codex/gpt-6.2-astra');
+});
+
+test('manual review auto-rework timer stays off by default, arms when enabled, respects cancel, and enforces maxRounds cap', () => {
+  const db = new Database(':memory:');
+  try {
+    const t0 = Date.parse('2026-12-09T02:00:00.000Z');
+    const updatedAt1 = '2026-12-09T02:00:00.000Z';
+
+    // Default off (delayMinutes=0) -> never arms
+    const off = syncManualReviewAutoReworkTimer(db, {
+      taskId: 'task_1',
+      parentThreadId: 'thr_1',
+      taskUpdatedAt: updatedAt1,
+      delayMinutes: 0,
+      maxRounds: 1,
+      eligible: true,
+      nowMs: t0,
+    });
+    assert.equal(off.autoReworkAt, null);
+
+    // Enabled (5 min) -> schedules at t0 + 5m
+    const armed = syncManualReviewAutoReworkTimer(db, {
+      taskId: 'task_1',
+      parentThreadId: 'thr_1',
+      taskUpdatedAt: updatedAt1,
+      delayMinutes: 5,
+      maxRounds: 1,
+      eligible: true,
+      nowMs: t0,
+    });
+    assert.equal(armed.autoReworkAt, '2026-12-09T02:05:00.000Z');
+    assert.equal(armed.autoReworkRoundsUsed, 0);
+    assert.equal(armed.autoReworkMaxRounds, 1);
+
+    // Not due yet at t0 + 4m
+    assert.equal(listDueManualReviewAutoReworks(db, '2026-12-09T02:04:00.000Z').length, 0);
+
+    // Due at t0 + 5m -> claim succeeds once and increments rounds used to 1
+    const due = listDueManualReviewAutoReworks(db, '2026-12-09T02:05:01.000Z');
+    assert.equal(due.length, 1);
+    assert.equal(due[0]?.taskId, 'task_1');
+    assert.equal(claimManualReviewAutoRework(db, 'task_1', 1, '2026-12-09T02:05:01.000Z'), true);
+    assert.equal(claimManualReviewAutoRework(db, 'task_1', 1, '2026-12-09T02:05:02.000Z'), false);
+
+    // Safety cap reached (1 >= maxRounds 1) -> does NOT re-arm on next pause
+    const capped = syncManualReviewAutoReworkTimer(db, {
+      taskId: 'task_1',
+      parentThreadId: 'thr_1',
+      taskUpdatedAt: '2026-12-09T02:15:00.000Z',
+      delayMinutes: 5,
+      maxRounds: 1,
+      eligible: true,
+      nowMs: Date.parse('2026-12-09T02:15:00.000Z'),
+    });
+    assert.equal(capped.autoReworkAt, null);
+    assert.equal(capped.autoReworkRoundsUsed, 1);
+
+    // Separate task: user cancels -> stays cancelled for same taskUpdatedAt
+    syncManualReviewAutoReworkTimer(db, {
+      taskId: 'task_2',
+      parentThreadId: 'thr_2',
+      taskUpdatedAt: updatedAt1,
+      delayMinutes: 5,
+      maxRounds: 2,
+      eligible: true,
+      nowMs: t0,
+    });
+    cancelManualReviewAutoReworkTimer(db, 'task_2', 'thr_2', updatedAt1);
+    const afterCancel = syncManualReviewAutoReworkTimer(db, {
+      taskId: 'task_2',
+      parentThreadId: 'thr_2',
+      taskUpdatedAt: updatedAt1,
+      delayMinutes: 5,
+      maxRounds: 2,
+      eligible: true,
+      nowMs: t0 + 60_000,
+    });
+    assert.equal(afterCancel.autoReworkAt, null);
+    assert.equal(afterCancel.autoReworkCancelled, true);
+
+    clearManualReviewAutoReworkSchedule(db, 'task_2');
+    assert.equal(DEFAULT_AIF_PROJECT_CONFIG.workflow.verify_mode, 'normal');
+  } finally {
+    db.close();
+  }
+});
