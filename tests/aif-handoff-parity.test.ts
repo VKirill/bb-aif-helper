@@ -108,7 +108,9 @@ function listCoreTsFiles(): string[] {
 }
 
 function sha256File(filePath: string): string {
-  return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+  // Normalize CRLF -> LF so checkouts under Windows core.autocrlf=true still verify upstream content parity.
+  const raw = fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
+  return createHash("sha256").update(raw, "utf8").digest("hex");
 }
 
 function loadProgram() {

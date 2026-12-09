@@ -1,2 +1,6 @@
 # Keep LF line endings in aif-scout reference files
 skills/aif-scout/references/*.md -text
+
+# Keep LF line endings in vendored handoff-core files (verified via UPSTREAM.lock.json SHA-256)
+lib/handoff-core/** -text
+
