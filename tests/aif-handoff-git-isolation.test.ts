@@ -360,6 +360,8 @@ test("Handoff UI Git overrides overlay getProjectConfig and ensureFeatureBranch 
     ].join("\n"),
     "utf8",
   );
+  runGitLocal(repoDir, ["add", "-f", ".ai-factory/config.yaml"]);
+  runGitLocal(repoDir, ["commit", "-m", "add config.yaml"]);
 
   // 1. Custom prefix + commit_and_push overrides config.yaml
   setHandoffRuntimeSettingsResolver({
