@@ -857,8 +857,29 @@ export async function confirmRuntimeCallStop(input: {
   }
 }
 
+export interface LaunchFromPlanInput {
+  threadId: string;
+  projectId: string;
+  environmentId: string;
+  hostId: string;
+  rootPath: string;
+  projectName?: string;
+  providerId?: string | null;
+  planPath: string;
+  planTitle: string;
+  planContent: string;
+  isFix?: boolean;
+  verifyOnly?: boolean;
+  branchName?: string | null;
+  autoMode?: boolean;
+  plannerMode?: "fast" | "full";
+  rootRequestId?: string;
+  seq?: number;
+}
+
 export interface HandoffThreadBridge {
   enable(input: EnableHandoffInput): Promise<HandoffThreadBridgeView>;
+  launchFromPlan(input: LaunchFromPlanInput): Promise<HandoffThreadBridgeView>;
   startDraft(input: StartDraftInput): Promise<HandoffDraftRecord>;
   cancelDraft(input: DraftLocatorInput): Promise<{ cancelled: boolean }>;
   getDraft(input: DraftLocatorInput): HandoffDraftRecord | null;
@@ -1746,6 +1767,8 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     planPath?: string;
     isFix?: boolean;
     planContent?: string;
+    verifyOnly?: boolean;
+    branchName?: string | null;
     brief?: HandoffBrief;
     seq: number;
   }): Promise<void> => {
@@ -1795,9 +1818,11 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       ...(latestSettings?.runPlanImprove !== undefined
         ? { runPlanImprove: latestSettings.runPlanImprove }
         : {}),
-      ...(latestSettings?.runPostVerify !== undefined
-        ? { runPostVerify: latestSettings.runPostVerify }
-        : {}),
+      ...(input.verifyOnly
+        ? { runPostVerify: true }
+        : latestSettings?.runPostVerify !== undefined
+          ? { runPostVerify: latestSettings.runPostVerify }
+          : {}),
       ...(latestSettings?.skipReview !== undefined
         ? { skipReview: latestSettings.skipReview }
         : {}),
@@ -1824,6 +1849,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       setTaskFields(created.id, {
         planPath: input.planPath,
         ...(input.planContent !== undefined ? { plan: input.planContent } : {}),
+        ...(input.branchName && !input.isFix ? { branchName: input.branchName } : {}),
       });
     }
 
@@ -1897,6 +1923,121 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       planPath: freshTask.planPath,
     });
     await deps.wake?.(wakeReason);
+  };
+
+  const launchFromPlan = async (input: LaunchFromPlanInput): Promise<HandoffThreadBridgeView> => {
+    const existing = getBridgeStateRow(sqlite, input.threadId);
+    if (existing) {
+      const activeIntake = getActiveIntake(existing);
+      if (activeIntake?.taskId) {
+        return view(input.threadId);
+      }
+    }
+
+    const binding = ensureProjectBinding({
+      bbProjectId: input.projectId,
+      bbEnvironmentId: input.environmentId,
+      hostId: input.hostId,
+      rootPath: input.rootPath,
+      projectName: input.projectName,
+    });
+
+    const settings = deps.resolveIntakeSettings
+      ? await deps.resolveIntakeSettings(input.threadId)
+      : null;
+
+    const nowIso = new Date(nowFn()).toISOString();
+    const activation = randomUUID();
+    const autoMode = input.autoMode ?? settings?.autoMode ?? true;
+    const plannerMode = input.plannerMode ?? settings?.plannerMode ?? "full";
+    const seq = input.seq ?? 1;
+
+    sqlite
+      .prepare(
+        `
+        INSERT INTO aifh_thread_bridge_state (
+          parent_thread_id, project_id, bb_project_id, bb_environment_id, host_id, root_path, project_name,
+          activation, activation_since_seq, from_draft, require_mention, explore, grilling, auto_mode, planner_mode,
+          provider_id, stop_requested, state, cursor_seq, active_intake_id, grilling_request_id,
+          grilling_turn_ids_json, grilling_turn_has_question, grilling_stall_kind,
+          root_request_text, root_attachments_json, error_text, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, 0, 'armed', ?, NULL, NULL, '[]', 0, NULL, NULL, NULL, NULL, ?, ?)
+        ON CONFLICT(parent_thread_id) DO UPDATE SET
+          project_id = excluded.project_id,
+          bb_project_id = excluded.bb_project_id,
+          bb_environment_id = excluded.bb_environment_id,
+          host_id = excluded.host_id,
+          root_path = excluded.root_path,
+          project_name = excluded.project_name,
+          activation = excluded.activation,
+          activation_since_seq = excluded.activation_since_seq,
+          from_draft = 0,
+          require_mention = 0,
+          explore = 0,
+          grilling = 0,
+          auto_mode = excluded.auto_mode,
+          planner_mode = excluded.planner_mode,
+          provider_id = excluded.provider_id,
+          stop_requested = 0,
+          state = 'armed',
+          cursor_seq = excluded.cursor_seq,
+          active_intake_id = NULL,
+          grilling_request_id = NULL,
+          grilling_turn_ids_json = '[]',
+          grilling_turn_has_question = 0,
+          grilling_stall_kind = NULL,
+          root_request_text = NULL,
+          root_attachments_json = NULL,
+          error_text = NULL,
+          updated_at = excluded.updated_at
+        `,
+      )
+      .run(
+        input.threadId,
+        binding.projectId,
+        input.projectId,
+        input.environmentId,
+        input.hostId,
+        input.rootPath,
+        input.projectName ?? "",
+        activation,
+        seq,
+        autoMode ? 1 : 0,
+        plannerMode,
+        input.providerId ?? null,
+        seq,
+        nowIso,
+        nowIso,
+      );
+
+    const row = getBridgeStateRow(sqlite, input.threadId);
+    if (!row) {
+      throw new Error("Не удалось инициализировать Handoff-состояние треда.");
+    }
+
+    const cleanTitle = input.planTitle.trim() || input.planPath;
+    const description = input.verifyOnly
+      ? `Verify and review completed plan: ${input.planPath}`
+      : `Implement existing plan: ${input.planPath}`;
+
+    await createAndTransitionTask({
+      row,
+      intakeId: `intake_${randomUUID()}`,
+      rootRequestId: input.rootRequestId ?? `plan_launch_${randomUUID()}`,
+      route: "adopt",
+      title: cleanTitle,
+      description,
+      attachments: [],
+      planPath: input.planPath,
+      planContent: input.planContent,
+      isFix: input.isFix ?? false,
+      verifyOnly: input.verifyOnly ?? false,
+      branchName: input.branchName ?? null,
+      seq,
+    });
+
+    return view(input.threadId);
   };
 
   const ensureIntake = async (threadId: string): Promise<HandoffThreadBridgeView> => {
@@ -2478,6 +2619,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
 
   return {
     enable,
+    launchFromPlan,
     startDraft,
     cancelDraft,
     getDraft,

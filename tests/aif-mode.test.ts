@@ -564,3 +564,168 @@ test('explicit @AI Factory mention on a new thread in Handoff mode grants aif_ch
     assert.match(cfg.instructions ?? '', /aif_chat_status/);
   } finally { await h.harness.lifecycle.dispose(); }
 });
+
+test('handoffLaunchPlan spawns a new top-level Handoff thread adopting an existing plan, skips planning, and guards duplicate checkout runs', async () => {
+  const { makeMessageDispatchHookContext } = await import('@get-bb/plugin-sdk/testing');
+  const sourceThread = makeThreadResponse({
+    id: 'thr_plan_src',
+    projectId: 'proj_launch',
+    sectionId: 'sec_demo',
+    environmentId: 'env_launch',
+    providerId: 'antigravity-pool',
+    status: 'idle',
+    runtime: { displayStatus: 'idle' },
+  });
+  const spawnedArgs: any[] = [];
+  let spawnCounter = 0;
+  let dispatchHook!: (ctx: any) => unknown;
+
+  const h = createFakePluginHost({
+    pluginId: 'aif-chat',
+    agentSkillIds: ['aif-chat', 'aif-scout'],
+    experimental_hostEntry: true,
+    experimental_callHostRpc: async ({ method, input }: any) => {
+      if (method === 'hwaReadTextFile') {
+        assert.equal(input.targetPath, '.ai-factory/plans/feature-demo.md');
+        return { ok: true, value: '# Feature Demo\n\n- [ ] Task 1: Build demo\n- [x] Task 2: Setup\n' };
+      }
+      if (method === 'hwaGetProjectConfig') {
+        return {
+          ok: true,
+          value: {
+            paths: {
+              plan: '.ai-factory/PLAN.md',
+              plans: '.ai-factory/plans/',
+              fix_plan: '.ai-factory/FIX_PLAN.md',
+              roadmap: '.ai-factory/ROADMAP.md',
+              description: '.ai-factory/DESCRIPTION.md',
+              architecture: '.ai-factory/ARCHITECTURE.md',
+              docs: 'docs/',
+              research: '.ai-factory/RESEARCH.md',
+              rules_file: '.ai-factory/RULES.md',
+              security: '.ai-factory/SECURITY.md',
+              references: '.ai-factory/references/',
+              patches: '.ai-factory/patches/',
+              evolutions: '.ai-factory/evolutions/',
+              evolution: '.ai-factory/evolution/',
+              specs: '.ai-factory/specs/',
+              rules: '.ai-factory/rules/',
+              qa: '.ai-factory/qa/',
+            },
+            git: { enabled: true, base_branch: 'main', create_branches: true, branch_prefix: 'feature/', skip_push_after_commit: false, strict_base_update: false },
+            language: { ui: 'ru', artifacts: 'ru', technical_terms: 'keep' },
+            workflow: { auto_create_dirs: true, plan_id_format: 'slug', analyze_updates_architecture: true, architecture_updates_roadmap: true, verify_mode: 'normal' },
+            task_defaults: { autoMode: null, plannerMode: null, skipReview: null, useSubagents: null, planTests: null, maxReviewIterations: null },
+          },
+        };
+      }
+      if (method === 'hwaGetCurrentBranch') {
+        return { ok: true, value: 'feature/demo' };
+      }
+      if (method === 'hwaGitStatus') {
+        return { ok: true, value: { isRepo: true, branch: 'feature/demo', headSha: 'abc123', dirtyFiles: [] } };
+      }
+      throw new Error(`Unexpected host RPC: ${method}`);
+    },
+  });
+
+  h.harness.sdk.stub('threads.get', ({ threadId }: { threadId: string }) =>
+    threadId === 'thr_plan_src'
+      ? sourceThread
+      : makeThreadResponse({ id: threadId, projectId: 'proj_launch', sectionId: 'sec_demo', environmentId: 'env_launch', providerId: 'antigravity-pool', status: 'idle', runtime: { displayStatus: 'idle' } }),
+  );
+  h.harness.sdk.stub('threads.list', () => [sourceThread]);
+  h.harness.sdk.stub('threads.events.list', () => []);
+  h.harness.sdk.stub('threads.interactions.list', () => []);
+  h.harness.sdk.stub('environments.get', () => ({
+    id: 'env_launch',
+    projectId: 'proj_launch',
+    hostId: 'h1',
+    path: '/workspace/demo',
+    status: 'ready',
+    lifecycle: { phase: 'active' },
+  }));
+  h.harness.sdk.stub('projects.get', async () => ({
+    id: 'proj_launch',
+    kind: 'standard',
+    name: 'Launch Demo',
+    gitRemoteUrl: null,
+    createdAt: 1,
+    updatedAt: 1,
+    sources: [{ id: 's1', projectId: 'proj_launch', hostId: 'h1', path: '/workspace/demo', type: 'local_path', isDefault: true, createdAt: 1, updatedAt: 1 }],
+  }));
+  h.harness.sdk.stub('threads.spawn', async (args: any) => {
+    spawnedArgs.push(args);
+    spawnCounter += 1;
+    const newId = `thr_hoff_${spawnCounter}`;
+    await dispatchHook(makeMessageDispatchHookContext({
+      thread: { id: newId, sectionId: args.sectionId ?? null, providerId: args.providerId ?? 'antigravity-pool', status: 'pending' },
+      project: { id: args.projectId },
+      initiator: 'user',
+      input: { text: args.input[0].text, blocks: args.input },
+    }));
+    return makeThreadResponse({ id: newId, projectId: args.projectId, sectionId: args.sectionId ?? null, environmentId: 'env_launch', providerId: 'antigravity-pool', status: 'idle', runtime: { displayStatus: 'idle' } });
+  });
+
+  await plugin(h.bb);
+  dispatchHook = h.harness.inspection.registrations.hooks['message.dispatch']!;
+  try {
+    const rpc = h.harness.behavior.callRpc.bind(h.harness.behavior);
+    const provider = h.harness.inspection.registrations.agentConfigurationProvider!;
+
+    // Reject path traversal and non-.md paths
+    await assert.rejects(
+      rpc('handoffLaunchPlan', { threadId: 'thr_plan_src', planPath: '../secret.md' }),
+      /относительный путь/,
+    );
+    await assert.rejects(
+      rpc('handoffLaunchPlan', { threadId: 'thr_plan_src', planPath: '.ai-factory/plans/ultra-dir' }),
+      /относительный путь/,
+    );
+
+    const res = await rpc('handoffLaunchPlan', {
+      threadId: 'thr_plan_src',
+      planPath: '.ai-factory/plans/feature-demo.md',
+      planTitle: 'Feature Demo',
+      planKind: 'full',
+      verifyOnly: false,
+    }) as any;
+
+    assert.equal(res.threadId, 'thr_hoff_1');
+    assert.ok(res.taskId);
+    assert.equal(res.status, 'plan_ready');
+    assert.equal(spawnedArgs.length, 1);
+    assert.equal(spawnedArgs[0].sectionId, 'sec_demo');
+    assert.equal(spawnedArgs[0].title, 'HOFF · Feature Demo');
+    assert.equal(spawnedArgs[0].parentThreadId, undefined);
+    assert.deepEqual(spawnedArgs[0].environment, { type: 'reuse', environmentId: 'env_launch' });
+
+    // Parent thread already gets background-coordinator instructions immediately after dispatch
+    const cfg = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_launch' },
+      thread: { id: 'thr_hoff_1', parentThreadId: null },
+    }));
+    assert.match(cfg.instructions ?? '', /Координатор ведёт задачу в фоне/);
+    assert.deepEqual(cfg.tools, ['handoff_start']);
+
+    // Handoff status on the new thread reflects adopted plan_ready task with preserved branch
+    const status = await rpc('handoffStatus', { threadId: 'thr_hoff_1' }) as any;
+    assert.equal(status.id, res.taskId);
+    assert.equal(status.status, 'plan_ready');
+    assert.equal(status.branchName, 'feature/demo');
+    assert.equal(status.planPath, '.ai-factory/plans/feature-demo.md');
+
+    // Second launch on the same checkout while Handoff is active must be rejected
+    await assert.rejects(
+      rpc('handoffLaunchPlan', {
+        threadId: 'thr_plan_src',
+        planPath: '.ai-factory/plans/feature-demo.md',
+        planTitle: 'Feature Demo',
+        planKind: 'full',
+      }),
+      /уже запущен активный цикл Handoff/,
+    );
+  } finally {
+    await h.harness.lifecycle.dispose();
+  }
+});

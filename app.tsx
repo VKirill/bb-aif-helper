@@ -218,6 +218,8 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const [actionError, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [sending, setSending] = useState(false);
+  const [launchingHandoff, setLaunchingHandoff] = useState(false);
+  const navigate = useBbNavigate();
   const [resettingSelection, setResettingSelection] = useState(false);
   const [savingPreparation, setSavingPreparation] = useState(false);
   const [localPreparationVisible, setLocalPreparationVisible] = useState<boolean | null>(null);
@@ -345,6 +347,55 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const busy = !!snapshot && (!['idle', 'error'].includes(snapshot.threadState) || !!snapshot.pendingQuestions || snapshot.pendingConfirmation !== false);
   const tasks = snapshot?.target?.tasks ?? [];
   const completed = tasks.filter(t => t.done).length;
+  const canLaunchPlanInHandoff = Boolean(
+    snapshot?.configured
+    && snapshot.target
+    && ['fast', 'full', 'fix', 'classic'].includes(snapshot.target.kind)
+    && snapshot.target.path.toLowerCase().endsWith('.md')
+    && !usesBasicWorkflow(snapshot)
+    && !sessionBriefBlocked(snapshot),
+  );
+  const allPlanTasksDone = Boolean(tasks.length > 0 && completed >= tasks.length);
+  async function launchPlanInHandoff() {
+    if (!snapshot?.target || !canLaunchPlanInHandoff || launchingHandoff) return;
+    const targetPlan = snapshot.target;
+    setLaunchingHandoff(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await rpc.call('handoffLaunchPlan', cleanRpcObject({
+        threadId,
+        planPath: targetPlan.path,
+        planTitle: targetPlan.title,
+        planKind: targetPlan.kind as 'fast' | 'full' | 'fix' | 'classic',
+        verifyOnly: allPlanTasksDone,
+      }));
+      navigate.toThread(res.threadId);
+    } catch (e) {
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (mounted.current) setLaunchingHandoff(false);
+    }
+  }
+  const handoffLaunchLabel = allPlanTasksDone ? 'Проверить в Handoff' : 'Запустить в Handoff';
+  const handoffLaunchHint = allPlanTasksDone
+    ? 'Открыть новую сессию Handoff и прогнать верификацию и ревью для выполненного плана'
+    : 'Открыть новую сессию Handoff и выполнить выбранный план без повторного планирования';
+  const handoffLaunchButton = canLaunchPlanInHandoff ? (
+    <Hint key="handoff-launch-plan" text={handoffLaunchHint}>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={launchingHandoff || sending}
+        onClick={() => void launchPlanInHandoff()}
+        className="h-auto min-h-8 max-w-full whitespace-normal border-[#8B2D8B]/35 py-1.5 text-left hover:border-[#8B2D8B]/60 hover:bg-[#8B2D8B]/8"
+      >
+        <HandoffIcon className="size-3.5 shrink-0 text-[#8B2D8B]" />
+        {launchingHandoff ? 'Запускаю Handoff…' : handoffLaunchLabel}
+      </Button>
+    </Hint>
+  ) : null;
   const hiddenPlans = snapshot?.candidates.filter(isCompletedPlan) ?? [];
   const visiblePlans = snapshot?.candidates.filter(c => showCompleted || !isCompletedPlan(c)) ?? [];
   const researchAction = snapshot?.actions.find(a => a.id === 'basic-explore');
@@ -378,7 +429,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       }}>
       <ActionIcon id={a.id} command={a.command} />{!onOpenDetails && <>{a.label}{!a.available && unavailableSuffix(a)}</>}</Button></Hint>;
   };
-  const renderActions = (actions: Action[]) => actions.length ? <div className="flex flex-wrap gap-2">{actions.map(renderAction)}</div> : null;
+  const renderActions = (actions: Action[], extra?: React.ReactNode) => (actions.length || extra) ? <div className="flex flex-wrap gap-2">{actions.map(renderAction)}{extra}</div> : null;
   const stageLine = snapshot && <p className="m-0 flex flex-wrap items-center gap-2" title={snapshot.phaseSource}>
     <StatusDot tone={busy ? 'live' : snapshot.threadState === 'error' ? 'error' : 'idle'} />
     <span className="font-medium">{phaseNames[snapshot.phase]} <span className="font-normal text-muted-foreground">· {stateText}</span></span>
@@ -771,7 +822,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
             <strong className="font-medium">{snapshot.chatPlan.title}</strong>
             <p className="m-0 text-xs text-muted-foreground">{snapshot.chatPlan.accepted ? 'Выполнение плана запрошено' : 'План предложен · ожидает запуска'} · сообщение #{snapshot.chatPlan.seq}. Прогресс задач и результаты проверок не подтверждены.</p>
           </div>}
-          {renderActions(nextActions)}
+          {renderActions(nextActions, handoffLaunchButton)}
           {newResearch && <div role="group" aria-label="Новая задача">{renderActions([researchAction!])}</div>}
           {researchForm}
           {scoutForm}
@@ -850,7 +901,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
               )}
             </div>
           )}
-          {(snapshot.target || nextActions.length > 0) && (
+          {(snapshot.target || nextActions.length > 0 || handoffLaunchButton) && (
             <div className="flex flex-wrap items-center justify-between gap-2">
               {snapshot.target ? (
                 <button
@@ -863,7 +914,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
                   <span>Задачи плана · <span className="tabular-nums">{completed}/{tasks.length}</span></span>
                 </button>
               ) : <span />}
-              {nextActions.length > 0 && <div className="ml-auto">{renderActions(nextActions)}</div>}
+              {(nextActions.length > 0 || handoffLaunchButton) && <div className="ml-auto">{renderActions(nextActions, handoffLaunchButton)}</div>}
             </div>
           )}
           {snapshot.target && inlineTasksOpen && (

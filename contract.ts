@@ -206,6 +206,20 @@ export const handoffRpcContract = defineRpcContract({
     input: suggestionRequestSchema,
     output: handoffRunViewSchema.nullable(),
   },
+  handoffLaunchPlan: {
+    input: z.object({
+      threadId: z.string().min(1).max(200),
+      planPath: z.string().min(1).max(1000),
+      planTitle: z.string().max(300).optional(),
+      planKind: z.enum(['fast', 'full', 'fix', 'classic']).optional(),
+      verifyOnly: z.boolean().optional(),
+    }).strict(),
+    output: z.object({
+      threadId: z.string(),
+      taskId: z.string(),
+      status: z.string(),
+    }),
+  },
   handoffMode: {
     input: suggestionRequestSchema,
     output: handoffModeViewSchema,

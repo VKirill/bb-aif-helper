@@ -85,6 +85,7 @@ import { clearProjectConfigCache } from './lib/handoff-core/seam/host-config.ts'
 import { getProjectBinding } from './lib/handoff-core/seam/bindings.ts';
 import { listCallsForTask } from './lib/handoff-core/seam/call-journal.ts';
 import { startHandoffCore, type HandoffCoreHandle } from './lib/handoff-core/seam/engine.ts';
+import type { LaunchFromPlanInput } from './lib/handoff-core/seam/thread-bridge.ts';
 import { writeHandoffLog } from './lib/handoff-core/seam/log-sink.ts';
 import { resolveTaskAction } from './lib/handoff-core/shared/stateMachine.ts';
 import type { TaskEvent } from './lib/handoff-core/shared/types.ts';
@@ -180,6 +181,7 @@ export default async function plugin(bb: BbPluginApi) {
   const threadNeedsActivation = new Set<string>();
   const threadPanelSkills = new Set<string>();
   const threadExplicitAifMention = new Set<string>();
+  const pendingPlanLaunches = new Map<string, Omit<LaunchFromPlanInput, 'threadId'>>();
   bb.events.on('experimental_thread.events', async ({ thread }) => {
     setBounded(threadSectionIds, thread.id, thread.sectionId ?? null);
   });
@@ -200,7 +202,18 @@ export default async function plugin(bb: BbPluginApi) {
       r => r.kind === 'plugin' && r.itemId.startsWith('handoff:') && !r.itemId.startsWith('handoff:factory/'),
     );
     if (handoffMarker && handoffMarker.kind === 'plugin') {
-      if (handoffMarker.itemId.startsWith('handoff:draft/')) {
+      if (handoffMarker.itemId.startsWith('handoff:launch/')) {
+        const launchId = handoffMarker.itemId.slice('handoff:launch/'.length);
+        const pending = pendingPlanLaunches.get(launchId);
+        if (pending) {
+          pendingPlanLaunches.delete(launchId);
+          await handoffCore.threadBridge.launchFromPlan({
+            ...pending,
+            threadId: ctx.thread.id,
+          });
+          bb.rpc.experimental_invalidate([threadTag(ctx.thread.id), projectTag(pending.projectId)]);
+        }
+      } else if (handoffMarker.itemId.startsWith('handoff:draft/')) {
         const draftId = handoffMarker.itemId.slice('handoff:draft/'.length);
         const draft = handoffCore.threadBridge.getDraft({ draftId });
         if (draft && !draft.threadId) {
@@ -2568,6 +2581,150 @@ export default async function plugin(bb: BbPluginApi) {
       bb.rpc.experimental_invalidate([threadTag(threadId)]);
       return view ? cleanRpcObject(view) : null;
     }),
+    handoffLaunchPlan: async input => {
+      const cleanPlanPath = input.planPath.trim().replaceAll('\\', '/').replace(/^\.\//, '');
+      if (
+        !cleanPlanPath ||
+        cleanPlanPath.startsWith('/') ||
+        /^[A-Za-z]:/.test(cleanPlanPath) ||
+        cleanPlanPath.split('/').includes('..') ||
+        !cleanPlanPath.toLowerCase().endsWith('.md')
+      ) {
+        throw new Error('Для запуска в Handoff нужен относительный путь к .md-файлу плана внутри проекта.');
+      }
+      const { thread, environment } = await context(input.threadId);
+      const rootPath = environment.path!;
+      const lockKey = `aif-launch-plan:${environment.hostId}:${normalizeWorkspaceDir(rootPath)}`;
+      return serial(lockKey, async () => {
+        if (hasActiveHandoffRunOnCheckout(db, environment.hostId, rootPath)) {
+          throw new Error('На этой рабочей папке уже запущен активный цикл Handoff. Дождитесь завершения или остановите текущий запуск.');
+        }
+
+        const readRes = await host.call(
+          'hwaReadTextFile',
+          { projectRoot: rootPath, targetPath: cleanPlanPath },
+          { hostId: environment.hostId },
+        );
+        if (!readRes.ok) {
+          throw new Error(`Не удалось прочитать файл плана: ${readRes.error.message}`);
+        }
+        const planContent = readRes.value?.trim() ?? '';
+        if (!planContent) {
+          throw new Error(`Файл плана «${cleanPlanPath}» не найден или пуст.`);
+        }
+
+        let baseBranch = 'main';
+        let fixPlanPath = '.ai-factory/FIX_PLAN.md';
+        try {
+          const cfgRes = await host.call(
+            'hwaGetProjectConfig',
+            { projectRoot: rootPath },
+            { hostId: environment.hostId },
+          );
+          if (cfgRes.ok) {
+            baseBranch = cfgRes.value.git.base_branch || 'main';
+            fixPlanPath = cfgRes.value.paths.fix_plan || '.ai-factory/FIX_PLAN.md';
+          }
+        } catch {
+          // Best-effort project config read; defaults stay safe.
+        }
+
+        const isFix = input.planKind === 'fix' || cleanPlanPath === fixPlanPath;
+        let branchName: string | null = null;
+        if (!isFix) {
+          try {
+            const branchRes = await host.call(
+              'hwaGetCurrentBranch',
+              { projectRoot: rootPath },
+              { hostId: environment.hostId },
+            );
+            if (branchRes.ok && branchRes.value && branchRes.value !== baseBranch) {
+              branchName = branchRes.value;
+            }
+          } catch {
+            // Non-git or unavailable branch: leave null.
+          }
+        }
+
+        const bundle = await readHandoffSettingsBundle({ threadId: input.threadId, scope: 'task' }).catch(() => null);
+        const effective = bundle?.effective ?? resolveEffectiveSettings({});
+        const fallbackTitle = cleanPlanPath.split('/').pop()?.replace(/\.md$/i, '') || 'Handoff plan';
+        const planTitle = (input.planTitle?.trim() || fallbackTitle).slice(0, 140);
+        const verifyOnly = Boolean(input.verifyOnly);
+        const launchId = randomUUID();
+        const launchPayload: Omit<LaunchFromPlanInput, 'threadId'> = {
+          projectId: thread.projectId,
+          environmentId: environment.id,
+          hostId: environment.hostId,
+          rootPath,
+          providerId: thread.providerId,
+          planPath: cleanPlanPath,
+          planTitle,
+          planContent,
+          isFix,
+          verifyOnly,
+          branchName,
+          autoMode: effective.autoMode,
+          plannerMode: effective.planMode,
+        };
+        pendingPlanLaunches.set(launchId, launchPayload);
+
+        const actionText = verifyOnly
+          ? `Проверить выполненный план «${planTitle}» (${cleanPlanPath}) в режиме Handoff.`
+          : `Запустить план «${planTitle}» (${cleanPlanPath}) в режиме Handoff.`;
+        const promptText = `@Handoff ${actionText}`;
+        let spawnedThreadId = '';
+        try {
+          const spawned = await bb.sdk.threads.spawn({
+            projectId: thread.projectId,
+            ...(thread.sectionId ? { sectionId: thread.sectionId } : {}),
+            origin: 'plugin',
+            title: `HOFF · ${planTitle}`,
+            environment: { type: 'reuse', environmentId: environment.id },
+            ...(thread.providerId ? { providerId: thread.providerId } : {}),
+            input: [{
+              type: 'text',
+              text: promptText,
+              mentions: [{
+                start: 0,
+                end: 8,
+                resource: {
+                  kind: 'plugin',
+                  pluginId: 'aif-chat',
+                  itemId: `handoff:launch/${launchId}`,
+                  label: 'Handoff',
+                },
+              }],
+            }],
+          });
+          spawnedThreadId = spawned.id;
+          if (pendingPlanLaunches.has(launchId)) {
+            pendingPlanLaunches.delete(launchId);
+            await handoffCore.threadBridge.launchFromPlan({
+              ...launchPayload,
+              threadId: spawnedThreadId,
+            });
+          }
+        } finally {
+          pendingPlanLaunches.delete(launchId);
+        }
+
+        const bridgeView = handoffCore.threadBridge.view(spawnedThreadId);
+        if (!bridgeView.taskId) {
+          throw new Error('Не удалось привязать задачу Handoff к новой сессии.');
+        }
+        bb.rpc.experimental_invalidate([
+          threadTag(spawnedThreadId),
+          threadTag(input.threadId),
+          projectTag(thread.projectId),
+        ]);
+        return {
+          threadId: spawnedThreadId,
+          taskId: bridgeView.taskId,
+          status: bridgeView.taskStatus ?? 'plan_ready',
+        };
+      });
+    },
     handoffMode: async ({ threadId }) => buildHandoffModeView(threadId),
     enableHandoff: async input => {
       if (input.previous !== undefined) {
@@ -2992,6 +3149,9 @@ export default async function plugin(bb: BbPluginApi) {
       return [{ id: `${threadId}/${bridge.activation}`, title: 'Handoff', subtitle: 'Автономный цикл разработки Handoff', icon: 'Workflow' }];
     },
     resolve: itemId => {
+      if (itemId.startsWith('launch/')) {
+        return { context: 'Запущен цикл Handoff по готовому плану. Координатор ведёт задачу в фоне; коротко подтверди запуск и не начинай планирование или реализацию самостоятельно.' };
+      }
       if (itemId.startsWith('draft/')) {
         const draftId = itemId.slice('draft/'.length);
         const draft = handoffCore.threadBridge.getDraft({ draftId });

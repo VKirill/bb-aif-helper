@@ -745,3 +745,107 @@ test('NewThreadSetupCard offers install for existing unconfigured project and bo
     assert.equal(hiddenSlot.queryByRole('region', { name: 'Установка AI Factory' }), null);
   } finally { hiddenSlot.lifecycle.unmount(); }
 });
+
+test('AI Factory card shows Запустить в Handoff for pending .md plans, Проверить в Handoff for completed plans, and hides it for ultra bundles', async () => {
+  const pendingSnap = snapshot({
+    target: {
+      path: '.ai-factory/plans/feature-demo.md',
+      title: 'Feature Demo',
+      id: 'feature-demo',
+      kind: 'full',
+      tasks: [
+        { id: '1', title: 'Setup', done: true },
+        { id: '2', title: 'Implement', done: false },
+      ],
+    },
+  });
+  pendingSnap.actions = workflowActions(pendingSnap);
+  const launchCalls: any[] = [];
+  const directive = app.messageDirectives[0]!;
+  const pendingSlot = renderSlot(directive as any, {
+    message: { id: 'm1', threadId: 'thr_card_pending', turnId: 't1', projectId: 'proj_test' },
+    attributes: { card: '11111111-1111-4111-8111-111111111111', target: '.ai-factory/plans/feature-demo.md', phase: 'implement' },
+    source: '::aif-chat{phase="implement" card="11111111-1111-4111-8111-111111111111"}',
+    openWorkspaceFile: null,
+  }, {
+    rpc: {
+      cardVisibility: () => ({ state: 'current' }),
+      status: () => pendingSnap,
+      handoffLaunchPlan: (input: any) => {
+        launchCalls.push(input);
+        return { threadId: 'thr_new_hoff', taskId: 'task_1', status: 'plan_ready' };
+      },
+    },
+  });
+  try {
+    const btn = await pendingSlot.findByRole('button', { name: 'Запустить в Handoff' });
+    fireEvent.click(btn);
+    await waitFor(() => assert.equal(launchCalls.length, 1));
+    assert.deepEqual(launchCalls[0], {
+      threadId: 'thr_card_pending',
+      planPath: '.ai-factory/plans/feature-demo.md',
+      planTitle: 'Feature Demo',
+      planKind: 'full',
+      verifyOnly: false,
+    });
+  } finally { pendingSlot.lifecycle.unmount(); }
+
+  const doneSnap = snapshot({
+    target: {
+      path: '.ai-factory/plans/feature-demo.md',
+      title: 'Feature Demo',
+      id: 'feature-demo',
+      kind: 'full',
+      tasks: [
+        { id: '1', title: 'Setup', done: true },
+        { id: '2', title: 'Implement', done: true },
+      ],
+    },
+  });
+  doneSnap.actions = workflowActions(doneSnap);
+  const doneSlot = renderSlot(directive as any, {
+    message: { id: 'm2', threadId: 'thr_card_done', turnId: 't2', projectId: 'proj_test' },
+    attributes: { card: '22222222-2222-4222-8222-222222222222', target: '.ai-factory/plans/feature-demo.md', phase: 'done' },
+    source: '::aif-chat{phase="done" card="22222222-2222-4222-8222-222222222222"}',
+    openWorkspaceFile: null,
+  }, {
+    rpc: {
+      cardVisibility: () => ({ state: 'current' }),
+      status: () => doneSnap,
+      handoffLaunchPlan: (input: any) => {
+        launchCalls.push(input);
+        return { threadId: 'thr_new_hoff_verify', taskId: 'task_2', status: 'plan_ready' };
+      },
+    },
+  });
+  try {
+    const btn = await doneSlot.findByRole('button', { name: 'Проверить в Handoff' });
+    fireEvent.click(btn);
+    await waitFor(() => assert.equal(launchCalls.length, 2));
+    assert.equal(launchCalls[1].verifyOnly, true);
+  } finally { doneSlot.lifecycle.unmount(); }
+
+  const ultraSnap = snapshot({
+    target: {
+      path: '.ai-factory/plans/ultra-bundle/index.md',
+      title: 'Ultra Bundle',
+      id: 'ultra-bundle',
+      kind: 'ultra',
+      tasks: [{ id: '1', title: 'Phase 1', done: false }],
+    },
+  });
+  ultraSnap.actions = workflowActions(ultraSnap);
+  const ultraSlot = renderSlot(directive as any, {
+    message: { id: 'm3', threadId: 'thr_card_ultra', turnId: 't3', projectId: 'proj_test' },
+    attributes: { card: '33333333-3333-4333-8333-333333333333', target: '.ai-factory/plans/ultra-bundle/index.md', phase: 'implement' },
+    source: '::aif-chat{phase="implement" card="33333333-3333-4333-8333-333333333333"}',
+    openWorkspaceFile: null,
+  }, {
+    rpc: { cardVisibility: () => ({ state: 'current' }), status: () => ultraSnap },
+  });
+  try {
+    await ultraSlot.findByText(/Задачи плана/);
+    assert.equal(ultraSlot.queryByRole('button', { name: 'Запустить в Handoff' }), null);
+    assert.equal(ultraSlot.queryByRole('button', { name: 'Проверить в Handoff' }), null);
+  } finally { ultraSlot.lifecycle.unmount(); }
+});
