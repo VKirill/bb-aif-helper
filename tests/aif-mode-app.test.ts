@@ -848,4 +848,28 @@ test('AI Factory card shows Запустить в Handoff for pending .md plans,
     assert.equal(ultraSlot.queryByRole('button', { name: 'Запустить в Handoff' }), null);
     assert.equal(ultraSlot.queryByRole('button', { name: 'Проверить в Handoff' }), null);
   } finally { ultraSlot.lifecycle.unmount(); }
+
+  const busySnap = snapshot({
+    threadState: 'active',
+    target: {
+      path: '.ai-factory/plans/feature-demo.md',
+      title: 'Feature Demo',
+      id: 'feature-demo',
+      kind: 'full',
+      tasks: [{ id: '1', title: 'Implement', done: false }],
+    },
+  });
+  busySnap.actions = workflowActions(busySnap);
+  const busySlot = renderSlot(directive as any, {
+    message: { id: 'm4', threadId: 'thr_card_busy', turnId: 't4', projectId: 'proj_test' },
+    attributes: { card: '44444444-4444-4444-8444-444444444444', target: '.ai-factory/plans/feature-demo.md', phase: 'implement' },
+    source: '::aif-chat{phase="implement" card="44444444-4444-4444-8444-444444444444"}',
+    openWorkspaceFile: null,
+  }, {
+    rpc: { cardVisibility: () => ({ state: 'current' }), status: () => busySnap },
+  });
+  try {
+    const busyBtn = await busySlot.findByRole('button', { name: 'Запустить в Handoff' }) as HTMLButtonElement;
+    assert.equal(busyBtn.disabled, true, 'must disable Handoff launch while source thread is mutating the checkout');
+  } finally { busySlot.lifecycle.unmount(); }
 });

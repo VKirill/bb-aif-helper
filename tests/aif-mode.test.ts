@@ -725,6 +725,20 @@ test('handoffLaunchPlan spawns a new top-level Handoff thread adopting an existi
       }),
       /уже запущен активный цикл Handoff/,
     );
+
+    // Stop the first run with toAif=true, then launch with verifyOnly=true -> lands directly in 'verify'
+    await rpc('stopHandoff', { threadId: 'thr_hoff_1', toAif: true, remember: true });
+    const verifyRes = await rpc('handoffLaunchPlan', {
+      threadId: 'thr_plan_src',
+      planPath: '.ai-factory/plans/feature-demo.md',
+      planTitle: 'Feature Demo Done',
+      planKind: 'full',
+      verifyOnly: true,
+    }) as any;
+    assert.equal(verifyRes.threadId, 'thr_hoff_2');
+    assert.equal(verifyRes.status, 'verify');
+    const verifyStatus = await rpc('handoffStatus', { threadId: 'thr_hoff_2' }) as any;
+    assert.equal(verifyStatus.status, 'verify');
   } finally {
     await h.harness.lifecycle.dispose();
   }

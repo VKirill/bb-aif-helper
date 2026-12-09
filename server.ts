@@ -2740,18 +2740,21 @@ export default async function plugin(bb: BbPluginApi) {
     },
     stopHandoff: async input => {
       const stoppedBridge = await handoffCore.threadBridge.stop(input.threadId);
+      const invalidationTags = [threadTag(input.threadId)];
       if (input.toAif) {
         const { scope } = await resolveWorkflowScope({ threadId: input.threadId });
         if (input.remember === false) {
           setBounded(threadAifOverrides, input.threadId, true);
         } else {
           saveWorkflowModeRecord(scope.scopeKey, scope.projectId, 'aif', scope.scopeLevel === 'project');
+          invalidationTags.push(projectTag(scope.projectId));
         }
+        await syncThreadNeedsActivation(input.threadId, true);
       }
       if (stoppedBridge.hostId && stoppedBridge.rootPath && stoppedBridge.mode === 'stopped') {
         await flushPendingDelegationSyncForCheckout(stoppedBridge.hostId, stoppedBridge.rootPath);
       }
-      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      bb.rpc.experimental_invalidate(invalidationTags);
       return buildHandoffModeView(input.threadId);
     },
     setThreadResearch: async input => {

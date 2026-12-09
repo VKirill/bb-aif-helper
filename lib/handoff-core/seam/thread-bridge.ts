@@ -12,7 +12,7 @@ import {
   findTaskById,
   setTaskFields,
 } from "../data/index.js";
-import { applyTaskAction } from "../data/taskTransitions.js";
+import { applyTaskAction, transitionTaskStatus } from "../data/taskTransitions.js";
 import { resolveTaskAction } from "../shared/stateMachine.js";
 import type { TaskStatus } from "../shared/types.js";
 import type { TaskThreadContext } from "./bb-runtime-adapter.js";
@@ -1814,7 +1814,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       plannerMode,
       planPath: input.planPath,
       isFix: input.isFix ?? false,
-      useSubagents: latestSettings?.useSubagents ?? false,
+      useSubagents: input.verifyOnly ? false : (latestSettings?.useSubagents ?? false),
       ...(latestSettings?.runPlanImprove !== undefined
         ? { runPlanImprove: latestSettings.runPlanImprove }
         : {}),
@@ -1881,6 +1881,25 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     });
     if (!transition.ok) {
       throw new Error(`Не удалось применить переход "${event}": ${transition.message}`);
+    }
+
+    if (input.route === "adopt" && input.verifyOnly) {
+      // Completed plans launched with "Проверить в Handoff" jump straight to `verify`
+      // regardless of checkbox format, autoMode, or useSubagents.
+      setTaskFields(created.id, {
+        implementationLog:
+          "Skipped implementation: launched existing completed plan directly for Handoff verification & review.",
+      });
+      const toVerify = transitionTaskStatus({
+        taskId: created.id,
+        expectedStatus: "plan_ready",
+        status: "verify",
+        actor,
+        action: "task.verify_only_launch",
+      });
+      if (!toVerify.ok) {
+        throw new Error(`Не удалось перевести задачу на верификацию: ${toVerify.message}`);
+      }
     }
 
     const nowIso = new Date(nowFn()).toISOString();

@@ -377,25 +377,6 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       if (mounted.current) setLaunchingHandoff(false);
     }
   }
-  const handoffLaunchLabel = allPlanTasksDone ? 'Проверить в Handoff' : 'Запустить в Handoff';
-  const handoffLaunchHint = allPlanTasksDone
-    ? 'Открыть новую сессию Handoff и прогнать верификацию и ревью для выполненного плана'
-    : 'Открыть новую сессию Handoff и выполнить выбранный план без повторного планирования';
-  const handoffLaunchButton = canLaunchPlanInHandoff ? (
-    <Hint key="handoff-launch-plan" text={handoffLaunchHint}>
-      <Button
-        type="button"
-        size="sm"
-        variant="outline"
-        disabled={launchingHandoff || sending}
-        onClick={() => void launchPlanInHandoff()}
-        className="h-auto min-h-8 max-w-full whitespace-normal border-[#8B2D8B]/35 py-1.5 text-left hover:border-[#8B2D8B]/60 hover:bg-[#8B2D8B]/8"
-      >
-        <HandoffIcon className="size-3.5 shrink-0 text-[#8B2D8B]" />
-        {launchingHandoff ? 'Запускаю Handoff…' : handoffLaunchLabel}
-      </Button>
-    </Hint>
-  ) : null;
   const hiddenPlans = snapshot?.candidates.filter(isCompletedPlan) ?? [];
   const visiblePlans = snapshot?.candidates.filter(c => showCompleted || !isCompletedPlan(c)) ?? [];
   const researchAction = snapshot?.actions.find(a => a.id === 'basic-explore');
@@ -414,6 +395,29 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const primaryId = snapshot && (snapshot.actions.find(a => a.group === 'next' && a.available)
     ?? snapshot.actions.find(a => a.group === 'maintenance' && a.available && a.id !== 'update-factory' && a.id !== 'update-extensions' && !contextSetupInDetails(snapshot, a.id) && !(delegation && readinessActionIds.has(a.id))))?.id;
   const stateText = snapshot ? snapshot.pendingQuestions ? `ожидаю ответы: ${snapshot.pendingQuestions}` : snapshot.pendingConfirmation ? 'ожидается подтверждение пользователя' : snapshot.pendingConfirmation === null ? 'ожидание подтверждения не проверено' : busy ? 'агент занят' : snapshot.threadState === 'error' ? 'ошибка выполнения BB' : 'агент свободен' : '';
+  const handoffLaunchLabel = allPlanTasksDone ? 'Проверить в Handoff' : 'Запустить в Handoff';
+  const handoffLaunchDisabled = launchingHandoff || sending || busy;
+  const handoffLaunchHint = [
+    allPlanTasksDone
+      ? 'Открыть новую сессию Handoff и прогнать верификацию и ревью для выполненного плана'
+      : 'Открыть новую сессию Handoff и выполнить выбранный план без повторного планирования',
+    busy && stateText ? `Сейчас: ${stateText}` : '',
+  ].filter(Boolean).join('\n');
+  const handoffLaunchButton = canLaunchPlanInHandoff ? (
+    <Hint key="handoff-launch-plan" text={handoffLaunchHint}>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={handoffLaunchDisabled}
+        onClick={() => void launchPlanInHandoff()}
+        className="h-auto min-h-8 max-w-full whitespace-normal border-[#8B2D8B]/35 py-1.5 text-left hover:border-[#8B2D8B]/60 hover:bg-[#8B2D8B]/8"
+      >
+        <HandoffIcon className="size-3.5 shrink-0 text-[#8B2D8B]" />
+        {launchingHandoff ? 'Запускаю Handoff…' : handoffLaunchLabel}
+      </Button>
+    </Hint>
+  ) : null;
   const renderAction = (a: Action) => {
     const disabled = sending || busy || !a.available;
     const waitReason = sending ? 'Команда отправляется' : busy ? stateText : '';
