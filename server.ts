@@ -1892,6 +1892,19 @@ export default async function plugin(bb: BbPluginApi) {
         reworkRequested: Boolean(task?.reworkRequested),
       });
 
+      const delegatedImplement = delegation?.choice.mode === 'bb' ? delegation.choice : null;
+      const differsFromDelegatedImplement = Boolean(
+        delegatedImplement &&
+        resolved.selection &&
+        (resolved.selection.providerId !== delegatedImplement.providerId ||
+          (resolved.selection.model ?? null) !== (delegatedImplement.model ?? null)),
+      );
+      const directEditOnly =
+        resolved.role === 'fixerModel' ||
+        resolved.role === 'fixerStrongModel' ||
+        Boolean(task?.reworkRequested) ||
+        (resolved.role === 'coder' && differsFromDelegatedImplement);
+
       writeHandoffLog('debug', '[handoff:settings]', 'Resolved role for stage', {
         taskId: stageCtx.taskId,
         workflowKind: stageCtx.workflowKind,
@@ -1899,6 +1912,7 @@ export default async function plugin(bb: BbPluginApi) {
         priorFinishedImplementerCalls,
         role: resolved.role,
         tier: resolved.tier,
+        directEditOnly,
         providerId: resolved.selection?.providerId ?? parentProviderId ?? null,
         model: resolved.selection?.model ?? null,
       });
@@ -1909,10 +1923,11 @@ export default async function plugin(bb: BbPluginApi) {
           model: resolved.selection.model,
           reasoningLevel: resolved.selection.reasoningLevel,
           serviceTier: resolved.selection.serviceTier,
+          directEditOnly,
         };
       }
       if (parentProviderId) {
-        return { providerId: parentProviderId, model: null };
+        return { providerId: parentProviderId, model: null, directEditOnly };
       }
       return null;
     },

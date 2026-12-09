@@ -963,16 +963,42 @@ async function isRegisteredLinkedWorktree(
     }
   }
 
-  const adminDir = verifiedSavedAdminDir ?? resolvedCopyGitDir;
-  if (!match) {
-    return { registered: false, common, gitDir: adminDir, locked: false };
-  }
   const lockedInSavedAdmin = verifiedSavedAdminDir
     ? await pathExistsLstat(path.join(verifiedSavedAdminDir, 'locked'))
     : false;
   const lockedInCopyGit = resolvedCopyGitDir
     ? await pathExistsLstat(path.join(resolvedCopyGitDir, 'locked'))
     : false;
+  if (verifiedSavedAdminDir) {
+    const adminInfo = await lstat(verifiedSavedAdminDir).catch((err: NodeJS.ErrnoException) => {
+      if (err?.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (adminInfo) {
+      if (adminInfo.isSymbolicLink() || !adminInfo.isDirectory()) {
+        throw new Error(`Недопустимый git-каталог копии: ${savedGitAdminDir}`);
+      }
+      const gitdir = await readBoundedRegularFile(path.join(verifiedSavedAdminDir, 'gitdir'), 4096);
+      if (gitdir.status === 'invalid') {
+        throw new Error(`Недопустимый файл gitdir в ${verifiedSavedAdminDir}`);
+      }
+      if (gitdir.status === 'ok' && gitdir.content) {
+        const canonicalTarget = await resolveCanonicalPath(targetRoot);
+        const linkedGit = path.resolve(verifiedSavedAdminDir, gitdir.content);
+        if (!(await sameRegisteredPath(path.dirname(linkedGit), canonicalTarget))) {
+          if (lockedInSavedAdmin || lockedInCopyGit) {
+            throw new Error(`Копия ${targetRoot} заблокирована в git`);
+          }
+          throw new Error(`Git-каталог ${savedGitAdminDir} не принадлежит копии ${targetRoot}`);
+        }
+      }
+    }
+  }
+
+  const adminDir = verifiedSavedAdminDir ?? resolvedCopyGitDir;
+  if (!match) {
+    return { registered: false, common, gitDir: adminDir, locked: lockedInSavedAdmin || lockedInCopyGit };
+  }
   return {
     registered: true,
     common,
@@ -1489,7 +1515,7 @@ async function deleteExistingWorktree(
   if (options.requireRegistered && !reg.registered) {
     throw new Error(`Копия ${targetRoot} не зарегистрирована как рабочая копия git`);
   }
-  if (reg.registered && reg.locked) {
+  if (reg.locked) {
     throw new Error(`Копия ${targetRoot} заблокирована в git`);
   }
 
@@ -2353,6 +2379,9 @@ export async function removeWorktree(input: {
           gitAdminDir: legacyRecord.gitAdminDir,
         });
       } else {
+        if (reg.locked) {
+          throw new Error(`Копия ${targetRoot} заблокирована в git`);
+        }
         await removeDirectorySafely(targetRoot, legacyRecord.dirIdentity);
       }
       await unregisterAfterRemoval(targetRoot, {

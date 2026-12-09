@@ -2127,3 +2127,49 @@ test('Settings tab shows «Заданы» on populated «По умолчанию
     assert.equal(slot.queryByText('Модель для выполнения задач плана (/aif-implement)'), null);
   } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
 });
+
+test('threadContextItem banner research button opens «Что исследовать?» both when collapsed and when already expanded', async () => {
+  const item = app.threadContextItems.find(entry => entry.id === 'workflow')!;
+  const exploreSnap = snapshot({ configured: false, profile: 'none', target: null, candidates: [], skills: [] });
+  exploreSnap.actions = workflowActions(exploreSnap);
+
+  let toggled = 0;
+  const baseProps = {
+    threadId: 'thr_banner_explore',
+    projectId: 'proj_test',
+    environment: null,
+    segments: [{ key: 'aif-chat/workflow', pluginId: 'aif-chat' }],
+    isExpanded: false,
+    onToggle: () => { toggled += 1; },
+    toggleRef: () => {},
+    collapseRef: () => {},
+  };
+
+  // 1. Collapsed banner: clicking «Исследовать задачу» toggles expansion AND opens the form when details mount
+  const actionCollapsed = renderSlot({ component: item.banner!.action! }, baseProps, {
+    rpc: { status: () => exploreSnap },
+  });
+  try {
+    fireEvent.click(await actionCollapsed.findByRole('button', { name: 'Исследовать задачу' }));
+    assert.equal(toggled, 1);
+  } finally { actionCollapsed.lifecycle.unmount(); }
+
+  const detailsAfterExpand = renderSlot({ component: item.banner!.details! }, { ...baseProps, isExpanded: true }, {
+    rpc: { status: () => exploreSnap },
+  });
+  try {
+    await detailsAfterExpand.findByRole('textbox', { name: 'Что исследовать?' });
+    // Close the form, then click banner action while ALREADY expanded -> form opens immediately without toggling
+    fireEvent.click(detailsAfterExpand.getByRole('button', { name: 'Отмена' }));
+    assert.equal(detailsAfterExpand.queryByRole('textbox', { name: 'Что исследовать?' }), null);
+
+    const actionExpanded = renderSlot({ component: item.banner!.action! }, { ...baseProps, isExpanded: true }, {
+      rpc: { status: () => exploreSnap },
+    });
+    try {
+      fireEvent.click(await actionExpanded.findByRole('button', { name: 'Исследовать задачу' }));
+      assert.equal(toggled, 1, 'already-expanded banner does not collapse when clicking research');
+      await detailsAfterExpand.findByRole('textbox', { name: 'Что исследовать?' });
+    } finally { actionExpanded.lifecycle.unmount(); }
+  } finally { detailsAfterExpand.lifecycle.unmount(); }
+});

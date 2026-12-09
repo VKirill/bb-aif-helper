@@ -2235,3 +2235,49 @@ test('rework round 10 regressions: a source repository replaced by a new clone a
   for (const key of [keyGit, keyNoGit, keyGone]) assert.equal(existsSync(recordFileFor(key)), false);
   assert.equal(existsSync(legacyRecordFile), false);
 });
+
+test('removeWorktree by pathKey checks saved admin lock and gitdir backlink before deleting files', async () => {
+  const { createHash } = await import('node:crypto');
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
+  const repo = path.join(sandbox, 'r11-gitdir-mismatch');
+  mkdirSync(path.join(repo, 'sub'), { recursive: true });
+  writeFileSync(path.join(repo, 'sub', 'a.txt'), 'v1\n');
+  sh(repo, 'init', '-q'); sh(repo, 'add', '-A'); sh(repo, 'commit', '-qm', 'c1');
+  const base = path.join(repo, 'sub');
+  const recordFileFor = (key: string) =>
+    path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(key).digest('hex')}.json`);
+
+  // 1. Locked copy whose saved admin gitdir was retargeted to another path must keep files and pathKey record
+  const keyLocked = 'pk-gitdir-mismatch-locked';
+  const lockedCopy = await createWorktree({ basePath: base, name: 'gitdir-locked', pathKey: keyLocked });
+  const lockedAdminDir = sh(lockedCopy.root, 'rev-parse', '--path-format=absolute', '--git-dir');
+  const savedLockedGitdir = readFileSync(path.join(lockedAdminDir, 'gitdir'), 'utf8');
+  writeFileSync(path.join(lockedCopy.path, 'unsaved.txt'), 'keep-locked-mismatch\n');
+  sh(repo, 'worktree', 'lock', lockedCopy.root);
+  writeFileSync(path.join(lockedAdminDir, 'gitdir'), path.join(sandbox, 'other-wt-locked', '.git') + '\n', 'utf8');
+
+  await assert.rejects(removeWorktree({ pathKey: keyLocked }), /заблокирована в git/);
+  assert.equal(text(path.join(lockedCopy.path, 'unsaved.txt')), 'keep-locked-mismatch\n', 'locked copy files survive mismatched gitdir');
+  assert.equal(existsSync(recordFileFor(keyLocked)), true, 'pathKey record stays on locked mismatch');
+
+  // 2. Unlocked copy whose saved admin gitdir points elsewhere is also refused before deleting files
+  unlinkSync(path.join(lockedAdminDir, 'locked'));
+  await assert.rejects(removeWorktree({ pathKey: keyLocked }), /не принадлежит копии/);
+  assert.equal(text(path.join(lockedCopy.path, 'unsaved.txt')), 'keep-locked-mismatch\n', 'unlocked copy files survive mismatched gitdir');
+  assert.equal(existsSync(recordFileFor(keyLocked)), true, 'pathKey record stays on unlocked mismatch');
+
+  // Restore original gitdir and confirm normal lock + cleanup still works
+  writeFileSync(path.join(lockedAdminDir, 'gitdir'), savedLockedGitdir, 'utf8');
+  sh(repo, 'worktree', 'lock', lockedCopy.root);
+  // 3. Locked copy whose gitdir file was removed (so git worktree list misses it) still refuses before deleting files
+  unlinkSync(path.join(lockedAdminDir, 'gitdir'));
+  await assert.rejects(removeWorktree({ pathKey: keyLocked }), /заблокирована в git/);
+  assert.equal(text(path.join(lockedCopy.path, 'unsaved.txt')), 'keep-locked-mismatch\n', 'locked copy files survive missing gitdir');
+  assert.equal(existsSync(recordFileFor(keyLocked)), true);
+
+  writeFileSync(path.join(lockedAdminDir, 'gitdir'), savedLockedGitdir, 'utf8');
+  sh(repo, 'worktree', 'unlock', lockedCopy.root);
+  assert.deepEqual(await removeWorktree({ pathKey: keyLocked }), { removed: true });
+  assert.equal(existsSync(lockedCopy.root), false);
+  assert.equal(existsSync(recordFileFor(keyLocked)), false);
+});

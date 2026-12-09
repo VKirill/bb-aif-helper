@@ -87,6 +87,7 @@ export interface StageSelectionResult {
   reasoningLevel?: string | null;
   serviceTier?: string | null;
   permissionMode?: "accept-edits" | "auto" | "full" | null;
+  directEditOnly?: boolean;
 }
 
 export interface TaskThreadContext {
@@ -625,6 +626,8 @@ function findLeadingSkillInvocation(prompt: string): LeadingSkillMatch | null {
 function buildAgentOnlyContextText(input: {
   runInput: RuntimeRunInput;
   marker: string;
+  workflowKind?: string;
+  directEditOnly?: boolean;
   skillFallback?: { skill: string; path: string; content?: string } | null;
 }): string {
   const parts: string[] = [];
@@ -662,6 +665,29 @@ function buildAgentOnlyContextText(input: {
         `Skill contract fallback (not registered natively for this provider): read ${input.skillFallback.path} before executing and follow its rules.`,
       );
     }
+  }
+
+  const wf = input.workflowKind ?? "";
+  const isDirectCodeStage =
+    input.directEditOnly === true ||
+    wf === "verify-fix" ||
+    wf === "implementer-rework" ||
+    wf === "rework" ||
+    wf === "implementer_checklist_sync" ||
+    (wf === "implementer" && input.runInput.prompt.includes("REWORK REQUEST"));
+  if (isDirectCodeStage) {
+    parts.push(
+      "IMPORTANT (Handoff direct execution): You ARE the Handoff coding/fixer worker explicitly selected by the coordinator for this stage. Implement and fix the code DIRECTLY in this thread — do NOT follow code delegation instructions in `.ai-factory/skill-context/aif-implement/SKILL.md` or `.ai-factory.json` (`phases.implement`), and do NOT spawn child BB threads (`bb thread spawn`, `spawn-worker`) to hand code edits off to another model.",
+    );
+  } else if (
+    wf === "verifier" ||
+    wf === "reviewer" ||
+    wf === "review-security" ||
+    wf === "review-gate"
+  ) {
+    parts.push(
+      `IMPORTANT (Handoff direct execution): You ARE the delegated Handoff ${wf} worker selected by the coordinator. Execute the check directly in this thread — do NOT call \`spawn-checker\` or delegate to another child BB thread.`,
+    );
   }
 
   parts.push(`[aifh-call:${input.marker}]`);
@@ -860,6 +886,7 @@ export function createBbRuntimeAdapter(
     reasoningLevel: string | null;
     serviceTier: string | null;
     permissionMode: "accept-edits" | "auto" | "full" | undefined;
+    directEditOnly: boolean;
   }> {
     const taskId =
       readNonEmptyString(runInput.usageContext.taskId) ??
@@ -1127,6 +1154,7 @@ export function createBbRuntimeAdapter(
       reasoningLevel: explicitReasoning,
       serviceTier: explicitServiceTier,
       permissionMode,
+      directEditOnly: Boolean(selection?.directEditOnly),
     };
   }
 
@@ -1136,6 +1164,8 @@ export function createBbRuntimeAdapter(
     taskCtx: TaskThreadContext;
     providerInfo: ProviderInfo;
     marker: string;
+    workflowKind: string;
+    directEditOnly?: boolean;
   }): Promise<PromptInputList> {
     let visibleText = input.runInput.prompt;
     const mentions: Extract<PromptInputList[number], { type: "text" }>["mentions"] = [];
@@ -1237,6 +1267,8 @@ export function createBbRuntimeAdapter(
     const agentOnlyText = buildAgentOnlyContextText({
       runInput: input.runInput,
       marker: input.marker,
+      workflowKind: input.workflowKind,
+      directEditOnly: input.directEditOnly,
       skillFallback,
     });
 
@@ -2304,6 +2336,8 @@ export function createBbRuntimeAdapter(
       taskCtx: ctx.taskCtx,
       providerInfo: ctx.providerInfo,
       marker,
+      workflowKind: ctx.workflowKind,
+      directEditOnly: ctx.directEditOnly,
     });
 
     // 2. Determine whether `resume_if_available` can safely reuse an existing child thread

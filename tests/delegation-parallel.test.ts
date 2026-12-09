@@ -344,3 +344,13 @@ test('saving delegation preserves a dangling relative sibling link in the detach
   assert.match(await readFile(join(a, CONTEXT_PATH), 'utf8'), /model-a/);
   for (const dir of [dirA, dirB]) assert.equal(await readlink(join(dir, 'notes.md')), 'missing-note.md');
 });
+
+test('contextBlock includes Handoff rework/fix bypass so escalated fixers edit directly', () => {
+  const one = contextBlock({ mode: 'bb', providerId: 'codex', model: 'gpt-6.2-sol', reasoning: 'high' });
+  const par = contextBlock({ mode: 'bb', providerId: 'codex', model: 'gpt-6.2-sol', reasoning: 'high', parallel: 4 });
+  for (const text of [one, par]) {
+    assert.match(text, /REWORK REQUEST/);
+    assert.match(text, /ignore this delegation block/i);
+    assert.match(text, /never hand the work back to the base model/i);
+  }
+});

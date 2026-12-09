@@ -199,8 +199,8 @@ function PlanDocument({ code, status, message }: ExperimentalCodeFenceRendererPr
   </section>;
 }
 
-function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFile, compact = false, onOpenDetails, delegation = false, environmentId = null, inline = false }: {
-  threadId: string; initialTarget?: string; phase?: Phase; openFile?: ((path: string) => boolean) | null; compact?: boolean; onOpenDetails?: () => void; delegation?: boolean; environmentId?: string | null; inline?: boolean;
+function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFile, compact = false, onOpenDetails, delegation = false, environmentId = null, inline = false, listenBannerForm = false }: {
+  threadId: string; initialTarget?: string; phase?: Phase; openFile?: ((path: string) => boolean) | null; compact?: boolean; onOpenDetails?: () => void; delegation?: boolean; environmentId?: string | null; inline?: boolean; listenBannerForm?: boolean;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [target, setTarget] = useState(initialTarget);
@@ -241,6 +241,15 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const sendingRef = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => { setTarget(initialTarget); setNewTask(false); setShowCompleted(false); setInlineTasksOpen(false); setResearchOpen(false); setResearchTask(''); setResearchError(''); setScoutOpen(false); setScoutTask(''); setScoutError(''); setLocalPreparationVisible(null); }, [initialTarget, threadId]);
+  useEffect(() => {
+    if (!listenBannerForm) return;
+    return subscribeBannerForm(threadId, kind => {
+      if (kind === 'basic-explore') { setResearchOpen(true); setScoutOpen(false); }
+      else { setScoutOpen(true); setResearchOpen(false); }
+      setError('');
+      setNotice('');
+    });
+  }, [listenBannerForm, threadId]);
   // BB's shared query cache: cards with the same input share one read; tag invalidation refreshes it, nothing polls.
   // A new task reads without the finished plan and phase; the server answers selectionReset for a plan that is gone.
   const statusInput = newTask ? { threadId, target: '', phase: 'unknown' as Phase, newTask: true } : { threadId, target, phase };
@@ -3115,6 +3124,36 @@ function ContextBannerSummary({ threadId, isExpanded, onToggle, toggleRef }: Exp
     </button>
   );
 }
+type BannerFormKind = 'basic-explore' | 'scout';
+const pendingBannerForms = new Map<string, BannerFormKind>();
+const bannerFormListeners = new Map<string, Set<(kind: BannerFormKind) => void>>();
+function requestBannerForm(threadId: string, kind: BannerFormKind) {
+  const listeners = bannerFormListeners.get(threadId);
+  if (listeners && listeners.size > 0) {
+    pendingBannerForms.delete(threadId);
+    for (const listener of listeners) listener(kind);
+  } else {
+    pendingBannerForms.set(threadId, kind);
+  }
+}
+function subscribeBannerForm(threadId: string, listener: (kind: BannerFormKind) => void): () => void {
+  const pending = pendingBannerForms.get(threadId);
+  if (pending) {
+    pendingBannerForms.delete(threadId);
+    listener(pending);
+  }
+  let listeners = bannerFormListeners.get(threadId);
+  if (!listeners) {
+    listeners = new Set();
+    bannerFormListeners.set(threadId, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    listeners!.delete(listener);
+    if (listeners!.size === 0) bannerFormListeners.delete(threadId);
+  };
+}
+
 function ContextBannerAction({ threadId, isExpanded, onToggle }: ExperimentalThreadContextSegmentProps) {
   const query = useContextBannerStatus(threadId);
   const rpc = useRpc<typeof rpcContract>();
@@ -3138,6 +3177,7 @@ function ContextBannerAction({ threadId, isExpanded, onToggle }: ExperimentalThr
   async function runPrimary(action: Action) {
     if (!snapshot || sending || busy || !action.available) return;
     if (action.id === 'basic-explore' || action.id === 'scout') {
+      requestBannerForm(threadId, action.id);
       if (!isExpanded) onToggle();
       return;
     }
@@ -3201,7 +3241,7 @@ function ContextBannerDetails({ threadId, isExpanded, onToggle, collapseRef }: E
           Свернуть
         </Button>
       </div>
-      <WorkflowCard key={threadId} threadId={threadId} onOpenDetails={openDetails} />
+      <WorkflowCard key={threadId} threadId={threadId} onOpenDetails={openDetails} listenBannerForm />
     </div>
   );
 }

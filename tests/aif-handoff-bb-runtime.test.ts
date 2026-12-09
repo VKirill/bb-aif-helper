@@ -3190,3 +3190,150 @@ test("BbRuntimeAdapter wakes observeUntilDone immediately via subscribeThreadSet
   assert.ok(elapsedMs < 1500, `Expected settled wake before 5000ms poll interval, took ${elapsedMs}ms`);
   assert.ok(capturedLogs.some((l) => l.level === "debug" && l.line.includes("Woke child observer via experimental_thread.settled")));
 });
+
+test("Handoff direct-execution guard in agent-only context forbids re-delegation on rework/fix/directEditOnly and checkers, while leaving base pass-1 implementer open", async (t) => {
+  const { tmpRoot, sqlite } = setupTestEnv(t);
+  const spawnedInputs: Array<{ workflowKind: string; agentOnly: string }> = [];
+  const markers = new Map<string, string>();
+  let seq = 0;
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: {
+      commands: async () => ({
+        commands: [
+          {
+            source: "skill",
+            name: "aif-implement",
+            origin: "project",
+            description: "Implement plan",
+            argumentHint: null,
+          } as any,
+        ],
+      }),
+    },
+    threads: {
+      spawn: async (args) => {
+        seq += 1;
+        const childId = `thr_guard_${seq}`;
+        const agentBlock = (args.input ?? []).find((b: any) => b.visibility === "agent-only") as { text?: string } | undefined;
+        const agentOnly = String(agentBlock?.text ?? "");
+        const m = agentOnly.match(/\[aifh-call:([^\]]+)\]/);
+        markers.set(childId, m ? m[1]! : "");
+        spawnedInputs.push({
+          workflowKind: String((args.pluginMetadata as Record<string, unknown> | undefined)?.workflowKind ?? ""),
+          agentOnly,
+        });
+        return makeThreadResponse({
+          id: childId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_guard",
+          environmentId: "env_1",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_guard",
+          environmentId: "env_1",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      list: async () => [],
+      stop: async () => stopOk("idle"),
+      output: async () => ({ output: "Done" }),
+      events: {
+        list: async ({ threadId, afterSeq }) => {
+          const after = Number(afterSeq ?? 0);
+          const marker = markers.get(threadId) ?? "";
+          return [
+            evRequested(threadId, 1, { requestId: `req_${threadId}`, text: `[aifh-call:${marker}]` }),
+            evAccepted(threadId, 2, `req_${threadId}`, `turn_${threadId}`),
+            evAgentMessage(threadId, 3, `turn_${threadId}`, "Done"),
+            evTurnCompleted(threadId, 4, `turn_${threadId}`, "completed"),
+          ].filter((e) => e.seq > after);
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  let directFlag = false;
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    pollIntervalMs: 10,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_guard",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({
+      providerId: "codex",
+      model: "gpt-5.4",
+      directEditOnly: directFlag,
+    }),
+  });
+
+  // 1. Pass-1 implementer with directEditOnly=false and no REWORK REQUEST -> no forced direct-edit block
+  await adapter.run({
+    runtimeId: "codex",
+    providerId: "codex",
+    transport: RuntimeTransport.SDK,
+    projectRoot: tmpRoot,
+    workflowKind: "implementer",
+    prompt: "/aif-implement @.ai-factory/plans/demo.md",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_guard_1" },
+  });
+  assert.doesNotMatch(spawnedInputs[0]!.agentOnly, /Handoff direct execution/);
+
+  // 2. Rework implementer (REWORK REQUEST in prompt) -> direct-edit guard injected even if directFlag=false
+  await adapter.run({
+    runtimeId: "codex",
+    providerId: "codex",
+    transport: RuntimeTransport.SDK,
+    projectRoot: tmpRoot,
+    workflowKind: "implementer",
+    prompt: "/aif-implement @.ai-factory/plans/demo.md\n\nREWORK REQUEST — THIS IS THE PRIMARY TASK",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_guard_2" },
+  });
+  assert.match(spawnedInputs[1]!.agentOnly, /Handoff direct execution/);
+  assert.match(spawnedInputs[1]!.agentOnly, /do NOT follow code delegation instructions/);
+
+  // 3. Pass-1 implementer with directEditOnly=true (e.g. overridden coder model) -> direct-edit guard injected
+  directFlag = true;
+  await adapter.run({
+    runtimeId: "codex",
+    providerId: "codex",
+    transport: RuntimeTransport.SDK,
+    projectRoot: tmpRoot,
+    workflowKind: "implementer",
+    prompt: "/aif-implement @.ai-factory/plans/demo.md",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_guard_3" },
+  });
+  assert.match(spawnedInputs[2]!.agentOnly, /Handoff direct execution/);
+
+  // 4. Reviewer -> checker anti-re-delegation guard injected
+  directFlag = false;
+  await adapter.run({
+    runtimeId: "codex",
+    providerId: "codex",
+    transport: RuntimeTransport.SDK,
+    projectRoot: tmpRoot,
+    workflowKind: "reviewer",
+    prompt: "Review changes",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_guard_4" },
+  });
+  assert.match(spawnedInputs[3]!.agentOnly, /do NOT call `spawn-checker`/);
+});

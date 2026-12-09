@@ -453,6 +453,8 @@ export function contextBlock(c: Extract<DelegationChoice, { mode: 'bb' }>) {
 
 The project owner chose \`${modelSpec(c)}\` (BB provider/model?reasoning&tier) to write the code of plan tasks. The source of truth is \`.ai-factory.json\` → \`phases.implement\`; re-read it before each task. If it no longer has \`"agent": "bb"\`, implement tasks yourself as usual.
 
+If your own prompt is a Handoff rework/fix run (\`REWORK REQUEST\`, \`verify-fix\`) or explicitly says you are the Handoff coding/fixer worker that must edit code directly, ignore this delegation block and edit the files directly in this thread — never hand the work back to the base model in \`.ai-factory.json\`.
+
 You stay the coordinator: you own the plan, its checkboxes, verification and commits. Plan tasks run only on BB workers started by the commands below — never your own subagents (the Task or Agent tool, \`implement-worker\` or \`implement-coordinator\`), your own git worktrees or a branch built with \`commit-tree\`, even when AI Factory's skill or agent files suggest them or a BB step looks broken: then follow the failure rule at the end. Re-read this block before each task: after a context compaction your summary of it is not enough.
 
 For each plan task, instead of editing the code yourself:
