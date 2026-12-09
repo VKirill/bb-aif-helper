@@ -1464,13 +1464,15 @@ export async function createWorktree(input: {
           }
 
           if (existingPresent) {
-            const confirmedExistingOwner = existing.ready
-              ? Boolean(
-                  existing.dirIdentity &&
-                  (await matchesDirIdentity(existing.root, existing.dirIdentity)) &&
-                  ownerValue === pathKey,
-                )
-              : await confirmInterruptedOwnership(existing.root, existing);
+            // Only an attempt whose record still says ready: false may be wiped and recreated. A record that
+            // says ready: true without a matching ready marker contradicts itself: the copy may hold the
+            // worker's uncommitted files, so the directory is kept and the caller gets an error instead.
+            if (existing.ready) {
+              throw new Error(
+                `Копия ${existing.root} записана как готовая, но метки готовности нет: каталог оставлен без изменений, чтобы не потерять незакоммиченные файлы`,
+              );
+            }
+            const confirmedExistingOwner = await confirmInterruptedOwnership(existing.root, existing);
             if (!confirmedExistingOwner || !existing.dirIdentity) {
               throw new Error(`Копия ${existing.root} уже существует`);
             }
@@ -1624,11 +1626,16 @@ export async function removeWorktree(input: {
           throw new Error(`Копия ${input.root} не принадлежит pathKey ${pathKey}`);
         }
         targetRoot = path.resolve(record.root);
-      } else if (input.root) {
+      } else if (input.root && input.basePath) {
         targetRoot = path.resolve(input.root);
+      } else if (input.root) {
+        throw new Error(`Нет записи pathKey ${pathKey}: для удаления копии ${input.root} нужно указать и basePath, и root`);
       } else {
         return { removed: true };
       }
+      // Without a saved directory identity, git registration proves only what sits at the path now, not that
+      // it is this attempt's copy; such removal is allowed only for an explicit legacy { basePath, root } pair.
+      const explicitLegacyPair = Boolean(input.basePath && input.root);
 
       const expectedRepoDir = await expectedRepoDirForBasePath(targetBasePath);
       await assertDirectChildWorktreeRoot(targetRoot, expectedRepoDir);
@@ -1723,6 +1730,11 @@ export async function removeWorktree(input: {
         }
         if (confirmedOwner) confirmedIdentity = record.dirIdentity;
       } else {
+        if (!explicitLegacyPair) {
+          throw new Error(
+            `Не удалось подтвердить принадлежность копии ${targetRoot}: в записи pathKey нет идентификатора каталога; каталог оставлен без изменений, для удаления укажите basePath и root`,
+          );
+        }
         legacyOwned =
           reserveMarker === null &&
           await confirmLegacyWorktreeOwnership(targetRoot, targetBasePath);

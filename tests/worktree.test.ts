@@ -752,11 +752,29 @@ test('pathKey idempotency: reuses ready copy, serializes parallel attempts, recr
   // Idempotent second remove for missing pathKey
   assert.deepEqual(await removeWorktree({ pathKey: 'pk-serial-1' }), { removed: true });
 
-  // 3. Interrupted copy without ready marker is cleaned up and recreated on retry with the same pathKey
+  // 3a. A copy whose record says ready: true but whose ready marker is gone is never wiped on retry:
+  // the worker's uncommitted files survive and the retry reports the contradiction instead.
+  const { createHash } = await import('node:crypto');
   const interrupted = await createWorktree({ basePath: base, name: 'pk-interrupted', pathKey: 'pk-interrupted-1' });
   writeFileSync(path.join(interrupted.path, 'stale.txt'), 'stale\n');
   const readyMarkerPath = sh(interrupted.root, 'rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY);
   unlinkSync(readyMarkerPath);
+  await assert.rejects(
+    createWorktree({ basePath: base, name: 'pk-interrupted', pathKey: 'pk-interrupted-1' }),
+    /записана как готовая, но метки готовности нет/,
+  );
+  assert.equal(text(path.join(interrupted.path, 'stale.txt')), 'stale\n', 'uncommitted file survives the refused retry');
+  await assert.rejects(
+    createWorktree({ basePath: base, name: 'pk-interrupted', pathKey: 'pk-interrupted-1' }),
+    /записана как готовая, но метки готовности нет/,
+  );
+  assert.equal(text(path.join(interrupted.path, 'stale.txt')), 'stale\n', 'uncommitted file survives a second retry');
+
+  // 3b. Only a record that still says ready: false (an attempt that never completed) is wiped and recreated.
+  const interruptedRecordFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update('pk-interrupted-1').digest('hex')}.json`);
+  const interruptedRecord = JSON.parse(readFileSync(interruptedRecordFile, 'utf8')) as Record<string, unknown>;
+  assert.equal(interruptedRecord.ready, true);
+  writeFileSync(interruptedRecordFile, JSON.stringify({ ...interruptedRecord, ready: false }), 'utf8');
   const recreated = await createWorktree({ basePath: base, name: 'pk-interrupted', pathKey: 'pk-interrupted-1' });
   assert.equal(Boolean(recreated.reused), false);
   assert.equal(existsSync(path.join(recreated.path, 'stale.txt')), false);
@@ -1140,7 +1158,7 @@ test('review round 3 regressions: git lock preserves files, discard surfaces err
   writeFileSync(path.join(originalCopy.root, 'foreign-user-file.txt'), 'do-not-delete\n');
   // Ready record with missing markers: refuse both removeWorktree and createWorktree
   await assert.rejects(removeWorktree({ pathKey: pkReplaced }), /Не удалось подтвердить принадлежность/);
-  await assert.rejects(createWorktree({ basePath: base, name: 'replaced-wt', pathKey: pkReplaced }), /уже существует/);
+  await assert.rejects(createWorktree({ basePath: base, name: 'replaced-wt', pathKey: pkReplaced }), /записана как готовая, но метки готовности нет/);
   assert.equal(text(path.join(originalCopy.root, 'foreign-user-file.txt')), 'do-not-delete\n');
   // Interrupted record (ready: false) with non-empty foreign folder: refuse both removeWorktree and createWorktree
   const parsedReadyRecord = JSON.parse(savedReadyRecord) as Record<string, unknown>;
@@ -1711,12 +1729,38 @@ test('rework round 6 regressions: missing pathKey record refusal, unregistered r
   unlinkSync(pkNoIdFile);
   await assert.rejects(removeWorktree({ pathKey: pkNoIdRemove, root: noIdCopy.root, basePath: base }), /Не удалось подтвердить принадлежность/);
   assert.equal(existsSync(noIdCopy.root), true);
-  // Restore real git registration and ready:true record without dirIdentity -> git-confirmed legacy path succeeds
+  // Restore real git registration and ready:true record without dirIdentity: pathKey alone is refused even though
+  // git registers the path, because registration does not prove the directory belongs to this attempt.
   overwriteExisting(path.join(noIdCopy.root, '.git'), savedGitPtr);
   renameSync(asideGitDir, noIdGitDir);
   writeFileSync(pkNoIdFile, JSON.stringify(noIdRec), 'utf8');
-  assert.deepEqual(await removeWorktree({ pathKey: pkNoIdRemove }), { removed: true });
+  writeFileSync(path.join(noIdCopy.root, 'keep-noid.txt'), 'keep\n');
+  await assert.rejects(removeWorktree({ pathKey: pkNoIdRemove }), /нет идентификатора каталога/);
+  assert.equal(text(path.join(noIdCopy.root, 'keep-noid.txt')), 'keep\n', 'pathKey-only removal without dirIdentity leaves the copy intact');
+  // pathKey + root without basePath is not an explicit legacy pair either.
+  await assert.rejects(removeWorktree({ pathKey: pkNoIdRemove, root: noIdCopy.root }), /нет идентификатора каталога/);
+  assert.equal(existsSync(noIdCopy.root), true);
+  assert.equal(existsSync(pkNoIdFile), true);
+  // Explicit { basePath, root } pair -> git-confirmed legacy path succeeds
+  assert.deepEqual(await removeWorktree({ pathKey: pkNoIdRemove, basePath: base, root: noIdCopy.root }), { removed: true });
   assert.equal(existsSync(noIdCopy.root), false);
   assert.equal(existsSync(pkNoIdFile), false);
   rmSync(fakeGitRepo, { recursive: true, force: true });
+
+  // 9. A foreign linked worktree registered later at the attempt's old path, without plugin markers, is never
+  // adopted by a pathKey-only removal whose record lacks dirIdentity.
+  const pkForeignReuse = 'pk-noid-foreign';
+  const pkForeignReuseFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkForeignReuse).digest('hex')}.json`);
+  const foreignReuseCopy = await createWorktree({ basePath: base, name: 'noid-foreign-wt', pathKey: pkForeignReuse });
+  const foreignReuseRec = JSON.parse(readFileSync(pkForeignReuseFile, 'utf8')) as Record<string, unknown>;
+  const { dirIdentity: _dropForeignId, ...foreignReuseNoId } = foreignReuseRec;
+  sh(r6Repo, 'worktree', 'remove', '--force', foreignReuseCopy.root);
+  assert.equal(existsSync(foreignReuseCopy.root), false);
+  sh(r6Repo, 'worktree', 'add', '-q', '--detach', foreignReuseCopy.root, 'HEAD');
+  writeFileSync(path.join(foreignReuseCopy.root, 'foreign-work.txt'), 'someone else\n');
+  writeFileSync(pkForeignReuseFile, JSON.stringify(foreignReuseNoId), 'utf8');
+  await assert.rejects(removeWorktree({ pathKey: pkForeignReuse }), /нет идентификатора каталога/);
+  assert.equal(text(path.join(foreignReuseCopy.root, 'foreign-work.txt')), 'someone else\n', 'foreign worktree survives');
+  unlinkSync(pkForeignReuseFile);
+  sh(r6Repo, 'worktree', 'remove', '--force', foreignReuseCopy.root);
 });
