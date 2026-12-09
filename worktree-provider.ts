@@ -42,9 +42,11 @@ export const worktreeInputs = z.object({
   // Copy the coordinator's uncommitted work into the copy as well (parallel workers): no checkpoint commit needed.
   seed: z.boolean().optional(),
 }).strict();
+// Same trimmed limits as `hostContract.removeWorktree.input`: a whitespace-only path must fail here, so a valid
+// `pathKey` still reaches the host on its own instead of the whole request failing at the RPC boundary.
 const resourceSchema = z.object({
-  basePath: z.string().min(1).max(4096),
-  root: z.string().min(1).max(4096),
+  basePath: z.string().trim().min(1).max(4096),
+  root: z.string().trim().min(1).max(4096),
 });
 
 type Log = { info(message: string): void; warn(message: string): void };
@@ -126,7 +128,7 @@ export function registerWorktreeProvider(
     async remove(context) {
       const resource = resourceSchema.safeParse(context.resource);
       const rawPathKey = context.pathKey;
-      if (typeof rawPathKey === 'string' && !rawPathKey.trim()) {
+      if (typeof rawPathKey === 'string' && (!rawPathKey.trim() || rawPathKey.trim().length > 500)) {
         bb.log.warn(
           `aif-chat: worktree remove failed pathKey=empty hostId=${context.hostId ?? 'null'} cleanup=failed reason=empty-pathKey`,
         );

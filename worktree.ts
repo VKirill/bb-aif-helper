@@ -835,12 +835,9 @@ async function unregisterAfterRemoval(
     await unregisterWorktreePath(await resolveCanonicalPath(common), targetRoot, options.gitAdminDir);
     return;
   }
-  if (options.gitCommonDir) {
-    // The saved git folder no longer exists and the section folder is gone: the repository that held the
-    // registration is gone, so no registration of this copy can remain.
-    return;
-  }
-
+  // Neither the saved git folder nor the section folder is reachable. A deleted repository and a disk that is only
+  // offline look the same here, and in the second case the registration and its lock come back with the disk.
+  // A missing copy folder does not prove the registration is gone, so a pathKey record stays for a retry.
   if (options.hasRecord) {
     throw new Error(
       `Не удалось проверить регистрацию копии ${targetRoot}: исходная папка и gitCommonDir недоступны, запись оставлена для повтора`,

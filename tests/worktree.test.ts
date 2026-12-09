@@ -2074,3 +2074,48 @@ test('rework round 8 regressions: locked cleanup without .git or basePath, unreg
     assert.equal(registered(r8CsRepo, upperCopy.root), false);
   });
 });
+
+test('rework round 9 regressions: a missing copy folder with an unreachable source repository keeps the pathKey record until git confirms the registration and lock are gone', async () => {
+  const { createHash } = await import('node:crypto');
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
+  const norm = (p: string) => {
+    const resolved = path.resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const registered = (repoRoot: string, wtRoot: string) => sh(repoRoot, 'worktree', 'list', '--porcelain')
+    .split(/\r?\n/)
+    .filter(line => line.startsWith('worktree '))
+    .some(line => norm(line.slice('worktree '.length)) === norm(wtRoot));
+
+  const r9Repo = path.join(sandbox, 'r9-offline-repo');
+  mkdirSync(path.join(r9Repo, 'sub'), { recursive: true });
+  writeFileSync(path.join(r9Repo, 'sub', 'a.txt'), 'v1\n');
+  sh(r9Repo, 'init', '-q'); sh(r9Repo, 'add', '-A'); sh(r9Repo, 'commit', '-qm', 'c1');
+  const base = path.join(r9Repo, 'sub');
+  const key = 'pk-r9-source-offline';
+  const recordFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(key).digest('hex')}.json`);
+
+  const copy = await createWorktree({ basePath: base, name: 'r9-offline', pathKey: key });
+  sh(r9Repo, 'worktree', 'lock', '--reason', 'kept', copy.root);
+  // The copy folder is gone, and the disk that holds the source repository (base and git folder) is unmounted.
+  const copyAside = path.join(sandbox, 'r9-offline-copy-aside');
+  renameSync(copy.root, copyAside);
+  const repoAside = path.join(sandbox, 'r9-offline-repo-aside');
+  renameSync(r9Repo, repoAside);
+
+  await assert.rejects(removeWorktree({ pathKey: key }), /недоступны, запись оставлена для повтора/);
+  assert.equal(existsSync(recordFile), true, 'the pathKey record stays while the source repository is unreachable');
+  await assert.rejects(removeWorktree({ pathKey: key }), /недоступны/, 'a retry while offline still fails');
+  assert.equal(existsSync(recordFile), true);
+
+  // The disk comes back with the registration and its lock: cleanup must now see the lock, not report success.
+  renameSync(repoAside, r9Repo);
+  assert.equal(registered(r9Repo, copy.root), true, 'the registration came back with the disk');
+  await assert.rejects(removeWorktree({ pathKey: key }), /заблокирована в git/);
+  assert.equal(existsSync(recordFile), true);
+  sh(r9Repo, 'worktree', 'unlock', copy.root);
+  assert.deepEqual(await removeWorktree({ pathKey: key }), { removed: true });
+  assert.equal(existsSync(recordFile), false);
+  assert.equal(registered(r9Repo, copy.root), false);
+  rmSync(copyAside, { recursive: true, force: true });
+});

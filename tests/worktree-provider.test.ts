@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { registerWorktreeProvider, WORKTREE_PROVIDER_ID } from '../worktree-provider.ts';
+import { hostContract } from '../contract.ts';
 
 type Host = Parameters<typeof registerWorktreeProvider>[1];
 const signal = new AbortController().signal;
@@ -300,6 +301,32 @@ test('provider.remove returns failed when hostId is null and pathKey is present 
     assert.deepEqual(emptyRoot, { status: 'removed' });
     assert.deepEqual(calls, [{ method: 'removeWorktree', input: { pathKey: 'pk_empty_root' }, hostId: 'host_1' }]);
     assert.ok(warns.some(line => line.includes('pathKey=pk_empty_root') && line.includes('invalid-resource')));
+
+    // Whitespace-only root (or basePath) would be rejected by the host contract after trim(): send only the pathKey
+    const blankRoot = await provider.remove(
+      removeContext({ hostId: 'host_1', pathKey: 'pk_blank_root', resource: { basePath: '/repo', root: '   ' } }) as never,
+    );
+    assert.deepEqual(blankRoot, { status: 'removed' });
+    const blankBase = await provider.remove(
+      removeContext({ hostId: 'host_1', pathKey: 'pk_blank_base', resource: { basePath: ' \t ', root: '/r/wt' } }) as never,
+    );
+    assert.deepEqual(blankBase, { status: 'removed' });
+    assert.deepEqual(calls.slice(1), [
+      { method: 'removeWorktree', input: { pathKey: 'pk_blank_root' }, hostId: 'host_1' },
+      { method: 'removeWorktree', input: { pathKey: 'pk_blank_base' }, hostId: 'host_1' },
+    ]);
+    for (const call of calls) assert.equal(hostContract.removeWorktree.input.safeParse(call.input).success, true);
+    assert.ok(warns.some(line => line.includes('pathKey=pk_blank_root') && line.includes('invalid-resource')));
+
+    // Padded paths are sent trimmed, so the host receives exactly what its contract accepts
+    const padded = await provider.remove(
+      removeContext({ hostId: 'host_1', pathKey: ' pk_padded ', resource: { basePath: ' /repo ', root: ' /r/wt ' } }) as never,
+    );
+    assert.deepEqual(padded, { status: 'removed' });
+    assert.deepEqual(calls.at(-1), {
+      method: 'removeWorktree', input: { basePath: '/repo', root: '/r/wt', pathKey: 'pk_padded' }, hostId: 'host_1',
+    });
+    calls.length = 1;
 
     // Whitespace-only pathKey must fail instead of falling back to legacy resource removal
     const blankKey = await provider.remove(
