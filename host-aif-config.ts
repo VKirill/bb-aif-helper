@@ -13,6 +13,25 @@ import {
 
 const exec = promisify(execFile);
 const CONFIG_REL = '.ai-factory/config.yaml';
+const writeQueues = new Map<string, Promise<unknown>>();
+
+function physicalConfigLockKey(configPath: string): string {
+  const resolved = path.resolve(configPath);
+  return (process.platform === 'win32' || process.platform === 'darwin')
+    ? resolved.toLowerCase()
+    : resolved;
+}
+
+async function serializeConfigWrite<T>(configPath: string, fn: () => Promise<T>): Promise<T> {
+  const key = physicalConfigLockKey(configPath);
+  const current = (writeQueues.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
+  writeQueues.set(key, current);
+  try {
+    return await current;
+  } finally {
+    if (writeQueues.get(key) === current) writeQueues.delete(key);
+  }
+}
 
 async function gitExitCode(root: string, args: string[]): Promise<number | null> {
   try {
@@ -108,27 +127,30 @@ export async function writeAifProjectConfigHost(
   patch: AifProjectConfigPatch,
 ): Promise<AifProjectConfigHostResult> {
   const { root, configPath } = await resolveSafeConfigPath(rawRoot);
-  const aifDir = path.dirname(configPath);
-  await mkdir(aifDir, { recursive: true });
+  return serializeConfigWrite(configPath, async () => {
+    const verified = await resolveSafeConfigPath(root);
+    const aifDir = path.dirname(verified.configPath);
+    await mkdir(aifDir, { recursive: true });
 
-  let current = '';
-  try {
-    current = await readFile(configPath, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+    let current = '';
+    try {
+      current = await readFile(verified.configPath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
+    }
+
+    const next = applyAifConfigYamlPatch(current, patch);
+    const tmp = path.join(aifDir, `.config.yaml.${randomUUID()}.tmp`);
+    try {
+      await writeFile(tmp, next, 'utf8');
+      await rename(tmp, verified.configPath);
+    } catch (error) {
+      await unlink(tmp).catch(() => {});
       throw error;
     }
-  }
 
-  const next = applyAifConfigYamlPatch(current, patch);
-  const tmp = path.join(aifDir, `.config.yaml.${randomUUID()}.tmp`);
-  try {
-    await writeFile(tmp, next, 'utf8');
-    await rename(tmp, configPath);
-  } catch (error) {
-    await unlink(tmp).catch(() => {});
-    throw error;
-  }
-
-  return readAifProjectConfigHost(root);
+    return readAifProjectConfigHost(verified.root);
+  });
 }

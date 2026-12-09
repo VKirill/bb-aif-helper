@@ -406,4 +406,23 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
         dirtyFiles: parsePorcelainDirtyFiles(input.projectRoot),
       };
     }),
+
+  hwaGitChangedFiles: (input) =>
+    runGuarded("hwaGitChangedFiles", () => {
+      assertAbsoluteProjectRoot(input.projectRoot);
+      if (!isGitRepo(input.projectRoot)) {
+        return [];
+      }
+      const stdout = execFileSync(
+        "git",
+        ["diff", "--name-only", "-z", input.baseSha, input.headSha],
+        {
+          cwd: input.projectRoot,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          timeout: GIT_STATUS_TIMEOUT_MS,
+        },
+      );
+      return stdout.split("\0").filter(Boolean);
+    }),
 };

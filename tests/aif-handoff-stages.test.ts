@@ -721,6 +721,204 @@ test("runImplementer restores feature branch and detects missing branch or mid-r
   );
 });
 
+test("runImplementer checklist sync refuses to mark tasks requiring a new test as [x] when only existing tests were run", async (t) => {
+  let repoRef = "";
+  const { project, projectRoot } = setupStageEnv(
+    t,
+    [
+      // Case 1 (RU): implementer only ran existing tests (empty diff), sync agent tries to check [x]
+      { type: "ok", text: "Запустил существующие smoke-тесты — все прошли успешно." },
+      {
+        type: "ok",
+        text: "## План\n- [x] Task 1: Добавить smoke-тест для экспорта и запустить существующие",
+      },
+      // Case 2 (EN, requirement only in task.description): empty diff + sync agent tries to check [x]
+      { type: "ok", text: "Existing smoke tests passed (4/4)." },
+      { type: "ok", text: "## Plan\n- [x] Task 1: Export endpoint coverage" },
+      // Case 3 (Partial plan): Task 1 edits src/export.ts, Task 2 requires new smoke test -> only Task 1 may flip to [x]
+      {
+        type: "ok",
+        text: "Updated src/export.ts and ran existing smoke tests (all passed).",
+        onTurn: () => {
+          fs.mkdirSync(path.join(repoRef, "src"), { recursive: true });
+          fs.writeFileSync(path.join(repoRef, "src", "export.ts"), "export const ok = true;\n", "utf8");
+        },
+      },
+      {
+        type: "ok",
+        text: "## Plan\n- [x] Task 1: Fix export header in src/export.ts\n- [x] Task 2: Add smoke test for export and run existing smoke tests",
+      },
+      // Case 4 (Positive control — untracked new smoke test created on disk): [x] allowed
+      {
+        type: "ok",
+        text: "Created tests/export.smoke.test.ts and ran smoke tests.",
+        onTurn: () => {
+          fs.mkdirSync(path.join(repoRef, "tests"), { recursive: true });
+          fs.writeFileSync(
+            path.join(repoRef, "tests", "export.smoke.test.ts"),
+            "export const smoke = true;\n",
+            "utf8",
+          );
+        },
+      },
+      { type: "ok", text: "## Plan\n- [x] Task 1: Export endpoint coverage" },
+      // Case 5 (Positive control — committed new test file so working tree is clean): [x] allowed
+      {
+        type: "ok",
+        text: "Committed tests/export-committed.smoke.test.ts and ran smoke tests.",
+        onTurn: () => {
+          fs.mkdirSync(path.join(repoRef, "tests"), { recursive: true });
+          fs.writeFileSync(
+            path.join(repoRef, "tests", "export-committed.smoke.test.ts"),
+            "export const committedSmoke = true;\n",
+            "utf8",
+          );
+          runGit(repoRef, ["add", "tests/export-committed.smoke.test.ts"]);
+          runGit(repoRef, ["commit", "-m", "test: add export smoke test", "--no-verify"]);
+        },
+      },
+      { type: "ok", text: "## Plan\n- [x] Task 1: Export endpoint coverage" },
+      // Case 6 (Positive control — read-only verification task with empty diff): [x] allowed
+      { type: "ok", text: "Existing smoke tests passed (4/4)." },
+      { type: "ok", text: "## Plan\n- [x] Task 1: Run existing smoke tests for the export endpoint" },
+    ],
+    { gitRepo: true },
+  );
+  repoRef = projectRoot;
+
+  // Case 1 (RU)
+  const ruTask = await createTask({
+    projectId: project.id,
+    title: "Smoke-тест для экспорта",
+    description: "Добавить smoke-тест для экспорта и запустить существующие",
+    planPath: ".ai-factory/PLAN_RU_SMOKE.md",
+  });
+  assert.ok(ruTask);
+  setTaskFields(ruTask.id, {
+    plan: "## План\n- [ ] Task 1: Добавить smoke-тест для экспорта и запустить существующие",
+  });
+  await runImplementer(ruTask.id, projectRoot);
+  const ruRow = findTaskById(ruTask.id);
+  assert.ok(
+    ruRow?.plan?.includes("- [ ] Task 1: Добавить smoke-тест для экспорта и запустить существующие"),
+    `Expected Russian test-creation item to remain unchecked, got:\n${ruRow?.plan}`,
+  );
+  assert.equal(ruRow?.plan?.includes("- [x] Task 1:"), false);
+  assert.ok(
+    ruRow?.implementationLog?.includes("kept item(s) unchecked without required new test changes"),
+  );
+  const ruPlanOnDisk = fs.readFileSync(path.join(projectRoot, ".ai-factory/PLAN_RU_SMOKE.md"), "utf8");
+  assert.ok(ruPlanOnDisk.includes("- [ ] Task 1:"));
+
+  // Case 2 (EN, requirement only in task.description)
+  const enDescTask = await createTask({
+    projectId: project.id,
+    title: "Export endpoint coverage",
+    description: "Add a new smoke test for the export endpoint, then run existing smoke tests",
+    planPath: ".ai-factory/PLAN_EN_DESC.md",
+  });
+  assert.ok(enDescTask);
+  setTaskFields(enDescTask.id, {
+    plan: "## Plan\n- [ ] Task 1: Export endpoint coverage",
+  });
+  await runImplementer(enDescTask.id, projectRoot);
+  const enDescRow = findTaskById(enDescTask.id);
+  assert.ok(enDescRow?.plan?.includes("- [ ] Task 1: Export endpoint coverage"));
+  assert.equal(enDescRow?.plan?.includes("- [x] Task 1:"), false);
+
+  // Case 3 (Partial plan: code change without test file keeps test task unchecked)
+  const partialTask = await createTask({
+    projectId: project.id,
+    title: "Export fix and smoke test",
+    description: "Fix export header and add smoke test for export",
+    planPath: ".ai-factory/PLAN_PARTIAL.md",
+  });
+  assert.ok(partialTask);
+  setTaskFields(partialTask.id, {
+    plan: "## Plan\n- [ ] Task 1: Fix export header in src/export.ts\n- [ ] Task 2: Add smoke test for export and run existing smoke tests",
+  });
+  await runImplementer(partialTask.id, projectRoot);
+  const partialRow = findTaskById(partialTask.id);
+  assert.ok(partialRow?.plan?.includes("- [x] Task 1: Fix export header in src/export.ts"));
+  assert.ok(
+    partialRow?.plan?.includes(
+      "- [ ] Task 2: Add smoke test for export and run existing smoke tests",
+    ),
+  );
+
+  // Case 4 (Positive control: new untracked smoke test created)
+  const createdTask = await createTask({
+    projectId: project.id,
+    title: "Export endpoint coverage",
+    description: "Add a new smoke test for the export endpoint, then run existing smoke tests",
+    planPath: ".ai-factory/PLAN_CREATED.md",
+  });
+  assert.ok(createdTask);
+  setTaskFields(createdTask.id, {
+    plan: "## Plan\n- [ ] Task 1: Export endpoint coverage",
+  });
+  await runImplementer(createdTask.id, projectRoot);
+  const createdRow = findTaskById(createdTask.id);
+  assert.ok(createdRow?.plan?.includes("- [x] Task 1: Export endpoint coverage"));
+
+  // Clean untracked files before Case 5
+  runGit(projectRoot, ["clean", "-fd", "src", "tests"]);
+
+  // Case 5 (Positive control: committed smoke test, clean worktree)
+  const committedTask = await createTask({
+    projectId: project.id,
+    title: "Export endpoint coverage",
+    description: "Add a new smoke test for the export endpoint, then run existing smoke tests",
+    planPath: ".ai-factory/PLAN_COMMITTED.md",
+  });
+  assert.ok(committedTask);
+  setTaskFields(committedTask.id, {
+    plan: "## Plan\n- [ ] Task 1: Export endpoint coverage",
+  });
+  await runImplementer(committedTask.id, projectRoot);
+  const committedRow = findTaskById(committedTask.id);
+  assert.ok(committedRow?.plan?.includes("- [x] Task 1: Export endpoint coverage"));
+
+  // Case 6 (Positive control: pure verification task with empty diff)
+  const verifyOnlyTask = await createTask({
+    projectId: project.id,
+    title: "Export verification",
+    description: "Run existing smoke tests for the export endpoint",
+    planPath: ".ai-factory/PLAN_VERIFY_ONLY.md",
+  });
+  assert.ok(verifyOnlyTask);
+  setTaskFields(verifyOnlyTask.id, {
+    plan: "## Plan\n- [ ] Task 1: Run existing smoke tests for the export endpoint",
+  });
+  await runImplementer(verifyOnlyTask.id, projectRoot);
+  const verifyOnlyRow = findTaskById(verifyOnlyTask.id);
+  assert.ok(
+    verifyOnlyRow?.plan?.includes("- [x] Task 1: Run existing smoke tests for the export endpoint"),
+  );
+});
+
+test("runImplementer checklist sync also guards test-creation tasks in non-git workspaces", async (t) => {
+  const { project, projectRoot } = setupStageEnv(t, [
+    { type: "ok", text: "Ran existing smoke tests: all passed." },
+    { type: "ok", text: "## Plan\n- [x] Task 1: Export endpoint coverage" },
+  ]);
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Export endpoint coverage",
+    description: "Add a new smoke test for the export endpoint, then run existing smoke tests",
+    planPath: ".ai-factory/PLAN_NONGIT.md",
+  });
+  assert.ok(task);
+  setTaskFields(task.id, {
+    plan: "## Plan\n- [ ] Task 1: Export endpoint coverage",
+  });
+  await runImplementer(task.id, projectRoot);
+  const row = findTaskById(task.id);
+  assert.ok(row?.plan?.includes("- [ ] Task 1: Export endpoint coverage"));
+  assert.equal(row?.plan?.includes("- [x] Task 1:"), false);
+});
+
 // ---------------------------------------------------------------------------
 // verifier.ts
 // ---------------------------------------------------------------------------

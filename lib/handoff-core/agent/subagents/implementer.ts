@@ -1,5 +1,16 @@
 import { existsSync, readFileSync } from "../../seam/host-fs.js";
+import {
+  getChangedFilesBetween,
+  getGitStatus,
+  type HwaGitStatus,
+} from "../../seam/host-git.js";
 import { resolve } from "../../seam/host-path.js";
+import {
+  computeWorkspaceChangeEvidence,
+  enforceChecklistSyncEvidence,
+  formatWorkspaceChangeEvidenceForPrompt,
+  type WorkspaceChangeEvidence,
+} from "../../seam/checklist-sync-guard.js";
 import {
   findProjectById,
   findTaskById,
@@ -111,11 +122,37 @@ function getChecklistProgress(planText: string | null): {
   };
 }
 
+async function safeGetGitStatus(projectRoot: string): Promise<HwaGitStatus | null> {
+  try {
+    return await getGitStatus(projectRoot);
+  } catch (err) {
+    log.warn({ projectRoot, err }, "Failed to read git status for checklist sync evidence");
+    return null;
+  }
+}
+
+async function safeGetChangedFilesBetween(
+  projectRoot: string,
+  baseSha: string,
+  headSha: string,
+): Promise<string[]> {
+  try {
+    return await getChangedFilesBetween(projectRoot, baseSha, headSha);
+  } catch (err) {
+    log.warn(
+      { projectRoot, baseSha, headSha, err },
+      "Failed to list committed files for checklist sync evidence",
+    );
+    return [];
+  }
+}
+
 async function runChecklistSyncQuery(input: {
   task: TaskRow;
   projectRoot: string;
   planText: string;
   implementationResult: string;
+  workspaceEvidence: WorkspaceChangeEvidence;
 }): Promise<string> {
   const prompt = `You are finalizing task checklist state in a markdown implementation plan.
 
@@ -124,6 +161,9 @@ ${input.task.title}
 
 TASK DESCRIPTION:
 ${input.task.description}
+
+WORKSPACE CHANGE EVIDENCE:
+${formatWorkspaceChangeEvidenceForPrompt(input.workspaceEvidence)}
 
 IMPLEMENTATION RESULT LOG (source of truth for what was done):
 ${input.implementationResult}
@@ -139,7 +179,8 @@ Requirements:
 3) Do not rewrite structure, titles, ordering, prose, or dependencies.
 4) Preserve all unchecked tasks that are not completed yet.
 5) Output markdown only.
-6) Do not use tools or subagents.`;
+6) Do not use tools or subagents.
+7) Do not mark a task requiring new tests as "[x]" unless new or modified test files are present; reporting that existing tests passed is not sufficient.`;
 
   const workflowSpec = createRuntimeWorkflowSpec({
     workflowKind: "implementer_checklist_sync",
@@ -365,6 +406,8 @@ Execution rules:
     },
   });
 
+  const gitStatusBefore = await safeGetGitStatus(projectRoot);
+
   const { resultText } = await executeSubagentQuery({
     taskId,
     projectRoot,
@@ -392,7 +435,27 @@ Execution rules:
     throw new Error("Implementer blocked by permissions");
   }
 
-  let syncedPlan = (await readCanonicalPlan(task, projectRoot)) ?? task.plan;
+  const gitStatusAfter = await safeGetGitStatus(projectRoot);
+  const committedFiles =
+    gitStatusBefore?.isRepo &&
+    gitStatusAfter?.isRepo &&
+    gitStatusBefore.headSha &&
+    gitStatusAfter.headSha &&
+    gitStatusBefore.headSha !== gitStatusAfter.headSha
+      ? await safeGetChangedFilesBetween(
+          projectRoot,
+          gitStatusBefore.headSha,
+          gitStatusAfter.headSha,
+        )
+      : [];
+  const workspaceEvidence = computeWorkspaceChangeEvidence(
+    gitStatusBefore,
+    gitStatusAfter,
+    committedFiles,
+  );
+
+  const beforeSyncPlan = (await readCanonicalPlan(task, projectRoot)) ?? task.plan;
+  let syncedPlan = beforeSyncPlan;
   let checklistAutoSynced = false;
   const checklistBeforeSync = getChecklistProgress(syncedPlan);
 
@@ -406,6 +469,7 @@ Execution rules:
       projectRoot,
       planText: syncedPlan,
       implementationResult: finalResultText,
+      workspaceEvidence,
     });
     if (looksLikeFullPlanUpdate(syncedPlan, repairedPlan)) {
       syncedPlan = repairedPlan;
@@ -414,6 +478,34 @@ Execution rules:
       log.warn(
         { taskId },
         "Checklist auto-sync returned non-plan-like response, keeping original plan",
+      );
+    }
+  }
+
+  let blockedChecklistItems: string[] = [];
+  if (selectedPlan && syncedPlan) {
+    const guardResult = enforceChecklistSyncEvidence({
+      previousPlan: selectedPlan,
+      candidatePlan: syncedPlan,
+      taskTitle: task.title,
+      taskDescription: task.description,
+      implementationResult: finalResultText,
+      workspaceEvidence,
+    });
+    if (guardResult.blockedItems.length > 0) {
+      syncedPlan = guardResult.plan;
+      blockedChecklistItems = guardResult.blockedItems;
+      if (syncedPlan === beforeSyncPlan) {
+        checklistAutoSynced = false;
+      }
+      log.warn(
+        {
+          taskId,
+          blockedChecklistItems,
+          changedFiles: workspaceEvidence.changedFiles,
+          changedTestFiles: workspaceEvidence.changedTestFiles,
+        },
+        "Checklist sync guard kept task item(s) unchecked because required new test evidence was missing",
       );
     }
   }
@@ -440,6 +532,11 @@ Execution rules:
   const finalResultNotes: string[] = [];
   if (checklistAutoSynced) {
     finalResultNotes.push("[note] Plan checklist auto-synced after implementation.");
+  }
+  if (blockedChecklistItems.length > 0) {
+    finalResultNotes.push(
+      `[warning] Checklist sync kept item(s) unchecked without required new test changes: ${blockedChecklistItems.join("; ")}`,
+    );
   }
   if (checklistWarning) {
     finalResultNotes.push(checklistWarning);

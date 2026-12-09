@@ -151,3 +151,15 @@ export function buildTaskWorktreePath(
 export function getGitStatus(projectRoot: string): Promise<HwaGitStatus> {
   return callHost("hwaGitStatus", projectRoot, { projectRoot });
 }
+
+export function getChangedFilesBetween(
+  projectRoot: string,
+  baseSha: string,
+  headSha: string,
+): Promise<string[]> {
+  return callHost("hwaGitChangedFiles", projectRoot, {
+    projectRoot,
+    baseSha,
+    headSha,
+  });
+}

@@ -350,6 +350,17 @@ export const hwaHostContract = defineRpcContract({
     output: hwaResultSchema(hwaGitStatusSchema),
     experimental_retryable: true,
   },
+  hwaGitChangedFiles: {
+    input: z
+      .object({
+        projectRoot: pathSchema,
+        baseSha: z.string().min(1),
+        headSha: z.string().min(1),
+      })
+      .strict(),
+    output: hwaResultSchema(z.array(z.string())),
+    experimental_retryable: true,
+  },
 });
 
 export type HwaHostContract = typeof hwaHostContract;

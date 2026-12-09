@@ -58,6 +58,7 @@ const ASYNC_PROXY_FUNCTIONS = new Set([
   "ensureTaskWorktree",
   "buildTaskWorktreePath",
   "getGitStatus",
+  "getChangedFilesBetween",
   // seam/host-config.ts
   "getProjectConfig",
   // seam/host-plan-file.ts

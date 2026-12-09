@@ -4,7 +4,7 @@ import { frozenPluginMigrations } from './legacy-migrations.ts';
 import { z } from 'zod';
 import { hostContract, hostSignals, rpcContract, workspaceProbeSchema, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type HandoffModeView, type WorkflowModeView, type WorkspaceProbe } from './contract.ts';
 import { CHECKER_ROLES, DELEGATION_ROLES, checkerToggleSchema, delegationDefaultsSchema, modelSpec } from './model.ts';
-import { sameWorkspaceDir } from './workspace-path.ts';
+import { normalizeWorkspaceDir, sameWorkspaceDir } from './workspace-path.ts';
 import { childModel, type ChildModel } from './child-model.ts';
 import type { CheckerRole, CheckerToggle, DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from './delegation.ts';
 import { PLUGIN_SKILLS, cleanRpcObject, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, type CardRequest, type ChipScoringState, type HandoffRunView, type Snapshot, type Phase, type Suggestions } from './model.ts';
@@ -2268,23 +2268,26 @@ export default async function plugin(bb: BbPluginApi) {
       const activeHandoffLock = hasActiveHandoffRunOnCheckout(db, environment.hostId, environment.path);
       return cleanRpcObject({ ...result, activeHandoffLock });
     },
-    setAifProjectConfig: input => serial(`aif-config:${input.projectId ?? input.threadId ?? input.path ?? 'default'}`, async () => {
+    setAifProjectConfig: async input => {
       const target = await resolveTarget(input);
       const { environment } = target;
-      if (hasActiveHandoffRunOnCheckout(db, environment.hostId, environment.path)) {
-        throw new Error('Нельзя изменять .ai-factory/config.yaml во время активного цикла Handoff, чтобы не вызвать dirty_worktree.');
-      }
-      const result = await host.call('writeAifConfig', { root: environment.path, patch: input.patch }, { hostId: environment.hostId });
-      clearProjectConfigCache(environment.path);
-      cache.invalidate(key => key.includes(environment.path));
-      bb.rpc.experimental_invalidate([
-        'aif-project-config',
-        'handoff-settings',
-        ...(target.projectId ? [projectTag(target.projectId)] : []),
-        ...(target.threadId ? [threadTag(target.threadId)] : []),
-      ]);
-      return cleanRpcObject({ ...result, activeHandoffLock: false });
-    }),
+      const lockKey = `aif-config:${environment.hostId}:${normalizeWorkspaceDir(environment.path)}`;
+      return serial(lockKey, async () => {
+        if (hasActiveHandoffRunOnCheckout(db, environment.hostId, environment.path)) {
+          throw new Error('Нельзя изменять .ai-factory/config.yaml во время активного цикла Handoff, чтобы не вызвать dirty_worktree.');
+        }
+        const result = await host.call('writeAifConfig', { root: environment.path, patch: input.patch }, { hostId: environment.hostId });
+        clearProjectConfigCache(environment.path);
+        cache.invalidate(key => key.includes(environment.path));
+        bb.rpc.experimental_invalidate([
+          'aif-project-config',
+          'handoff-settings',
+          ...(target.projectId ? [projectTag(target.projectId)] : []),
+          ...(target.threadId ? [threadTag(target.threadId)] : []),
+        ]);
+        return cleanRpcObject({ ...result, activeHandoffLock: false });
+      });
+    },
     handoffStatus: async ({ threadId }) => cleanRpcObject(await getHandoffStatusView(threadId)),
     handoffTaskEvent: input => serial(`handoff-task:${input.threadId}`, async () => {
       const task = findTaskById(input.taskId);

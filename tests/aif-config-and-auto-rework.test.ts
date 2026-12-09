@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import plugin from '../server.ts';
 import {
   applyAifConfigYamlPatch,
   DEFAULT_AIF_PROJECT_CONFIG,
@@ -136,6 +138,132 @@ test('readAifProjectConfigHost and writeAifProjectConfigHost detect git tracking
     const trackedRead = await readAifProjectConfigHost(tmp);
     assert.equal(trackedRead.trackedInGit, true);
     assert.equal(trackedRead.gitIgnored, false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('concurrent writeAifProjectConfigHost calls on the same physical file preserve all patched fields', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'aif-config-concurrent-'));
+  const repoDir = path.join(tmp, 'workspace');
+  const aliasDir = path.join(tmp, 'workspace-link');
+  try {
+    mkdirSync(path.join(repoDir, '.ai-factory'), { recursive: true });
+    writeFileSync(path.join(repoDir, '.ai-factory/config.yaml'), SAMPLE_CONFIG_YAML, 'utf8');
+    let secondRoot = repoDir;
+    if (process.platform !== 'win32') {
+      symlinkSync(repoDir, aliasDir, 'dir');
+      secondRoot = aliasDir;
+    }
+
+    const [resA, resB] = await Promise.all([
+      writeAifProjectConfigHost(repoDir, { git: { base_branch: 'develop' } }),
+      writeAifProjectConfigHost(secondRoot, { language: { ui: 'en' } }),
+    ]);
+
+    assert.equal(resA.error, null);
+    assert.equal(resB.error, null);
+
+    const finalRead = await readAifProjectConfigHost(repoDir);
+    assert.equal(finalRead.config.git.base_branch, 'develop');
+    assert.equal(finalRead.config.language.ui, 'en');
+    assert.equal(finalRead.config.language.artifacts, 'ru');
+    assert.match(readFileSync(path.join(repoDir, '.ai-factory/config.yaml'), 'utf8'), /# Top comment preserved!/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('concurrent setAifProjectConfig RPC calls from different threads sharing a workspace serialize on one physical key and keep both changes', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'aif-config-rpc-race-'));
+  try {
+    mkdirSync(path.join(tmp, '.ai-factory'), { recursive: true });
+    writeFileSync(path.join(tmp, '.ai-factory/config.yaml'), SAMPLE_CONFIG_YAML, 'utf8');
+
+    const threadA = makeThreadResponse({
+      id: 'thr_cfg_a',
+      projectId: 'proj_cfg',
+      environmentId: 'env_cfg',
+      status: 'idle',
+      runtime: { displayStatus: 'idle' },
+    });
+    const threadB = makeThreadResponse({
+      id: 'thr_cfg_b',
+      projectId: 'proj_cfg',
+      environmentId: 'env_cfg',
+      status: 'idle',
+      runtime: { displayStatus: 'idle' },
+    });
+
+    let inFlightWrites = 0;
+    let maxConcurrentWrites = 0;
+    const h = createFakePluginHost({
+      pluginId: 'aif-chat',
+      agentSkillIds: ['aif-chat', 'aif-scout'],
+      experimental_hostEntry: true,
+      sdk: {
+        threads: {
+          get: async ({ threadId }: { threadId: string }) => (threadId === 'thr_cfg_a' ? threadA : threadB),
+          events: { list: async () => [] },
+          output: async () => ({ output: null }),
+          send: async () => ({}) as any,
+          interactions: { list: async () => [] as any },
+        },
+        environments: {
+          get: async () => ({
+            id: 'env_cfg',
+            projectId: 'proj_cfg',
+            path: tmp,
+            hostId: 'host_cfg',
+            status: 'ready',
+            lifecycle: { phase: 'active' },
+          }) as any,
+        },
+        projects: {
+          get: async () => ({
+            id: 'proj_cfg',
+            name: 'Cfg Project',
+            sources: [{ id: 'src_cfg', hostId: 'host_cfg', path: tmp }],
+          }) as any,
+        },
+      },
+      experimental_callHostRpc: async ({ method, input }: { method: string; input: any }) => {
+        if (method === 'readAifConfig') {
+          return readAifProjectConfigHost(input.root);
+        }
+        if (method === 'writeAifConfig') {
+          inFlightWrites += 1;
+          maxConcurrentWrites = Math.max(maxConcurrentWrites, inFlightWrites);
+          try {
+            // Artificial delay exposes any unsynchronized read-modify-write race across different threadIds.
+            await new Promise(resolve => setTimeout(resolve, 25));
+            return await writeAifProjectConfigHost(input.root, input.patch);
+          } finally {
+            inFlightWrites -= 1;
+          }
+        }
+        throw new Error(`Unexpected host RPC: ${method}`);
+      },
+    });
+
+    await plugin(h.bb);
+    try {
+      const rpc = h.harness.behavior.callRpc.bind(h.harness.behavior);
+      await Promise.all([
+        rpc('setAifProjectConfig', { threadId: 'thr_cfg_a', patch: { git: { base_branch: 'develop' } } }),
+        rpc('setAifProjectConfig', { threadId: 'thr_cfg_b', patch: { language: { ui: 'en' } } }),
+      ]);
+
+      assert.equal(maxConcurrentWrites, 1, 'server RPC queue must serialize writes to the same workspace across different threads');
+      const finalView = await rpc('aifProjectConfig', { threadId: 'thr_cfg_a' }) as any;
+      assert.equal(finalView.config.git.base_branch, 'develop');
+      assert.equal(finalView.config.language.ui, 'en');
+      const onDisk = await readAifProjectConfigHost(tmp);
+      assert.equal(onDisk.config.git.base_branch, 'develop');
+      assert.equal(onDisk.config.language.ui, 'en');
+    } finally {
+      await h.harness.lifecycle.dispose();
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
