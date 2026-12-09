@@ -43,6 +43,7 @@ import {
   type ProviderRateLimitState,
   type RuntimeCallRecord,
 } from "./call-journal.js";
+import { getProjectConfig } from "./host-config.js";
 import { writeHandoffLog } from "./log-sink.js";
 
 type ProviderInfo = Awaited<ReturnType<PluginBbSdk["providers"]["list"]>>[number];
@@ -755,6 +756,69 @@ function isThreadConfirmedStopped(
   );
   if (hasOwnedLiveQueue) return false;
   return true;
+}
+
+const HANDOFF_STAGE_LABELS_RU: Readonly<Record<string, string>> = {
+  explore: "Исследование",
+  grilling: "Исследование",
+  planner: "Планировщик",
+  "plan-checker": "Проверка плана",
+  improver: "Улучшение плана",
+  "fast-fix": "Быстрая правка",
+  implementer: "Код",
+  "implementer-rework": "Доработка",
+  rework: "Доработка",
+  implementer_checklist_sync: "Чеклист",
+  verifier: "Верификация",
+  "verify-fix": "Фикс",
+  reviewer: "Ревью",
+  "review-security": "Безопасность",
+  "security-sidecar": "Безопасность",
+  "review-gate": "Ревью-гейт",
+  commit: "Коммит",
+};
+
+const HANDOFF_STAGE_LABELS_EN: Readonly<Record<string, string>> = {
+  explore: "Explore",
+  grilling: "Explore",
+  planner: "Planner",
+  "plan-checker": "Plan Check",
+  improver: "Plan Improve",
+  "fast-fix": "Fast Fix",
+  implementer: "Code",
+  "implementer-rework": "Rework",
+  rework: "Rework",
+  implementer_checklist_sync: "Checklist",
+  verifier: "Verify",
+  "verify-fix": "Fix",
+  reviewer: "Review",
+  "review-security": "Security",
+  "security-sidecar": "Security",
+  "review-gate": "Review Gate",
+  commit: "Commit",
+};
+
+function compactModelLabel(model: string | null | undefined): string | null {
+  const trimmed = model?.trim();
+  if (!trimmed) return null;
+  const slash = trimmed.lastIndexOf("/");
+  const shortName = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  return shortName || trimmed;
+}
+
+export function formatHandoffChildTitle(input: {
+  workflowKind: string;
+  iteration: number;
+  model?: string | null;
+  artifactsLanguage?: string | null;
+}): string {
+  const lang = (input.artifactsLanguage ?? "en").trim().toLowerCase();
+  const isRu = lang === "ru" || lang.startsWith("ru-") || lang.startsWith("ru_");
+  const table = isRu ? HANDOFF_STAGE_LABELS_RU : HANDOFF_STAGE_LABELS_EN;
+  const stageLabel = table[input.workflowKind] ?? input.workflowKind;
+  const stageWithIter = input.iteration > 1 ? `${stageLabel} #${input.iteration}` : stageLabel;
+  const modelLabel = compactModelLabel(input.model);
+  return modelLabel ? `HOFF · ${stageWithIter} · ${modelLabel}` : `HOFF · ${stageWithIter}`;
 }
 
 export function createBbRuntimeAdapter(
@@ -2306,7 +2370,16 @@ export function createBbRuntimeAdapter(
         ...(ctx.serviceTier ? { serviceTier: "explicit" } : {}),
         ...(ctx.permissionMode ? { permissionMode: "explicit" } : {}),
       };
-      const title = `AIF ${ctx.workflowKind} · ${ctx.taskId.slice(0, 12)}`;
+      const projectRootForTitle = ctx.taskCtx.rootPath ?? runInput.projectRoot ?? runInput.cwd;
+      const projectCfg = projectRootForTitle
+        ? await getProjectConfig(projectRootForTitle).catch(() => null)
+        : null;
+      const title = formatHandoffChildTitle({
+        workflowKind: ctx.workflowKind,
+        iteration: call.iteration,
+        model: ctx.explicitModel ?? ctx.canonicalModel,
+        artifactsLanguage: projectCfg?.language.artifacts ?? null,
+      });
 
       let spawned: ThreadResponse;
       try {

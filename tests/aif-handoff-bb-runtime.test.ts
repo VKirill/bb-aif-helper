@@ -18,6 +18,7 @@ import type { RuntimeRegistryLogger } from "../lib/handoff-core/runtime/registry
 import { RuntimeTransport, UsageSource } from "../lib/handoff-core/runtime/types.ts";
 import {
   createBbRuntimeAdapter,
+  formatHandoffChildTitle,
   mapBbFailureToRuntimeError,
   type BbRuntimeSdk,
 } from "../lib/handoff-core/seam/bb-runtime-adapter.ts";
@@ -2351,4 +2352,23 @@ test("reduceCallEvents clears tentative foreign mark and records activity when B
   assert.equal(state.lastActivitySeq, 11);
   assert.equal(state.finalResultTurnId, "turn_real_1");
   assert.equal(state.finalResultText, "Plan written cleanly");
+});
+
+test("formatHandoffChildTitle uses HOFF prefix, artifacts language (ru/en), iteration > 1, and compact model", () => {
+  assert.equal(
+    formatHandoffChildTitle({ workflowKind: "planner", iteration: 1, model: "claude-opus-5-5", artifactsLanguage: "ru" }),
+    "HOFF · Планировщик · claude-opus-5-5",
+  );
+  assert.equal(
+    formatHandoffChildTitle({ workflowKind: "verify-fix", iteration: 2, model: "openai-codex/gpt-6.2-astra", artifactsLanguage: "ru" }),
+    "HOFF · Фикс #2 · gpt-6.2-astra",
+  );
+  assert.equal(
+    formatHandoffChildTitle({ workflowKind: "review-security", iteration: 1, model: "claude-opus-5-5", artifactsLanguage: "en" }),
+    "HOFF · Security · claude-opus-5-5",
+  );
+  assert.equal(
+    formatHandoffChildTitle({ workflowKind: "implementer", iteration: 1, model: null, artifactsLanguage: "ru" }),
+    "HOFF · Код",
+  );
 });
