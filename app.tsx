@@ -3197,41 +3197,79 @@ function WorkflowModeSection({ threadId, target, showHints = false }: { threadId
   const lock = useActionLock();
   const scopeInput = resolveSettingsInput(threadId, target);
   const query = experimental_useRpcQuery({ contract: rpcContract, method: 'workflowMode', input: scopeInput, enabled: !!(scopeInput.threadId || scopeInput.projectId) });
+  const handoffQuery = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: 'handoffMode',
+    input: cleanRpcObject({ threadId: threadId ?? '' }),
+    enabled: !!threadId,
+  });
   const [error, setError] = useState('');
+  const [confirmMode, setConfirmMode] = useState<WorkflowMode | null | undefined>(undefined);
   const data = query.data;
   if (!data) return null;
+  const liveHandoffMode = threadId ? handoffQuery.data?.mode : undefined;
+  const handoffRunning = liveHandoffMode === 'active' || liveHandoffMode === 'grilling';
   const scopeTitle = data.scopeLevel === 'section'
     ? (data.scopeLabel ? `Раздел «${data.scopeLabel}»` : 'Текущий раздел')
     : (data.scopeLabel ? `Проект «${data.scopeLabel}»` : 'Текущий проект');
   const modes: { value: WorkflowMode; label: string; hint: string }[] = [
     { value: 'off', label: 'Выкл', hint: 'обычный чат без автовыбора' },
     { value: 'aif', label: 'AI Factory', hint: 'ручное ведение задач (/aif-plan → /aif-implement)' },
-    { value: 'handoff', label: 'Handoff', hint: 'новые треды стартуют в Handoff' },
+    { value: 'handoff', label: 'Handoff', hint: threadId ? 'активен в этом треде; новые треды стартуют в Handoff' : 'новые треды стартуют в Handoff' },
   ];
-  async function choose(mode: WorkflowMode | null) {
+  async function applyMode(mode: WorkflowMode | null, stopActiveHandoff = false) {
     await lock.runLocked(`workflow-mode:${mode ?? 'inherit'}`, async () => {
       setError('');
       try {
-        await rpc.call('setWorkflowMode', cleanRpcObject({ ...scopeInput, mode }));
+        if (stopActiveHandoff && threadId) {
+          await rpc.call('stopHandoff', cleanRpcObject({
+            threadId,
+            toAif: mode === 'aif',
+            remember: true,
+          }));
+          if (mode !== 'aif') {
+            await rpc.call('setWorkflowMode', cleanRpcObject({ ...scopeInput, mode }));
+          }
+        } else {
+          await rpc.call('setWorkflowMode', cleanRpcObject({ ...scopeInput, mode }));
+        }
+        setConfirmMode(undefined);
         await query.refetch();
+        if (threadId) await handoffQuery.refetch();
       } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     });
+  }
+  function choose(mode: WorkflowMode | null) {
+    const nextEffective = mode === null ? data!.projectMode : mode;
+    if (threadId && handoffRunning && nextEffective !== 'handoff') {
+      setConfirmMode(mode);
+      return;
+    }
+    void applyMode(mode, false);
   }
   const activeShortHint = modes.find(m => m.value === data.mode)?.hint ?? '';
   const scopeLine = data.scopeLevel === 'section' && data.inherited
     ? `${scopeTitle} · наследуется от проекта (${modes.find(m => m.value === data.projectMode)?.label ?? data.projectMode})`
     : `${scopeTitle} · ${activeShortHint}`;
   const resetAction = data.scopeLevel === 'section' && !data.inherited
-    ? <button type="button" disabled={lock.busy} onClick={() => void choose(null)}
+    ? <button type="button" disabled={lock.busy} onClick={() => choose(null)}
         className="cursor-pointer text-xs font-medium text-primary hover:underline disabled:pointer-events-none disabled:opacity-50">Как в проекте</button>
     : undefined;
   return <Section label="Режим работы" title="Режим работы" aside={resetAction}>
     <SegmentedControl value={data.mode} translate="no"
       options={[{ value: 'off', label: 'Выкл' }, { value: 'aif', label: 'AI Factory' }, { value: 'handoff', label: 'Handoff' }]}
-      onChange={m => void choose(m)} ariaLabel="Режим работы по умолчанию" disabled={lock.busy} />
+      onChange={m => choose(m)} ariaLabel="Режим работы по умолчанию" disabled={lock.busy || liveHandoffMode === 'stopping'} />
     <p className="m-0 text-xs text-muted-foreground">{scopeLine}</p>
     {showHints && <p className="m-0 text-[11px] leading-snug text-primary/80">Режим запоминается для проекта или раздела и подставляется в новые треды.</p>}
     {error && <Callout tone="error" role="alert">{error}</Callout>}
+    {confirmMode !== undefined && <Dialog open onOpenChange={open => { if (!open) setConfirmMode(undefined); }}><DialogContent>
+      <DialogTitle>Остановить активный Handoff?</DialogTitle>
+      <p className="m-0 text-xs text-muted-foreground">В этом треде сейчас выполняется цикл Handoff. Остановить его и переключить режим?</p>
+      <DialogFooter>
+        <Button variant="outline" disabled={lock.busy} onClick={() => setConfirmMode(undefined)}>Продолжить Handoff</Button>
+        <Button disabled={lock.busy} onClick={() => void applyMode(confirmMode, true)}>Остановить и переключить</Button>
+      </DialogFooter>
+    </DialogContent></Dialog>}
   </Section>;
 }
 

@@ -455,22 +455,31 @@ test('setWorkflowMode in an open thread flags mid-thread AI Factory activation a
     assert.equal(aif.on, true);
     assert.equal(aif.needsActivation, true);
 
-    // Switching Settings to Handoff clears AI Factory activation card and preserves lastActiveMode='handoff' across Off.
+    // Switching Settings to Handoff clears AI Factory activation card, immediately arms Handoff on this thread,
+    // and preserves lastActiveMode='handoff' across Off.
     await rpc('setWorkflowMode', { threadId: 'thr_sync', mode: 'handoff' });
     aif = await rpc('aifMode', { threadId: 'thr_sync' }) as any;
     assert.equal(aif.on, false);
     assert.equal(aif.needsActivation, undefined);
+    const armedHandoff = await rpc('handoffMode', { threadId: 'thr_sync' }) as any;
+    assert.equal(armedHandoff.mode, 'armed');
+    assert.ok(armedHandoff.activation, 'setWorkflowMode(handoff) in an open thread must arm Handoff immediately');
 
     await rpc('setWorkflowMode', { threadId: 'thr_sync', mode: 'off' });
     const afterOff = await rpc('workflowMode', { threadId: 'thr_sync' }) as any;
     assert.equal(afterOff.mode, 'off');
     assert.equal(afterOff.lastActiveMode, 'handoff');
+    const disarmedAfterOff = await rpc('handoffMode', { threadId: 'thr_sync' }) as any;
+    assert.equal(disarmedAfterOff.mode, 'stopped');
 
-    // Switching Settings back to AI Factory re-flags needsActivation.
+    // Switching Handoff (armed) -> AI Factory disarms Handoff and re-flags needsActivation.
+    await rpc('setWorkflowMode', { threadId: 'thr_sync', mode: 'handoff' });
+    assert.equal((await rpc('handoffMode', { threadId: 'thr_sync' }) as any).mode, 'armed');
     await rpc('setWorkflowMode', { threadId: 'thr_sync', mode: 'aif' });
     aif = await rpc('aifMode', { threadId: 'thr_sync' }) as any;
     assert.equal(aif.on, true);
     assert.equal(aif.needsActivation, true);
+    assert.equal((await rpc('handoffMode', { threadId: 'thr_sync' }) as any).mode, 'stopped');
   } finally { await h.harness.lifecycle.dispose(); }
 });
 

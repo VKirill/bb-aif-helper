@@ -313,12 +313,62 @@ test('Settings tab shows WorkflowModeSection for the current section and lets th
     fireEvent.click(handoffBtn);
     await waitFor(() => assert.deepEqual(calls, [{ threadId: 'thr_sec', mode: 'handoff' }]));
     await waitFor(() => assert.equal(handoffBtn.getAttribute('aria-pressed'), 'true'));
-    await modeSection.findByText(/Раздел «ett22\.ru» · новые треды стартуют в Handoff/);
+    await modeSection.findByText(/Раздел «ett22\.ru» · активен в этом треде; новые треды стартуют в Handoff/);
     const resetBtn = modeSection.getByRole('button', { name: 'Как в проекте' });
     assert.equal(within(group).queryByRole('button', { name: 'Как в проекте' }), null);
     fireEvent.click(resetBtn);
     await waitFor(() => assert.deepEqual(calls.at(-1), { threadId: 'thr_sec', mode: null }));
     await modeSection.findByText(/Раздел «ett22\.ru» · наследуется от проекта \(Выкл\)/);
+  } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
+});
+
+test('WorkflowModeSection asks confirmation before stopping an active Handoff run when switching to AI Factory', async () => {
+  const s = snapshot(); s.actions = workflowActions(s);
+  const delegation = () => ({ choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' },
+    verify: { mode: 'self' }, review: { mode: 'self' }, checkersEnabled: { verify: true, review: true },
+    configured: true, foreign: null, error: null, providers: [{ id: 'codex', name: 'Codex' }], defaults: null, appliedDefaults: null, children: [] });
+  let currentMode = 'handoff';
+  let liveHandoff: 'active' | 'stopped' = 'active';
+  const calls: Array<{ method: string; input: any }> = [];
+  const tab = app.tabs.find(t => t.id === 'workflow')!;
+  const slot = renderSlot(tab as any, { threadId: 'thr_active_switch', environment: { id: 'env_sec' } }, {
+    rpc: {
+      status: () => s,
+      delegation,
+      handoffMode: () => handoffModeView(liveHandoff),
+      workflowMode: () => ({
+        projectId: 'proj_clients', mode: currentMode, scopeKey: 'folder:proj_clients:h1:/workspace/clients/ett22.ru',
+        scopeLevel: 'section', scopeLabel: 'ett22.ru', inherited: false, projectMode: 'off',
+      }),
+      stopHandoff: (input: any) => {
+        calls.push({ method: 'stopHandoff', input });
+        liveHandoff = 'stopped';
+        if (input.toAif) currentMode = 'aif';
+        return handoffModeView('stopped');
+      },
+      setWorkflowMode: (input: any) => {
+        calls.push({ method: 'setWorkflowMode', input });
+        currentMode = input.mode ?? 'off';
+        return {
+          projectId: 'proj_clients', mode: currentMode, scopeKey: 'folder:proj_clients:h1:/workspace/clients/ett22.ru',
+          scopeLevel: 'section', scopeLabel: 'ett22.ru', inherited: false, projectMode: 'off',
+        };
+      },
+      chipScoring: () => ({ connection: null, enabled: false, suggestFromContext: false, source: 'manual', catalogName: null, catalogAvailable: false, catalogNames: [], manualKeySet: false, lastError: null, lastScoredAt: null, lastRequestAt: null }),
+      handoffSettings: () => handoffSettingsView(),
+    },
+  });
+  try {
+    fireEvent.click(await slot.findByRole('tab', { name: 'Настройки' }));
+    const modeSection = within(await slot.findByRole('region', { name: 'Режим работы' }));
+    const group = await modeSection.findByRole('group', { name: 'Режим работы по умолчанию' });
+    fireEvent.click(within(group).getByRole('button', { name: 'AI Factory' }));
+    await slot.findByText('Остановить активный Handoff?');
+    assert.equal(calls.length, 0, 'must wait for confirmation before stopping active Handoff');
+    fireEvent.click(slot.getByRole('button', { name: 'Остановить и переключить' }));
+    await waitFor(() => assert.equal(calls.length, 1));
+    assert.equal(calls[0].method, 'stopHandoff');
+    assert.deepEqual(calls[0].input, { threadId: 'thr_active_switch', toAif: true, remember: true });
   } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
 });
 

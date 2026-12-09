@@ -1230,9 +1230,9 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       ? await deps.resolveIntakeSettings(input.threadId)
       : null;
 
-    const tail = await sdk.threads.events
-      .list({ threadId: input.threadId, order: "desc", limit: "1" })
-      .catch(() => []);
+    const tail = await Promise.resolve(
+      sdk.threads.events.list({ threadId: input.threadId, order: "desc", limit: "1" }),
+    ).catch(() => []);
     const sinceSeq = tail[0]?.seq ?? 0;
 
     const nowIso = new Date(nowFn()).toISOString();

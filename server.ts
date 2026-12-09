@@ -1887,6 +1887,25 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
+  async function armOpenThreadHandoff(threadId: string) {
+    const { thread, environment } = await context(threadId);
+    const bundle = await readHandoffSettingsBundle({ threadId, scope: 'task' }).catch(() => null);
+    const effective = bundle?.effective ?? resolveEffectiveSettings({});
+    await handoffCore.threadBridge.enable({
+      threadId,
+      projectId: thread.projectId,
+      environmentId: environment.id,
+      hostId: environment.hostId,
+      rootPath: environment.path!,
+      explore: effective.explore,
+      grilling: effective.grilling,
+      autoMode: effective.autoMode,
+      plannerMode: effective.planMode,
+      providerId: thread.providerId,
+    });
+    return { thread, environment };
+  }
+
   async function buildHandoffModeView(threadId: string): Promise<HandoffModeView> {
     const bridgeView = handoffCore.threadBridge.view(threadId);
     const bundle = await readHandoffSettingsBundle({ threadId, scope: 'task' }).catch(() => null);
@@ -2255,6 +2274,17 @@ export default async function plugin(bb: BbPluginApi) {
         threadAifOverrides.delete(threadId);
         if (effectiveMode === 'aif') await syncThreadNeedsActivation(threadId, true);
         else threadNeedsActivation.delete(threadId);
+        if (effectiveMode === 'handoff') {
+          try {
+            await armOpenThreadHandoff(threadId);
+          } catch (err) {
+            bb.log.warn(`aif-chat: workflow-mode handoff arm skipped thread=${threadId}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        } else if (handoffCore.threadBridge.view(threadId).mode === 'armed') {
+          await handoffCore.threadBridge.stop(threadId).catch(err => {
+            bb.log.warn(`aif-chat: workflow-mode handoff disarm failed thread=${threadId}: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }
       }
       bb.log.info(`aif-chat: workflow-mode set scope=${targetKey} mode=${input.mode ?? 'inherit'} effective=${effectiveMode}`);
       if (threadId) cache.invalidate(key => !!watchers.get(key)?.has(threadId));
@@ -2540,23 +2570,10 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     handoffMode: async ({ threadId }) => buildHandoffModeView(threadId),
     enableHandoff: async input => {
-      const { thread, environment } = await context(input.threadId);
       if (input.previous !== undefined) {
         await bb.storage.kv.set(`handoff-previous:${input.threadId}`, input.previous);
       }
-      const bundle = await readHandoffSettingsBundle({ threadId: input.threadId, scope: 'task' });
-      await handoffCore.threadBridge.enable({
-        threadId: input.threadId,
-        projectId: thread.projectId,
-        environmentId: environment.id,
-        hostId: environment.hostId,
-        rootPath: environment.path!,
-        explore: bundle.effective.explore,
-        grilling: bundle.effective.grilling,
-        autoMode: bundle.effective.autoMode,
-        plannerMode: bundle.effective.planMode,
-        providerId: thread.providerId,
-      });
+      const { thread } = await armOpenThreadHandoff(input.threadId);
       if (input.remember !== false) {
         const { scope } = await resolveWorkflowScope({ threadId: input.threadId });
         saveWorkflowModeRecord(scope.scopeKey, scope.projectId, 'handoff', scope.scopeLevel === 'project');
