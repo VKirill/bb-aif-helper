@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
-import { snapshot } from './fixtures.ts';
+import { snapshot, threadScope } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
 import { rpcContract } from '../contract.ts';
 import { DEFAULT_HANDOFF_SETTINGS, DEFAULT_PROJECT_GIT } from '../handoff-settings.ts';
@@ -67,7 +67,7 @@ test('new-thread composer without a project keeps the mode button disabled', asy
 test('thread without AI Factory opens the workflow tab instead of toggling the mode', async () => {
   const opened: unknown[] = [];
   const slot = renderSlot(modeAction, {}, {
-    composer: { scope: { kind: 'thread', threadId: 'thr_test' } },
+    composer: { scope: threadScope('thr_test') },
     rpc: { aifMode: () => modeView(false, false), setAifMode: () => { throw new Error('setAifMode must not be called'); } },
     experimental_panel: { openTab: (options: any) => { opened.push(options); return true; } },
   });
@@ -82,7 +82,7 @@ test('thread without AI Factory opens the workflow tab instead of toggling the m
 test('thread toggle calls setAifMode and reflects the pressed state', async () => {
   const calls: unknown[] = [];
   const slot = renderSlot(modeAction, {}, {
-    composer: { scope: { kind: 'thread', threadId: 'thr_test' } },
+    composer: { scope: threadScope('thr_test') },
     rpc: { aifMode: () => modeView(false),
       setAifMode: (input: any) => { calls.push(input); return modeView(input.on); } },
   });
@@ -102,7 +102,7 @@ const pillBanner = app.composerCustomizations.find(c => c.id === 'aif-mode-pill'
 const pillMention = { from: 0, to: 11, label: 'AI Factory', kind: 'plugin' as const, pluginId: 'test-plugin', provider: 'aif-mode', id: 'aif-mode', icon: null };
 
 test('the app never inserts the AI Factory tag by itself; a typed one leaves a command draft', async () => {
-  const slot = renderSlot(pillBanner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' } } });
+  const slot = renderSlot(pillBanner, {}, { composer: { scope: threadScope('thr_test') } });
   try {
     await act(async () => {});
     assert.equal(slot.inspection.composer.draft.text, '');
@@ -110,7 +110,7 @@ test('the app never inserts the AI Factory tag by itself; a typed one leaves a c
     await slot.behavior.setComposerText('fix @AI Factory');
     assert.equal(slot.inspection.composer.draft.text, 'fix @AI Factory');
   } finally { slot.lifecycle.unmount(); }
-  const typed = renderSlot(pillBanner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' }, text: '@AI Factory', mentions: [pillMention] } });
+  const typed = renderSlot(pillBanner, {}, { composer: { scope: threadScope('thr_test'), text: '@AI Factory', mentions: [pillMention] } });
   try {
     await act(async () => {});
     assert.equal(pillMentions(typed.inspection.composer.draft).length, 1, 'a plain message keeps the typed mention');
@@ -127,7 +127,7 @@ test('touching the mode icon keeps the composer focused and toggles once while w
   try {
     for (const [pref, method] of [['off', 'setAifMode'], ['handoff', 'enableHandoff']] as const) {
       const slot = renderSlot(modeAction, {}, {
-        composer: { scope: { kind: 'thread', threadId: 'owner' }, isRunning: true, selection: prior },
+        composer: { scope: threadScope('owner'), isRunning: true, selection: prior },
         rpc: {
           aifMode: () => modeView(false),
           handoffMode: () => handoffModeView('off'),
@@ -162,7 +162,7 @@ test('mobile mode selector stays inline inside the composer toolbar with a singl
     const banners = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners!;
     assert.equal(banners.find(b => b.id === 'mobile-modes'), undefined, 'separate floating mobile-modes banner must not exist');
     for (const layout of ['compact', 'expanded'] as const) {
-      const options = { composer: { layout, scope: { kind: 'thread' as const, threadId: 'owner' } },
+      const options = { composer: { layout, scope: threadScope('owner') },
         rpc: { aifMode: () => modeView(false), workflowMode: () => workflowView('off') } };
       const inline = renderSlot(modeAction, {}, options);
       try {
@@ -184,7 +184,7 @@ test('turning the mode off removes the pill from the draft', async () => {
   const pillMention = { from: 0, to: 11, label: 'AI Factory', kind: 'plugin' as const, pluginId: 'test-plugin', provider: 'aif-mode', id: 'aif-mode', icon: null };
   const calls: unknown[] = [];
   const slot = renderSlot(modeAction, {}, {
-    composer: { scope: { kind: 'thread', threadId: 'thr_test' }, text: '@AI Factory', mentions: [pillMention] },
+    composer: { scope: threadScope('thr_test'), text: '@AI Factory', mentions: [pillMention] },
     rpc: { aifMode: () => modeView(true),
       setAifMode: (input: any) => { calls.push(input); return modeView(input.on); } },
   });
@@ -231,7 +231,7 @@ test('«В работе» shows the requested model and warns on fallback and mi
 });
 
 test('the enabled AI Factory mode button uses its own orange fill with a white factory icon', async () => {
-  const slot = renderSlot(modeAction, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' } }, rpc: { aifMode: () => modeView(true, true) } });
+  const slot = renderSlot(modeAction, {}, { composer: { scope: threadScope('thr_test') }, rpc: { aifMode: () => modeView(true, true) } });
   try {
     const button = await slot.findByRole('button', { name: 'Режим работы AI Factory' }) as HTMLButtonElement;
     await waitFor(() => assert.equal(button.getAttribute('data-mode'), 'aif'));
@@ -245,7 +245,7 @@ test('mid-thread AI Factory activation card submits plan with @AI Factory or att
   const banner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
   const slot1 = renderSlot(banner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_mid' } },
+    composer: { scope: threadScope('thr_mid') },
     rpc: {
       aifMode: () => modeView(true, true, true),
       handoffMode: () => handoffModeView('off'),
@@ -261,7 +261,7 @@ test('mid-thread AI Factory activation card submits plan with @AI Factory or att
 
   const slot2 = renderSlot(banner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_mid2' }, text: 'почини кэш' },
+    composer: { scope: threadScope('thr_mid2'), text: 'почини кэш' },
     rpc: {
       aifMode: () => modeView(true, true, true),
       handoffMode: () => handoffModeView('off'),
@@ -431,7 +431,7 @@ test('single ON/OFF icon toggles handoff mode off via stopHandoff and back on vi
   let currentMode: 'armed' | 'off' = 'armed';
   const slot = renderSlot(modeAction, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_keep_h' }, selection: priorHandoffSelection },
+    composer: { scope: threadScope('thr_keep_h'), selection: priorHandoffSelection },
     rpc: {
       aifMode: () => modeView(false),
       handoffMode: () => handoffModeView(currentMode),
@@ -478,7 +478,7 @@ test('AifActivationCard preserves existing draft text when starting plan and sho
   const slot = renderSlot({ component: Wrapper }, {}, {
     pluginId: 'aif-chat',
     composer: {
-      scope: { kind: 'thread', threadId: 'thr_act' },
+      scope: threadScope('thr_act'),
       text: 'Учти мобильную вёрстку',
     },
     rpc: {
@@ -500,7 +500,7 @@ test('AifActivationCard preserves existing draft text when starting plan and sho
   const errSlot = renderSlot(banner, {}, {
     pluginId: 'aif-chat',
     composer: {
-      scope: { kind: 'thread', threadId: 'thr_act_err' },
+      scope: threadScope('thr_act_err'),
       submittingBlockedReason: 'Отправка временно заблокирована',
     },
     rpc: {
@@ -612,7 +612,7 @@ test('AifActivationCard.startPlan preserves existing user mentions with rebased 
   const slot = renderSlot({ component: Wrapper }, {}, {
     pluginId: 'aif-chat',
     composer: {
-      scope: { kind: 'thread', threadId: 'thr_act_mentions' },
+      scope: threadScope('thr_act_mentions'),
       text: '  @prev проверь файл  ',
       mentions: [userMention],
     },
@@ -637,7 +637,7 @@ test('AifActivationCard.startPlan preserves existing user mentions with rebased 
 test('single composer button stays one clean toggle without extra dropdown arrows and reflects project/section mode', async () => {
   const slot = renderSlot(modeAction, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_single' }, selection: priorHandoffSelection },
+    composer: { scope: threadScope('thr_single'), selection: priorHandoffSelection },
     rpc: {
       aifMode: () => modeView(true),
       handoffMode: () => handoffModeView('off'),

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
-import { snapshot } from './fixtures.ts';
+import { snapshot, threadScope } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
 import { lockUnchangedChecks } from '../check-actions.ts';
 import { parseReplyGate } from '../gate.ts';
@@ -19,7 +19,7 @@ const { loadPluginApp, renderSlot: baseRenderSlot } = await import('@get-bb/plug
 const renderSlot: typeof baseRenderSlot = (registration, props, options) => baseRenderSlot(registration, props, {
   ...options, experimental_rpcContract: rpcContract, rpc: { cardVisibility: () => ({ state: 'current' }), ...options?.rpc },
 });
-const { experimental_makePanelController } = await import('@get-bb/plugin-sdk/testing');
+const { experimental_makeActionContext, experimental_makePanelController } = await import('@get-bb/plugin-sdk/testing');
 const { fireEvent, waitFor, act, within } = await import('@testing-library/react');
 const { createElement, useLayoutEffect, useState } = await import('react');
 const { useComposer } = await import('@get-bb/plugin-sdk/app');
@@ -189,41 +189,104 @@ test('only the latest inline card stays mounted; superseded cards stop reading w
   } finally { slot.lifecycle.unmount(); }
 });
 
-test('a pane with a context card renders the workflow under Changes and skips workflow reads in replies', async () => {
-  const reply = renderSlot(app.messageDirectives[0], props, { threadContextKind: 'card' });
+test('threadContextItem registers InfoSection card and compact banner without duplicate status RPC calls', async () => {
+  const item = app.threadContextItems.find(entry => entry.id === 'workflow')!;
+  assert(item, 'workflow threadContextItem registered');
+  assert.equal(item.group, '9_aif');
+  assert.equal(item.order, 10);
+  assert(item.card && item.card.kind === 'section');
+  assert(item.banner);
+
+  const opened: unknown[] = [];
+  const card = renderSlot({ component: item.card.component }, { threadId: 'thr_test', projectId: 'proj_test', environment: null }, {
+    experimental_panel: { openTab: options => { opened.push(options); return true; } },
+    rpc: { status: () => data(), run: () => ({ sent: true, message: 'Отправлено' }) },
+  });
   try {
-    assert.equal(reply.container.textContent, '');
-    assert.equal(reply.inspection.rpcCalls.length, 0);
-    const opened: unknown[] = [];
-    const card = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_test', projectId: 'proj_test', environment: null },
-      { threadContextKind: 'card', experimental_panel: { openTab: options => { opened.push(options); return true; } }, rpc: { status: () => data(), run: () => ({ sent: true, message: 'Отправлено' }) } });
-    try {
-      const next = await card.findByRole('button', { name: 'Выполнить план' });
-      assert(card.getByText('Demo'));
-      assert(card.getByText('0/1 задач'));
-      const improve = card.getByRole('button', { name: 'Улучшить план' });
-      for (const button of within(card.getByRole('group', { name: 'Действия AI Factory' })).getAllByRole('button')) {
-        assert.equal(button.textContent, '');
-        assert(button.getAttribute('aria-label'));
-        assert(button.querySelector('[data-icon]'));
-      }
-      fireEvent.pointerMove(improve, { pointerType: 'mouse' });
-      const tooltip = await within(document.body).findByRole('tooltip');
-      assert.match(tooltip.textContent!, /^Улучшить план/);
-      assert.match(tooltip.textContent!, /уточнение выбранного плана/i);
-      assert.equal(improve.getAttribute('aria-describedby'), tooltip.id);
-      fireEvent.keyDown(improve, { key: 'Escape' });
-      fireEvent.click(card.getByRole('button', { name: 'Подробнее' }));
-      assert.deepEqual(opened, [{ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } }]);
-      assert.equal(card.inspection.rpcCalls.some(call => call.method === 'run'), false);
-      assert.equal(card.queryByLabelText('Версии AI Factory'), null);
-      assert.equal(card.queryByRole('combobox'), null);
-      assert.equal(card.inspection.rpcCalls.some(call => call.method === 'delegation'), false);
-      fireEvent.click(next);
-      await card.findByText('Отправлено');
-      assert.equal(card.inspection.rpcCalls.filter(call => call.method === 'run').length, 1);
-    } finally { card.lifecycle.unmount(); }
-  } finally { reply.lifecycle.unmount(); }
+    const section = await card.findByTestId('bb-info-section');
+    assert.equal(section.getAttribute('aria-label'), 'AI Factory');
+    assert.equal(within(section).getByRole('heading', { name: 'AI Factory' }).textContent, 'AI Factory');
+    const next = await card.findByRole('button', { name: 'Выполнить план' });
+    assert(card.getByText('Demo'));
+    assert(card.getByText('0/1 задач'));
+    assert.equal(card.inspection.rpcCalls.filter(call => call.method === 'status').length, 1, 'ContextCard performs one status read');
+    const improve = card.getByRole('button', { name: 'Улучшить план' });
+    for (const button of within(card.getByRole('group', { name: 'Действия AI Factory' })).getAllByRole('button')) {
+      assert.equal(button.textContent, '');
+      assert(button.getAttribute('aria-label'));
+      assert(button.querySelector('[data-icon]'));
+    }
+    fireEvent.pointerMove(improve, { pointerType: 'mouse' });
+    const tooltip = await within(document.body).findByRole('tooltip');
+    assert.match(tooltip.textContent!, /^Улучшить план/);
+    assert.match(tooltip.textContent!, /уточнение выбранного плана/i);
+    assert.equal(improve.getAttribute('aria-describedby'), tooltip.id);
+    fireEvent.keyDown(improve, { key: 'Escape' });
+    fireEvent.click(card.getByRole('button', { name: 'Подробнее' }));
+    assert.deepEqual(opened, [{ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } }]);
+    assert.equal(card.inspection.rpcCalls.some(call => call.method === 'run'), false);
+    assert.equal(card.queryByLabelText('Версии AI Factory'), null);
+    assert.equal(card.queryByRole('combobox'), null);
+    assert.equal(card.inspection.rpcCalls.some(call => call.method === 'delegation'), false);
+    fireEvent.click(next);
+    await card.findByText('Отправлено');
+    assert.equal(card.inspection.rpcCalls.filter(call => call.method === 'run').length, 1);
+  } finally { card.lifecycle.unmount(); }
+
+  const visibleValues: boolean[] = [];
+  function VisibleProbe(input: { threadId: string; projectId: string; environment: null }) {
+    visibleValues.push(item.banner!.useVisible!(input));
+    return createElement('div');
+  }
+  const visSlot = renderSlot({ component: VisibleProbe }, { threadId: 'thr_banner', projectId: 'proj_test', environment: null }, {
+    rpc: { status: () => data() },
+  });
+  try {
+    await waitFor(() => assert.equal(visibleValues.at(-1), true));
+  } finally { visSlot.lifecycle.unmount(); }
+
+  const bannerProps = {
+    threadId: 'thr_banner',
+    projectId: 'proj_test',
+    environment: null,
+    segments: [{ key: 'aif-chat/workflow', pluginId: 'aif-chat' }],
+    isExpanded: false,
+    onToggle: () => {},
+    toggleRef: () => {},
+    collapseRef: () => {},
+  };
+  const summarySlot = renderSlot({ component: item.banner.summary }, bannerProps, { rpc: { status: () => data() } });
+  try {
+    const toggle = await summarySlot.findByRole('button', { name: /Планирование.*Demo.*0\/1/ });
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  } finally { summarySlot.lifecycle.unmount(); }
+
+  let runs = 0;
+  const actionSlot = renderSlot({ component: item.banner.action! }, bannerProps, {
+    rpc: { status: () => data(), run: () => { runs++; return { sent: true, message: 'Отправлено' }; } },
+  });
+  try {
+    const btn = await actionSlot.findByRole('button', { name: 'Выполнить план' });
+    fireEvent.click(btn);
+    await waitFor(() => assert.equal(runs, 1));
+  } finally { actionSlot.lifecycle.unmount(); }
+
+  const collapsedDetails = renderSlot({ component: item.banner.details! }, bannerProps, { rpc: { status: () => data() } });
+  try {
+    assert.equal(collapsedDetails.container.textContent, '');
+    assert.equal(collapsedDetails.inspection.rpcCalls.length, 0);
+  } finally { collapsedDetails.lifecycle.unmount(); }
+
+  let toggled = 0;
+  const expandedDetails = renderSlot({ component: item.banner.details! }, { ...bannerProps, isExpanded: true, onToggle: () => { toggled++; } }, {
+    rpc: { status: () => data() },
+  });
+  try {
+    const collapseBtn = await expandedDetails.findByRole('button', { name: 'Свернуть AI Factory' });
+    await expandedDetails.findByRole('button', { name: 'Выполнить план' });
+    fireEvent.click(collapseBtn);
+    assert.equal(toggled, 1);
+  } finally { expandedDetails.lifecycle.unmount(); }
 });
 
 test('legacy cards without an identity render nothing and perform no workflow reads', async () => {
@@ -344,7 +407,7 @@ test('preparation offers an update for a project with AI Factory installed', asy
   } finally { slot.lifecycle.unmount(); }
 });
 
-test('the document renders before its form and only a completed saved plan exposes workflow actions', async () => {
+test('PlanDocument renders Markdown, saves closed plans once, and emits no status RPC or nested WorkflowCard', async () => {
   const renderer = app.codeFenceRenderers.find(r => r.id === 'plan-document')!;
   const code = '# Ready\n\n## Tasks\n- [ ] 1. Work';
   const s = snapshot({ configured: false, profile: 'none', skills: [], target: {
@@ -354,26 +417,17 @@ test('the document renders before its form and only a completed saved plan expos
   const base = { code, language: 'aif-plan', status: 'streaming' as const, index: 0, message: props.message, Original: () => code };
   const slot = renderSlot(renderer, base, { rpc: {
     planDocument: () => { saves++; return { path: s.target!.path, seq: 20, hash: 'a'.repeat(64), environmentId: 'env_test' }; },
-    status: () => s,
   } });
   try {
     assert(slot.getByLabelText('Документ плана'));
-    assert.ok(slot.queryByLabelText('Действия после плана') === null, 'element should be absent'); assert.equal(saves, 0);
+    assert.equal(slot.queryByLabelText('Действия после плана'), null);
+    assert.equal(saves, 0);
     slot.rerender(createElement(renderer.component, { ...base, status: 'closed' }));
-    const controls = await slot.findByLabelText('Действия после плана');
-    const document = slot.getByLabelText('Документ плана');
-    assert(document.contains(controls)); assert.equal(saves, 1);
-    assert(slot.getByText('Открыть файл плана'));
-    await slot.findByRole('button', { name: 'Выполнить план' });
+    await slot.findByText('Открыть файл плана');
+    assert.equal(saves, 1);
+    assert.equal(slot.queryByLabelText('AI Factory workflow'), null);
+    assert.deepEqual(slot.inspection.rpcCalls.map(call => call.method), ['planDocument']);
   } finally { slot.lifecycle.unmount(); }
-  const withCard = renderSlot(renderer, { ...base, status: 'closed' }, { threadContextKind: 'card', rpc: {
-    planDocument: () => ({ path: s.target!.path, seq: 20, hash: 'a'.repeat(64), environmentId: 'env_test' }),
-  } });
-  try {
-    await withCard.findByText('Открыть файл плана');
-    assert.equal(withCard.queryByLabelText('AI Factory workflow'), null);
-    assert.deepEqual(withCard.inspection.rpcCalls.map(call => call.method), ['planDocument']);
-  } finally { withCard.lifecycle.unmount(); }
   const interrupted = renderSlot(renderer, { ...base, status: 'unclosed' }, { rpc: { planDocument: () => { throw Error('must not save'); } } });
   try { assert.ok(interrupted.queryByLabelText('Действия после плана') === null, 'element should be absent'); assert(interrupted.getByText(/Неполный план/)); }
   finally { interrupted.lifecycle.unmount(); }
@@ -720,8 +774,11 @@ test('a blocking check opens the section and shows findings before unconfirmed c
   } finally { slot.lifecycle.unmount(); }
 });
 
-test('registers chat renderer and thread context card without replacing composer or sidebar', () => {
-  assert.equal(app.messageDirectives[0].id, 'aif-chat'); assert.equal(app.threadContextCardSections.length, 1);
+test('registers chat renderer and thread context item without replacing composer or sidebar', () => {
+  assert.equal(app.messageDirectives[0].id, 'aif-chat');
+  assert.equal(app.threadContextItems.length, 1);
+  assert.equal(app.threadContextItems[0].id, 'workflow');
+  assert.equal(app.threadContextCardSections.length, 0);
   assert.equal(app.navPanels.length, 0);
 });
 test('persistent header control opens the registered workflow tab without dispatching a command', async () => {
@@ -730,7 +787,24 @@ test('persistent header control opens the registered workflow tab without dispat
   const tab = app.tabs.find(t => t.id === 'workflow')!;
   assert.equal(tab.availability, 'fixed'); assert.deepEqual(tab.context, { kind: 'thread' });
   const opened: unknown[] = [];
-  const action = header.item({ experimental_panel: experimental_makePanelController({ openTab: options => { opened.push(options); return true; } }) } as any)!;
+  const actionThread = {
+    id: 'thr_test',
+    projectId: 'proj_test',
+    parentThreadId: null,
+    parentNotifications: 'off' as const,
+    archivedAt: null,
+    pinnedAt: null,
+    sectionId: null,
+    isUnread: false,
+    isHidden: false,
+    status: 'idle' as const,
+    environment: null,
+  };
+  const action = header.item({
+    ...experimental_makeActionContext({ panel: experimental_makePanelController({ openTab: options => { opened.push(options); return true; } }) }),
+    thread: actionThread,
+    data: undefined,
+  })!;
   assert.equal(action.label, 'AI Factory'); assert.equal(action.disabled, undefined);
   assert.equal(opened.length, 0);
   await action.run({ requestRename() {} });
@@ -860,7 +934,7 @@ test('dirty files show commit without an active plan and busy state disables it 
 });
 test('compact card explains blocked actions on keyboard focus while waiting for answers', async () => {
   const s = data(); s.threadState = 'awaiting_input'; s.pendingQuestions = 2;
-  const slot = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_test' } as any, { rpc: { status: () => s } });
+  const slot = renderSlot({ component: app.threadContextItems[0].card!.component }, { threadId: 'thr_test', projectId: 'proj_test', environment: null }, { rpc: { status: () => s } });
   try {
     await slot.findByText(/ожидаю ответы: 2/);
     const button = slot.getByRole('button', { name: 'Выполнить план' });
@@ -893,7 +967,7 @@ test('transcript cards hide while confirmation or native answers are pending and
 
 test('compact card names a prose confirmation and prevents navigation without hiding progress', async () => {
   const s = data(); s.pendingConfirmation = true;
-  const slot = renderSlot(app.threadContextCardSections[0], { threadId: 'thr_test' } as any, { rpc: { status: () => s } });
+  const slot = renderSlot({ component: app.threadContextItems[0].card!.component }, { threadId: 'thr_test', projectId: 'proj_test', environment: null }, { rpc: { status: () => s } });
   try {
     await slot.findByText(/ожидается подтверждение пользователя/);
     await slot.findByText('0/1 задач');
@@ -939,7 +1013,7 @@ const banner = app.composerCustomizations.find(c => c.id === 'suggested-commands
 test('apply-all can answer an improve confirmation while ordinary navigation stays disabled and draft remains intact', async () => {
   let dismissed = false; let sends = 0;
   const proposal = { id: 'apply-improvements', label: 'Применить всё', kind: 'improve-approval', command: 'Применить предложенные улучшения плана demo.', available: true, reason: 'Только предложенный diff' };
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' }, text: 'Мой черновик' }, rpc: {
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test'), text: 'Мой черновик' }, rpc: {
     suggestions: () => ({ ...suggestedData(), threadState: 'awaiting_input', items: [...(dismissed ? [] : [proposal]), suggestedData().items[0]] }),
     runSuggestion: (input: any) => { assert.equal(input.commandId, 'apply-improvements'); sends++; dismissed = true; return { sent: true, message: 'Подтверждение отправлено' }; },
   } });
@@ -960,7 +1034,7 @@ test('PASS with a null command renders without an error and labels its reason as
   const fence = renderSlot(app.codeFenceRenderers[0], { code: JSON.stringify(gate), language: 'aif-gate-result', status: 'closed', index: 0, message: props.message, Original: () => JSON.stringify(gate) });
   try { fence.getByText('Данные gate · rules · PASS'); assert.ok(fence.queryByRole('alert') === null, 'element should be absent'); }
   finally { fence.lifecycle.unmount(); }
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' } },
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test') },
     rpc: { suggestions: () => ({ ...suggestedData(), items: [], gateError: null, gate }) } });
   try {
     await slot.findByText('rules · PASS в ответе'); slot.getByText('Пояснение:');
@@ -971,7 +1045,7 @@ test('PASS with a null command renders without an error and labels its reason as
 test('composer suggestions have a separate dismiss control and never dispatch during discovery or removal', async () => {
   assert.deepEqual(app.composerCustomizations.find(c => c.id === 'suggested-commands')!.scopes, ['thread']);
   let current = suggestedData(); let sends = 0;
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' }, text: 'Мой черновик' }, rpc: {
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test'), text: 'Мой черновик' }, rpc: {
     suggestions: () => current,
     dismissSuggestion: (input: any) => { current = { ...current, items: current.items.filter(i => i.id !== input.commandId) }; return { dismissed: true }; },
     runSuggestion: () => { sends++; return { sent: false, stale: true, message: 'Не должно вызываться' }; },
@@ -989,7 +1063,7 @@ test('composer suggestions have a separate dismiss control and never dispatch du
 });
 test('suggested command submits the composer draft once and a double click cannot send twice', async () => {
   let calls = 0; let dismissals = 0;
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' }, text: 'Keep draft' }, rpc: {
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test'), text: 'Keep draft' }, rpc: {
     suggestions: () => suggestedData(),
     runSuggestion: (input: any) => { assert.equal(input.commandId, 'aif-roadmap'); assert.equal(input.threadId, 'thr_test'); calls++;
       return { sent: false, message: 'Команда подставлена в поле ввода.', command: '$aif-roadmap',
@@ -1019,7 +1093,7 @@ test('a fix suggestion submits after BB sees the inserted command in the initial
   }
   const slot = renderSlot({ component: ComposerWithSuggestion }, {}, {
     composer: {
-      scope: { kind: 'thread', threadId: 'thr_test' },
+      scope: threadScope('thr_test'),
       get submittingBlockedReason() { return renderedText ? null : 'Type a message first.'; },
     },
     rpc: {
@@ -1040,7 +1114,7 @@ test('a fix suggestion submits after BB sees the inserted command in the initial
 });
 test('empty composer plus a topic chip fills the draft and focuses without submitting', async () => {
   let dismissals = 0;
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' } }, rpc: {
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test') }, rpc: {
     suggestions: () => ({ ...suggestedData(), items: [{ id: 'aif-plan', command: '/aif-plan', available: true, reason: 'Из последнего ответа' }] }),
     runSuggestion: () => ({ sent: false, message: 'Команда подставлена в поле ввода.', command: '/aif-plan',
       data: { source: 'aif-chat', sourceKey: 'c'.repeat(64), commandId: 'aif-plan', fingerprint: 'a'.repeat(64), gate: null } }),
@@ -1058,7 +1132,7 @@ test('empty composer plus a topic chip fills the draft and focuses without submi
   } finally { slot.lifecycle.unmount(); }
 });
 test('composer with text plus a chip submits the command with the draft as the topic', async () => {
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' }, text: 'добавь логин' }, rpc: {
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test'), text: 'добавь логин' }, rpc: {
     suggestions: () => ({ ...suggestedData(), items: [{ id: 'aif-verify', command: '/aif-verify', available: true, reason: 'Из последнего ответа' }] }),
     runSuggestion: () => ({ sent: false, message: 'Отправлено', command: '/aif-verify',
       data: { source: 'aif-chat', sourceKey: 'c'.repeat(64), commandId: 'aif-verify', fingerprint: 'a'.repeat(64), gate: null } }),
@@ -1085,7 +1159,7 @@ test('standalone /aif-commit chip submits without composer draft text and preser
     return createElement(banner.component, {});
   }
   const slot = renderSlot({ component: Wrapper }, {}, {
-    composer: { scope: { kind: 'thread', threadId: 'thr_test' }, text: 'Сделай архитектурный рефакторинг' },
+    composer: { scope: threadScope('thr_test'), text: 'Сделай архитектурный рефакторинг' },
     rpc: {
       suggestions: () => ({ ...suggestedData(), items: [{ id: 'aif-commit', command: '/aif-commit', available: true, reason: 'Следующий шаг' }] }),
       runSuggestion: () => ({ sent: false, message: 'Отправлено', command: '/aif-commit',
@@ -1103,7 +1177,7 @@ test('standalone /aif-commit chip submits without composer draft text and preser
 });
 test('stale chip result shows a notice without touching the composer or dismissing', async () => {
   let dismissals = 0;
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' }, text: 'Keep draft' }, rpc: {
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test'), text: 'Keep draft' }, rpc: {
     suggestions: () => suggestedData(),
     runSuggestion: () => ({ sent: false, stale: true, message: 'Карточка обновилась. Проверьте задачу и нажмите ещё раз.' }),
     dismissSuggestion: () => { dismissals++; return { dismissed: true }; },
@@ -1119,7 +1193,7 @@ test('stale chip result shows a notice without touching the composer or dismissi
   } finally { slot.lifecycle.unmount(); }
 });
 test('busy composer disables command launch but allows removing a suggestion', async () => {
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' }, isRunning: true }, rpc: { suggestions: () => suggestedData() } });
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test'), isRunning: true }, rpc: { suggestions: () => suggestedData() } });
   try {
     assert.equal((await slot.findByRole('button', { name: '$aif-roadmap' }) as HTMLButtonElement).disabled, true);
     assert.equal((slot.getByRole('button', { name: 'Удалить предложение $aif-roadmap' }) as HTMLButtonElement).disabled, false);
@@ -1129,9 +1203,9 @@ test('suggestion banner follows composer scope and rejects an old thread respons
   let finishOld!: (value: ReturnType<typeof suggestedData>) => void;
   const old = new Promise<ReturnType<typeof suggestedData>>(resolve => { finishOld = resolve; });
   const fresh = { ...suggestedData(), items: [{ id: 'aif-plan', command: '$aif-plan', available: true, reason: 'New thread' }] };
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_old' } }, rpc: { suggestions: (input: any) => input.threadId === 'thr_old' ? old : fresh } });
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_old') }, rpc: { suggestions: (input: any) => input.threadId === 'thr_old' ? old : fresh } });
   try {
-    await slot.behavior.setComposerScope({ kind: 'thread', threadId: 'thr_new' });
+    await slot.behavior.setComposerScope(threadScope('thr_new'));
     await slot.findByRole('button', { name: '$aif-plan' });
     finishOld(suggestedData());
     await waitFor(() => assert(!slot.queryByRole('button', { name: '$aif-roadmap' })));
@@ -1151,7 +1225,7 @@ test('string blocker gates render valid collapsed JSON and show both blocking fi
     assert.ok(document.queryByRole('alert') === null, 'element should be absent');
   } finally { document.lifecycle.unmount(); }
   const parsed = parseReplyGate('```aif-gate-result\n' + code + '\n```');
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' } }, rpc: {
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test') }, rpc: {
     suggestions: () => ({ ...suggestedData(), gate: parsed.gate, gateError: parsed.error,
       items: [{ id: 'aif-fix', command: '$aif-fix', available: true, reason: 'Fix R1 and R2.' }] }),
   } });
@@ -1167,7 +1241,7 @@ test('string blocker gates render valid collapsed JSON and show both blocking fi
 test('disabled suggestions show the missing skill visibly on mobile while sync remains clickable', async () => {
   const reason = 'Команда aif-commit не установлена для codex. Добавьте этот skill в установку AI Factory проекта.';
   let sends = 0;
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' } }, rpc: {
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test') }, rpc: {
     suggestions: () => ({ ...suggestedData(), items: [
       { id: 'aif-mode', command: '$aif-mode sync', available: true, reason: 'Из ответа агента' },
       { id: 'aif-commit', command: '$aif-commit', available: false, reason },
@@ -1189,7 +1263,7 @@ test('a valid FAIL with trailing summary shows a format note, both blockers and 
       { id: 'worker-failure-aborts-run-burns-attempts', severity: 'error', summary: 'Sibling attempts are consumed.' }],
     affected_files: ['src/core/swarm/runtime.ts'], suggested_next: { command: '$aif-fix', reason: 'Fix findings.' } };
   const parsed = parseReplyGate('```aif-gate-result\n' + JSON.stringify(gate) + '\n```\nИтог: обе находки блокирующие.');
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' } }, rpc: {
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test') }, rpc: {
     suggestions: () => ({ ...suggestedData(), gate: parsed.gate, gateError: parsed.error, gateWarning: parsed.warning,
       items: [{ id: 'aif-fix', command: '$aif-fix', available: true, reason: 'Fix findings.' }] }),
   } });
@@ -1200,7 +1274,7 @@ test('a valid FAIL with trailing summary shows a format note, both blockers and 
     assert.ok(slot.queryByRole('alert') === null, 'element should be absent');
     assert.equal((slot.getByRole('button', { name: '$aif-fix' }) as HTMLButtonElement).disabled, false);
   } finally { slot.lifecycle.unmount(); }
-  const pass = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' } }, rpc: {
+  const pass = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test') }, rpc: {
     suggestions: () => ({ ...suggestedData(), gate: { ...gate, status: 'pass', blocking: false, blockers: [], suggested_next: null },
       gateError: null, gateWarning: parsed.warning, items: [] }),
   } });
@@ -1210,7 +1284,7 @@ test('a valid FAIL with trailing summary shows a format note, both blockers and 
 
 test('gate problems remain visible even with no suggested command', async () => {
   const data = { ...suggestedData(), items: [], gateError: null, gate: { schema_version: 1, gate: 'verify', status: 'fail', blocking: true, blockers: [{ id: 'verify-1', severity: 'error', file: 'src/demo.ts', summary: 'Required behavior is missing.' }], affected_files: ['src/demo.ts'], suggested_next: null } };
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' } }, rpc: { suggestions: () => data } });
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test') }, rpc: { suggestions: () => data } });
   try {
     await slot.findByText('verify · FAIL в ответе');
     await slot.findByText('Required behavior is missing.');
@@ -1231,7 +1305,7 @@ test('non-blocking WARN with entries in blockers explains the format without lab
     assert.match(document.getByRole('alert').textContent!, /"blockers": \[\].*в текст перед JSON/);
   } finally { document.lifecycle.unmount(); }
 
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' } }, rpc: {
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test') }, rpc: {
     suggestions: () => ({ ...suggestedData(), gate: parsed.gate, gateError: parsed.error, items: [] }),
   } });
   try {
@@ -1246,7 +1320,7 @@ test('non-blocking WARN with entries in blockers explains the format without lab
 
 test('non-blocking gate reason and command render independently; dismiss does not hide the report', async () => {
   let data = { ...suggestedData(), items: [{ id: 'aif-commit', command: '$aif-commit', available: true, reason: 'Only non-blocking warnings remain.' }], gateError: null, gate: { schema_version: 1, gate: 'verify', status: 'warn', blocking: false, blockers: [], affected_files: ['src/demo.ts'], suggested_next: { command: '/aif-commit', reason: 'Only non-blocking warnings remain.' } } };
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' } }, rpc: {
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test') }, rpc: {
     suggestions: () => data, dismissSuggestion: () => { data = { ...data, items: [] }; return { dismissed: true }; },
   } });
   try {
@@ -1574,7 +1648,7 @@ test('scored chips sort by probability with percent badges; the top chip is high
     { id: 'aif-verify', command: '/aif-verify @plan.md', available: true, reason: 'Ответ', probability: 0.96 },
     { id: 'aif-fix', command: '/aif-fix refresh x so y', available: true, reason: 'Ответ', probability: 0.004 },
   ];
-  const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' } }, rpc: { suggestions: () => ({ ...suggestedData(), items }) } });
+  const slot = renderSlot(banner, {}, { composer: { scope: threadScope('thr_test') }, rpc: { suggestions: () => ({ ...suggestedData(), items }) } });
   try {
     await slot.findByRole('button', { name: '96% /aif-verify @plan.md' });
     const chips = [...slot.container.querySelectorAll('.aif-suggestion')];

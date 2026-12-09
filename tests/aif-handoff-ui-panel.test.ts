@@ -19,7 +19,7 @@ import {
 } from '../model.ts';
 import { groupWorkerChipsIntoColumns } from '../handoff-recovery-view.ts';
 import { workflowActions } from '../workflow.ts';
-import { snapshot } from './fixtures.ts';
+import { snapshot, threadScope } from './fixtures.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
 for (const key of [
@@ -291,7 +291,7 @@ test('HandoffRunCard stepper renders all 12 HandoffUiStatus states accurately an
     const mode = tc.mode ?? makeMode();
     const slot = renderPanelSlot(runBanner, {}, {
       pluginId: 'aif-chat',
-      composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+      composer: { scope: threadScope('thr_run') },
       rpc: baseComposerRpc(() => run, () => mode),
     });
     try {
@@ -356,7 +356,7 @@ test('worker chips hide raw threadId in label, keep full title on button and tru
 
   const slot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    composer: { scope: threadScope('thr_run') },
     rpc: baseComposerRpc(() => run),
   });
   try {
@@ -510,7 +510,7 @@ test('coding sub-workers render compact labels and stack parallel layers vertica
 
   const slot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    composer: { scope: threadScope('thr_run') },
     rpc: baseComposerRpc(() => run),
   });
   try {
@@ -552,7 +552,7 @@ test('Typed Recovery dirty_worktree lists files with titles, runs commit_dirty i
 
   const slot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    composer: { scope: threadScope('thr_run') },
     rpc: baseComposerRpc(() => run, () => makeMode(), {
       handoffRecoveryFix: (input: any) => {
         fixCalls.push(input);
@@ -618,7 +618,7 @@ test('Typed Recovery rate_limit and model_not_found expose inline failedRole pic
   const taskEvents: any[] = [];
   const rateSlot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    composer: { scope: threadScope('thr_run') },
     rpc: baseComposerRpc(() => rateLimitRun, () => makeMode(), {
       handoffSettings: () => makeSettingsView(),
       handoffTaskEvent: (input: any) => {
@@ -659,7 +659,7 @@ test('Typed Recovery rate_limit and model_not_found expose inline failedRole pic
   });
   const notFoundSlot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    composer: { scope: threadScope('thr_run') },
     rpc: baseComposerRpc(() => notFoundRun, () => makeMode(), {
       handoffSettings: () => makeSettingsView(),
       setHandoffSettings: (input: any) => {
@@ -717,7 +717,7 @@ test('Typed Recovery renders branch_drift, worker_stalled hungCommand, and verif
   });
   const branchSlot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    composer: { scope: threadScope('thr_run') },
     rpc: baseComposerRpc(() => branchRun, () => makeMode(), {
       handoffRecoveryFix: (input: any) => {
         fixCalls.push(input);
@@ -748,7 +748,7 @@ test('Typed Recovery renders branch_drift, worker_stalled hungCommand, and verif
   });
   const stalledSlot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    composer: { scope: threadScope('thr_run') },
     rpc: baseComposerRpc(() => stalledRun, () => makeMode(), {
       handoffSettings: () => makeSettingsView(),
     }),
@@ -777,7 +777,7 @@ test('Typed Recovery renders branch_drift, worker_stalled hungCommand, and verif
   });
   const gateSlot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    composer: { scope: threadScope('thr_run') },
     rpc: baseComposerRpc(() => gateRun, () => makeMode(), {
       handoffSettings: () => makeSettingsView(),
       handoffTaskEvent: (input: any) => {
@@ -816,7 +816,7 @@ test('plan_ready, done, review manual gate, and grilling stall quick actions dis
   });
   const readySlot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    composer: { scope: threadScope('thr_run') },
     rpc: baseComposerRpc(() => readyRun, () => makeMode(), {
       handoffTaskEvent: (input: any) => {
         events.push(input);
@@ -861,7 +861,7 @@ test('plan_ready, done, review manual gate, and grilling stall quick actions dis
   const doneSlot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
     composer: {
-      scope: { kind: 'thread', threadId: 'thr_run' },
+      scope: threadScope('thr_run'),
       selection: { providerId: 'codex', model: 'gpt-5.4', reasoningLevel: 'high' },
     },
     rpc: baseComposerRpc(() => doneRun, () => makeMode(), {
@@ -913,7 +913,7 @@ test('plan_ready, done, review manual gate, and grilling stall quick actions dis
   });
   const reviewSlot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    composer: { scope: threadScope('thr_run') },
     rpc: baseComposerRpc(() => reviewRun, () => makeMode(), {
       handoffTaskEvent: (input: any) => {
         events.push(input);
@@ -942,7 +942,7 @@ test('plan_ready, done, review manual gate, and grilling stall quick actions dis
   });
   const grillingSlot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
-    composer: { scope: { kind: 'thread', threadId: 'thr_run' }, text: 'Черновик следующей задачи' },
+    composer: { scope: threadScope('thr_run'), text: 'Черновик следующей задачи' },
     rpc: baseComposerRpc(() => grillingRun, () => makeMode({ mode: 'grilling' })),
   });
   try {
@@ -981,7 +981,7 @@ test('useActionLock prevents double synchronous clicks, displays RPC errors in a
     });
     const slot = renderPanelSlot(runBanner, {}, {
       pluginId: 'aif-chat',
-      composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+      composer: { scope: threadScope('thr_run') },
       rpc: baseComposerRpc(() => run, () => makeMode(), {
         handoffTaskEvent: (input: any) => {
           calls++;

@@ -37,6 +37,14 @@ export function mentionSearchContext(
     ...patch,
   };
 }
+
+export function threadScope(
+  threadId: string,
+  projectId = 'proj_test',
+  environmentId: string | null = null,
+) {
+  return { kind: 'thread' as const, threadId, projectId, environmentId };
+}
 export const skills = ['aif', 'aif-plan', 'aif-explore', 'aif-improve', 'aif-implement', 'aif-verify', 'aif-fix', 'aif-done', 'aif-rules-check', 'aif-security-checklist', 'aif-review', 'aif-qa', 'aif-qa-check', 'aif-quality-setup', 'aif-ci', 'aif-mode', 'aif-commit'];
 export function snapshot(patch: Partial<Snapshot> = {}): Snapshot {
   return snapshotSchema.parse({ schemaVersion: 'aif-chat/v1', collectedAt: '2026-11-02T00:00:00Z', fingerprint: 'a'.repeat(64), root: '/project', runtime: 'codex-app', configured: true,

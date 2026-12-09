@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_useThreadContextKind, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi, type PluginNewThreadPanelProps } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_InfoSection as InfoSection, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadContextSegmentInput, type ExperimentalThreadContextSegmentProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi, type PluginNewThreadPanelProps } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
 import type { AifProjectConfigPatch, AifProjectConfigView } from './aif-config.ts';
 import { CHECKER_ROLES, cleanRpcObject, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type HandoffBlockInfo, type HandoffRunView, type HandoffUiStatus, type HandoffWorkerChip, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
@@ -172,7 +172,6 @@ function GateData({ code, status, Original }: ExperimentalCodeFenceRendererProps
 }
 
 function PlanDocument({ code, status, message }: ExperimentalCodeFenceRendererProps) {
-  const showWorkflow = experimental_useThreadContextKind() !== 'card';
   const rpc = useRpc<typeof rpcContract>();
   const [saved, setSaved] = useState<{ path: string; seq: number; hash: string; environmentId: string } | null>(null);
   const [error, setError] = useState('');
@@ -197,8 +196,6 @@ function PlanDocument({ code, status, message }: ExperimentalCodeFenceRendererPr
     {status === 'unclosed' && <Callout tone="error">Генерация прервана. Неполный план не сохранён и не запускается.</Callout>}
     {error && <div className="flex flex-col gap-2"><Callout tone="error" role="alert">Не удалось сохранить план: {error}</Callout>
       <Button type="button" size="sm" variant="outline" className="w-fit" onClick={() => void save()}><ActionIcon id="verify" />Повторить сохранение</Button></div>}
-    {showWorkflow && status === 'closed' && !saved && !error && <p className="m-0 text-xs text-muted-foreground">Действия появятся после завершения генерации и сохранения файла.</p>}
-    {showWorkflow && saved && <div aria-label="Действия после плана"><WorkflowCard key={`${message.threadId}:${saved.path}`} threadId={message.threadId} initialTarget={saved.path} phase="plan" compact /></div>}
   </section>;
 }
 
@@ -3029,7 +3026,6 @@ function ReadinessSection({ snapshot, run, busy, sending, setReadinessSkip, embe
 }
 
 function Directive(props: PluginMessageDirectiveProps) {
-  if (experimental_useThreadContextKind() === 'card') return null;
   // Legacy directives have no identity; hide their historical output as well.
   const cardId = cardIdSchema.safeParse(props.attributes.card);
   if (!cardId.success) return null;
@@ -3052,10 +3048,171 @@ function CardVisibility({ cardId, threadId, initialTarget, phase, openFile, onSu
   useEffect(() => { if (state === 'superseded') onSuperseded(); }, [state, onSuperseded]);
   return state === 'current' ? <WorkflowCard threadId={threadId} initialTarget={initialTarget} phase={phase} openFile={openFile} inline /> : null;
 }
+function useContextBannerStatus(threadId: string) {
+  return experimental_useRpcQuery({
+    contract: rpcContract,
+    method: 'status',
+    input: { threadId, target: '', phase: 'unknown' },
+  });
+}
+function hasActiveContextBanner(snapshot: Snapshot): boolean {
+  return Boolean(
+    snapshot.target
+    || snapshot.chatPlan
+    || snapshot.candidates.length > 0
+    || snapshot.preparation?.some(step => step.state !== 'found')
+    || snapshot.actions.some(a => a.group === 'next')
+    || snapshot.profile === 'invalid'
+    || snapshot.diagnostics.length > 0,
+  );
+}
+function useContextBannerVisible({ threadId }: ExperimentalThreadContextSegmentInput): boolean {
+  const query = useContextBannerStatus(threadId);
+  if (query.error) return true;
+  if (!query.data) return false;
+  return hasActiveContextBanner(query.data);
+}
+function ContextBannerSummary({ threadId, isExpanded, onToggle, toggleRef }: ExperimentalThreadContextSegmentProps) {
+  const query = useContextBannerStatus(threadId);
+  const snapshot = query.data;
+  if (query.error && !snapshot) {
+    return (
+      <button ref={toggleRef} type="button" className="aif-context-banner-toggle" aria-expanded={isExpanded} onClick={onToggle}>
+        <StatusDot tone="error" />
+        <span className="aif-context-banner-label">AI Factory · ошибка</span>
+      </button>
+    );
+  }
+  if (!snapshot) {
+    return (
+      <button ref={toggleRef} type="button" className="aif-context-banner-toggle" aria-expanded={isExpanded} onClick={onToggle}>
+        <StatusDot tone="idle" />
+        <span className="aif-context-banner-label">AI Factory…</span>
+      </button>
+    );
+  }
+  const busy = ['active', 'starting', 'stopping', 'pending'].includes(snapshot.threadState) || (snapshot.pendingQuestions ?? 0) > 0;
+  const tone: Tone = busy
+    ? 'live'
+    : snapshot.threadState === 'error' || snapshot.profile === 'invalid' || sessionBriefBlocked(snapshot)
+      ? 'error'
+      : 'idle';
+  const plan = snapshot.target;
+  const title = plan?.kind === 'openspec' ? plan.id : plan?.title ?? snapshot.chatPlan?.title;
+  const tasks = plan?.tasks ?? [];
+  const completed = tasks.filter(task => task.done).length;
+  const setupTodo = !snapshot.configured && (snapshot.preparation?.filter(step => !step.optional && step.state === 'missing').length ?? 0) > 0;
+  return (
+    <button ref={toggleRef} type="button" className="aif-context-banner-toggle" aria-expanded={isExpanded} onClick={onToggle}>
+      <StatusDot tone={tone} />
+      <span className="aif-context-banner-label">{phaseNames[snapshot.phase]}</span>
+      {title && <span className="aif-context-banner-meta">· {title}</span>}
+      {tasks.length > 0 && <span className="aif-context-banner-count">· {completed}/{tasks.length}</span>}
+      {!title && setupTodo && <span className="aif-context-banner-meta">· подготовка</span>}
+    </button>
+  );
+}
+function ContextBannerAction({ threadId, isExpanded, onToggle }: ExperimentalThreadContextSegmentProps) {
+  const query = useContextBannerStatus(threadId);
+  const rpc = useRpc<typeof rpcContract>();
+  const panel = experimental_useAppPanel();
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+  const snapshot = query.data;
+  if (query.error && !snapshot) {
+    return (
+      <Button type="button" size="sm" variant="outline" className="aif-context-banner-action" onClick={() => void query.refetch()}>
+        Повторить
+      </Button>
+    );
+  }
+  if (!snapshot) return null;
+  const busy = ['active', 'starting', 'stopping', 'pending'].includes(snapshot.threadState) || (snapshot.pendingQuestions ?? 0) > 0;
+  const steps = snapshot.actions.filter(action => action.group === 'next');
+  const primary = steps.find(action => action.available) ?? steps[0];
+  const openPanel = () => panel.openTab({ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } });
+
+  async function runPrimary(action: Action) {
+    if (!snapshot || sending || busy || !action.available) return;
+    if (action.id === 'basic-explore' || action.id === 'scout') {
+      if (!isExpanded) onToggle();
+      return;
+    }
+    setSending(true);
+    setError('');
+    try {
+      const res = await rpc.call('run', {
+        threadId,
+        target: snapshot.target?.path ?? '',
+        phase: snapshot.phase,
+        fingerprint: snapshot.fingerprint,
+        actionId: action.id,
+        requestId: crypto.randomUUID(),
+      });
+      if (!res.sent) {
+        setError(res.message);
+        if (res.stale) await query.refetch();
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <div className="aif-context-banner-actions">
+      {primary ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="default"
+          className="aif-context-banner-action"
+          disabled={sending || busy || !primary.available}
+          onClick={() => void runPrimary(primary)}
+        >
+          <ActionIcon id={primary.id} command={primary.command} />
+          <span>{primary.label}</span>
+        </Button>
+      ) : (
+        <Button type="button" size="sm" variant="outline" className="aif-context-banner-action" onClick={openPanel}>
+          Подробнее
+        </Button>
+      )}
+      {error && <span role="alert" className="aif-context-banner-error">{error}</span>}
+    </div>
+  );
+}
+function ContextBannerDetails({ threadId, isExpanded, onToggle, collapseRef }: ExperimentalThreadContextSegmentProps) {
+  const panel = experimental_useAppPanel();
+  const openDetails = useCallback(
+    () => panel.openTab({ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } }),
+    [panel],
+  );
+  if (!isExpanded) return null;
+  return (
+    <div className="aif-context-banner-details">
+      <div className="aif-context-banner-details-header">
+        <span className="aif-context-banner-details-title">AI Factory</span>
+        <Button ref={collapseRef} type="button" size="sm" variant="ghost" aria-label="Свернуть AI Factory" onClick={onToggle}>
+          Свернуть
+        </Button>
+      </div>
+      <WorkflowCard key={threadId} threadId={threadId} onOpenDetails={openDetails} />
+    </div>
+  );
+}
 function ContextCard({ threadId }: ExperimentalThreadContextCardProps) {
   const panel = experimental_useAppPanel();
-  return <WorkflowCard key={threadId} threadId={threadId}
-    onOpenDetails={() => panel.openTab({ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } })} />;
+  const openDetails = useCallback(
+    () => panel.openTab({ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } }),
+    [panel],
+  );
+  return (
+    <InfoSection label="AI Factory">
+      <WorkflowCard key={threadId} threadId={threadId} onOpenDetails={openDetails} />
+    </InfoSection>
+  );
 }
 function WorkflowPanel({ threadId, environment }: ExperimentalThreadTabProps) { return <SurfaceProvider value="panel"><div className="aif-panel h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain bg-muted/40 @container/aif px-1.5 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-3 sm:pt-3"><WorkflowCard key={threadId} threadId={threadId} environmentId={environment?.id ?? null} compact delegation /></div></SurfaceProvider>; }
 function SuggestedCommands() {
@@ -5579,7 +5736,19 @@ export default definePluginApp(app => {
     description: 'Что плагин встраивает в первое системное сообщение агента в зависимости от выбранного режима.',
     component: SystemInstructionsSection,
   });
-  app.slots.experimental_threadContextCardSection({ id: 'workflow', title: 'AI Factory', group: '9_aif', order: 10, component: ContextCard });
+  app.slots.experimental_threadContextItem({
+    id: 'workflow',
+    title: 'AI Factory',
+    group: '9_aif',
+    order: 10,
+    banner: {
+      summary: ContextBannerSummary,
+      action: ContextBannerAction,
+      details: ContextBannerDetails,
+      useVisible: useContextBannerVisible,
+    },
+    card: { section: ContextCard },
+  });
   app.experimental_icons.register({ name: 'aif-factory', component: FactoryIcon });
   app.slots.experimental_tab({ id: 'workflow', context: { kind: 'thread' }, availability: 'fixed', title: 'AI Factory', icon: 'aif-factory', layout: 'flush', component: WorkflowPanel });
   app.slots.experimental_newThreadPanelAction({
@@ -5591,9 +5760,9 @@ export default definePluginApp(app => {
   });
   app.slots.experimental_threadAction({
     id: 'open-workflow', title: 'AI Factory', icon: 'aif-factory', group: '0_aif', placement: 'header',
-    item: ({ experimental_panel }) => ({
+    item: ({ panel }) => ({
       label: 'AI Factory', icon: 'aif-factory', detail: 'Версии, workflow и прогресс проверок',
-      run: () => { experimental_panel.openTab({ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } }); },
+      run: () => { panel.openTab({ tab: { id: 'workflow', context: { kind: 'thread' }, availability: 'fixed' } }); },
     }),
   });
 });
