@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { PluginEnvironmentProviderDefinition } from '@get-bb/plugin-sdk/environment-provider';
+import type { PluginEnvironmentProviderDeclaration } from '@get-bb/plugin-sdk';
 
 /** Environment provider for parallel /aif-implement workers; BB provider ids are global. */
 export const WORKTREE_PROVIDER_ID = 'aif-chat-worktree';
@@ -45,7 +45,7 @@ export const worktreeInputs = z.object({
 const resourceSchema = z.object({ basePath: z.string(), root: z.string() });
 
 type Log = { info(message: string): void; warn(message: string): void };
-type WorktreeProviderDefinition = PluginEnvironmentProviderDefinition<{ projectCheckout: true }, typeof worktreeInputs>;
+type WorktreeProviderDefinition = PluginEnvironmentProviderDeclaration<{ projectCheckout: true }, typeof worktreeInputs>;
 type EnvironmentsApi = {
   register(declaration: WorktreeProviderDefinition): void;
 };

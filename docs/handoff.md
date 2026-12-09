@@ -112,7 +112,7 @@ flowchart LR
 
 При переходе в `blocked_external` сервер формирует структурированный объект `HandoffBlockInfo` (`buildHandoffBlockInfo`), а чистое представление `handoff-recovery-view.ts` преобразует его в понятную карточку восстановления **без единого регулярного выражения** (по типизированному `errorCategory`):
 
-- **Сбои провайдера и модели:** `rate_limit` (с таймером обратного отсчёта до автоповтора), `timeout`, `stream`, `transport`, `auth`, `model_not_found`, `spawn_rejected`, `context_length`, `content_filter` — предлагают повтор шага (`retry_from_blocked`) или встроенный пикер смены модели именно для `failedRole`.
+- **Сбои провайдера, модели и среды:** `rate_limit` (с таймером обратного отсчёта до автоповтора), `timeout`, `stream`, `transport` (включая `bb_environment_provisioning_failed` при `thread.runtime.failure === 'provisioning'` — выделяется отдельно от сбоев модели и не уходит в `provider-retry`), `auth`, `model_not_found`, `spawn_rejected`, `context_length`, `content_filter` — предлагают повтор шага (`retry_from_blocked`) или встроенный пикер смены модели именно для `failedRole`.
 - **Воркер и интервью:** `worker_stalled` (с показом зависшей команды `hungCommand`), `worker_deleted`, `grilling_interrupted`, `plan_missing_or_invalid`.
 - **Проверки Verify:** `verify_blocking_gate` (показывает список `gateBlockers` с файлами и кнопкой отправки в доработку кодеру), `verify_invalid_gate`, `verify_remediation_failed`.
 - **Состояние Git и веток:** `dirty_worktree` (список изменённых файлов с пометками `staged`/`modified`/`untracked`), `branch_drift`, `branch_missing`, `base_branch_unavailable`, `base_update_failed`, `git_checkout_or_create_failed`, `git_repo_invalid`.
@@ -130,6 +130,10 @@ flowchart LR
 - **Язык артефактов 1:1 (`languagePolicy`):** `lib/handoff-core/runtime/languagePolicy.ts` читает из `.ai-factory/config.yaml` проекта секцию `language:` (`language.artifacts` и `language.technical_terms`: `keep` или `translate`) и автоматически добавляет языковую директиву в системный промпт при запуске каждой стадии Handoff через wrapper `RuntimeRegistry`. Если `language.artifacts` не задан или равен `en` (включая региональные теги `en-*`), директива не добавляется.
 - **Один путь — один хост (v1):** таблица привязок `aifh_project_bindings` (`lib/handoff-core/seam/bindings.ts`) держит `UNIQUE`-индекс по нормализованному пути `root_key` (учитывает `/private/var`, `/private/tmp` и регистр macOS/Windows). Один каталог на одном пути нельзя одновременно привязать к двум разным хостам BB или двум разным проектам.
 - **`useSubagents = false`:** в адаптере BB флаг `useSubagents` по умолчанию выключен (`false`), чтобы координация всех фоновых шагов шла исключительно через нативные BB-треды и установленные навыки `/aif-*` (что также включает полную поддержку этапов `improve`, `verify` и цикла ремедиации `/aif-fix`).
+- **Интеграция с рантаймом BB `0.51+`:**
+  - `confirmStopProtocol` (`lib/handoff-core/seam/bb-runtime-adapter.ts`) и `lib/handoff-core/seam/thread-bridge.ts` учитывают `threads.stop().progress === 'complete'` + `status` как быстрое подтверждение остановки и сохраняют polling `threads.get` + `queuedMessages.list` при `progress === 'in-progress'`.
+  - Событие `experimental_thread.settled` (`server.ts` → `handoffCore.notifyThreadSettled`) используется как мгновенный ускоритель пробуждения наблюдателя поверх журнала событий (без отказа от crash-recovery).
+  - HTTP-ошибки SDK (`404`/`409`/`429`) разбираются через `experimental_BbHttpError` (с fallback для обычных ошибок) в `lib/handoff-core/seam/child-archiver.ts` и `lib/handoff-core/seam/bb-runtime-adapter.ts`.
 
 ---
 

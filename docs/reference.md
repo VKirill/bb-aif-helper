@@ -12,7 +12,7 @@ bb plugin config aif-chat set runtime codex-app
 bb plugin config aif-chat unset runtime
 ```
 
-Настройки относятся к установленному плагину. Рабочая папка определяется средой каждого чата; источник Git-версии и upstream задаются отдельно.
+Настройки относятся к установленному плагину (требуется BB `≥ 0.51` и `@get-bb/plugin-sdk ≥ 0.6.216`). Рабочая папка определяется средой каждого чата; источник Git-версии и upstream задаются отдельно. На широких экранах карточка контекста отображается под блоком **Changes** в `experimental_InfoSection`, на узких — компактным баннером `experimental_threadContextItem` над полем ввода. Для параллельного `/aif-implement` используется провайдер среды `aif-chat-worktree` (`apiVersion: 2`) с идемпотентностью попыток по `pathKey`.
 
 ### `enabled`
 

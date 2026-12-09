@@ -1,11 +1,10 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { PluginMentionSearchContext } from '@get-bb/plugin-sdk';
-import type { makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import type { PluginBbSdk, PluginMentionSearchContext } from '@get-bb/plugin-sdk';
 import { snapshotSchema, type Snapshot } from '../model.ts';
 
-type ThreadDto = ReturnType<typeof makeThreadResponse>;
+type ThreadDto = Awaited<ReturnType<PluginBbSdk['threads']['get']>>;
 export type ThreadDisplayStatus = ThreadDto['runtime']['displayStatus'];
 export type ThreadRuntimeFailure = ThreadDto['runtime']['failure'];
 export type ThreadStopStatus = ThreadDto['status'];
