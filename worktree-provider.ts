@@ -3,6 +3,31 @@ import type { PluginEnvironmentProviderDefinition } from '@get-bb/plugin-sdk/env
 
 /** Environment provider for parallel /aif-implement workers; BB provider ids are global. */
 export const WORKTREE_PROVIDER_ID = 'aif-chat-worktree';
+/** Built-in BB 0.51 git worktree environment provider id. */
+export const BB_BUILTIN_WORKTREE_PROVIDER_ID = 'git-worktree';
+export const WORKTREE_PROVIDER_IDS: ReadonlySet<string> = new Set([
+  BB_BUILTIN_WORKTREE_PROVIDER_ID,
+  WORKTREE_PROVIDER_ID,
+]);
+
+export type WorktreeEnvironmentDescriptor = {
+  environmentProviderId?: string | null;
+  providerId?: string | null;
+  isWorktree?: boolean | null;
+  environmentIsWorktree?: boolean | null;
+};
+
+/**
+ * Classifies an environment or thread descriptor as an isolated git worktree using BB 0.51
+ * provider identity (`git-worktree`, `aif-chat-worktree`) and explicit worktree flags,
+ * without relying on the deprecated `workspaceProvisionType` field.
+ */
+export function isWorktreeEnvironment(env: WorktreeEnvironmentDescriptor | null | undefined): boolean {
+  if (!env) return false;
+  if (env.isWorktree === true || env.environmentIsWorktree === true) return true;
+  const providerId = env.environmentProviderId ?? env.providerId ?? null;
+  return typeof providerId === 'string' && WORKTREE_PROVIDER_IDS.has(providerId);
+}
 
 /**
  * `basePath` is the coordinator's folder: a project root, a section with its own repository, or a subfolder of a

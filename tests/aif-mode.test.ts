@@ -208,10 +208,10 @@ test('scope path normalization and canonical resolution separate sections from p
 test('workflowMode remembers per-section modes independently, resolves project-folders folderId, and falls back for worktrees', async () => {
   const value = snapshot(); value.actions = workflowActions(value);
   const envs: Record<string, any> = {
-    env_ett: { id: 'env_ett', projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/ett22.ru', status: 'ready', lifecycle: { phase: 'active' }, workspaceProvisionType: null },
-    env_aura: { id: 'env_aura', projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/aura-lab.ru', status: 'ready', lifecycle: { phase: 'active' }, workspaceProvisionType: null },
-    env_new: { id: 'env_new', projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/new-site.ru', status: 'ready', lifecycle: { phase: 'active' }, workspaceProvisionType: null },
-    env_wt: { id: 'env_wt', projectId: 'proj_clients', hostId: 'h1', path: '/tmp/bb-wt/branch-1', status: 'ready', lifecycle: { phase: 'active' }, workspaceProvisionType: 'managed-worktree' },
+    env_ett: { id: 'env_ett', projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/ett22.ru', status: 'ready', lifecycle: { phase: 'active' }, isWorktree: false, environmentProviderId: null },
+    env_aura: { id: 'env_aura', projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/aura-lab.ru', status: 'ready', lifecycle: { phase: 'active' }, isWorktree: false, environmentProviderId: null },
+    env_new: { id: 'env_new', projectId: 'proj_clients', hostId: 'h1', path: '/workspace/clients/new-site.ru', status: 'ready', lifecycle: { phase: 'active' }, isWorktree: false, environmentProviderId: null },
+    env_wt: { id: 'env_wt', projectId: 'proj_clients', hostId: 'h1', path: '/tmp/bb-wt/branch-1', status: 'ready', lifecycle: { phase: 'active' }, isWorktree: true, environmentProviderId: 'git-worktree' },
   };
   const threads: Record<string, any> = {
     thr_ett: makeThreadResponse({ id: 'thr_ett', projectId: 'proj_clients', environmentId: 'env_ett', status: 'idle', runtime: threadRuntime('idle') }),
@@ -261,20 +261,20 @@ test('workflowMode remembers per-section modes independently, resolves project-f
     assert.equal(byFolder.scopeLabel, 'ETT22');
 
     // bb.agents.configure injects AI Factory instructions ONLY for aura-lab.ru.
-    const cfg = (path: string, provision: 'managed-worktree' | null = null) => provider(makePluginAgentConfigurationContext({
-      project: { id: 'proj_clients' }, host: { id: 'h1' }, environment: { path, workspaceProvisionType: provision }, thread: { parentThreadId: null },
+    const cfg = (path: string, envId = 'env_cfg') => provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_clients' }, host: { id: 'h1' }, environment: { id: envId, path }, thread: { parentThreadId: null },
     })).instructions ?? '';
-    assert.match(cfg('/workspace/clients/aura-lab.ru'), /## AI Factory mode/);
-    assert.doesNotMatch(cfg('/workspace/clients/ett22.ru'), /## AI Factory mode/);
-    assert.doesNotMatch(cfg('/workspace/clients/new-site.ru'), /## AI Factory mode/);
+    assert.match(cfg('/workspace/clients/aura-lab.ru', 'env_aura'), /## AI Factory mode/);
+    assert.doesNotMatch(cfg('/workspace/clients/ett22.ru', 'env_ett'), /## AI Factory mode/);
+    assert.doesNotMatch(cfg('/workspace/clients/new-site.ru', 'env_new'), /## AI Factory mode/);
 
-    // Set project-level default to 'aif': new-site.ru and managed worktree inherit 'aif', ett22.ru keeps 'handoff'.
+    // Set project-level default to 'aif': new-site.ru and worktree inherit 'aif', ett22.ru keeps 'handoff'.
     await rpc('setWorkflowMode', { projectId: 'proj_clients', mode: 'aif' });
     assert.equal((await rpc('workflowMode', { threadId: 'thr_new' }) as any).mode, 'aif');
     assert.equal((await rpc('workflowMode', { threadId: 'thr_wt' }) as any).mode, 'aif');
     assert.equal((await rpc('workflowMode', { threadId: 'thr_wt' }) as any).scopeLevel, 'project');
     assert.equal((await rpc('workflowMode', { threadId: 'thr_ett' }) as any).mode, 'handoff');
-    assert.match(cfg('/tmp/bb-wt/branch-1', 'managed-worktree'), /## AI Factory mode/);
+    assert.match(cfg('/tmp/bb-wt/branch-1', 'env_wt'), /## AI Factory mode/);
 
     // Reset ett22.ru back to project inheritance.
     const reset = await rpc('setWorkflowMode', { threadId: 'thr_ett', mode: null }) as any;
@@ -389,13 +389,14 @@ test('section-level AI Factory mode applies on the very first turn via message.d
     assert.equal((await hook(makeMessageDispatchHookContext({
       thread: { id: 'thr_sec_first', sectionId: 'sec_aif', status: 'pending' },
       project: { id: 'proj_test' },
+      environment: { id: 'env_sec_wt', isWorktree: true, environmentProviderId: 'git-worktree', path: '/workspace/proj' },
       initiator: 'user',
       input: { text: 'начни работу', blocks: [{ type: 'text', text: 'начни работу', mentions: [] }] },
     }))).action, 'proceed');
     const secCfg = provider(makePluginAgentConfigurationContext({
       project: { id: 'proj_test' },
       thread: { id: 'thr_sec_first', parentThreadId: null },
-      environment: { path: '/workspace/proj', workspaceProvisionType: 'managed-worktree' },
+      environment: { id: 'env_sec_wt', path: '/workspace/proj' },
     }));
     assert.deepEqual(secCfg.tools, ['aif_chat_status']);
     assert.deepEqual(secCfg.skills, ['aif-chat', 'aif-scout']);
@@ -787,6 +788,99 @@ test('handoffLaunchPlan spawns a new top-level Handoff thread adopting an existi
       failNextSpawn = false;
       onSpawnAfterDispatch = null;
     }
+  } finally {
+    await h.harness.lifecycle.dispose();
+  }
+});
+
+test('mention providers abort immediately on experimental_signal.aborted', async () => {
+  const h = await setup();
+  try {
+    const aifMention = h.harness.inspection.registrations.mentionProviders.find(p => p.id === 'aif-mode')!;
+    const handoffMention = h.harness.inspection.registrations.mentionProviders.find(p => p.id === 'handoff')!;
+    const ac = new AbortController();
+    ac.abort(new Error('superseded keystroke'));
+
+    const aifItems = await Promise.resolve(aifMention.search({
+      query: '',
+      threadId: 'thr_test',
+      scope: { kind: 'thread', threadId: 'thr_test', projectId: 'proj_test', environmentId: null },
+      limit: 10,
+      experimental_signal: ac.signal,
+    } as any));
+    const handoffItems = await Promise.resolve(handoffMention.search({
+      query: '',
+      threadId: 'thr_test',
+      scope: { kind: 'thread', threadId: 'thr_test', projectId: 'proj_test', environmentId: null },
+      limit: 10,
+      experimental_signal: ac.signal,
+    } as any));
+
+    assert.deepEqual(aifItems, []);
+    assert.deepEqual(handoffItems, []);
+    assert.ok(h.harness.inspection.logEntries.some(e => e.level === 'debug' && e.message.includes('mention search aborted provider=aif-mode')));
+    assert.ok(h.harness.inspection.logEntries.some(e => e.level === 'debug' && e.message.includes('mention search aborted provider=handoff')));
+  } finally {
+    await h.harness.lifecycle.dispose();
+  }
+});
+
+test('worktree classification detects git-worktree, aif-chat-worktree, and environmentIntent without workspaceProvisionType', async () => {
+  const envs: Record<string, any> = {
+    env_main: { id: 'env_main', projectId: 'proj_wt', hostId: 'h1', path: '/workspace/proj/main', status: 'ready', lifecycle: { phase: 'active' }, isWorktree: false, environmentProviderId: null },
+    env_builtin_wt: { id: 'env_builtin_wt', projectId: 'proj_wt', hostId: 'h1', path: '/workspace/proj/main/.worktrees/wt-1', status: 'ready', lifecycle: { phase: 'active' }, isWorktree: false, environmentProviderId: 'git-worktree' },
+    env_plugin_wt: { id: 'env_plugin_wt', projectId: 'proj_wt', hostId: 'h1', path: '/workspace/proj/main/.aif/wt-2', status: 'ready', lifecycle: { phase: 'active' }, isWorktree: false, environmentProviderId: 'aif-chat-worktree' },
+  };
+  const threads: Record<string, any> = {
+    thr_main: makeThreadResponse({ id: 'thr_main', projectId: 'proj_wt', environmentId: 'env_main', status: 'idle', runtime: threadRuntime('idle') }),
+    thr_builtin_wt: makeThreadResponse({ id: 'thr_builtin_wt', projectId: 'proj_wt', environmentId: 'env_builtin_wt', status: 'idle', runtime: threadRuntime('idle') }),
+    thr_plugin_wt: makeThreadResponse({ id: 'thr_plugin_wt', projectId: 'proj_wt', environmentId: 'env_plugin_wt', status: 'idle', runtime: threadRuntime('idle') }),
+  };
+  const value = snapshot(); value.actions = workflowActions(value);
+  const h = createFakePluginHost({
+    pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
+    sdk: {
+      threads: { get: async ({ threadId }: { threadId: string }) => threads[threadId], events: { list: async () => [] }, output: async () => ({ output: null }), interactions: { list: async () => [] } },
+      environments: { get: async ({ environmentId }: { environmentId: string }) => envs[environmentId] },
+      projects: { get: async () => ({ id: 'proj_wt', kind: 'standard', name: 'WT Test', gitRemoteUrl: null, createdAt: 1, updatedAt: 1,
+        sources: [{ id: 's1', projectId: 'proj_wt', hostId: 'h1', path: '/workspace/proj', type: 'local_path', isDefault: true, createdAt: 1, updatedAt: 1 }] }) },
+    },
+    experimental_callHostRpc: async () => structuredClone(value),
+  });
+  await plugin(h.bb);
+  try {
+    const { makeMessageDispatchHookContext } = await import('@get-bb/plugin-sdk/testing');
+    const rpc = h.harness.behavior.callRpc.bind(h.harness.behavior);
+    const provider = h.harness.inspection.registrations.agentConfigurationProvider!;
+    const hook = h.harness.inspection.registrations.hooks['message.dispatch']!;
+
+    // Project is off, main section is 'aif': worktrees recognized via environmentProviderId do NOT inherit main section's 'aif'.
+    await rpc('setWorkflowMode', { threadId: 'thr_main', mode: 'aif' });
+    assert.equal((await rpc('workflowMode', { threadId: 'thr_builtin_wt' }) as any).scopeLevel, 'project');
+    assert.equal((await rpc('workflowMode', { threadId: 'thr_builtin_wt' }) as any).mode, 'off');
+    assert.equal((await rpc('workflowMode', { threadId: 'thr_plugin_wt' }) as any).scopeLevel, 'project');
+    assert.equal((await rpc('workflowMode', { threadId: 'thr_plugin_wt' }) as any).mode, 'off');
+
+    // Now simulate message.dispatch arriving with environment: null and environmentIntent.kind === 'provider'
+    // pointing to a worktree provider, while a subpath would otherwise match main section if misclassified.
+    await rpc('setWorkflowMode', { projectId: 'proj_wt', mode: 'aif' });
+    await rpc('setWorkflowMode', { threadId: 'thr_main', mode: 'off' });
+    await hook(makeMessageDispatchHookContext({
+      thread: { id: 'thr_intent_wt', sectionId: null, status: 'pending' },
+      project: { id: 'proj_wt' },
+      environment: null,
+      environmentIntent: { kind: 'provider', environmentProviderId: 'aif-chat-worktree', machine: { type: 'existing', hostId: 'h1' }, inputs: {} },
+      initiator: 'user',
+      input: { text: 'go', blocks: [{ type: 'text', text: 'go', mentions: [] }] },
+    }));
+    const wtCfg = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_wt' },
+      host: { id: 'h1' },
+      thread: { id: 'thr_intent_wt', parentThreadId: null },
+      // Notice path starts under thr_main's path (/workspace/proj/main) and workspaceProvisionType is null!
+      environment: { id: 'env_unseen', path: '/workspace/proj/main/.worktrees/wt-3', workspaceProvisionType: null },
+    }));
+    assert.match(wtCfg.instructions ?? '', /## AI Factory mode/);
   } finally {
     await h.harness.lifecycle.dispose();
   }

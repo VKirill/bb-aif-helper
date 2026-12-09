@@ -44,6 +44,7 @@ import {
   type RuntimeCallRecord,
 } from "./call-journal.js";
 import { getCachedArtifactsLanguage } from "./host-config.js";
+import { readSdkErrorDetails } from "./child-archiver.js";
 import { writeHandoffLog } from "./log-sink.js";
 
 type ProviderInfo = Awaited<ReturnType<PluginBbSdk["providers"]["list"]>>[number];
@@ -115,6 +116,10 @@ export interface BbRuntimeAdapterDeps {
   stopConfirmTimeoutMs?: number;
   retryDecisionWaitMs?: number;
   retryDecisionGraceMs?: number;
+  subscribeThreadSettled?: (
+    threadId: string,
+    listener: (outcome?: string) => void,
+  ) => () => void;
   now?: () => number;
 }
 
@@ -201,33 +206,18 @@ function readHttpErrorDetails(err: unknown): {
   code: string | null;
   message: string;
 } {
-  if (!err || typeof err !== "object") {
-    return {
-      httpStatus: null,
-      code: null,
-      message: typeof err === "string" ? err : String(err ?? "Unknown error"),
-    };
-  }
+  const base = readSdkErrorDetails(err);
+  if (base.code || !err || typeof err !== "object") return base;
   const rec = err as Record<string, unknown>;
-  const httpStatus =
-    typeof rec.status === "number"
-      ? rec.status
-      : typeof rec.httpStatus === "number"
-        ? rec.httpStatus
-        : typeof rec.statusCode === "number"
-          ? rec.statusCode
-          : null;
-  const code =
-    readNonEmptyString(rec.code) ??
-    readNonEmptyString(rec.serverCode) ??
-    readNonEmptyString(rec.reason);
-  const message =
-    err instanceof Error
-      ? err.message
-      : typeof rec.message === "string"
-        ? rec.message
-        : String(err);
-  return { httpStatus, code, message };
+  const bodyRec =
+    rec.body && typeof rec.body === "object" ? (rec.body as Record<string, unknown>) : null;
+  return {
+    ...base,
+    code:
+      readNonEmptyString(rec.reason) ??
+      readNonEmptyString(bodyRec?.code) ??
+      readNonEmptyString(bodyRec?.reason),
+  };
 }
 
 function isRpcNotFoundError(err: unknown): boolean {
@@ -418,9 +408,17 @@ export function mapBbFailureToRuntimeError(
   let adapterCode = failure.providerCode ?? `bb_${failure.op}`;
   let manualHold = false;
 
-  if (failure.op === "spawn" && codeLower === "environment_provider_rejected") {
+  if (
+    (failure.op === "spawn" &&
+      (codeLower === "environment_provider_rejected" ||
+        codeLower === "environment_provisioning_failed")) ||
+    codeLower === "environment_provisioning_failed"
+  ) {
     category = "transport";
-    adapterCode = "bb_spawn_rejected";
+    adapterCode =
+      codeLower === "environment_provisioning_failed"
+        ? "bb_environment_provisioning_failed"
+        : "bb_spawn_rejected";
     manualHold = true;
   } else if (failure.op === "thread_get" && httpStatus === 404) {
     category = "transport";
@@ -1376,9 +1374,36 @@ export function createBbRuntimeAdapter(
       // Proceed to stop anyway
     }
 
+    const finalizeConfirmedStop = (): never => {
+      const stoppedAt = new Date(nowFn()).toISOString();
+      updateRuntimeCall(deps.sqlite, call.callId, {
+        state: "cancelled",
+        stopRequested: true,
+        now: stoppedAt,
+      });
+      const category: RuntimeErrorCategory = abortKind === "owner_stop" ? "unknown" : "timeout";
+      const adapterCode =
+        abortKind === "stall"
+          ? "bb_first_activity_stall"
+          : abortKind === "timeout"
+            ? "bb_run_timeout"
+            : "bb_stopped";
+      throw new RuntimeExecutionError(
+        abortKind === "stall"
+          ? "BB child stalled before first activity and was stopped"
+          : abortKind === "timeout"
+            ? "BB child timed out and was stopped"
+            : "BB child stopped by owner",
+        undefined,
+        category,
+        { adapterCode },
+      );
+    };
+
     // 2. Call threads.stop (never passing the already-aborted signal)
+    let stopResult: Awaited<ReturnType<typeof deps.sdk.threads.stop>> | undefined;
     try {
-      await deps.sdk.threads.stop({ threadId: bbThreadId });
+      stopResult = await deps.sdk.threads.stop({ threadId: bbThreadId });
     } catch (stopErr) {
       const details = readHttpErrorDetails(stopErr);
       const blockInfo: HandoffBlockInfo = {
@@ -1415,7 +1440,21 @@ export function createBbRuntimeAdapter(
       });
     }
 
-    // 3. Verify BOTH status and runtime.displayStatus + empty owned queue
+    if (
+      stopResult?.progress === "complete" &&
+      (stopResult.status === "idle" || stopResult.status === "error")
+    ) {
+      writeHandoffLog("info", LOG_PREFIX, "Fast-confirmed child thread stop via stop().progress", {
+        callId: call.callId,
+        taskId: call.taskId,
+        bbThreadId,
+        progress: stopResult.progress,
+        status: stopResult.status,
+      });
+      return finalizeConfirmedStop();
+    }
+
+    // 3. Verify BOTH status and runtime.displayStatus + empty owned queue when stop progress is in-progress
     const deadline = nowFn() + confirmTimeoutMs;
     let lastThread: ThreadResponse | null = null;
     while (true) {
@@ -1432,15 +1471,10 @@ export function createBbRuntimeAdapter(
           status: lastThread.status,
           displayStatus: lastThread.runtime.displayStatus,
           queuedCount: queuedRows.length,
+          stopProgress: stopResult?.progress ?? null,
         });
 
         if (isThreadConfirmedStopped(lastThread, queuedRows, knownRequestIds, call.marker)) {
-          const stoppedAt = new Date(nowFn()).toISOString();
-          updateRuntimeCall(deps.sqlite, call.callId, {
-            state: "cancelled",
-            stopRequested: true,
-            now: stoppedAt,
-          });
           writeHandoffLog("info", LOG_PREFIX, "Confirmed child thread stop", {
             callId: call.callId,
             taskId: call.taskId,
@@ -1448,23 +1482,7 @@ export function createBbRuntimeAdapter(
             status: lastThread.status,
             displayStatus: lastThread.runtime.displayStatus,
           });
-          const category: RuntimeErrorCategory = abortKind === "owner_stop" ? "unknown" : "timeout";
-          const adapterCode =
-            abortKind === "stall"
-              ? "bb_first_activity_stall"
-              : abortKind === "timeout"
-                ? "bb_run_timeout"
-                : "bb_stopped";
-          throw new RuntimeExecutionError(
-            abortKind === "stall"
-              ? "BB child stalled before first activity and was stopped"
-              : abortKind === "timeout"
-                ? "BB child timed out and was stopped"
-                : "BB child stopped by owner",
-            undefined,
-            category,
-            { adapterCode },
-          );
+          return finalizeConfirmedStop();
         }
       } catch (err) {
         if (err instanceof RuntimeExecutionError) throw err;
@@ -1682,6 +1700,64 @@ export function createBbRuntimeAdapter(
       throw error;
     };
 
+    let pendingSettledOutcome: string | null = null;
+    let wakeSettledWaiter: ((outcome: string) => void) | null = null;
+    const unsubscribeSettled = deps.subscribeThreadSettled?.(bbThreadId, (outcome) => {
+      pendingSettledOutcome = outcome ?? "settled";
+      wakeSettledWaiter?.(pendingSettledOutcome);
+    });
+
+    const waitNextPoll = async (): Promise<void> => {
+      if (pendingSettledOutcome !== null) {
+        const outcome = pendingSettledOutcome;
+        pendingSettledOutcome = null;
+        writeHandoffLog("debug", LOG_PREFIX, "Woke child observer via experimental_thread.settled", {
+          callId: call.callId,
+          bbThreadId,
+          outcome,
+        });
+        return;
+      }
+      if (isAbortErrorLike(abortSignal)) return;
+
+      const settledPromise = deps.subscribeThreadSettled
+        ? new Promise<string>((resolve) => {
+            wakeSettledWaiter = resolve;
+          })
+        : null;
+
+      try {
+        const waitBase =
+          deps.sdk.threads.events.wait && !isAbortErrorLike(abortSignal)
+            ? deps.sdk.threads.events
+                .wait({
+                  threadId: bbThreadId,
+                  afterSeq: String(state.cursorSeq),
+                  type: "turn/completed",
+                  waitMs: String(pollMs),
+                })
+                .then(() => "poll" as const)
+                .catch(() => "poll" as const)
+            : sleepWithAbort(pollMs, abortSignal).then(() => "poll" as const);
+
+        const winner = settledPromise
+          ? await Promise.race([waitBase, settledPromise])
+          : await waitBase;
+
+        if (winner !== "poll") {
+          pendingSettledOutcome = null;
+          writeHandoffLog("debug", LOG_PREFIX, "Woke child observer via experimental_thread.settled", {
+            callId: call.callId,
+            bbThreadId,
+            outcome: winner,
+          });
+        }
+      } finally {
+        wakeSettledWaiter = null;
+      }
+    };
+
+    try {
     while (true) {
       if (isAbortErrorLike(abortSignal)) {
         await confirmStopProtocol(deps, call, bbThreadId, state, resolveAbortKind(abortSignal));
@@ -1916,10 +1992,12 @@ export function createBbRuntimeAdapter(
       const latestReqRejected =
         latestReqId != null && state.rejectedRequestIds.includes(latestReqId);
 
+      const isProvisioningFailure = thread.runtime.failure === "provisioning";
       const isFailureSignal =
         !state.activeTurnId &&
         liveOwnedQueue.length === 0 &&
-        (thread.status === "error" ||
+        (isProvisioningFailure ||
+          thread.status === "error" ||
           hasNewFailure ||
           latestReqRejected ||
           exhaustedOwnedQueue);
@@ -1929,6 +2007,24 @@ export function createBbRuntimeAdapter(
         await drainEvents();
         if (state.finalResultTurnId || state.activeTurnId) {
           continue;
+        }
+
+        if (isProvisioningFailure) {
+          writeHandoffLog("warn", LOG_PREFIX, "Child thread failed environment provisioning", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId,
+            status: thread.status,
+            displayStatus: thread.runtime.displayStatus,
+            runtimeFailure: thread.runtime.failure,
+          });
+          return failWithBbFailure({
+            op: "spawn",
+            providerCode: "environment_provisioning_failed",
+            message:
+              latestFailure?.message ??
+              `BB environment provisioning failed for child thread "${bbThreadId}"`,
+          });
         }
 
         if (exhaustedOwnedQueue) {
@@ -2043,19 +2139,11 @@ export function createBbRuntimeAdapter(
         retryGraceStartedAtMs = null;
       }
 
-      // Use `events.wait` if provided and idle/waiting, otherwise sleep `pollMs`
-      if (deps.sdk.threads.events.wait && !isAbortErrorLike(abortSignal)) {
-        await deps.sdk.threads.events
-          .wait({
-            threadId: bbThreadId,
-            afterSeq: String(state.cursorSeq),
-            type: "turn/completed",
-            waitMs: String(pollMs),
-          })
-          .catch(() => undefined);
-      } else {
-        await sleepWithAbort(pollMs, abortSignal);
-      }
+      // Use `events.wait` if provided and idle/waiting (accelerated by `experimental_thread.settled`), otherwise sleep `pollMs`
+      await waitNextPoll();
+    }
+    } finally {
+      unsubscribeSettled?.();
     }
   }
 

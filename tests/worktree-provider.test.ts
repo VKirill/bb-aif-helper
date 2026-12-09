@@ -88,14 +88,18 @@ test('the provider registers as apiVersion 2 via createFakePluginHost, forwards 
     assert.deepEqual(provider.requires, { projectCheckout: true, gitCheckout: false, gitRemote: false, projectless: false });
     assert.deepEqual(provider.policy, { pathKeys: 'per-attempt', retireGraceMs: 5 * 60_000 });
 
+    const validateInputs = async (value: unknown) => {
+      const result = await provider.inputs!['~standard'].validate(value);
+      return !result.issues?.length;
+    };
     // The folder's machine may be Windows while BB runs on Linux: its absolute paths pass, relative ones do not.
     for (const basePath of ['/repo', 'C:\\Users\\me\\repo', 'C:/Users/me/repo', 'd:\\repo', '\\\\server\\share\\repo']) {
-      assert.equal((provider.inputs as { safeParse(v: unknown): { success: boolean } }).safeParse({ basePath, name: 'x' }).success, true, basePath);
+      assert.equal(await validateInputs({ basePath, name: 'x' }), true, basePath);
     }
     for (const basePath of ['relative', 'C:repo', '\\repo', '\\\\', '']) {
-      assert.equal((provider.inputs as { safeParse(v: unknown): { success: boolean } }).safeParse({ basePath, name: 'x' }).success, false, basePath);
+      assert.equal(await validateInputs({ basePath, name: 'x' }), false, basePath);
     }
-    assert.equal((provider.inputs as { safeParse(v: unknown): { success: boolean } }).safeParse({ basePath: '/repo', name: 'x', ref: '--output=y' }).success, false);
+    assert.equal(await validateInputs({ basePath: '/repo', name: 'x', ref: '--output=y' }), false);
 
     const inputs = { basePath: '/repo/plugins/s', name: 'plan-1', ref: 'abc' };
     const made = await provider.create(createContext({ inputs, pathKey: 'pk_1' }) as never);

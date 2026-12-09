@@ -159,7 +159,8 @@ export interface E2EHarnessOptions {
   repoDir: string;
   tmpRootCleanup: () => Promise<void>;
   onSpawn?: (call: SpawnedCallRecord) => Promise<SpawnOutcome> | SpawnOutcome;
-  onStop?: (info: { threadId: string; attempt: number }) => Promise<void> | void;
+  onStop?: (info: { threadId: string; attempt: number }) => Promise<{ progress?: 'complete' | 'in-progress'; status?: 'idle' | 'error' | 'stopping' } | void> | { progress?: 'complete' | 'in-progress'; status?: 'idle' | 'error' | 'stopping' } | void;
+  onGet?: (info: { threadId: string }) => void;
 }
 
 async function createE2EHarness(opts: E2EHarnessOptions) {
@@ -330,6 +331,7 @@ async function createE2EHarness(opts: E2EHarnessOptions) {
   });
 
   h.harness.sdk.stub('threads.get', async ({ threadId }: { threadId: string }) => {
+    opts.onGet?.({ threadId });
     const child = childThreads.get(threadId);
     if (child) return child;
     const parent = parentThreads.get(threadId);
@@ -553,19 +555,21 @@ async function createE2EHarness(opts: E2EHarnessOptions) {
     stopSeq += 1;
     const attempt = stopSeq;
     try {
-      if (opts.onStop) {
-        await opts.onStop({ threadId, attempt });
-      }
+      const stopOverride = opts.onStop ? await opts.onStop({ threadId, attempt }) : undefined;
       stopCalls.push({ threadId, attempt, ok: true });
       const child = childThreads.get(threadId);
-      if (child) {
+      if (child && stopOverride?.progress !== 'in-progress') {
         childThreads.set(threadId, {
           ...child,
           status: 'idle',
           runtime: { ...child.runtime, displayStatus: 'idle' },
         });
       }
-      return { ok: true };
+      return {
+        ok: true as const,
+        ...(stopOverride?.progress ? { progress: stopOverride.progress } : {}),
+        ...(stopOverride?.status ? { status: stopOverride.status } : {}),
+      };
     } catch (err) {
       stopCalls.push({ threadId, attempt, ok: false });
       throw err;
@@ -1446,4 +1450,70 @@ test('E2E Scenario 5: done -> request_changes spawns rework in new child thread;
 
   const stoppedMode = await env.rpc('handoffMode', { threadId: env.defaultThreadId });
   assert.equal(stoppedMode.mode, 'stopped');
+});
+
+test('Scenario 6: BB 0.51 stop().progress=complete fast-settles stopHandoff and experimental_thread.settled wakes server.ts listener', async (t) => {
+  const { repoDir, cleanup } = await createTempGitRepo({
+    configYaml: ['language:', '  artifacts: ru', ''].join('\n'),
+  });
+  let heldChildId: string | null = null;
+
+  const env = await createE2EHarness({
+    t,
+    repoDir,
+    tmpRootCleanup: cleanup,
+    onStop: async () => ({ progress: 'complete', status: 'idle' }),
+    onSpawn: async (call) => {
+      if (call.workflowKind === 'planner') {
+        return { kind: 'complete', text: '# Plan\n\n- [ ] Step 1\n' };
+      }
+      if (call.workflowKind === 'implementer') {
+        heldChildId = call.id;
+        return { kind: 'stay_active' };
+      }
+      throw new Error(`Unexpected stage: ${call.workflowKind}`);
+    },
+  });
+
+  await env.rpc('setHandoffSettings', {
+    projectId: env.projectId,
+    scope: 'project',
+    patch: { autoMode: true, explore: false, planMode: 'fast', runPlanImprove: false, runPostVerify: false, skipReview: true },
+  });
+  await env.rpc('enableHandoff', { threadId: env.defaultThreadId, previous: null });
+  await env.pushUserTurn('Implement scenario 6');
+
+  const implView = await env.waitForStatus((v) => v?.status === 'implementing' && Boolean(heldChildId));
+  assert.equal(implView.status, 'implementing');
+  assert.ok(heldChildId);
+
+  // Deliver experimental_thread.settled event through host harness while child is active
+  await env.h.harness.behavior.emitThreadEvent('experimental_thread.settled', {
+    outcome: 'completed',
+    thread: makeThreadResponse({
+      id: heldChildId,
+      projectId: env.projectId,
+      environmentId: env.environmentId,
+      parentThreadId: env.defaultThreadId,
+      status: 'active',
+      runtime: threadRuntime('active'),
+    }),
+    lastAssistantText: null,
+  } as any);
+  assert.ok(env.h.harness.inspection.logEntries.some(
+    (e) => e.level === 'debug' && e.message.includes('Woke child observer via experimental_thread.settled'),
+  ));
+
+  // Call stopHandoff -> stop().progress='complete' settles immediately without polling "Child thread not yet settled after stop"
+  const stoppedMode = await env.rpc('stopHandoff', { threadId: env.defaultThreadId, toAif: false });
+  assert.equal(stoppedMode.mode, 'stopped');
+  const stoppedView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  assert.equal(stoppedView.status, 'stopped');
+  assert.ok(env.stopCalls.some((c) => c.threadId === heldChildId && c.ok));
+  assert.ok(env.h.harness.inspection.logEntries.some(
+    (e) => e.level === 'info' && e.message.includes('Fast-confirmed child stop via stop().progress'),
+  ));
+  assert.ok(!env.h.harness.inspection.logEntries.some(
+    (e) => e.message.includes('Child thread not yet settled after stop'),
+  ));
 });

@@ -25,7 +25,7 @@ import { pendingConfirmation, asksToApplyPlanChanges } from './confirmation.ts';
 import { IMPROVE_APPROVAL, pendingImproveProposal } from './improve-approval.ts';
 import { readSessionBrief, sessionBriefBlocked, sessionBriefCommandAvailable, briefCommands, SESSION_BRIEF_COMMAND, type SessionBriefReport } from './session-brief.ts';
 import { GATE_EVIDENCE_COMMAND, gateEvidenceCommandAvailable } from './gate-evidence-command.ts';
-import { registerWorktreeProvider, WORKTREE_PROVIDER_ID } from './worktree-provider.ts';
+import { isWorktreeEnvironment, registerWorktreeProvider, WORKTREE_PROVIDER_ID } from './worktree-provider.ts';
 import { requiredPreparationComplete } from './project-preparation.ts';
 import { waitWorker } from './worker-wait.ts';
 import {
@@ -176,6 +176,49 @@ export default async function plugin(bb: BbPluginApi) {
     set.add(key);
   };
   const threadSectionIds = new Map<string, string | null>();
+  const environmentWorktreeFlags = new Map<string, boolean>();
+  const threadWorktreeFlags = new Map<string, boolean>();
+  const rememberWorktreeFromThread = (thread: {
+    id: string;
+    environmentId?: string | null;
+    environmentIsWorktree?: boolean | null;
+    environment?: { id?: string | null; isWorktree?: boolean | null; providerId?: string | null } | null;
+  }) => {
+    const isWt = isWorktreeEnvironment({
+      environmentIsWorktree: thread.environmentIsWorktree,
+      isWorktree: thread.environment?.isWorktree,
+      providerId: thread.environment?.providerId,
+    });
+    if (isWt || thread.environmentIsWorktree === false || thread.environment?.isWorktree === false) {
+      setBounded(threadWorktreeFlags, thread.id, isWt);
+      const envId = thread.environment?.id ?? thread.environmentId;
+      if (envId) setBounded(environmentWorktreeFlags, envId, isWt);
+    }
+  };
+  const THREAD_LIST_PAGE_SIZE = 100;
+  const THREAD_LIST_MAX_PAGES = 20;
+  const listAllThreads = async (
+    args: Omit<Parameters<typeof bb.sdk.threads.list>[0], 'limit' | 'offset'>,
+    options: { pageSize?: number; maxPages?: number; label?: string } = {},
+  ) => {
+    const pageSize = options.pageSize ?? THREAD_LIST_PAGE_SIZE;
+    const maxPages = options.maxPages ?? THREAD_LIST_MAX_PAGES;
+    const rows: Awaited<ReturnType<typeof bb.sdk.threads.list>> = [];
+    const seen = new Set<string>();
+    for (let page = 0; page < maxPages; page += 1) {
+      const batch = await bb.sdk.threads.list({ ...args, limit: pageSize, offset: page * pageSize });
+      for (const row of batch) {
+        if (seen.has(row.id)) continue;
+        seen.add(row.id);
+        rows.push(row);
+      }
+      if (batch.length < pageSize) return rows;
+    }
+    bb.log.warn(
+      `aif-chat: threads.list pagination limit reached label=${options.label ?? 'default'} maxPages=${maxPages} pageSize=${pageSize} parentThreadId=${args.parentThreadId ?? 'none'}`,
+    );
+    return rows;
+  };
   const threadAifOverrides = new Map<string, boolean>();
   const threadHasAifContext = new Set<string>();
   const threadNeedsActivation = new Set<string>();
@@ -185,10 +228,19 @@ export default async function plugin(bb: BbPluginApi) {
   const threadPendingPlanLaunch = new Set<string>();
   bb.events.on('experimental_thread.events', async ({ thread }) => {
     setBounded(threadSectionIds, thread.id, thread.sectionId ?? null);
+    rememberWorktreeFromThread(thread);
   });
   const AIF_SYSTEM_INSTRUCTIONS = 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.\n\n' + aifModeInstructions() + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.';
   bb.experimental_hooks.on('message.dispatch', async ctx => {
     setBounded(threadSectionIds, ctx.thread.id, ctx.thread.sectionId ?? null);
+    rememberWorktreeFromThread(ctx.thread);
+    if (ctx.environment) {
+      setBounded(environmentWorktreeFlags, ctx.environment.id, isWorktreeEnvironment(ctx.environment));
+      setBounded(threadWorktreeFlags, ctx.thread.id, isWorktreeEnvironment(ctx.environment));
+    } else if (ctx.environmentIntent?.kind === 'provider') {
+      const intentWorktree = isWorktreeEnvironment({ environmentProviderId: ctx.environmentIntent.environmentProviderId });
+      if (intentWorktree) setBounded(threadWorktreeFlags, ctx.thread.id, true);
+    }
     const markers = ctx.input.blocks.flatMap(p => p.type === 'text' ? p.mentions.map(m => m.resource) : [])
       .filter(r => r.kind === 'plugin' && r.pluginId === 'aif-chat');
     if (markers.some(r => r.kind === 'plugin' && r.itemId === `${AIF_MENTION.provider}:${AIF_MENTION.id}`)) {
@@ -343,7 +395,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (thread.environmentId) {
         let env: Awaited<ReturnType<typeof bb.sdk.environments.get>> | null = null;
         try { env = await bb.sdk.environments.get({ environmentId: thread.environmentId }); } catch { env = null; }
-        if (env && env.projectId === projectId && env.path && env.workspaceProvisionType !== 'managed-worktree') {
+        if (env) setBounded(environmentWorktreeFlags, env.id, isWorktreeEnvironment(env));
+        if (env && env.projectId === projectId && env.path && !isWorktreeEnvironment(env)) {
           hostId = env.hostId;
           path = env.path;
           trustedWorkspace = true;
@@ -354,7 +407,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (input.environmentId) {
         let env: Awaited<ReturnType<typeof bb.sdk.environments.get>> | null = null;
         try { env = await bb.sdk.environments.get({ environmentId: input.environmentId }); } catch { env = null; }
-        if (env && env.projectId === projectId && env.path && env.workspaceProvisionType !== 'managed-worktree') {
+        if (env) setBounded(environmentWorktreeFlags, env.id, isWorktreeEnvironment(env));
+        if (env && env.projectId === projectId && env.path && !isWorktreeEnvironment(env)) {
           hostId = env.hostId;
           path = env.path;
           trustedWorkspace = true;
@@ -973,7 +1027,7 @@ export default async function plugin(bb: BbPluginApi) {
     const [rawState, providers, children, checkersEnabled] = await Promise.all([
       host.call('delegation', { root: environment.path, ...(activeRun ? { readOnly: true } : {}) }, { hostId: environment.hostId }),
       bb.sdk.providers.list(environment.id ? { environmentId: environment.id } : { hostId: environment.hostId }).catch(() => []),
-      target.threadId ? bb.sdk.threads.list({ parentThreadId: target.threadId, limit: 20 }).catch(() => []) : Promise.resolve([]),
+      target.threadId ? listAllThreads({ parentThreadId: target.threadId }, { label: 'delegationView' }).catch(() => []) : Promise.resolve([]),
       readCheckerToggle(environment),
     ]);
     const state = overlayDelegationPendingSync(rawState, readPendingDelegationSync(db, environment.hostId, environment.path));
@@ -1871,8 +1925,8 @@ export default async function plugin(bb: BbPluginApi) {
       questionText,
       listChildThreads: async (parentThreadId) => {
         const [open, archived] = await Promise.all([
-          bb.sdk.threads.list({ parentThreadId, archived: false, includeHidden: true, limit: 100 }).catch(() => []),
-          bb.sdk.threads.list({ parentThreadId, archived: true, includeHidden: true, limit: 100 }).catch(() => []),
+          listAllThreads({ parentThreadId, archived: false, includeHidden: true }, { label: 'handoff-open' }).catch(() => []),
+          listAllThreads({ parentThreadId, archived: true, includeHidden: true }, { label: 'handoff-archived' }).catch(() => []),
         ]);
         const seen = new Set<string>();
         const merged: SubWorkerThreadInfo[] = [];
@@ -3095,7 +3149,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     let modeOn = false;
     try {
-      const isWorktree = ctx.environment.workspaceProvisionType === 'managed-worktree';
+      const isWorktree = environmentWorktreeFlags.get(ctx.environment.id) ?? threadWorktreeFlags.get(ctx.thread.id) ?? false;
       const loc: ScopeLocation = {
         projectId: ctx.project.id,
         hostId: isWorktree ? null : ctx.host.id,
@@ -3128,7 +3182,11 @@ export default async function plugin(bb: BbPluginApi) {
   bb.ui.registerMentionProvider({
     id: AIF_MENTION.provider,
     label: 'AI Factory',
-    search: ({ query }) => {
+    search: ({ query, experimental_signal }) => {
+      if (experimental_signal.aborted) {
+        bb.log.debug(`aif-chat: mention search aborted provider=${AIF_MENTION.provider}`);
+        return [];
+      }
       if (!enabled) return [];
       return aifMentionItems(query);
     },
@@ -3141,7 +3199,11 @@ export default async function plugin(bb: BbPluginApi) {
   bb.ui.registerMentionProvider({
     id: 'handoff',
     label: 'Handoff',
-    search: ({ query, threadId }) => {
+    search: ({ query, threadId, experimental_signal }) => {
+      if (experimental_signal.aborted) {
+        bb.log.debug(`aif-chat: mention search aborted provider=handoff threadId=${threadId ?? 'none'}`);
+        return [];
+      }
       if (!enabled || !threadId) return [];
       const bridge = handoffCore.threadBridge.view(threadId);
       if (!bridge.activation || bridge.mode === 'off') return [];
@@ -3189,8 +3251,10 @@ export default async function plugin(bb: BbPluginApi) {
       if (!choice.parallel) throw new Error('Параллельный режим выключен: перечитайте блок в .ai-factory/skill-context/aif-implement/SKILL.md и работайте одним исполнителем.');
       // BB's own record, not a list kept here: every unarchived child this plugin spawned under the chat counts — renamed,
       // restored from the archive or started by an older version — and a failed write can never lose a live worker.
-      const running = (await bb.sdk.threads.list({ parentThreadId: threadId, originPluginId: 'aif-chat', archived: false, includeHidden: true, limit: 200 }))
-        .filter(t => !t.archivedAt && t.environmentId !== thread.environmentId);
+      const running = (await listAllThreads(
+        { parentThreadId: threadId, originPluginId: 'aif-chat', archived: false, includeHidden: true },
+        { label: 'spawn-worker' },
+      )).filter(t => !t.archivedAt && t.environmentId !== thread.environmentId);
       if (running.length >= choice.parallel) throw new Error(`Уже запущено исполнителей: ${running.length} из ${choice.parallel}. Дождитесь их, перенесите результат и архивируйте (bb thread archive <id>), затем запускайте следующих.`);
       const { text } = await host.call('readBrief', { path: brief, root }, { hostId });
       const { sha } = await host.call('headCommit', { root }, { hostId });
@@ -3357,6 +3421,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
   for (const event of ['thread.active', 'thread.idle', 'thread.failed'] as const) bb.events.on(event, ({ thread }) => {
+    rememberWorktreeFromThread(thread);
     if (event !== 'thread.active') {
       historyEpochs.set(thread.id, (historyEpochs.get(thread.id) ?? 0) + 1);
       for (const key of histories.keys()) if (key.includes(thread.id)) histories.delete(key);
@@ -3373,6 +3438,13 @@ export default async function plugin(bb: BbPluginApi) {
         .run(error || 'Ремонтный тред завершился с ошибкой.', new Date().toISOString(), recoveryFix.id);
       bb.rpc.experimental_invalidate([threadTag(recoveryFix.parent_thread_id)]);
     }
+  });
+  bb.events.on('experimental_thread.settled', payload => {
+    rememberWorktreeFromThread(payload.thread);
+    handoffCore?.notifyThreadSettled({
+      threadId: payload.thread.id,
+      outcome: payload.outcome,
+    });
   });
   bb.events.on('thread.idle', async ({ thread, lastAssistantText }) => {
     const recoveryFix = db

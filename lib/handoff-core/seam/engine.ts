@@ -97,6 +97,7 @@ export interface ReconcileSummary {
 
 export interface HandoffCoreHandle {
   wake(reason: string): Promise<void>;
+  notifyThreadSettled(event: { threadId: string; outcome?: string }): void;
   stop(): Promise<void>;
   reconcileNow(): Promise<ReconcileSummary>;
   pollOnce(): Promise<ChildArchiverSummary>;
@@ -192,6 +193,25 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
   let stopped = false;
   let scheduler: PollScheduler | null = null;
   let tickChain: Promise<unknown> = Promise.resolve();
+  const settledListeners = new Map<string, Set<(outcome?: string) => void>>();
+
+  const subscribeThreadSettled = (
+    threadId: string,
+    listener: (outcome?: string) => void,
+  ): (() => void) => {
+    let bucket = settledListeners.get(threadId);
+    if (!bucket) {
+      bucket = new Set();
+      settledListeners.set(threadId, bucket);
+    }
+    bucket.add(listener);
+    return () => {
+      const current = settledListeners.get(threadId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) settledListeners.delete(threadId);
+    };
+  };
 
   const enqueueSerialized = <T>(fn: () => Promise<T>): Promise<T> => {
     const run = tickChain.then(fn, fn);
@@ -219,6 +239,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     stopConfirmTimeoutMs: deps.stopConfirmTimeoutMs,
     retryDecisionWaitMs: deps.retryDecisionWaitMs,
     retryDecisionGraceMs: deps.retryDecisionGraceMs,
+    subscribeThreadSettled,
     now: nowFn,
   });
 
@@ -426,6 +447,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         if (reducerState.rootRequestId) knownRequestIds.add(reducerState.rootRequestId);
 
         let threadAlive = hasLocalLiveStage;
+        let threadProvisioningFailed = false;
         let threadError = false;
         let threadDeleted = false;
 
@@ -440,6 +462,8 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             isChildThreadAliveForBarrier(thread, queuedRows, knownRequestIds, call.marker)
           ) {
             threadAlive = true;
+          } else if (thread.runtime.failure === "provisioning") {
+            threadProvisioningFailed = true;
           } else if (thread.status === "error") {
             threadError = true;
           }
@@ -480,7 +504,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           continue;
         }
 
-        if (threadDeleted || threadError || reducerState.failures.length > 0) {
+        if (threadDeleted || threadProvisioningFailed || threadError || reducerState.failures.length > 0) {
           const failure: BbFailure =
             reducerState.failures.at(-1) ??
             (threadDeleted
@@ -490,14 +514,28 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                   providerCode: "thread_not_found",
                   message: `BB child thread "${bbThreadId}" was deleted while coordinator was offline`,
                 }
-              : {
-                  op: "turn_completed",
-                  message: `BB child thread "${bbThreadId}" ended in error while coordinator was offline`,
-                });
+              : threadProvisioningFailed
+                ? {
+                    op: "spawn",
+                    providerCode: "environment_provisioning_failed",
+                    message: `BB environment provisioning failed for child thread "${bbThreadId}" while coordinator was offline`,
+                  }
+                : {
+                    op: "turn_completed",
+                    message: `BB child thread "${bbThreadId}" ended in error while coordinator was offline`,
+                  });
           const { blockInfo } = mapBbFailureToRuntimeError(failure, {
             providerId: call.providerId,
             nowMs: nowFn(),
           });
+          if (threadProvisioningFailed) {
+            writeHandoffLog("warn", LOG_PREFIX, "Recovered orphaned runtime call with provisioning failure", {
+              callId: call.callId,
+              taskId: call.taskId,
+              bbThreadId,
+              adapterCode: blockInfo.adapterCode ?? null,
+            });
+          }
           updateRuntimeCall(sqlite, call.callId, {
             state: "failed",
             errorJson: JSON.stringify(failure),
@@ -565,11 +603,45 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     });
   };
 
+  const notifyThreadSettled = (event: { threadId: string; outcome?: string }): void => {
+    if (stopped || !event.threadId) return;
+    const listeners = settledListeners.get(event.threadId);
+    const hasStopPending = Boolean(
+      sqlite
+        .prepare("SELECT 1 FROM aifh_runtime_calls WHERE bb_thread_id = ? AND state = 'stop_pending' LIMIT 1")
+        .get(event.threadId) ??
+        sqlite
+          .prepare("SELECT 1 FROM aifh_thread_intake WHERE parent_thread_id = ? AND state = 'stopping' LIMIT 1")
+          .get(event.threadId),
+    );
+    if ((listeners && listeners.size > 0) || hasStopPending) {
+      writeHandoffLog("debug", LOG_PREFIX, "Processed experimental_thread.settled wake", {
+        threadId: event.threadId,
+        outcome: event.outcome ?? null,
+        activeObservers: listeners?.size ?? 0,
+        hasStopPending,
+      });
+    }
+    if (listeners) {
+      for (const listener of [...listeners]) {
+        try {
+          listener(event.outcome);
+        } catch {
+          // Listener handles its own wakeup safety
+        }
+      }
+    }
+    if (hasStopPending) {
+      void wake("experimental_thread.settled");
+    }
+  };
+
   const stop = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
     scheduler?.stop();
     scheduler = null;
+    settledListeners.clear();
     setHandoffRuntimeSettingsResolver(null);
     flushAllActivityQueues();
     writeHandoffLog("info", LOG_PREFIX, "Stopped handoff coordinator engine", {
@@ -624,6 +696,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
 
   return {
     wake,
+    notifyThreadSettled,
     stop,
     reconcileNow,
     pollOnce,

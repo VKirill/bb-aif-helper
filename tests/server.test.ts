@@ -1677,3 +1677,94 @@ test('P1-C2: readBrief enforces root containment', async () => {
     await rm(outsideDir, { recursive: true, force: true });
   }
 });
+
+test('threads.list paginates past 100 children via offset and logs a warning at the max page cap', async () => {
+  const totalChildren = 125;
+  let mockChildrenCount = totalChildren;
+  const listCalls: Array<{ limit?: number; offset?: number }> = [];
+  const makeChild = (i: number) => ({
+    ...makeThreadResponse({
+      id: `thr_child_${i}`,
+      parentThreadId: 'thr_parent',
+      projectId: 'proj_test',
+      environmentId: `env_child_${i}`,
+      status: 'idle',
+      title: `Child ${i}`,
+      runtime: threadRuntime('idle'),
+    }),
+    environmentIsWorktree: i === totalChildren - 1,
+  }) as any;
+
+  const h = createFakePluginHost({
+    pluginId: 'aif-chat',
+    agentSkillIds: ['aif-chat'],
+    experimental_hostEntry: true,
+    sdk: {
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({
+          id: threadId,
+          projectId: 'proj_test',
+          environmentId: 'env_test',
+          status: 'idle',
+          runtime: threadRuntime('idle'),
+        }),
+        list: async (args) => {
+          listCalls.push({ limit: args?.limit, offset: args?.offset });
+          const offset = args?.offset ?? 0;
+          const limit = args?.limit ?? 100;
+          const remaining = Math.max(0, mockChildrenCount - offset);
+          const count = Math.min(limit, remaining);
+          return Array.from({ length: count }, (_, idx) => makeChild(offset + idx));
+        },
+        events: { list: async () => [] },
+        output: async () => ({ output: null }),
+        interactions: { list: async () => [] },
+      },
+      environments: {
+        get: async () => ({ id: 'env_test', projectId: 'proj_test', path: '/project', hostId: 'host_test', status: 'ready', lifecycle: { phase: 'active' } }) as any,
+      },
+      providers: { list: async () => [] },
+    },
+    experimental_callHostRpc: async ({ method }) => {
+      if (method === 'delegation') {
+        return {
+          choice: { mode: 'self' },
+          research: { mode: 'self' },
+          research2: { mode: 'self' },
+          research3: { mode: 'self' },
+          verify: { mode: 'self' },
+          review: { mode: 'self' },
+          configured: true,
+          foreign: null,
+          error: null,
+        };
+      }
+      if (method === 'watch' || method === 'unwatch') return { ok: true as const };
+      if (method === 'collect') return structuredClone(snapshot());
+      throw new Error(`Unexpected host call: ${method}`);
+    },
+  });
+  await plugin(h.bb);
+  try {
+    const view = await h.harness.behavior.callRpc('delegation', { threadId: 'thr_parent' }) as any;
+    assert.equal(view.children.length, 125);
+    assert.equal(view.children[124].id, 'thr_child_124');
+    assert.equal(view.children[124].worktree, true);
+    assert.deepEqual(listCalls, [
+      { limit: 100, offset: 0 },
+      { limit: 100, offset: 100 },
+    ]);
+
+    // When child count reaches >= 20 * 100 pages, stops safely at cap and emits bb.log.warn
+    listCalls.length = 0;
+    mockChildrenCount = 2500;
+    const cappedView = await h.harness.behavior.callRpc('delegation', { threadId: 'thr_parent' }) as any;
+    assert.equal(cappedView.children.length, 2000);
+    assert.equal(listCalls.length, 20);
+    assert.ok(h.harness.inspection.logEntries.some(
+      e => e.level === 'warn' && e.message.includes('threads.list pagination limit reached label=delegationView'),
+    ));
+  } finally {
+    await h.harness.lifecycle.dispose();
+  }
+});

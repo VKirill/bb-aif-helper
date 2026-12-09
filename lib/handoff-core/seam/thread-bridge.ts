@@ -781,8 +781,9 @@ export async function confirmRuntimeCallStop(input: {
     // Proceed to stop
   }
 
+  let stopResult: Awaited<ReturnType<typeof sdk.threads.stop>> | undefined;
   try {
-    await sdk.threads.stop({ threadId: bbThreadId });
+    stopResult = await sdk.threads.stop({ threadId: bbThreadId });
   } catch (err) {
     const details = readSdkErrorDetails(err);
     writeHandoffLog("warn", LOG_PREFIX, "threads.stop failed; keeping stop_pending", {
@@ -798,6 +799,25 @@ export async function confirmRuntimeCallStop(input: {
       now: nowIso,
     });
     return false;
+  }
+
+  if (
+    stopResult?.progress === "complete" &&
+    (stopResult.status === "idle" || stopResult.status === "error")
+  ) {
+    writeHandoffLog("info", LOG_PREFIX, "Fast-confirmed child stop via stop().progress", {
+      callId: call.callId,
+      taskId: call.taskId,
+      bbThreadId,
+      progress: stopResult.progress,
+      status: stopResult.status,
+    });
+    updateRuntimeCall(sqlite, call.callId, {
+      state: "cancelled",
+      stopRequested: true,
+      now: nowIso,
+    });
+    return true;
   }
 
   try {
@@ -1627,10 +1647,21 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
           const ownTurnActive = await isParentGrillingTurnActive(threadId, grillingTurnIds);
           if (ownTurnActive) {
             try {
-              await sdk.threads.stop({ threadId });
-              const recheck = await sdk.threads.get({ threadId });
-              if (!isThreadSettledStatus(recheck)) {
-                grillingSettled = false;
+              const stopResult = await sdk.threads.stop({ threadId });
+              if (
+                stopResult?.progress === "complete" &&
+                (stopResult.status === "idle" || stopResult.status === "error")
+              ) {
+                writeHandoffLog("info", LOG_PREFIX, "Fast-confirmed parent grilling stop via stop().progress", {
+                  threadId,
+                  progress: stopResult.progress,
+                  status: stopResult.status,
+                });
+              } else {
+                const recheck = await sdk.threads.get({ threadId });
+                if (!isThreadSettledStatus(recheck)) {
+                  grillingSettled = false;
+                }
               }
             } catch (stopErr) {
               const details = readSdkErrorDetails(stopErr);

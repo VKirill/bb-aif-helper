@@ -9,7 +9,7 @@ import {
   makeQueueEntry,
   makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
-import type { PluginBbSdk } from "@get-bb/plugin-sdk";
+import { experimental_BbHttpError, type PluginBbSdk } from "@get-bb/plugin-sdk";
 import { stopOk, threadRuntime } from "./fixtures.ts";
 import { COORDINATOR_ID } from "../lib/handoff-core/agent/coordinator.ts";
 import { createProject, findTaskById } from "../lib/handoff-core/data/index.ts";
@@ -34,6 +34,7 @@ import {
 } from "../lib/handoff-core/seam/call-journal.ts";
 import {
   archiveFinishedHandoffChildren,
+  readSdkErrorDetails,
   type ChildArchiverSdk,
 } from "../lib/handoff-core/seam/child-archiver.ts";
 import { startHandoffCore } from "../lib/handoff-core/seam/engine.ts";
@@ -2369,4 +2370,538 @@ test("formatHandoffChildTitle uses HOFF prefix, artifacts language (ru/en), iter
     formatHandoffChildTitle({ workflowKind: "implementer", iteration: 1, model: null, artifactsLanguage: "ru" }),
     "HOFF · Код",
   );
+});
+
+test("child-archiver skips worktree environments by environmentProviderId/isWorktree without workspaceProvisionType and parses experimental_BbHttpError", async (t) => {
+  const { sqlite, tmpRoot, capturedLogs } = setupTestEnv(t);
+  const nowIso = "2026-08-18T10:00:00.000Z";
+
+  // c1 -> git-worktree, c2 -> aif-chat-worktree, c3 -> normal env receiving 409 BbHttpError
+  createRuntimeCall(sqlite, {
+    callId: "call_wt_1",
+    taskId: "t_wt",
+    stageAttemptId: "sa_wt_1",
+    workflowKind: "implementer",
+    logicalSlot: "implementer:1",
+    iteration: 1,
+    providerId: "codex",
+    model: "gpt-5.4",
+    environmentId: "env_builtin_wt",
+    marker: "m_wt_1",
+    bbThreadId: "thr_wt_1",
+    state: "completed",
+    now: nowIso,
+  });
+  createRuntimeCall(sqlite, {
+    callId: "call_wt_2",
+    taskId: "t_wt",
+    stageAttemptId: "sa_wt_2",
+    workflowKind: "verifier",
+    logicalSlot: "verifier:1",
+    iteration: 1,
+    providerId: "codex",
+    model: "gpt-5.4",
+    environmentId: "env_plugin_wt",
+    marker: "m_wt_2",
+    bbThreadId: "thr_wt_2",
+    state: "completed",
+    now: nowIso,
+  });
+  createRuntimeCall(sqlite, {
+    callId: "call_409",
+    taskId: "t_wt",
+    stageAttemptId: "sa_409",
+    workflowKind: "reviewer",
+    logicalSlot: "reviewer:1",
+    iteration: 1,
+    providerId: "codex",
+    model: "gpt-5.4",
+    environmentId: "env_regular",
+    marker: "m_409",
+    bbThreadId: "thr_409",
+    state: "completed",
+    now: nowIso,
+  });
+
+  const archivedCalls: string[] = [];
+  const sdk: ChildArchiverSdk = {
+    threads: {
+      get: async ({ threadId }) => {
+        const envMap: Record<string, string> = {
+          thr_wt_1: "env_builtin_wt",
+          thr_wt_2: "env_plugin_wt",
+          thr_409: "env_regular",
+        };
+        return makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_wt",
+          environmentId: envMap[threadId]!,
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        });
+      },
+      archive: async ({ threadId }) => {
+        archivedCalls.push(threadId);
+        if (threadId === "thr_409") {
+          throw new experimental_BbHttpError({
+            status: 409,
+            code: "thread_conflict",
+            message: "Archive conflict",
+            body: null,
+          });
+        }
+        return { archivedThreadIds: [threadId], ok: true };
+      },
+      queuedMessages: { list: async () => [] },
+    },
+    environments: {
+      get: async ({ environmentId }) => {
+        if (environmentId === "env_builtin_wt") {
+          return {
+            id: environmentId,
+            projectId: "bb_proj_1",
+            hostId: "host_1",
+            path: tmpRoot,
+            status: "ready",
+            environmentProviderId: "git-worktree",
+            isWorktree: false,
+          } as any;
+        }
+        if (environmentId === "env_plugin_wt") {
+          return {
+            id: environmentId,
+            projectId: "bb_proj_1",
+            hostId: "host_1",
+            path: tmpRoot,
+            status: "ready",
+            environmentProviderId: "aif-chat-worktree",
+            isWorktree: true,
+          } as any;
+        }
+        return {
+          id: environmentId,
+          projectId: "bb_proj_1",
+          hostId: "host_1",
+          path: tmpRoot,
+          status: "ready",
+          environmentProviderId: null,
+          isWorktree: false,
+        } as any;
+      },
+    },
+  };
+
+  const summary = await archiveFinishedHandoffChildren({
+    sqlite,
+    sdk,
+    getParentThreadId: () => "thr_parent_wt",
+  });
+  assert.equal(summary.skipped, 2);
+  assert.equal(summary.pending, 1);
+  assert.deepEqual(archivedCalls, ["thr_409"]);
+  assert.ok(capturedLogs.some((l) => l.level === "warn" && l.line.includes("Skipped archive on worktree environment") && l.line.includes("environmentProviderId=git-worktree")));
+  assert.ok(capturedLogs.some((l) => l.level === "warn" && l.line.includes("Skipped archive on worktree environment") && l.line.includes("environmentProviderId=aif-chat-worktree")));
+  assert.ok(capturedLogs.some((l) => l.level === "debug" && l.line.includes("Classified SDK experimental_BbHttpError") && l.line.includes("httpStatus=409")));
+  assert.ok(capturedLogs.some((l) => l.level === "warn" && l.line.includes("threads.archive failed") && l.line.includes("httpStatus=409")));
+
+  // readSdkErrorDetails handles experimental_BbHttpError 429 & plain fallback Error
+  const err429 = new experimental_BbHttpError({ status: 429, code: "rate_limit", message: "Too many", body: null });
+  assert.deepEqual(readSdkErrorDetails(err429), { httpStatus: 429, code: "rate_limit", message: "HTTP 429: Too many" });
+  const fallbackErr = Object.assign(new Error("Mock conflict"), { status: 409, reason: "stale" });
+  assert.deepEqual(readSdkErrorDetails(fallbackErr), { httpStatus: 409, code: "stale", message: "Mock conflict" });
+});
+
+test("BbRuntimeAdapter classifies runtime.failure='provisioning' cleanly with manualHold and skips provider-retry", async (t) => {
+  const { sqlite, tmpRoot, capturedLogs } = setupTestEnv(t);
+
+  let providerRetryCalls = 0;
+  const childId = "thr_prov_fail";
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: {
+      commands: async () => ({ commands: [] }),
+    },
+    threads: {
+      spawn: async () =>
+        makeThreadResponse({
+          id: childId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_prov",
+          environmentId: "env_1",
+          status: "error",
+          runtime: threadRuntime("error", "provisioning"),
+        }),
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async () =>
+        makeThreadResponse({
+          id: childId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_prov",
+          environmentId: "env_1",
+          status: "error",
+          runtime: threadRuntime("error", "provisioning"),
+        }),
+      stop: async () => stopOk("idle"),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: { list: async () => [] },
+      queuedMessages: { list: async () => [] },
+    },
+    plugins: {
+      callRpc: (async () => {
+        providerRetryCalls += 1;
+        return { pending: false };
+      }) as BbRuntimeSdk["plugins"] extends { callRpc: infer F } ? F : never,
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    pollIntervalMs: 5,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_prov",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+  });
+
+  await assert.rejects(
+    () =>
+      adapter.run({
+        runtimeId: "codex",
+        providerId: "codex",
+        transport: RuntimeTransport.SDK,
+        projectRoot: tmpRoot,
+        workflowKind: "implementer",
+        prompt: "Build",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "task_prov" },
+      }),
+    (err: unknown) =>
+      err instanceof RuntimeExecutionError &&
+      err.category === "transport" &&
+      err.adapterCode === "bb_environment_provisioning_failed",
+  );
+  assert.equal(providerRetryCalls, 0);
+  assert.ok(capturedLogs.some((l) => l.level === "warn" && l.line.includes("Child thread failed environment provisioning") && l.line.includes("runtimeFailure=provisioning")));
+
+  // Offline reconciliation of orphaned call on provisioning failure also maps to bb_environment_provisioning_failed
+  createRuntimeCall(sqlite, {
+    callId: "call_prov_offline",
+    taskId: "task_prov",
+    stageAttemptId: "sa_prov_offline",
+    workflowKind: "implementer",
+    logicalSlot: "implementer:offline",
+    iteration: 2,
+    providerId: "codex",
+    model: "gpt-5.4",
+    environmentId: "env_1",
+    marker: "m_prov_offline",
+    bbThreadId: childId,
+    state: "running",
+    now: "2026-08-18T10:05:00.000Z",
+  });
+  const engine = startHandoffCore({
+    sqlite,
+    sdk: {
+      ...sdk,
+      threads: {
+        ...sdk.threads,
+        archive: async ({ threadId }) => ({ archivedThreadIds: [threadId], ok: true }),
+      },
+    },
+    autoStart: false,
+    pollIntervalMs: 50,
+  });
+  try {
+    await engine.reconcileNow();
+    const row = getRuntimeCallById(sqlite, "call_prov_offline");
+    assert.equal(row?.state, "failed");
+    const block = row?.blockInfoJson ? JSON.parse(row.blockInfoJson) : null;
+    assert.equal(block?.adapterCode, "bb_environment_provisioning_failed");
+    assert.equal(block?.manualHold, true);
+    assert.ok(capturedLogs.some((l) => l.level === "warn" && l.line.includes("Recovered orphaned runtime call with provisioning failure")));
+  } finally {
+    await engine.stop();
+  }
+});
+
+test("confirmStopProtocol fast-confirms on threads.stop().progress='complete' and keeps polling on 'in-progress'", async (t) => {
+  const { sqlite, tmpRoot, capturedLogs } = setupTestEnv(t);
+
+  // Case A: stop() returns progress: 'complete', status: 'idle' -> threads.get NOT polled after stop
+  let getCallsAfterStop = 0;
+  let stopIssued = false;
+  const acFast = new AbortController();
+  const sdkFast: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: {
+      commands: async () => ({ commands: [] }),
+    },
+    threads: {
+      spawn: async () =>
+        makeThreadResponse({
+          id: "thr_stop_fast",
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_stop_1",
+          environmentId: "env_1",
+          status: "active",
+          runtime: threadRuntime("active"),
+        }),
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async () => {
+        if (stopIssued) getCallsAfterStop += 1;
+        return makeThreadResponse({
+          id: "thr_stop_fast",
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_stop_1",
+          environmentId: "env_1",
+          status: "active",
+          runtime: threadRuntime("active"),
+        });
+      },
+      stop: async () => {
+        stopIssued = true;
+        return { ok: true, progress: "complete", status: "idle" };
+      },
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: {
+        list: async () => {
+          acFast.abort(new Error("owner_stop"));
+          return [];
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+  const adapterFast = createBbRuntimeAdapter({
+    sdk: sdkFast,
+    sqlite,
+    pollIntervalMs: 5,
+    stopConfirmTimeoutMs: 200,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_stop_1",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+  });
+  await assert.rejects(
+    () =>
+      adapterFast.run({
+        runtimeId: "codex",
+        providerId: "codex",
+        transport: RuntimeTransport.SDK,
+        projectRoot: tmpRoot,
+        workflowKind: "implementer",
+        prompt: "Stop fast",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "task_stop_fast" },
+        execution: { abortController: acFast },
+      }),
+    (err: unknown) => err instanceof RuntimeExecutionError && err.adapterCode === "bb_stopped",
+  );
+  assert.equal(getCallsAfterStop, 0);
+  assert.ok(capturedLogs.some((l) => l.level === "info" && l.line.includes("Fast-confirmed child thread stop via stop().progress") && l.line.includes("progress=complete")));
+
+  // Case B: stop() returns progress: 'in-progress', status: 'stopping' -> polls threads.get until idle
+  let pollChecks = 0;
+  let stop2Issued = false;
+  const acSlow = new AbortController();
+  const sdkSlow: BbRuntimeSdk = {
+    ...sdkFast,
+    threads: {
+      ...sdkFast.threads,
+      spawn: async () =>
+        makeThreadResponse({
+          id: "thr_stop_slow",
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_stop_2",
+          environmentId: "env_1",
+          status: "active",
+          runtime: threadRuntime("active"),
+        }),
+      get: async () => {
+        if (stop2Issued) pollChecks += 1;
+        const settled = pollChecks >= 2;
+        return makeThreadResponse({
+          id: "thr_stop_slow",
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_stop_2",
+          environmentId: "env_1",
+          status: settled ? "idle" : "stopping",
+          runtime: threadRuntime(settled ? "idle" : "stopping"),
+        });
+      },
+      stop: async () => {
+        stop2Issued = true;
+        return { ok: true, progress: "in-progress", status: "stopping" };
+      },
+      events: {
+        list: async () => {
+          acSlow.abort(new Error("owner_stop"));
+          return [];
+        },
+      },
+    },
+  };
+  const adapterSlow = createBbRuntimeAdapter({
+    sdk: sdkSlow,
+    sqlite,
+    pollIntervalMs: 5,
+    stopConfirmTimeoutMs: 500,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_stop_2",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+  });
+  await assert.rejects(
+    () =>
+      adapterSlow.run({
+        runtimeId: "codex",
+        providerId: "codex",
+        transport: RuntimeTransport.SDK,
+        projectRoot: tmpRoot,
+        workflowKind: "implementer",
+        prompt: "Stop slow",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "task_stop_slow" },
+        execution: { abortController: acSlow },
+      }),
+    (err: unknown) => err instanceof RuntimeExecutionError && err.adapterCode === "bb_stopped",
+  );
+  assert.ok(pollChecks >= 2, `Expected polling confirmation checks when progress='in-progress', got ${pollChecks}`);
+});
+
+test("BbRuntimeAdapter wakes observeUntilDone immediately via subscribeThreadSettled (experimental_thread.settled)", async (t) => {
+  const { sqlite, tmpRoot, capturedLogs } = setupTestEnv(t);
+
+  const listeners = new Map<string, Set<(outcome?: string) => void>>();
+  let threadSettled = false;
+  let spawnedMarker = "";
+  const childId = "thr_settled_wake";
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: {
+      commands: async () => ({ commands: [] }),
+    },
+    threads: {
+      spawn: async (args) => {
+        const first = (args.input?.[0] as { text?: string } | undefined)?.text ?? "";
+        const m = first.match(/\[aifh-call:([^\]]+)\]/) ?? JSON.stringify(args.input).match(/\[aifh-call:([^\]]+)\]/);
+        spawnedMarker = m ? m[1]! : "";
+        return makeThreadResponse({
+          id: childId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_wake",
+          environmentId: "env_1",
+          status: "active",
+          runtime: threadRuntime("active"),
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async () =>
+        makeThreadResponse({
+          id: childId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_wake",
+          environmentId: "env_1",
+          status: threadSettled ? "idle" : "active",
+          runtime: threadRuntime(threadSettled ? "idle" : "active"),
+        }),
+      stop: async () => stopOk("idle"),
+      list: async () => [],
+      output: async () => ({ output: threadSettled ? "Fast settled result" : null }),
+      events: {
+        list: async ({ afterSeq }) => {
+          const after = Number(afterSeq ?? 0);
+          const base = [
+            evRequested(childId, 1, {
+              requestId: "req_s1",
+              text: `[aifh-call:${spawnedMarker}]`,
+            }),
+            evAccepted(childId, 2, "req_s1", "turn_s1"),
+          ];
+          if (threadSettled) {
+            base.push(
+              evAgentMessage(childId, 3, "turn_s1", "Fast settled result"),
+              evTurnCompleted(childId, 4, "turn_s1", "completed"),
+            );
+          }
+          return base.filter((e) => e.seq > after);
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    // Intentionally huge pollIntervalMs so test proves settled wake fires immediately rather than waiting 5s
+    pollIntervalMs: 5_000,
+    subscribeThreadSettled: (threadId, cb) => {
+      let bucket = listeners.get(threadId);
+      if (!bucket) {
+        bucket = new Set();
+        listeners.set(threadId, bucket);
+      }
+      bucket.add(cb);
+      return () => bucket?.delete(cb);
+    },
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_wake",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+  });
+
+  setTimeout(() => {
+    threadSettled = true;
+    for (const cb of listeners.get(childId) ?? []) cb("completed");
+  }, 40);
+
+  const startedAt = Date.now();
+  const result = await adapter.run({
+    runtimeId: "codex",
+    providerId: "codex",
+    transport: RuntimeTransport.SDK,
+    projectRoot: tmpRoot,
+    workflowKind: "planner",
+    prompt: "Wake fast",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_wake" },
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(result.outputText, "Fast settled result");
+  assert.ok(elapsedMs < 1500, `Expected settled wake before 5000ms poll interval, took ${elapsedMs}ms`);
+  assert.ok(capturedLogs.some((l) => l.level === "debug" && l.line.includes("Woke child observer via experimental_thread.settled")));
 });

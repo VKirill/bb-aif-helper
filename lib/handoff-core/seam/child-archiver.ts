@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import type { PluginBbSdk } from "@get-bb/plugin-sdk";
+import { experimental_BbHttpError, type PluginBbSdk } from "@get-bb/plugin-sdk";
 import {
   listCallsForTask,
   listUnarchivedFinishedCalls,
@@ -7,6 +7,7 @@ import {
   type RuntimeCallRecord,
 } from "./call-journal.js";
 import { writeHandoffLog } from "./log-sink.js";
+import { isWorktreeEnvironment } from "../../../worktree-provider.js";
 
 const LOG_PREFIX = "[handoff:archiver]";
 
@@ -63,7 +64,32 @@ export function readSdkErrorDetails(err: unknown): {
       message: typeof err === "string" ? err : String(err ?? "Unknown error"),
     };
   }
+  const readCode = (v: unknown): string | null =>
+    typeof v === "string" && v.trim() ? v.trim() : null;
   const rec = err as Record<string, unknown>;
+  const bodyRec =
+    rec.body && typeof rec.body === "object" ? (rec.body as Record<string, unknown>) : null;
+  const fallbackCode =
+    readCode(rec.code) ??
+    readCode(rec.serverCode) ??
+    readCode(rec.reason) ??
+    readCode(bodyRec?.code) ??
+    readCode(bodyRec?.reason);
+
+  if (err instanceof experimental_BbHttpError) {
+    const httpStatus = typeof err.status === "number" ? err.status : null;
+    const code = readCode(err.code) ?? fallbackCode;
+    writeHandoffLog("debug", LOG_PREFIX, "Classified SDK experimental_BbHttpError", {
+      httpStatus,
+      code,
+    });
+    return {
+      httpStatus,
+      code,
+      message: err.message,
+    };
+  }
+
   const httpStatus =
     typeof rec.status === "number"
       ? rec.status
@@ -72,19 +98,13 @@ export function readSdkErrorDetails(err: unknown): {
         : typeof rec.statusCode === "number"
           ? rec.statusCode
           : null;
-  const code =
-    typeof rec.code === "string" && rec.code.trim()
-      ? rec.code.trim()
-      : typeof rec.serverCode === "string" && rec.serverCode.trim()
-        ? rec.serverCode.trim()
-        : null;
   const message =
     err instanceof Error
       ? err.message
       : typeof rec.message === "string"
         ? rec.message
         : String(err);
-  return { httpStatus, code, message };
+  return { httpStatus, code: fallbackCode, message };
 }
 
 export function isThreadSettledStatus(thread: ThreadResponse): boolean {
@@ -203,6 +223,7 @@ export async function archiveFinishedHandoffChildren(
         taskId: call.taskId,
         bbThreadId: threadId,
         httpStatus: details.httpStatus,
+        code: details.code,
         error: details.message,
       });
       processedThreads.set(threadId, "skip");
@@ -243,16 +264,18 @@ export async function archiveFinishedHandoffChildren(
       continue;
     }
 
-    // Never auto-archive a managed worktree environment without explicit transfer/release proof
+    // Never auto-archive a worktree environment without explicit transfer/release proof
     if (sdk.environments?.get && child.environmentId) {
       try {
         const envInfo = await sdk.environments.get({ environmentId: child.environmentId });
-        if ((envInfo as { workspaceProvisionType?: string }).workspaceProvisionType === "managed-worktree") {
-          writeHandoffLog("warn", LOG_PREFIX, "Skipped archive on managed-worktree environment", {
+        if (isWorktreeEnvironment(envInfo)) {
+          writeHandoffLog("warn", LOG_PREFIX, "Skipped archive on worktree environment", {
             callId: call.callId,
             taskId: call.taskId,
             bbThreadId: threadId,
             environmentId: child.environmentId,
+            environmentProviderId: envInfo.environmentProviderId ?? null,
+            isWorktree: envInfo.isWorktree ?? null,
           });
           processedThreads.set(threadId, "skip");
           summary.skipped += 1;
@@ -379,6 +402,7 @@ export async function archiveFinishedHandoffChildren(
         taskId: call.taskId,
         bbThreadId: threadId,
         httpStatus: details.httpStatus,
+        code: details.code,
         error: details.message,
       });
       processedThreads.set(threadId, "skip");
