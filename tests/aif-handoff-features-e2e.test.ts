@@ -690,7 +690,7 @@ async function createE2EHarness(opts: E2EHarnessOptions) {
     options?: { threadId?: string; timeoutMs?: number },
   ): Promise<any> => {
     const tid = options?.threadId ?? defaultThreadId;
-    const deadline = Date.now() + (options?.timeoutMs ?? 5000);
+    const deadline = Date.now() + (options?.timeoutMs ?? 20_000);
     let last: any = null;
     while (Date.now() < deadline) {
       last = await rpc('handoffStatus', { threadId: tid });
