@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { stopOk, threadRuntime } from "./fixtures.ts";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
 import {
   createProject,
@@ -295,11 +296,11 @@ function setupStageEnv(
     projects: {
       commands: async () => ({
         commands: [
-          { name: "aif-implement", argumentHint: null, description: null, origin: "project", source: "skill" },
-          { name: "aif-verify", argumentHint: null, description: null, origin: "project", source: "skill" },
-          { name: "aif-fix", argumentHint: null, description: null, origin: "project", source: "skill" },
-          { name: "aif-review", argumentHint: null, description: null, origin: "project", source: "skill" },
-          { name: "aif-security-checklist", argumentHint: null, description: null, origin: "project", source: "skill" },
+          { name: "aif-implement", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
+          { name: "aif-verify", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
+          { name: "aif-fix", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
+          { name: "aif-review", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
+          { name: "aif-security-checklist", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
         ],
       }),
     },
@@ -331,7 +332,7 @@ function setupStageEnv(
           environmentId: args.environment?.type === "reuse" ? args.environment.environmentId : null,
           providerId: args.providerId,
           status: "idle",
-          runtime: { displayStatus: "idle" },
+          runtime: threadRuntime("idle"),
         });
       },
       send: async (args) => {
@@ -362,11 +363,11 @@ function setupStageEnv(
           environmentId: "env_stages",
           providerId: "claude-code",
           status: "idle",
-          runtime: { displayStatus: "idle" },
+          runtime: threadRuntime("idle"),
         }),
       list: async () => [],
       output: async () => ({ output: null }),
-      stop: async () => ({ ok: true as const }),
+      stop: async () => stopOk(),
       events: {
         list: async ({ threadId, afterSeq }) => {
           const after = Number(afterSeq ?? "0");

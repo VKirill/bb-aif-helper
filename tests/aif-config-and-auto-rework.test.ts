@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import { threadRuntime } from './fixtures.ts';
 import plugin from '../server.ts';
 import {
   applyAifConfigYamlPatch,
@@ -188,14 +189,14 @@ test('concurrent setAifProjectConfig RPC calls from different threads sharing a 
       projectId: 'proj_cfg',
       environmentId: 'env_cfg',
       status: 'idle',
-      runtime: { displayStatus: 'idle' },
+      runtime: threadRuntime('idle'),
     });
     const threadB = makeThreadResponse({
       id: 'thr_cfg_b',
       projectId: 'proj_cfg',
       environmentId: 'env_cfg',
       status: 'idle',
-      runtime: { displayStatus: 'idle' },
+      runtime: threadRuntime('idle'),
     });
 
     let inFlightWrites = 0;

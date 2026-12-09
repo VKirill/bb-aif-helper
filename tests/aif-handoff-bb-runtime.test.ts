@@ -10,6 +10,7 @@ import {
   makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
+import { stopOk, threadRuntime } from "./fixtures.ts";
 import { COORDINATOR_ID } from "../lib/handoff-core/agent/coordinator.ts";
 import { createProject, findTaskById } from "../lib/handoff-core/data/index.ts";
 import { bootstrapRuntimeRegistry } from "../lib/handoff-core/runtime/bootstrap.ts";
@@ -452,6 +453,7 @@ test("Block 1a: registers codex, claude-code, pi, antigravity-pool & dynamic acp
                 origin: "project",
                 description: "Plan task",
                 argumentHint: null,
+                submitOnSelect: false,
               },
             ],
           };
@@ -490,7 +492,7 @@ test("Block 1a: registers codex, claude-code, pi, antigravity-pool & dynamic acp
           environmentId: args.environment?.type === "reuse" ? args.environment.environmentId : null,
           providerId: args.providerId,
           status: "idle",
-          runtime: { displayStatus: "idle" },
+          runtime: threadRuntime("idle"),
         });
       },
       send: async () => {
@@ -503,11 +505,11 @@ test("Block 1a: registers codex, claude-code, pi, antigravity-pool & dynamic acp
           parentThreadId: "thr_parent_1",
           environmentId: "env_1",
           status: "idle",
-          runtime: { displayStatus: "idle" },
+          runtime: threadRuntime("idle"),
         }),
       list: async () => [],
       output: async () => ({ output: null }),
-      stop: async () => ({ ok: true as const }),
+      stop: async () => stopOk(),
       events: {
         list: async ({ threadId, afterSeq }) => {
           const after = Number(afterSeq ?? "0");
@@ -661,7 +663,7 @@ test("Block 1b: rejects unsupported reasoningLevel, serviceTier, or missing prov
       get: async () => makeThreadResponse({ id: "thr_x" }),
       list: async () => [],
       output: async () => ({ output: null }),
-      stop: async () => ({ ok: true as const }),
+      stop: async () => stopOk(),
       events: { list: async () => [] },
       queuedMessages: { list: async () => [] },
     },
@@ -901,7 +903,7 @@ test("Block 2a: provider-retry requested A -> rejected A -> requested B(retryOf=
           environmentId: "env_1",
           providerId: args.providerId,
           status: "active",
-          runtime: { displayStatus: "active" },
+          runtime: threadRuntime("active"),
         });
       },
       send: async () => {
@@ -914,11 +916,11 @@ test("Block 2a: provider-retry requested A -> rejected A -> requested B(retryOf=
           parentThreadId: "thr_parent_retry",
           environmentId: "env_1",
           status: pollStep < 2 ? "error" : "idle",
-          runtime: { displayStatus: pollStep < 2 ? "error" : "idle" },
+          runtime: threadRuntime(pollStep < 2 ? "error" : "idle"),
         }),
       list: async () => [],
       output: async () => ({ output: null }),
-      stop: async () => ({ ok: true as const }),
+      stop: async () => stopOk(),
       events: {
         list: async ({ threadId, afterSeq }) => {
           pollStep += 1;
@@ -1009,7 +1011,7 @@ test("Block 2a: provider-retry requested A -> rejected A -> requested B(retryOf=
           status: "idle",
         }),
       list: async () => [],
-      stop: async () => ({ ok: true as const }),
+      stop: async () => stopOk(),
       events: {
         list: async (args) => queryMockEvents(parentEvents, args),
       },
@@ -1097,7 +1099,7 @@ test("Block 2b: provider-retry accepted A/T1 -> failed T1 -> queued retry -> B(r
           environmentId: "env_1",
           providerId: args.providerId,
           status: "active",
-          runtime: { displayStatus: "active" },
+          runtime: threadRuntime("active"),
         });
       },
       send: async () => {
@@ -1110,11 +1112,11 @@ test("Block 2b: provider-retry accepted A/T1 -> failed T1 -> queued retry -> B(r
           parentThreadId: "thr_parent_2b",
           environmentId: "env_1",
           status: phase < 2 ? "error" : "idle",
-          runtime: { displayStatus: phase < 2 ? "error" : "idle" },
+          runtime: threadRuntime(phase < 2 ? "error" : "idle"),
         }),
       list: async () => [],
       output: async () => ({ output: null }),
-      stop: async () => ({ ok: true as const }),
+      stop: async () => stopOk(),
       events: {
         list: async ({ threadId, afterSeq }) => {
           phase += 1;
@@ -1250,7 +1252,7 @@ test("Block 3: Stop keeps stop_pending/stopping on HTTP 500 and on status=idle +
           environmentId: "env_1",
           providerId: args.providerId,
           status: "active",
-          runtime: { displayStatus: "active" },
+          runtime: threadRuntime("active"),
         });
       },
       send: async () => {
@@ -1263,9 +1265,7 @@ test("Block 3: Stop keeps stop_pending/stopping on HTTP 500 and on status=idle +
           parentThreadId: "thr_parent_stop",
           environmentId: "env_1",
           status: "idle",
-          runtime: {
-            displayStatus: stopBehavior === "waiting-for-host" ? "waiting-for-host" : "idle",
-          },
+          runtime: threadRuntime(stopBehavior === "waiting-for-host" ? "waiting-for-host" : "idle"),
         }),
       list: async () => [],
       output: async () => ({ output: null }),
@@ -1275,7 +1275,7 @@ test("Block 3: Stop keeps stop_pending/stopping on HTTP 500 and on status=idle +
           err.status = 500;
           throw err;
         }
-        return { ok: true as const };
+        return stopOk("stopping", "in-progress");
       },
       events: { list: async () => [] },
       queuedMessages: { list: async () => [] },
@@ -1334,7 +1334,7 @@ test("Block 3: Stop keeps stop_pending/stopping on HTTP 500 and on status=idle +
             environmentId: "env_1",
             providerId: args.providerId,
             status: "active",
-            runtime: { displayStatus: "active" },
+            runtime: threadRuntime("active"),
           });
         },
       },
@@ -1384,9 +1384,7 @@ test("Block 3: Stop keeps stop_pending/stopping on HTTP 500 and on status=idle +
           parentThreadId: "thr_parent_bridge_stop",
           environmentId: "env_1",
           status: "idle",
-          runtime: {
-            displayStatus: bridgeStopState === "waiting-for-host" ? "waiting-for-host" : "idle",
-          },
+          runtime: threadRuntime(bridgeStopState === "waiting-for-host" ? "waiting-for-host" : "idle"),
         }),
       list: async () => [],
       output: async () => ({ output: null }),
@@ -1396,7 +1394,7 @@ test("Block 3: Stop keeps stop_pending/stopping on HTTP 500 and on status=idle +
           err.status = 500;
           throw err;
         }
-        return { ok: true as const };
+        return stopOk("stopping", "in-progress");
       },
       events: {
         list: async (args) => {
@@ -1511,7 +1509,7 @@ test("Block 4: crash-recovery reconciles running and dispatch_unknown calls befo
             status: "idle",
           }),
         list: async () => [],
-        stop: async () => ({ ok: true as const }),
+        stop: async () => stopOk(),
         events: {
           list: async (args) => queryMockEvents(bootstrapEvents.get(args.threadId) ?? [], args),
         },
@@ -1627,7 +1625,7 @@ test("Block 4: crash-recovery reconciles running and dispatch_unknown calls befo
           parentThreadId: threadId === "thr_child_alive_1" ? "thr_parent_cr1" : "thr_parent_cr2",
           environmentId: "env_1",
           status: "active",
-          runtime: { displayStatus: "active" },
+          runtime: threadRuntime("active"),
         }),
       list: async (args) => {
         if (args?.parentThreadId === "thr_parent_cr2" && args.archived === false) {
@@ -1638,14 +1636,14 @@ test("Block 4: crash-recovery reconciles running and dispatch_unknown calls befo
               parentThreadId: "thr_parent_cr2",
               environmentId: "env_1",
               status: "active",
-              runtime: { displayStatus: "active" },
+              runtime: threadRuntime("active"),
             }),
           ] as unknown as Awaited<ReturnType<BbRuntimeSdk["threads"]["list"]>>;
         }
         return [];
       },
       output: async () => ({ output: null }),
-      stop: async () => ({ ok: true as const }),
+      stop: async () => stopOk(),
       events: {
         list: async ({ threadId, afterSeq }) => {
           const after = Number(afterSeq ?? "0");
@@ -1739,7 +1737,7 @@ test("Block 4: crash-recovery reconciles running and dispatch_unknown calls befo
         parentThreadId: "thr_parent_cr3",
         environmentId: "env_1",
         status: "idle",
-        runtime: { displayStatus: "idle" },
+        runtime: threadRuntime("idle"),
       });
     }
     return originalGet(args);
@@ -1807,7 +1805,7 @@ test("Block 5a: accept_existing_plan moves valid plan backlog -> plan_ready with
         }),
       list: async () => [],
       output: async () => ({ output: null }),
-      stop: async () => ({ ok: true as const }),
+      stop: async () => stopOk(),
       events: {
         list: async (args) => queryMockEvents(adoptEvents, args),
       },
@@ -1905,7 +1903,7 @@ test("Block 5b: accept_existing_plan rejects missing, empty, escaping, and incom
             status: "idle",
           }),
         list: async () => [],
-        stop: async () => ({ ok: true as const }),
+        stop: async () => stopOk(),
         events: {
           list: async (args) => queryMockEvents(tcEvents, args),
         },
@@ -2038,7 +2036,7 @@ test("Block 6: child-archiver skips active, waiting-for-host, and mismatched-env
       parentThreadId: "thr_parent_arch",
       environmentId: "env_1",
       status: "active",
-      runtime: { displayStatus: "active" },
+      runtime: threadRuntime("active"),
     }),
     thr_arch_wfh: makeThreadResponse({
       id: "thr_arch_wfh",
@@ -2046,7 +2044,7 @@ test("Block 6: child-archiver skips active, waiting-for-host, and mismatched-env
       parentThreadId: "thr_parent_arch",
       environmentId: "env_1",
       status: "idle",
-      runtime: { displayStatus: "waiting-for-host" },
+      runtime: threadRuntime("waiting-for-host"),
     }),
     thr_arch_env_mismatch: makeThreadResponse({
       id: "thr_arch_env_mismatch",
@@ -2054,7 +2052,7 @@ test("Block 6: child-archiver skips active, waiting-for-host, and mismatched-env
       parentThreadId: "thr_parent_arch",
       environmentId: "env_OTHER",
       status: "idle",
-      runtime: { displayStatus: "idle" },
+      runtime: threadRuntime("idle"),
     }),
     thr_arch_leaf: makeThreadResponse({
       id: "thr_arch_leaf",
@@ -2062,7 +2060,7 @@ test("Block 6: child-archiver skips active, waiting-for-host, and mismatched-env
       parentThreadId: "thr_parent_arch",
       environmentId: "env_1",
       status: "idle",
-      runtime: { displayStatus: "idle" },
+      runtime: threadRuntime("idle"),
     }),
   };
 
@@ -2228,7 +2226,7 @@ test("Block 7: maps BB failures to RuntimeExecutionError with exact categories a
           environmentId: "env_1",
           providerId: args.providerId,
           status: "error",
-          runtime: { displayStatus: "error" },
+          runtime: threadRuntime("error"),
         }),
       send: async () => {
         throw new Error("unexpected send");
@@ -2240,11 +2238,11 @@ test("Block 7: maps BB failures to RuntimeExecutionError with exact categories a
           parentThreadId: "thr_parent_rl",
           environmentId: "env_1",
           status: "error",
-          runtime: { displayStatus: "error" },
+          runtime: threadRuntime("error"),
         }),
       list: async () => [],
       output: async () => ({ output: null }),
-      stop: async () => ({ ok: true as const }),
+      stop: async () => stopOk(),
       events: {
         list: async ({ threadId, afterSeq }) => {
           const after = Number(afterSeq ?? "0");

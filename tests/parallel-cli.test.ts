@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
 import { contextBlock, researchBlock } from '../delegation.ts';
-import { snapshot } from './fixtures.ts';
+import { snapshot, threadRuntime } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
 
 // The coordinator works on Windows here: every value reaches BB and the folder's machine as data, never through a shell.
@@ -21,9 +21,9 @@ async function setup() {
   const value = snapshot({ root: ROOT });
   value.actions = workflowActions(value);
   const threads: Record<string, any> = {
-    thr_test: makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: { displayStatus: 'idle' } }),
-    thr_worker: { ...makeThreadResponse({ id: 'thr_worker', projectId: 'proj_test', environmentId: 'env_worker', status: 'idle', runtime: { displayStatus: 'idle' } }), parentThreadId: 'thr_test' },
-    thr_other: { ...makeThreadResponse({ id: 'thr_other', projectId: 'proj_test', environmentId: 'env_worker', status: 'idle', runtime: { displayStatus: 'idle' } }), parentThreadId: 'thr_x' },
+    thr_test: makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: threadRuntime('idle') }),
+    thr_worker: { ...makeThreadResponse({ id: 'thr_worker', projectId: 'proj_test', environmentId: 'env_worker', status: 'idle', runtime: threadRuntime('idle') }), parentThreadId: 'thr_test' },
+    thr_other: { ...makeThreadResponse({ id: 'thr_other', projectId: 'proj_test', environmentId: 'env_worker', status: 'idle', runtime: threadRuntime('idle') }), parentThreadId: 'thr_x' },
   };
   const envs: Record<string, any> = {
     env_test: { id: 'env_test', projectId: 'proj_test', path: ROOT, hostId: 'host_win', status: 'ready', lifecycle: { phase: 'active' } },

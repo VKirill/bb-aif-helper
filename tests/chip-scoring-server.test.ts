@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
-import { snapshot } from './fixtures.ts';
+import { snapshot, threadRuntime } from './fixtures.ts';
 import { DECISIONS_URL } from '../chip-scoring.ts';
 
 async function setup(options: { variables?: string[]; catalogError?: boolean; settings?: Record<string, string | number | boolean> } = {}) {
@@ -94,7 +94,7 @@ async function setupScoring(options: { history?: import('../check-history.ts').H
     settings: options.settings,
     sdk: {
       threads: {
-        get: async () => makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: { displayStatus: 'idle' } }),
+        get: async () => makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: threadRuntime('idle') }),
         output: async () => ({ output: options.reply ?? '$aif-plan tighten the gate; then $aif-explore leftovers' }),
         events: { list: async () => options.history ?? [] },
         interactions: { list: async () => [] },

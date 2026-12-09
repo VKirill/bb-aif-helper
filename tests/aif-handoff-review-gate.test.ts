@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { stopOk, threadRuntime } from "./fixtures.ts";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
 import {
   createProject,
@@ -213,7 +214,7 @@ function setupReviewGateRuntimeEnv(
           environmentId: args.environment?.type === "reuse" ? args.environment.environmentId : null,
           providerId: args.providerId,
           status: "idle",
-          runtime: { displayStatus: "idle" },
+          runtime: threadRuntime("idle"),
         });
       },
       send: async (args) => {
@@ -227,11 +228,11 @@ function setupReviewGateRuntimeEnv(
           parentThreadId: "thr_parent_rg",
           environmentId: "env_rg",
           status: "idle",
-          runtime: { displayStatus: "idle" },
+          runtime: threadRuntime("idle"),
         }),
       list: async () => [],
       output: async () => ({ output: null }),
-      stop: async () => ({ ok: true as const }),
+      stop: async () => stopOk(),
       events: {
         list: async ({ threadId, afterSeq }) => {
           const after = Number(afterSeq ?? "0");

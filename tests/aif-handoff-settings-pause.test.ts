@@ -7,6 +7,7 @@ import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/tes
 import plugin from '../server.ts';
 import { readDelegation, writeDelegation } from '../delegation.ts';
 import { cleanRpcObject } from '../model.ts';
+import { threadRuntime } from './fixtures.ts';
 import { findTaskById, handoffTaskExecution, setTaskFields, transitionTaskStatus } from '../lib/handoff-core/data/index.ts';
 import type { TaskStatus } from '../lib/handoff-core/shared/types.ts';
 import { executeSubagentQuery } from '../lib/handoff-core/agent/subagentQuery.ts';
@@ -344,7 +345,7 @@ async function createSettingsHarness(opts: HarnessOptions) {
         environmentId,
         providerId: 'codex',
         status: 'idle',
-        runtime: { displayStatus: 'idle' },
+        runtime: threadRuntime('idle'),
       });
     }
     const existing = childThreads.get(id);
@@ -373,7 +374,7 @@ async function createSettingsHarness(opts: HarnessOptions) {
       parentThreadId: args.parentThreadId ?? threadId,
       providerId: args.providerId ?? 'codex',
       status: 'idle',
-      runtime: { displayStatus: 'idle' },
+      runtime: threadRuntime('idle'),
     });
     childThreads.set(childId, child);
     childEvents.set(childId, [

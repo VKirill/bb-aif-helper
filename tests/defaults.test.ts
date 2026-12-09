@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
-import { snapshot } from './fixtures.ts';
+import { snapshot, threadRuntime } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
 import type { DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from '../delegation.ts';
 
@@ -31,7 +31,7 @@ async function setup() {
   };
   const hostCalls: { method: string; input: any }[] = [];
   const value = snapshot(); value.actions = workflowActions(value);
-  const thread = makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: { displayStatus: 'idle' } });
+  const thread = makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: threadRuntime('idle') });
   const h = createFakePluginHost({ pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
     sdk: {
       threads: { get: async () => thread, list: async () => [] },

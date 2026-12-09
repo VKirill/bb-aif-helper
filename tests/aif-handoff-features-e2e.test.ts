@@ -13,6 +13,7 @@ import { experimental_createHostEntryHarness } from '@get-bb/plugin-sdk/testing/
 import hostEntry from '../host.ts';
 import plugin from '../server.ts';
 import { cleanRpcObject } from '../model.ts';
+import { threadRuntime } from './fixtures.ts';
 import { unbindDb } from '../lib/handoff-core/shared/db.ts';
 import { resetHandoffEnv } from '../lib/handoff-core/seam/env-source.ts';
 
@@ -250,7 +251,7 @@ async function createE2EHarness(opts: E2EHarnessOptions) {
         environmentId,
         providerId: 'codex',
         status: 'idle',
-        runtime: { displayStatus: 'idle' },
+        runtime: threadRuntime('idle'),
       });
       parentThreads.set(id, t);
     }
@@ -528,7 +529,7 @@ async function createE2EHarness(opts: E2EHarnessOptions) {
       parentThreadId: args.parentThreadId ?? defaultThreadId,
       providerId: args.providerId ?? 'codex',
       status: childStatus,
-      runtime: { displayStatus },
+      runtime: threadRuntime(displayStatus),
       archivedAt: null,
       deletedAt: null,
       queuedMessageCount: 0,
@@ -1297,7 +1298,7 @@ test('E2E Scenario 4: dirty_worktree -> handoffRecoveryFix -> auto retry, then H
       environmentId: env.environmentId,
       parentThreadId: env.defaultThreadId,
       status: 'idle',
-      runtime: { displayStatus: 'idle' },
+      runtime: threadRuntime('idle'),
     }),
     lastAssistantText: 'Committed dirty-wip.ts.',
   });

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makeThreadResponse, makePluginAgentConfigurationContext } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
-import { snapshot } from './fixtures.ts';
+import { mentionSearchContext, snapshot, threadRuntime } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
 import { childModel } from '../child-model.ts';
 import { aifMentionItems, normalizeScopePath, resolveCanonicalScope, resolveEffectiveWorkflowMode } from '../aif-mode.ts';
@@ -12,7 +12,7 @@ async function setup() {
   const value = snapshot(); value.actions = workflowActions(value);
   let output: string | null = null;
   let eventRows: any[] = [];
-  const thread = makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: { displayStatus: 'idle' } });
+  const thread = makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: threadRuntime('idle') });
   const h = createFakePluginHost({ pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
     sdk: {
       threads: { get: async () => thread,
@@ -89,7 +89,7 @@ test('the aif-mode mention provider finds the pill and resolves mode instruction
   try {
     const mention = h.harness.inspection.registrations.mentionProviders.find(p => p.id === 'aif-mode')!;
     assert(mention, 'mention provider registered');
-    const search = async (query: string) => await Promise.resolve(mention.search({ trigger: '@', query, projectId: 'proj_test', threadId: 'thr_test' }));
+    const search = async (query: string) => await Promise.resolve(mention.search(mentionSearchContext({ query, projectId: 'proj_test', threadId: 'thr_test' })));
     const found = await search('aif');
     assert.equal(found.length, 1); assert.equal(found[0].id, 'aif-mode');
     assert.deepEqual(await search('xyz'), []);
@@ -214,10 +214,10 @@ test('workflowMode remembers per-section modes independently, resolves project-f
     env_wt: { id: 'env_wt', projectId: 'proj_clients', hostId: 'h1', path: '/tmp/bb-wt/branch-1', status: 'ready', lifecycle: { phase: 'active' }, workspaceProvisionType: 'managed-worktree' },
   };
   const threads: Record<string, any> = {
-    thr_ett: makeThreadResponse({ id: 'thr_ett', projectId: 'proj_clients', environmentId: 'env_ett', status: 'idle', runtime: { displayStatus: 'idle' } }),
-    thr_aura: makeThreadResponse({ id: 'thr_aura', projectId: 'proj_clients', environmentId: 'env_aura', status: 'idle', runtime: { displayStatus: 'idle' } }),
-    thr_new: makeThreadResponse({ id: 'thr_new', projectId: 'proj_clients', environmentId: 'env_new', status: 'idle', runtime: { displayStatus: 'idle' } }),
-    thr_wt: makeThreadResponse({ id: 'thr_wt', projectId: 'proj_clients', environmentId: 'env_wt', status: 'idle', runtime: { displayStatus: 'idle' } }),
+    thr_ett: makeThreadResponse({ id: 'thr_ett', projectId: 'proj_clients', environmentId: 'env_ett', status: 'idle', runtime: threadRuntime('idle') }),
+    thr_aura: makeThreadResponse({ id: 'thr_aura', projectId: 'proj_clients', environmentId: 'env_aura', status: 'idle', runtime: threadRuntime('idle') }),
+    thr_new: makeThreadResponse({ id: 'thr_new', projectId: 'proj_clients', environmentId: 'env_new', status: 'idle', runtime: threadRuntime('idle') }),
+    thr_wt: makeThreadResponse({ id: 'thr_wt', projectId: 'proj_clients', environmentId: 'env_wt', status: 'idle', runtime: threadRuntime('idle') }),
   };
   const h = createFakePluginHost({
     pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
@@ -420,7 +420,7 @@ test('section-level AI Factory mode applies on the very first turn via message.d
 
 test('setWorkflowMode in an open thread flags mid-thread AI Factory activation after Off -> AI Factory and preserves lastActiveMode across Off', async () => {
   const planner = { providerId: 'codex', model: 'plan', reasoningLevel: 'high' };
-  const thread = makeThreadResponse({ id: 'thr_sync', projectId: 'proj_sync', environmentId: 'env_sync', providerId: 'codex', status: 'idle', runtime: { displayStatus: 'idle' } });
+  const thread = makeThreadResponse({ id: 'thr_sync', projectId: 'proj_sync', environmentId: 'env_sync', providerId: 'codex', status: 'idle', runtime: threadRuntime('idle') });
   const h = createFakePluginHost({
     pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
     experimental_callHostRpc: async ({ method }) => {
@@ -574,7 +574,7 @@ test('handoffLaunchPlan spawns a new top-level Handoff thread adopting an existi
     environmentId: 'env_launch',
     providerId: 'antigravity-pool',
     status: 'idle',
-    runtime: { displayStatus: 'idle' },
+    runtime: threadRuntime('idle'),
   });
   const spawnedArgs: any[] = [];
   let spawnCounter = 0;
@@ -632,7 +632,7 @@ test('handoffLaunchPlan spawns a new top-level Handoff thread adopting an existi
   h.harness.sdk.stub('threads.get', ({ threadId }: { threadId: string }) =>
     threadId === 'thr_plan_src'
       ? sourceThread
-      : makeThreadResponse({ id: threadId, projectId: 'proj_launch', sectionId: 'sec_demo', environmentId: 'env_launch', providerId: 'antigravity-pool', status: 'idle', runtime: { displayStatus: 'idle' } }),
+      : makeThreadResponse({ id: threadId, projectId: 'proj_launch', sectionId: 'sec_demo', environmentId: 'env_launch', providerId: 'antigravity-pool', status: 'idle', runtime: threadRuntime('idle') }),
   );
   h.harness.sdk.stub('threads.list', () => [sourceThread]);
   h.harness.sdk.stub('threads.events.list', () => []);
@@ -671,7 +671,7 @@ test('handoffLaunchPlan spawns a new top-level Handoff thread adopting an existi
       failNextSpawn = false;
       throw new Error('simulated spawn failure');
     }
-    return makeThreadResponse({ id: newId, projectId: args.projectId, sectionId: args.sectionId ?? null, environmentId: 'env_launch', providerId: 'antigravity-pool', status: 'idle', runtime: { displayStatus: 'idle' } });
+    return makeThreadResponse({ id: newId, projectId: args.projectId, sectionId: args.sectionId ?? null, environmentId: 'env_launch', providerId: 'antigravity-pool', status: 'idle', runtime: threadRuntime('idle') });
   });
 
   await plugin(h.bb);
