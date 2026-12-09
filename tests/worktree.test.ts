@@ -706,3 +706,68 @@ test('a seeded copy is refused for an edit inside a just-added submodule taken b
   writeFileSync(path.join(top, 'vendor', 'lib', 'l.txt'), 'edited by the coordinator\n');
   await assert.rejects(createWorktree({ basePath: top, name: 'seed-unstaged-edit', seed: true }), /подмодул[а-я]* vendor\/lib/);
 });
+
+test('pathKey idempotency: reuses ready copy, serializes parallel attempts, recreates incomplete copy, and removes by pathKey alone', async (t) => {
+  const { WORKTREE_READY } = await import('../worktree.ts');
+  const pkRepo = path.join(sandbox, 'pathkey-repo');
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(path.join(pkRepo, 'sub'), { recursive: true });
+  writeFileSync(path.join(pkRepo, 'sub', 'item.txt'), 'v1\n');
+  sh(pkRepo, 'init', '-q'); sh(pkRepo, 'add', '-A'); sh(pkRepo, 'commit', '-qm', 'init');
+  const base = path.join(pkRepo, 'sub');
+
+  // 1. Parallel calls with the same pathKey serialize: first creates, second reuses without EEXIST
+  const [first, second] = await Promise.all([
+    createWorktree({ basePath: base, name: 'pk-same', pathKey: 'pk-serial-1' }),
+    createWorktree({ basePath: base, name: 'pk-same', pathKey: 'pk-serial-1' }),
+  ]);
+  assert.equal(first.root, second.root);
+  assert.equal(first.path, second.path);
+  assert.equal(first.sha, second.sha);
+  assert.equal([Boolean(first.reused), Boolean(second.reused)].filter(Boolean).length, 1);
+
+  // Write a marker file inside the copy and call createWorktree again with the same pathKey: preserves ready copy
+  writeFileSync(path.join(first.path, 'preserved.txt'), 'keep-me\n');
+  const third = await createWorktree({ basePath: base, name: 'pk-same', pathKey: 'pk-serial-1' });
+  assert.equal(third.reused, true);
+  assert.equal(text(path.join(third.path, 'preserved.txt')), 'keep-me\n');
+
+  // 2. Remove by pathKey alone (no basePath, no root) deletes the copy and returns { removed: true }
+  assert.deepEqual(await removeWorktree({ pathKey: 'pk-serial-1' }), { removed: true });
+  assert.equal(existsSync(first.root), false);
+  // Idempotent second remove for missing pathKey
+  assert.deepEqual(await removeWorktree({ pathKey: 'pk-serial-1' }), { removed: true });
+
+  // 3. Interrupted copy without ready marker is cleaned up and recreated on retry with the same pathKey
+  const interrupted = await createWorktree({ basePath: base, name: 'pk-interrupted', pathKey: 'pk-interrupted-1' });
+  writeFileSync(path.join(interrupted.path, 'stale.txt'), 'stale\n');
+  const readyMarkerPath = sh(interrupted.root, 'rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY);
+  unlinkSync(readyMarkerPath);
+  const recreated = await createWorktree({ basePath: base, name: 'pk-interrupted', pathKey: 'pk-interrupted-1' });
+  assert.equal(Boolean(recreated.reused), false);
+  assert.equal(existsSync(path.join(recreated.path, 'stale.txt')), false);
+  assert.equal(text(path.join(recreated.path, 'item.txt')), 'v1\n');
+
+  // 4. Legacy { basePath, root } removal remains compatible even for copies created with pathKey
+  assert.deepEqual(await removeWorktree({ basePath: base, root: recreated.root }), { removed: true });
+  assert.equal(existsSync(recreated.root), false);
+
+  // 5. Real filesystem deletion error is never swallowed
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    const lockedCopy = await createWorktree({ basePath: base, name: 'pk-locked', pathKey: 'pk-locked-1' });
+    const lockDir = path.join(lockedCopy.root, 'locked-dir');
+    mkdirSync(lockDir);
+    writeFileSync(path.join(lockDir, 'cant-delete.txt'), 'x');
+    chmodSync(lockDir, 0o555);
+    chmodSync(lockedCopy.root, 0o555);
+    try {
+      await assert.rejects(removeWorktree({ pathKey: 'pk-locked-1' }));
+    } finally {
+      chmodSync(lockedCopy.root, 0o755);
+      chmodSync(lockDir, 0o755);
+      await removeWorktree({ pathKey: 'pk-locked-1' });
+    }
+  } else {
+    t.diagnostic('read-only deletion error check skipped on Windows/root');
+  }
+});

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rm, rmdir, stat, unlink, utimes, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, rmdir, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -46,10 +46,106 @@ export function insideWorktrees(p: string): boolean {
   return !!inside && inside !== '..' && !inside.startsWith('..' + path.sep) && !path.isAbsolute(inside);
 }
 
-export type CreatedWorktree = { root: string; path: string; sha: string };
+export type CreatedWorktree = { root: string; path: string; sha: string; reused?: boolean };
 
 /** In a copy's own git folder: the tree of its last bring-back, or of the coordinator's work it was seeded with. */
 export const BROUGHT_BACK = 'aif-brought-back';
+/** In a copy's own git folder: marker written only after createWorktree completes cleanly. */
+export const WORKTREE_READY = 'aif-worktree-ready';
+
+type PathKeyRecord = {
+  pathKey: string;
+  root: string;
+  basePath: string;
+  path: string;
+  sha: string;
+  ready: boolean;
+};
+
+const pathKeyQueues = new Map<string, Promise<unknown>>();
+
+function serializeByPathKey<T>(pathKey: string | undefined, fn: () => Promise<T>): Promise<T> {
+  if (!pathKey) return fn();
+  const prev = pathKeyQueues.get(pathKey) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  const tail = next.then(() => undefined, () => undefined);
+  pathKeyQueues.set(pathKey, tail);
+  void tail.then(() => {
+    if (pathKeyQueues.get(pathKey) === tail) pathKeyQueues.delete(pathKey);
+  });
+  return next;
+}
+
+function pathKeyFile(pathKey: string): string {
+  const hash = createHash('sha256').update(pathKey).digest('hex');
+  return path.join(worktreesRoot(), '.path-keys', `${hash}.json`);
+}
+
+async function readPathKeyRecord(pathKey: string): Promise<PathKeyRecord | null> {
+  try {
+    const raw = await readFile(pathKeyFile(pathKey), 'utf8');
+    const parsed = JSON.parse(raw) as Partial<PathKeyRecord>;
+    if (typeof parsed.root === 'string' && typeof parsed.basePath === 'string' && typeof parsed.path === 'string' && typeof parsed.sha === 'string') {
+      return {
+        pathKey,
+        root: parsed.root,
+        basePath: parsed.basePath,
+        path: parsed.path,
+        sha: parsed.sha,
+        ready: parsed.ready === true,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function writePathKeyRecord(record: PathKeyRecord): Promise<void> {
+  const file = pathKeyFile(record.pathKey);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify(record), 'utf8');
+}
+
+async function removePathKeyRecord(pathKey: string | undefined): Promise<void> {
+  if (!pathKey) return;
+  await unlink(pathKeyFile(pathKey)).catch(() => undefined);
+}
+
+async function readReadyMarker(root: string): Promise<string | null> {
+  try {
+    const markerPath = await git(root, ['rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY]);
+    return (await readFile(markerPath, 'utf8')).trim();
+  } catch {
+    return null;
+  }
+}
+
+async function assertInsideWorktreesRoot(targetRoot: string): Promise<void> {
+  const wtRoot = await realpath(worktreesRoot()).catch(() => worktreesRoot());
+  const canonicalTarget = await realpath(targetRoot).catch(() => targetRoot);
+  const inside = path.relative(caseFoldPath(wtRoot), caseFoldPath(canonicalTarget));
+  // `..demo-1a2b3c4d` (a repository named `..demo`) is inside; only `..` itself or `../…` leaves the folder.
+  if (!inside || inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside)) {
+    throw new Error(`${targetRoot} не копия AI Factory`);
+  }
+}
+
+async function deleteExistingWorktree(targetRoot: string, basePath?: string): Promise<void> {
+  // The copy names its main repository, so a renamed or deleted base folder does not leak it. The removing git runs
+  // with --git-dir, not inside the copy: on Windows a git whose folder is the copy cannot delete it (Permission denied).
+  const common = await git(targetRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']).catch(() => null);
+  if (common) {
+    await run('git', ['--git-dir', common, 'worktree', 'remove', '--force', targetRoot], { timeout: 120_000 }).catch(async cause => {
+      // git may drop the registration and fail on a file it cannot delete; a later retry would get
+      // "is not a working tree". Once git no longer knows the folder, it is ours to delete.
+      if (await git(targetRoot, ['rev-parse', '--git-dir']).then(() => true, () => false)) throw cause;
+    });
+  } else if (basePath) {
+    await git(basePath, ['worktree', 'remove', '--force', targetRoot]).catch(() => '');
+  }
+  await removePath(targetRoot);
+}
 
 /**
  * A git index copied to a temporary file keeps its modification time: git trusts a file's cached stat only when the
@@ -115,70 +211,135 @@ async function dirtySubmodules(repo: string, prefix = ''): Promise<string[]> {
   return found;
 }
 
-export async function createWorktree(input: { basePath: string; name: string; ref?: string; seed?: boolean }): Promise<CreatedWorktree> {
+export async function createWorktree(input: {
+  basePath: string;
+  name: string;
+  ref?: string;
+  seed?: boolean;
+  pathKey?: string;
+}): Promise<CreatedWorktree> {
   if (!WORKTREE_NAME.test(input.name)) throw new Error(`Недопустимое имя копии: ${input.name}`);
   if (!path.isAbsolute(input.basePath)) throw new Error(`Нужен абсолютный путь: ${input.basePath}`);
   if (input.ref?.startsWith('-')) throw new Error(`Недопустимая ссылка: ${input.ref}`);
-  const top = await git(input.basePath, ['rev-parse', '--show-toplevel']).catch(() => {
-    throw new Error(`${input.basePath} не в git-репозитории`);
-  });
-  // `git` trims its answer; a section name may start with a space, so the prefix is read untrimmed.
-  const prefix = (await run('git', ['-C', input.basePath, 'rev-parse', '--show-prefix'], { timeout: 120_000 })).stdout.replace(/\r?\n$/, '');
-  const sha = await git(top, ['rev-parse', '--verify', `${input.ref || 'HEAD'}^{commit}`]);
-  const repoKey = `${path.basename(top)}-${createHash('sha256').update(top).digest('hex').slice(0, 8)}`;
-  const root = path.join(worktreesRoot(), repoKey, input.name);
-  await mkdir(path.dirname(root), { recursive: true });
-  // mkdir without `recursive` claims the name atomically: of two launches with one name only one gets past here,
-  // so the cleanup below never removes a copy another launch made.
-  await mkdir(root).catch((cause: NodeJS.ErrnoException) => {
-    throw cause.code === 'EEXIST' ? new Error(`Копия ${root} уже существует`) : cause;
-  });
-  // A copy deleted earlier without git may still be registered and would block `worktree add` for this name.
-  await git(top, ['worktree', 'prune']).catch(() => '');
-  // A copy that fails after git registered it (a post-checkout hook, a full disk, a missing section) is removed:
-  // nothing else would ever remove it, and the next try with the same name would say it already exists.
-  const discard = async () => {
-    await git(top, ['worktree', 'remove', '--force', root]).catch(() => '');
-    await removePath(root).catch(() => undefined);
+  const pathKey = input.pathKey?.trim() || undefined;
+  if (input.pathKey !== undefined && !pathKey) throw new Error('Недопустимый pathKey копии');
+
+  return serializeByPathKey(pathKey, async () => {
+    const top = await git(input.basePath, ['rev-parse', '--show-toplevel']).catch(() => {
+      throw new Error(`${input.basePath} не в git-репозитории`);
+    });
+    // `git` trims its answer; a section name may start with a space, so the prefix is read untrimmed.
+    const prefix = (await run('git', ['-C', input.basePath, 'rev-parse', '--show-prefix'], { timeout: 120_000 })).stdout.replace(/\r?\n$/, '');
+    const sha = await git(top, ['rev-parse', '--verify', `${input.ref || 'HEAD'}^{commit}`]);
+    const repoKey = `${path.basename(top)}-${createHash('sha256').update(top).digest('hex').slice(0, 8)}`;
+    const root = path.join(worktreesRoot(), repoKey, input.name);
+    const worker = path.resolve(root, prefix);
+
+    if (pathKey) {
+      const existing = await readPathKeyRecord(pathKey);
+      if (existing) {
+        await assertInsideWorktreesRoot(existing.root);
+        const readyValue = existing.ready && await exists(existing.root) && await exists(existing.path)
+          ? await readReadyMarker(existing.root)
+          : null;
+        if (readyValue !== null && (!input.ref || existing.sha === sha)) {
+          return { root: existing.root, path: existing.path, sha: existing.sha, reused: true };
+        }
+        if (await present(existing.root)) {
+          await deleteExistingWorktree(existing.root, existing.basePath || input.basePath);
+        }
+        if (existing.basePath) {
+          await git(existing.basePath, ['worktree', 'prune']).catch(() => '');
+        }
+        await removePathKeyRecord(pathKey);
+      }
+
+      if (await present(root)) {
+        const readyValue = await readReadyMarker(root);
+        if (readyValue === pathKey && await exists(worker)) {
+          await writePathKeyRecord({ pathKey, root, basePath: input.basePath, path: worker, sha, ready: true });
+          return { root, path: worker, sha, reused: true };
+        }
+        if (readyValue !== null && readyValue !== pathKey) {
+          throw new Error(`Копия ${root} уже существует`);
+        }
+        await deleteExistingWorktree(root, input.basePath);
+        await git(top, ['worktree', 'prune']).catch(() => '');
+      }
+
+      await writePathKeyRecord({ pathKey, root, basePath: input.basePath, path: worker, sha, ready: false });
+    }
+
+    await mkdir(path.dirname(root), { recursive: true });
+    // mkdir without `recursive` claims the name atomically: of two launches with one name only one gets past here,
+    // so the cleanup below never removes a copy another launch made.
+    await mkdir(root).catch(async (cause: NodeJS.ErrnoException) => {
+      if (pathKey) await removePathKeyRecord(pathKey);
+      throw cause.code === 'EEXIST' ? new Error(`Копия ${root} уже существует`) : cause;
+    });
+    // A copy deleted earlier without git may still be registered and would block `worktree add` for this name.
     await git(top, ['worktree', 'prune']).catch(() => '');
-  };
-  try {
-    await git(top, ['worktree', 'add', '--detach', root, sha]);
-    if (input.seed) await seed(top, root, sha);
-  } catch (cause) { await discard(); throw cause; }
-  // git prints the prefix with `/` and a trailing slash; resolve gives the machine's own separators without it.
-  const worker = path.resolve(root, prefix);
-  if (!(await stat(worker).then(s => s.isDirectory(), () => false))) {
-    await discard();
-    throw new Error(input.seed
-      ? `Папки ${prefix} нет ни в коммите ${sha.slice(0, 12)}, ни среди незакоммиченных файлов: в ней нет ни одного файла, который видит git`
-      : `Папки ${prefix} нет в коммите ${sha.slice(0, 12)}: закоммитьте раздел перед запуском исполнителей`);
-  }
-  return { root, path: worker, sha };
+    // A copy that fails after git registered it (a post-checkout hook, a full disk, a missing section) is removed:
+    // nothing else would ever remove it, and the next try with the same name would say it already exists.
+    const discard = async () => {
+      await git(top, ['worktree', 'remove', '--force', root]).catch(() => '');
+      await removePath(root).catch(() => undefined);
+      await git(top, ['worktree', 'prune']).catch(() => '');
+      await removePathKeyRecord(pathKey);
+    };
+    try {
+      await git(top, ['worktree', 'add', '--detach', root, sha]);
+      if (input.seed) await seed(top, root, sha);
+    } catch (cause) { await discard(); throw cause; }
+    // git prints the prefix with `/` and a trailing slash; resolve gives the machine's own separators without it.
+    if (!(await stat(worker).then(s => s.isDirectory(), () => false))) {
+      await discard();
+      throw new Error(input.seed
+        ? `Папки ${prefix} нет ни в коммите ${sha.slice(0, 12)}, ни среди незакоммиченных файлов: в ней нет ни одного файла, который видит git`
+        : `Папки ${prefix} нет в коммите ${sha.slice(0, 12)}: закоммитьте раздел перед запуском исполнителей`);
+    }
+    const readyPath = await git(root, ['rev-parse', '--path-format=absolute', '--git-path', WORKTREE_READY]);
+    await writeFile(readyPath, `${pathKey ?? 'ready'}\n`, 'utf8');
+    if (pathKey) {
+      await writePathKeyRecord({ pathKey, root, basePath: input.basePath, path: worker, sha, ready: true });
+    }
+    return { root, path: worker, sha };
+  });
 }
 
 /** Removes a copy made by createWorktree; a copy that is already gone counts as removed. */
-export async function removeWorktree(input: { basePath: string; root: string }): Promise<{ removed: true }> {
-  const root = path.resolve(input.root);
-  const wtRoot = await realpath(worktreesRoot()).catch(() => worktreesRoot());
-  const canonicalTarget = await realpath(root).catch(() => root);
-  const inside = path.relative(caseFoldPath(wtRoot), caseFoldPath(canonicalTarget));
-  // `..demo-1a2b3c4d` (a repository named `..demo`) is inside; only `..` itself or `../…` leaves the folder.
-  if (!inside || inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside)) throw new Error(`${root} не копия AI Factory`);
-  if (!(await exists(root))) {
-    await git(input.basePath, ['worktree', 'prune']).catch(() => '');
+export async function removeWorktree(input: {
+  basePath?: string;
+  root?: string;
+  pathKey?: string;
+}): Promise<{ removed: true }> {
+  const pathKey = input.pathKey?.trim() || undefined;
+  return serializeByPathKey(pathKey, async () => {
+    let targetRoot = input.root ? path.resolve(input.root) : undefined;
+    let targetBasePath = input.basePath;
+
+    if (!targetRoot) {
+      if (!pathKey) throw new Error('Нужно указать root или pathKey для удаления копии');
+      const record = await readPathKeyRecord(pathKey);
+      if (!record) return { removed: true };
+      targetRoot = path.resolve(record.root);
+      targetBasePath = targetBasePath ?? record.basePath;
+    }
+
+    await assertInsideWorktreesRoot(targetRoot);
+    if (!(await present(targetRoot))) {
+      if (targetBasePath) await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+      await removePathKeyRecord(pathKey);
+      return { removed: true };
+    }
+
+    const markerValue = await readReadyMarker(targetRoot);
+    await deleteExistingWorktree(targetRoot, targetBasePath);
+    if (targetBasePath) await git(targetBasePath, ['worktree', 'prune']).catch(() => '');
+    await removePathKeyRecord(pathKey);
+    if (markerValue && markerValue !== 'ready' && markerValue !== pathKey) {
+      await removePathKeyRecord(markerValue);
+    }
     return { removed: true };
-  }
-  // The copy names its main repository, so a renamed or deleted base folder does not leak it. The removing git runs
-  // with --git-dir, not inside the copy: on Windows a git whose folder is the copy cannot delete it (Permission denied).
-  const common = await git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).catch(() => null);
-  if (common) {
-    await run('git', ['--git-dir', common, 'worktree', 'remove', '--force', root], { timeout: 120_000 }).catch(async cause => {
-      // git may drop the registration and fail on a file it cannot delete; a later retry would get
-      // "is not a working tree". Once git no longer knows the folder, it is ours to delete.
-      if (await git(root, ['rev-parse', '--git-dir']).then(() => true, () => false)) throw cause;
-    });
-  } else await git(input.basePath, ['worktree', 'remove', '--force', root]).catch(() => '');
-  await removePath(root);
-  return { removed: true };
+  });
 }

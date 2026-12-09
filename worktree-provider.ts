@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { PluginEnvironmentProviderDefinition } from '@get-bb/plugin-sdk/environment-provider';
 
 /** Environment provider for parallel /aif-implement workers; BB provider ids are global. */
 export const WORKTREE_PROVIDER_ID = 'aif-chat-worktree';
@@ -19,9 +20,21 @@ export const worktreeInputs = z.object({
 const resourceSchema = z.object({ basePath: z.string(), root: z.string() });
 
 type Log = { info(message: string): void; warn(message: string): void };
+type WorktreeProviderDefinition = PluginEnvironmentProviderDefinition<{ projectCheckout: true }, typeof worktreeInputs>;
+type EnvironmentsApi = {
+  register(declaration: WorktreeProviderDefinition): void;
+};
 type HostCall = {
-  call(method: 'createWorktree', input: z.infer<typeof worktreeInputs>, options: { hostId: string; signal?: AbortSignal }): Promise<{ root: string; path: string; sha: string }>;
-  call(method: 'removeWorktree', input: { basePath: string; root: string }, options: { hostId: string; signal?: AbortSignal }): Promise<{ removed: true }>;
+  call(
+    method: 'createWorktree',
+    input: z.infer<typeof worktreeInputs> & { pathKey?: string },
+    options: { hostId: string; signal?: AbortSignal },
+  ): Promise<{ root: string; path: string; sha: string; reused?: boolean }>;
+  call(
+    method: 'removeWorktree',
+    input: { basePath?: string; root?: string; pathKey?: string },
+    options: { hostId: string; signal?: AbortSignal },
+  ): Promise<{ removed: true }>;
 };
 const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).slice(0, 500);
 
@@ -29,50 +42,117 @@ const message = (cause: unknown) => (cause instanceof Error ? cause.message : St
  * BB owns the environment row and retires it five minutes after its last thread is archived; this plugin only makes
  * and removes the git copy on the folder's machine. Returns false on a BB without environment providers.
  */
-export function registerWorktreeProvider(bb: { log: Log; experimental_environments?: { register?: unknown } }, host: HostCall): boolean {
-  const environments = bb.experimental_environments as { register?: (declaration: unknown) => void } | undefined;
+export function registerWorktreeProvider(
+  bb: { log: Log; experimental_environments?: EnvironmentsApi },
+  host: HostCall,
+): boolean {
+  const environments = bb.experimental_environments;
   if (typeof environments?.register !== 'function') {
     bb.log.info('aif-chat: this BB has no environment providers; parallel workers use the one-worker flow');
     return false;
   }
+  const definition: WorktreeProviderDefinition = {
+    apiVersion: 2,
+    id: WORKTREE_PROVIDER_ID,
+    displayName: 'AI Factory worktree',
+    description: 'A git copy of this folder for one parallel /aif-implement worker. The folder may be a section inside a larger repository.',
+    icon: 'FolderGit',
+    // Offered only where the project's folder is; the folder itself need not be the repository root.
+    requires: { projectCheckout: true },
+    inputs: worktreeInputs,
+    policy: { pathKeys: 'per-attempt', retireGraceMs: 5 * 60_000 },
+    async create(context) {
+      const { name } = context.inputs;
+      const hostId = context.host.id;
+      const pathKey = context.pathKey;
+      try {
+        context.report.step('Creating the worktree');
+        const made = await host.call(
+          'createWorktree',
+          { ...context.inputs, pathKey },
+          { hostId, signal: context.signal },
+        );
+        const reuse = Boolean(made.reused);
+        bb.log.info(
+          `aif-chat: worktree ready name=${name} pathKey=${pathKey} hostId=${hostId} reuse=${reuse} sha=${made.sha.slice(0, 12)} path=${made.path}`,
+        );
+        return {
+          status: 'created',
+          path: made.path,
+          ownsPath: true,
+          resource: { basePath: context.inputs.basePath, root: made.root },
+        };
+      } catch (cause) {
+        if (context.signal.aborted) {
+          bb.log.warn(
+            `aif-chat: worktree create aborted name=${name} pathKey=${pathKey} hostId=${hostId} reuse=false reason=${message(cause)}`,
+          );
+          throw cause;
+        }
+        bb.log.warn(
+          `aif-chat: worktree create failed name=${name} pathKey=${pathKey} hostId=${hostId} reuse=false reason=${message(cause)}`,
+        );
+        return { status: 'failed', message: message(cause) };
+      }
+    },
+    async remove(context) {
+      const resource = resourceSchema.safeParse(context.resource);
+      const pathKey = context.pathKey?.trim() || undefined;
+      const hostId = context.hostId;
+      const rootLabel = resource.success ? resource.data.root : (context.path ?? 'none');
+      if (!resource.success && context.resource !== null && context.resource !== undefined) {
+        bb.log.warn(
+          `aif-chat: worktree remove corrupted resource pathKey=${pathKey ?? 'none'} hostId=${hostId ?? 'null'} cleanup=fallback-to-pathKey reason=invalid-resource`,
+        );
+      }
+      if (!resource.success && !pathKey) {
+        bb.log.info(
+          `aif-chat: worktree remove skipped pathKey=none hostId=${hostId ?? 'null'} cleanup=skipped reason=missing-resource-and-pathKey`,
+        );
+        return { status: 'removed' };
+      }
+      if (hostId === null) {
+        if (resource.success) {
+          bb.log.warn(
+            `aif-chat: worktree remove failed pathKey=${pathKey ?? 'none'} hostId=null root=${rootLabel} cleanup=failed reason=missing-hostId`,
+          );
+          return { status: 'failed', message: 'The worktree machine is unknown' };
+        }
+        bb.log.warn(
+          `aif-chat: worktree remove skipped pathKey=${pathKey ?? 'none'} hostId=null cleanup=skipped reason=missing-hostId-and-resource`,
+        );
+        return { status: 'removed' };
+      }
+      const cleanupMode = resource.success ? 'by-resource' : 'by-path-key';
+      try {
+        await host.call(
+          'removeWorktree',
+          {
+            ...(resource.success ? resource.data : {}),
+            ...(pathKey ? { pathKey } : {}),
+          },
+          { hostId, signal: context.signal },
+        );
+        bb.log.info(
+          `aif-chat: worktree removed pathKey=${pathKey ?? 'none'} hostId=${hostId} root=${rootLabel} cleanup=${cleanupMode}`,
+        );
+        return { status: 'removed' };
+      } catch (cause) {
+        if (context.signal.aborted) {
+          bb.log.warn(
+            `aif-chat: worktree remove aborted pathKey=${pathKey ?? 'none'} hostId=${hostId} root=${rootLabel} cleanup=aborted reason=${message(cause)}`,
+          );
+          throw cause;
+        }
+        bb.log.warn(
+          `aif-chat: worktree remove failed pathKey=${pathKey ?? 'none'} hostId=${hostId} root=${rootLabel} cleanup=failed reason=${message(cause)}`,
+        );
+        return { status: 'failed', message: message(cause) };
+      }
+    },
+  };
   try {
-    environments.register({
-      id: WORKTREE_PROVIDER_ID,
-      displayName: 'AI Factory worktree',
-      description: 'A git copy of this folder for one parallel /aif-implement worker. The folder may be a section inside a larger repository.',
-      icon: 'FolderGit',
-      // Offered only where the project's folder is; the folder itself need not be the repository root.
-      requires: { projectCheckout: true },
-      inputs: worktreeInputs,
-      policy: { pathKeys: 'per-attempt', retireGraceMs: 5 * 60_000 },
-      async create(context: { inputs: z.infer<typeof worktreeInputs>; host: { id: string }; signal: AbortSignal; report: { step(text: string): void } }) {
-        try {
-          context.report.step('Creating the worktree');
-          const made = await host.call('createWorktree', context.inputs, { hostId: context.host.id, signal: context.signal });
-          bb.log.info(`aif-chat: worktree created name=${context.inputs.name} sha=${made.sha.slice(0, 12)} path=${made.path}`);
-          return { status: 'created', path: made.path, ownsPath: true, resource: { basePath: context.inputs.basePath, root: made.root } };
-        } catch (cause) {
-          if (context.signal.aborted) throw cause;
-          bb.log.warn(`aif-chat: worktree create failed name=${context.inputs.name}: ${message(cause)}`);
-          return { status: 'failed', message: message(cause) };
-        }
-      },
-      async remove(context: { hostId: string | null; resource: unknown; signal: AbortSignal }) {
-        const resource = resourceSchema.safeParse(context.resource);
-        // A create that never answered left nothing this plugin knows how to find.
-        if (!resource.success) return { status: 'removed' };
-        if (context.hostId === null) return { status: 'failed', message: 'The worktree machine is unknown' };
-        try {
-          await host.call('removeWorktree', resource.data, { hostId: context.hostId, signal: context.signal });
-          bb.log.info(`aif-chat: worktree removed root=${resource.data.root}`);
-          return { status: 'removed' };
-        } catch (cause) {
-          if (context.signal.aborted) throw cause;
-          bb.log.warn(`aif-chat: worktree remove failed root=${resource.data.root}: ${message(cause)}`);
-          return { status: 'failed', message: message(cause) };
-        }
-      },
-    });
+    environments.register(definition);
   } catch (cause) {
     bb.log.warn(`aif-chat: environment provider ${WORKTREE_PROVIDER_ID} did not register: ${message(cause)}`);
     return false;
