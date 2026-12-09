@@ -147,7 +147,14 @@ export { bootstrapRuntimeRegistry, type BootstrapRuntimeRegistryOptions } from "
 
 export { buildLanguageDirective, type LanguageDirectiveInput } from "./languagePolicy.js";
 
-export { initProject, type InitProjectOptions, type InitProjectResult } from "./projectInit.js";
+export type { InitProjectOptions, InitProjectResult } from "./projectInit.js";
+export function initProject(
+  _options: import("./projectInit.js").InitProjectOptions,
+): import("./projectInit.js").InitProjectResult {
+  // Server-side `projectInit.ts` uses `createRequire(import.meta.url)` and local `fs`/`child_process`;
+  // BB manages project initialization on the host and never sets `_runtimeRegistry`.
+  return { ok: true };
+}
 
 export { isValidTrustToken, RUNTIME_TRUST_TOKEN, type RuntimeTrustToken } from "./trust.js";
 

@@ -6,6 +6,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { getEnv } from "../lib/handoff-core/shared/env.ts";
+import { findMonorepoRootFromUrl } from "../lib/handoff-core/shared/index.ts";
+import { initProject } from "../lib/handoff-core/runtime/index.ts";
 import {
   configureHandoffEnv,
   handoffEnvSource,
@@ -419,4 +421,115 @@ test("handoffEnvSource pins BB invariants and cannot be overridden", () => {
   } finally {
     resetHandoffEnv();
   }
+});
+
+test("server.ts and host.ts dependency graphs are CJS-safe (no top-level await or unsafe import.meta)", () => {
+  assert.ok(findMonorepoRootFromUrl(undefined).length > 0);
+  assert.deepEqual(
+    initProject({ projectRoot: REPO_ROOT, registry: { listRuntimes: () => [] } as never }),
+    { ok: true },
+  );
+
+  const { program } = loadProgram();
+  const compilerOptions = program.getCompilerOptions();
+
+  const collectReachableRepoFiles = (entryRel: string): Set<string> => {
+    const visited = new Set<string>();
+    const queue = [path.join(REPO_ROOT, entryRel)];
+
+    while (queue.length > 0) {
+      const absPath = queue.shift()!;
+      const relPath = toRepoRel(absPath);
+      if (visited.has(relPath)) continue;
+      const sf = program.getSourceFile(absPath);
+      if (!sf || sf.isDeclarationFile) continue;
+      visited.add(relPath);
+
+      const enqueueSpecifier = (specifier: string): void => {
+        const resolved = ts.resolveModuleName(specifier, absPath, compilerOptions, ts.sys)
+          .resolvedModule?.resolvedFileName;
+        if (!resolved || resolved.includes("node_modules")) return;
+        const resolvedRel = toRepoRel(resolved);
+        if (!visited.has(resolvedRel)) {
+          queue.push(resolved);
+        }
+      };
+
+      const walkImports = (node: ts.Node): void => {
+        if (
+          ts.isImportDeclaration(node) &&
+          !node.importClause?.isTypeOnly &&
+          ts.isStringLiteral(node.moduleSpecifier)
+        ) {
+          enqueueSpecifier(node.moduleSpecifier.text);
+        } else if (
+          ts.isExportDeclaration(node) &&
+          !node.isTypeOnly &&
+          node.moduleSpecifier &&
+          ts.isStringLiteral(node.moduleSpecifier)
+        ) {
+          enqueueSpecifier(node.moduleSpecifier.text);
+        }
+        ts.forEachChild(node, walkImports);
+      };
+      walkImports(sf);
+    }
+
+    return visited;
+  };
+
+  const serverReachable = collectReachableRepoFiles("server.ts");
+  const hostReachable = collectReachableRepoFiles("host.ts");
+  assert.ok(serverReachable.size > 10, "server.ts must resolve its local module graph");
+  assert.ok(hostReachable.size > 5, "host.ts must resolve its local module graph");
+
+  // Neither entry may pull in upstream CLI/local-fs files that break CJS bundles.
+  assert.equal(serverReachable.has("lib/handoff-core/data/normalizeBacklogPositions.ts"), false);
+  assert.equal(serverReachable.has("lib/handoff-core/runtime/projectInit.ts"), false);
+  assert.equal(hostReachable.has("lib/handoff-core/data/normalizeBacklogPositions.ts"), false);
+  assert.equal(hostReachable.has("lib/handoff-core/runtime/projectInit.ts"), false);
+
+  const allReachable = new Set([...serverReachable, ...hostReachable]);
+  const topLevelAwaitViolations: string[] = [];
+  const unsafeImportMetaViolations: string[] = [];
+
+  for (const relPath of allReachable) {
+    const sf = program.getSourceFile(path.join(REPO_ROOT, relPath));
+    assert.ok(sf, `Expected SourceFile for ${relPath}`);
+    const lineOf = (pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1;
+
+    const topAwait = containsDirectAwait(sf);
+    if (topAwait) {
+      topLevelAwaitViolations.push(`${relPath}:${lineOf(topAwait.getStart(sf))}`);
+    }
+
+    const checkImportMeta = (node: ts.Node): void => {
+      if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
+        // Only hooks.ts passes import.meta.url into our CJS-safe findMonorepoRootFromUrl wrapper.
+        const isSafeHooksCall =
+          relPath === "lib/handoff-core/agent/hooks.ts" &&
+          ts.isPropertyAccessExpression(node.parent) &&
+          node.parent.name.text === "url" &&
+          ts.isCallExpression(node.parent.parent) &&
+          ts.isIdentifier(node.parent.parent.expression) &&
+          node.parent.parent.expression.text === "findMonorepoRootFromUrl";
+        if (!isSafeHooksCall) {
+          unsafeImportMetaViolations.push(`${relPath}:${lineOf(node.getStart(sf))}`);
+        }
+      }
+      ts.forEachChild(node, checkImportMeta);
+    };
+    checkImportMeta(sf);
+  }
+
+  assert.deepEqual(
+    topLevelAwaitViolations,
+    [],
+    `Found top-level await in CJS-bundled entry graph:\n${topLevelAwaitViolations.join("\n")}`,
+  );
+  assert.deepEqual(
+    unsafeImportMetaViolations,
+    [],
+    `Found unguarded import.meta usage in CJS-bundled entry graph:\n${unsafeImportMetaViolations.join("\n")}`,
+  );
 });

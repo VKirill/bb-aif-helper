@@ -2277,7 +2277,12 @@ function AifProjectConfigSection({
               </label>
 
               <label className={handoffSettingRow}>
-                <span className="font-medium leading-snug">Формат имён планов</span>
+                <span className="min-w-0">
+                  <span className="block font-medium leading-snug">Формат имён планов</span>
+                  <span className="mt-0.5 block text-[11px] leading-snug text-muted-foreground">
+                    Для /aif-plan в обычном режиме; в автоматическом цикле Handoff всегда используется slug.
+                  </span>
+                </span>
                 <select
                   aria-label="Формат имён планов"
                   disabled={disabled}

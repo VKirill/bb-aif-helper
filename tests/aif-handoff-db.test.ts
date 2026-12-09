@@ -7,6 +7,7 @@ import Database from "better-sqlite3";
 import {
   createProject,
   createTask,
+  findProjectById,
   findTaskById,
   listCoordinatorActionableProjectIds,
   updateTaskStatus,
@@ -22,12 +23,14 @@ import { logger } from "../lib/handoff-core/shared/logger.ts";
 import { unbindDb } from "../lib/handoff-core/shared/db.ts";
 import {
   bindProject,
+  findExactProjectBinding,
   getProjectBinding,
   hostForPath,
   initHandoffCoreDb,
   listProjectBindings,
   unbindProject,
 } from "../lib/handoff-core/seam/bindings.ts";
+import { createHandoffThreadBridge, type ThreadBridgeSdk } from "../lib/handoff-core/seam/thread-bridge.ts";
 import {
   setHandoffBroadcastHandler,
   type HandoffBroadcastEvent,
@@ -353,6 +356,16 @@ test("@aif/data CRUD, coordinator queries, project bindings, hostForPath and unb
     assert.equal(hostForPath("C:\\Users\\Dev\\Repo-2\\src\\main.ts"), null);
     assert.equal(hostForPath("/unrelated/path"), null);
 
+    // Exact lookup distinguishes exact root match from prefix routing
+    assert.equal(findExactProjectBinding("/workspace")?.projectId, project.id);
+    assert.equal(findExactProjectBinding("/workspace/")?.projectId, project.id);
+    assert.equal(findExactProjectBinding("/workspace/app")?.projectId, "proj-nested");
+    assert.equal(findExactProjectBinding("/workspace/app/src/index.ts"), null);
+    assert.equal(findExactProjectBinding("/workspace/other"), null);
+    assert.equal(findExactProjectBinding("/private/tmp/my-repo")?.projectId, "proj-mac-tmp");
+    assert.equal(findExactProjectBinding("c:/users/dev/repo/")?.projectId, "proj-win");
+    assert.equal(findExactProjectBinding("C:\\Users\\Dev\\Repo\\src"), null);
+
     // Duplicate root_key on a second host is rejected with clear Russian message
     assert.throws(
       () =>
@@ -390,5 +403,107 @@ test("@aif/data CRUD, coordinator queries, project bindings, hostForPath and unb
     unbindDb();
     sqlite.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("enabling Handoff in a nested checkout creates its own project binding without hijacking the parent checkout", async () => {
+  const sqlite = new Database(":memory:");
+  try {
+    initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+
+    const sdk: ThreadBridgeSdk = {
+      threads: {
+        get: async ({ threadId }) =>
+          ({
+            id: threadId,
+            projectId: threadId.includes("child") ? "bb-child" : "bb-parent",
+            environmentId: threadId.includes("child") ? "env-child" : "env-parent",
+            status: "idle",
+          }) as never,
+        list: async () => [] as never,
+        stop: async () => undefined as never,
+        events: {
+          list: async () => [],
+        },
+        queuedMessages: {
+          list: async () => [],
+        },
+      },
+      environments: {
+        get: async ({ environmentId }) =>
+          ({
+            id: environmentId,
+            projectId: environmentId === "env-child" ? "bb-child" : "bb-parent",
+            hostId: "host-1",
+            path: environmentId === "env-child" ? "/workspace/app" : "/workspace",
+            status: "ready",
+          }) as never,
+      },
+    };
+
+    const bridge = createHandoffThreadBridge({ sqlite, sdk });
+
+    const parentView = await bridge.enable({
+      threadId: "thr_parent_1",
+      projectId: "bb-parent",
+      environmentId: "env-parent",
+      hostId: "host-1",
+      rootPath: "/workspace",
+      projectName: "Parent Workspace",
+    });
+    assert.ok(parentView.projectId, "parent enable must create a Handoff project");
+
+    // Prefix lookup matches parent before nested binding exists, but exact lookup must NOT.
+    assert.equal(hostForPath("/workspace/app")?.projectId, parentView.projectId);
+    assert.equal(findExactProjectBinding("/workspace/app"), null);
+
+    // Enabling Handoff in nested /workspace/app must create a separate project & binding.
+    const childView = await bridge.enable({
+      threadId: "thr_child_1",
+      projectId: "bb-child",
+      environmentId: "env-child",
+      hostId: "host-1",
+      rootPath: "/workspace/app",
+      projectName: "Nested App",
+    });
+    assert.ok(childView.projectId, "nested enable must create a Handoff project");
+    assert.notEqual(
+      childView.projectId,
+      parentView.projectId,
+      "nested checkout must NOT reuse parent Handoff project",
+    );
+
+    const parentProject = findProjectById(parentView.projectId);
+    const childProject = findProjectById(childView.projectId);
+    assert.equal(parentProject?.rootPath, "/workspace");
+    assert.equal(childProject?.rootPath, "/workspace/app");
+
+    const parentBinding = getProjectBinding(parentView.projectId);
+    const childBinding = getProjectBinding(childView.projectId);
+    assert.equal(parentBinding?.rootPath, "/workspace");
+    assert.equal(parentBinding?.bbProjectId, "bb-parent");
+    assert.equal(parentBinding?.bbEnvironmentId, "env-parent");
+    assert.equal(childBinding?.rootPath, "/workspace/app");
+    assert.equal(childBinding?.bbProjectId, "bb-child");
+    assert.equal(childBinding?.bbEnvironmentId, "env-child");
+
+    // Re-enabling nested checkout with a trailing slash reuses the exact nested binding.
+    const childView2 = await bridge.enable({
+      threadId: "thr_child_2",
+      projectId: "bb-child",
+      environmentId: "env-child",
+      hostId: "host-1",
+      rootPath: "/workspace/app/",
+      projectName: "Nested App",
+    });
+    assert.equal(childView2.projectId, childView.projectId);
+    assert.equal(listProjectBindings().length, 2);
+
+    // Longest-prefix routing still sends nested paths to child and sibling/parent paths to parent.
+    assert.equal(hostForPath("/workspace/app/src/index.ts")?.projectId, childView.projectId);
+    assert.equal(hostForPath("/workspace/README.md")?.projectId, parentView.projectId);
+  } finally {
+    unbindDb();
+    sqlite.close();
   }
 });

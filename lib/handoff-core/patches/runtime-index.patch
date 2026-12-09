@@ -1,6 +1,22 @@
 --- a/packages/runtime/src/index.ts
 +++ b/lib/handoff-core/runtime/index.ts
-@@ -189,16 +189,6 @@
+@@ -147,7 +147,14 @@
+ 
+ export { buildLanguageDirective, type LanguageDirectiveInput } from "./languagePolicy.js";
+ 
+-export { initProject, type InitProjectOptions, type InitProjectResult } from "./projectInit.js";
++export type { InitProjectOptions, InitProjectResult } from "./projectInit.js";
++export function initProject(
++  _options: import("./projectInit.js").InitProjectOptions,
++): import("./projectInit.js").InitProjectResult {
++  // Server-side `projectInit.ts` uses `createRequire(import.meta.url)` and local `fs`/`child_process`;
++  // BB manages project initialization on the host and never sets `_runtimeRegistry`.
++  return { ok: true };
++}
+ 
+ export { isValidTrustToken, RUNTIME_TRUST_TOKEN, type RuntimeTrustToken } from "./trust.js";
+ 
+@@ -189,16 +196,6 @@
   * rule in the repo root prevents deep imports like
   * `@aif/runtime/src/adapters/...` outside of `packages/runtime/**`.
   */

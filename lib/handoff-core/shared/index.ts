@@ -211,7 +211,18 @@ export {
 export { logger, rootLogger } from "./logger.js";
 
 // Monorepo root resolution
-export { findMonorepoRoot, findMonorepoRootFromUrl } from "./monorepoRoot.js";
+import {
+  findMonorepoRoot,
+  findMonorepoRootFromUrl as rawFindMonorepoRootFromUrl,
+} from "./monorepoRoot.js";
+export { findMonorepoRoot };
+export function findMonorepoRootFromUrl(importMetaUrl: string | undefined): string {
+  // In CJS bundles (e.g., BB server on-the-fly plugin builds), `import.meta.url` is `undefined`.
+  if (typeof importMetaUrl === "string" && importMetaUrl.length > 0) {
+    return rawFindMonorepoRootFromUrl(importMetaUrl);
+  }
+  return process.cwd();
+}
 
 // Project initialization
 export { initBaseProjectDirectory } from "./projectInit.js";

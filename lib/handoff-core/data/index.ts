@@ -113,7 +113,6 @@ import {
 import { transitionTaskStatus as transitionTaskStatusAtomic } from "./taskTransitions.js";
 import { createAuditEventValues } from "./audit.js";
 
-export * from "./normalizeBacklogPositions.js";
 export * from "./github.js";
 export {
   appendAuditEvent,

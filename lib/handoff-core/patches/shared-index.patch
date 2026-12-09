@@ -1,6 +1,26 @@
 --- a/packages/shared/src/index.ts
 +++ b/lib/handoff-core/shared/index.ts
-@@ -218,16 +218,18 @@
+@@ -211,7 +211,18 @@
+ export { logger, rootLogger } from "./logger.js";
+ 
+ // Monorepo root resolution
+-export { findMonorepoRoot, findMonorepoRootFromUrl } from "./monorepoRoot.js";
++import {
++  findMonorepoRoot,
++  findMonorepoRootFromUrl as rawFindMonorepoRootFromUrl,
++} from "./monorepoRoot.js";
++export { findMonorepoRoot };
++export function findMonorepoRootFromUrl(importMetaUrl: string | undefined): string {
++  // In CJS bundles (e.g., BB server on-the-fly plugin builds), `import.meta.url` is `undefined`.
++  if (typeof importMetaUrl === "string" && importMetaUrl.length > 0) {
++    return rawFindMonorepoRootFromUrl(importMetaUrl);
++  }
++  return process.cwd();
++}
+ 
+ // Project initialization
+ export { initBaseProjectDirectory } from "./projectInit.js";
+@@ -218,16 +229,18 @@
  export {
    slugify,
    generatePlanPath,

@@ -16,7 +16,13 @@ import { applyTaskAction, transitionTaskStatus } from "../data/taskTransitions.j
 import { resolveTaskAction } from "../shared/stateMachine.js";
 import type { TaskStatus } from "../shared/types.js";
 import type { TaskThreadContext } from "./bb-runtime-adapter.js";
-import { bindProject, getProjectBinding, hostForPath, unbindProject, type PathFlavor } from "./bindings.js";
+import {
+  bindProject,
+  findExactProjectBinding,
+  getProjectBinding,
+  unbindProject,
+  type PathFlavor,
+} from "./bindings.js";
 import {
   createInitialCallReducerState,
   ensureRuntimeJournalTables,
@@ -918,7 +924,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     rootPath: string;
     projectName?: string;
   }) => {
-    const existing = hostForPath(input.rootPath);
+    const existing = findExactProjectBinding(input.rootPath);
     if (existing) {
       if (existing.hostId !== input.hostId) {
         throw new Error(

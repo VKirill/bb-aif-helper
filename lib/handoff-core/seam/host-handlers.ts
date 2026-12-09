@@ -335,8 +335,34 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
     runGuarded("hwaGetProjectConfig", () => {
       assertAbsoluteProjectRoot(input.projectRoot);
       const cfg = getProjectConfig(input.projectRoot);
+      // AI Factory 2.22+ allows `workflow.plan_id_format: sequential`, which AI Factory itself
+      // force-disables in Handoff mode (HANDOFF_BRANCH_PREPARED=1) in favor of `slug`.
+      // Normalize unknown enum values so host RPC output validation never rejects valid project configs.
+      const rawPlanIdFormat = cfg.workflow.plan_id_format as string;
+      const planIdFormat: "slug" | "timestamp" | "uuid" =
+        rawPlanIdFormat === "slug" || rawPlanIdFormat === "timestamp" || rawPlanIdFormat === "uuid"
+          ? rawPlanIdFormat
+          : "slug";
+      const rawVerifyMode = cfg.workflow.verify_mode as string;
+      const verifyMode: "strict" | "normal" | "lenient" =
+        rawVerifyMode === "strict" || rawVerifyMode === "normal" || rawVerifyMode === "lenient"
+          ? rawVerifyMode
+          : "normal";
       return {
         ...cfg,
+        workflow: {
+          auto_create_dirs: typeof cfg.workflow.auto_create_dirs === "boolean" ? cfg.workflow.auto_create_dirs : true,
+          plan_id_format: planIdFormat,
+          analyze_updates_architecture:
+            typeof cfg.workflow.analyze_updates_architecture === "boolean"
+              ? cfg.workflow.analyze_updates_architecture
+              : true,
+          architecture_updates_roadmap:
+            typeof cfg.workflow.architecture_updates_roadmap === "boolean"
+              ? cfg.workflow.architecture_updates_roadmap
+              : true,
+          verify_mode: verifyMode,
+        },
         task_defaults: {
           autoMode: cfg.task_defaults.autoMode ?? null,
           plannerMode: cfg.task_defaults.plannerMode ?? null,

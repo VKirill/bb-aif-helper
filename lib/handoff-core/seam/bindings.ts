@@ -387,6 +387,38 @@ export function listProjectBindings(): ProjectBinding[] {
 }
 
 /**
+ * Find a binding whose normalized `root_key` matches `targetPath` exactly.
+ * Unlike `hostForPath`, never falls back to an ancestor/parent project binding.
+ */
+export function findExactProjectBinding(targetPath: string): ProjectBinding | null {
+  const sqlite = requireSqlite();
+  const trimmed = targetPath.trim();
+  if (!trimmed) return null;
+
+  const targetFlavor = detectPathFlavor(trimmed);
+  if (targetFlavor === "posix" && !trimmed.startsWith("/")) {
+    return null;
+  }
+
+  const targetKey = normalizeBindingRootKey(trimmed, targetFlavor);
+  const row = sqlite
+    .prepare("SELECT * FROM aifh_project_bindings WHERE root_key = ? AND path_flavor = ?")
+    .get(targetKey, targetFlavor) as BindingDbRow | undefined;
+
+  const resolved = row ? rowToBinding(row) : null;
+  log.debug(
+    {
+      targetFlavor,
+      targetKey,
+      matchedProjectId: resolved?.projectId ?? null,
+      matchedHostId: resolved?.hostId ?? null,
+    },
+    "findExactProjectBinding lookup",
+  );
+  return resolved;
+}
+
+/**
  * Find the binding whose `root_key` is the longest segment-boundary prefix of `targetPath`.
  */
 export function hostForPath(targetPath: string): ProjectBinding | null {

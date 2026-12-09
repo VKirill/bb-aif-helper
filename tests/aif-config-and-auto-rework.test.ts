@@ -13,6 +13,9 @@ import {
   parseAifProjectConfig,
 } from '../aif-config.ts';
 import { readAifProjectConfigHost, writeAifProjectConfigHost } from '../host-aif-config.ts';
+import { hwaHostContract } from '../lib/handoff-core/seam/host-contract.ts';
+import { hwaHandlers } from '../lib/handoff-core/seam/host-handlers.ts';
+import { clearProjectConfigCache } from '../lib/handoff-core/shared/projectConfig.ts';
 import {
   computeFixAttemptIndex,
   DEFAULT_HANDOFF_SETTINGS,
@@ -407,5 +410,30 @@ test('manual review auto-rework timer stays off by default, arms when enabled, r
     assert.equal(DEFAULT_AIF_PROJECT_CONFIG.workflow.verify_mode, 'normal');
   } finally {
     db.close();
+  }
+});
+
+test('hwaGetProjectConfig normalizes AI Factory sequential plan_id_format for handoff-core contract', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'aif-hwa-seq-'));
+  try {
+    mkdirSync(path.join(tmp, '.ai-factory'), { recursive: true });
+    writeFileSync(
+      path.join(tmp, '.ai-factory/config.yaml'),
+      SAMPLE_CONFIG_YAML
+        .replace('plan_id_format: slug', 'plan_id_format: sequential')
+        .replace('technical_terms: keep', 'technical_terms: mixed'),
+      'utf8',
+    );
+    clearProjectConfigCache(tmp);
+    const raw = hwaHandlers.hwaGetProjectConfig({ projectRoot: tmp }, {} as never);
+    const parsed = hwaHostContract.hwaGetProjectConfig.output.parse(raw);
+    assert.equal(parsed.ok, true);
+    if (parsed.ok) {
+      assert.equal(parsed.value.workflow.plan_id_format, 'slug');
+      assert.equal(parsed.value.language.technical_terms, 'keep');
+    }
+  } finally {
+    clearProjectConfigCache(tmp);
+    rmSync(tmp, { recursive: true, force: true });
   }
 });
