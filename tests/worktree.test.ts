@@ -1869,3 +1869,208 @@ test('rework round 7 regressions: cleanup unregisters only its own copy, pathKey
   assert.equal(registered(partial.root), false, 'the registration is removed through the original repository');
   assert.equal(existsSync(partialRecord), false, 'the cleanup record is removed');
 });
+
+test('rework round 8 regressions: locked cleanup without .git or basePath, unregister error propagation, .stage-* candidate detection, and case-sensitive volume isolation', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
+  const norm = (p: string) => {
+    const resolved = path.resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const registered = (repoRoot: string, wtRoot: string) => sh(repoRoot, 'worktree', 'list', '--porcelain')
+    .split(/\r?\n/)
+    .filter(line => line.startsWith('worktree '))
+    .some(line => norm(line.slice('worktree '.length)) === norm(wtRoot));
+  const legacyDir = path.join(worktreesRoot(), '.legacy-cleanup');
+  const findLegacyRecord = (wtRoot: string) => existsSync(legacyDir)
+    ? readdirSync(legacyDir)
+      .map(name => path.join(legacyDir, name))
+      .find(file => (JSON.parse(readFileSync(file, 'utf8')) as { root?: string }).root === wtRoot)
+    : undefined;
+
+  // 1. (b78ae9424b4b) Retry cleanup after .git deletion and basePath rename must still check git lock via saved gitCommonDir
+  // 1a. pathKey copy
+  const r8PkRepo = path.join(sandbox, 'r8-pk-repo');
+  mkdirSync(path.join(r8PkRepo, 'sub'), { recursive: true });
+  writeFileSync(path.join(r8PkRepo, 'sub', 'a.txt'), 'v1\n');
+  sh(r8PkRepo, 'init', '-q'); sh(r8PkRepo, 'add', '-A'); sh(r8PkRepo, 'commit', '-qm', 'c1');
+  const pkSub = path.join(r8PkRepo, 'sub');
+  const pkSubRenamed = path.join(r8PkRepo, 'sub-renamed');
+  const pkKey = 'pk-r8-locked-retry';
+  const pkFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkKey).digest('hex')}.json`);
+  const pkCopy = await createWorktree({ basePath: pkSub, name: 'r8-pk-wt', pathKey: pkKey });
+  sh(r8PkRepo, 'worktree', 'lock', '--reason', 'busy', pkCopy.root);
+  await assert.rejects(removeWorktree({ pathKey: pkKey }), /заблокирована в git/);
+  unlinkSync(path.join(pkCopy.root, '.git'));
+  writeFileSync(path.join(pkCopy.root, 'leftover.txt'), 'keep-locked\n');
+  renameSync(pkSub, pkSubRenamed);
+  await assert.rejects(removeWorktree({ pathKey: pkKey }), /заблокирована в git/);
+  assert.equal(text(path.join(pkCopy.root, 'leftover.txt')), 'keep-locked\n');
+  assert.equal(existsSync(pkFile), true);
+  assert.equal(registered(r8PkRepo, pkCopy.root), true);
+  sh(r8PkRepo, 'worktree', 'unlock', pkCopy.root);
+  assert.deepEqual(await removeWorktree({ pathKey: pkKey }), { removed: true });
+  assert.equal(existsSync(pkCopy.root), false);
+  assert.equal(existsSync(pkFile), false);
+  assert.equal(registered(r8PkRepo, pkCopy.root), false);
+
+  // 1b. Legacy { basePath, root } pair (legacy cleanup record)
+  const r8LegRepo = path.join(sandbox, 'r8-leg-repo');
+  mkdirSync(path.join(r8LegRepo, 'sub'), { recursive: true });
+  writeFileSync(path.join(r8LegRepo, 'sub', 'a.txt'), 'v1\n');
+  sh(r8LegRepo, 'init', '-q'); sh(r8LegRepo, 'add', '-A'); sh(r8LegRepo, 'commit', '-qm', 'c1');
+  const legSub = path.join(r8LegRepo, 'sub');
+  const legSubRenamed = path.join(r8LegRepo, 'sub-renamed');
+  const legCopy = await createWorktree({ basePath: legSub, name: 'r8-leg-wt' });
+  sh(r8LegRepo, 'worktree', 'lock', '--reason', 'busy', legCopy.root);
+  await assert.rejects(removeWorktree({ basePath: legSub, root: legCopy.root }), /заблокирована в git/);
+  const legRecordFile = findLegacyRecord(legCopy.root);
+  assert.ok(legRecordFile, 'legacy cleanup record saved on lock refusal');
+  unlinkSync(path.join(legCopy.root, '.git'));
+  writeFileSync(path.join(legCopy.root, 'leftover-leg.txt'), 'keep-leg-locked\n');
+  renameSync(legSub, legSubRenamed);
+  await assert.rejects(removeWorktree({ basePath: legSub, root: legCopy.root }), /заблокирована в git/);
+  assert.equal(text(path.join(legCopy.root, 'leftover-leg.txt')), 'keep-leg-locked\n');
+  assert.equal(existsSync(legRecordFile), true);
+  assert.equal(registered(r8LegRepo, legCopy.root), true);
+  sh(r8LegRepo, 'worktree', 'unlock', legCopy.root);
+  assert.deepEqual(await removeWorktree({ basePath: legSub, root: legCopy.root }), { removed: true });
+  assert.equal(existsSync(legCopy.root), false);
+  assert.equal(existsSync(legRecordFile), false);
+  assert.equal(registered(r8LegRepo, legCopy.root), false);
+
+  // 1c. Record without gitCommonDir, no .git, base gone -> rejects and keeps files + record
+  renameSync(legSubRenamed, legSub);
+  const pkNoCommonKey = 'pk-r8-no-common';
+  const pkNoCommonFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkNoCommonKey).digest('hex')}.json`);
+  const noCommonCopy = await createWorktree({ basePath: legSub, name: 'r8-no-common', pathKey: pkNoCommonKey });
+  const parsedNoCommon = JSON.parse(readFileSync(pkNoCommonFile, 'utf8')) as Record<string, unknown>;
+  const { gitCommonDir: _dropCommon, gitAdminDir: _dropAdmin, ...strippedNoCommon } = parsedNoCommon;
+  writeFileSync(pkNoCommonFile, JSON.stringify(strippedNoCommon), 'utf8');
+  unlinkSync(path.join(noCommonCopy.root, '.git'));
+  writeFileSync(path.join(noCommonCopy.root, 'leftover-nocommon.txt'), 'must-stay\n');
+  renameSync(legSub, legSubRenamed);
+  await assert.rejects(removeWorktree({ pathKey: pkNoCommonKey }), /Не удалось проверить регистрацию копии/);
+  assert.equal(text(path.join(noCommonCopy.root, 'leftover-nocommon.txt')), 'must-stay\n');
+  assert.equal(existsSync(pkNoCommonFile), true);
+  renameSync(legSubRenamed, legSub);
+  assert.deepEqual(await removeWorktree({ pathKey: pkNoCommonKey }), { removed: true });
+  assert.equal(existsSync(noCommonCopy.root), false);
+  assert.equal(existsSync(pkNoCommonFile), false);
+
+  // 1d. Legacy record without gitCommonDir, no .git, base gone -> rejects and keeps files + record
+  const legNoCommonCopy = await createWorktree({ basePath: legSub, name: 'r8-leg-no-common' });
+  sh(r8LegRepo, 'worktree', 'lock', legNoCommonCopy.root);
+  await assert.rejects(removeWorktree({ basePath: legSub, root: legNoCommonCopy.root }), /заблокирована в git/);
+  const legNoCommonRecord = findLegacyRecord(legNoCommonCopy.root);
+  assert.ok(legNoCommonRecord);
+  const parsedLegNoCommon = JSON.parse(readFileSync(legNoCommonRecord, 'utf8')) as Record<string, unknown>;
+  const { gitCommonDir: _dropLegCommon, gitAdminDir: _dropLegAdmin, ...strippedLegNoCommon } = parsedLegNoCommon;
+  writeFileSync(legNoCommonRecord, JSON.stringify(strippedLegNoCommon), 'utf8');
+  unlinkSync(path.join(legNoCommonCopy.root, '.git'));
+  writeFileSync(path.join(legNoCommonCopy.root, 'leftover-leg-nocommon.txt'), 'must-stay-leg\n');
+  renameSync(legSub, legSubRenamed);
+  await assert.rejects(removeWorktree({ basePath: legSub, root: legNoCommonCopy.root }), /Не удалось проверить регистрацию копии/);
+  assert.equal(text(path.join(legNoCommonCopy.root, 'leftover-leg-nocommon.txt')), 'must-stay-leg\n');
+  assert.equal(existsSync(legNoCommonRecord), true);
+  sh(r8LegRepo, 'worktree', 'unlock', legNoCommonCopy.root);
+  renameSync(legSubRenamed, legSub);
+  assert.deepEqual(await removeWorktree({ basePath: legSub, root: legNoCommonCopy.root }), { removed: true });
+  assert.equal(existsSync(legNoCommonCopy.root), false);
+  assert.equal(existsSync(legNoCommonRecord), false);
+
+  // 2. (66df445f759f) Locked copy whose folder is already gone must fail unregister and keep record
+  const r8GoneRepo = path.join(sandbox, 'r8-gone-repo');
+  mkdirSync(path.join(r8GoneRepo, 'sub'), { recursive: true });
+  writeFileSync(path.join(r8GoneRepo, 'sub', 'a.txt'), 'v1\n');
+  sh(r8GoneRepo, 'init', '-q'); sh(r8GoneRepo, 'add', '-A'); sh(r8GoneRepo, 'commit', '-qm', 'c1');
+  const goneBase = path.join(r8GoneRepo, 'sub');
+
+  // 2a. pathKey variant
+  const pkGoneKey = 'pk-r8-gone-locked';
+  const pkGoneFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(pkGoneKey).digest('hex')}.json`);
+  const gonePkCopy = await createWorktree({ basePath: goneBase, name: 'r8-gone-pk', pathKey: pkGoneKey });
+  sh(r8GoneRepo, 'worktree', 'lock', '--reason', 'aside', gonePkCopy.root);
+  const gonePkAside = path.join(sandbox, 'r8-gone-pk-aside');
+  renameSync(gonePkCopy.root, gonePkAside);
+  await assert.rejects(removeWorktree({ pathKey: pkGoneKey }), /заблокирована в git/);
+  assert.equal(existsSync(pkGoneFile), true);
+  assert.equal(registered(r8GoneRepo, gonePkCopy.root), true);
+  sh(r8GoneRepo, 'worktree', 'unlock', gonePkCopy.root);
+  assert.deepEqual(await removeWorktree({ pathKey: pkGoneKey }), { removed: true });
+  assert.equal(existsSync(pkGoneFile), false);
+  assert.equal(registered(r8GoneRepo, gonePkCopy.root), false);
+  rmSync(gonePkAside, { recursive: true, force: true });
+
+  // 2b. Legacy pair variant with base present and legacy record present from earlier refused attempt
+  const goneLegCopy = await createWorktree({ basePath: goneBase, name: 'r8-gone-leg' });
+  sh(r8GoneRepo, 'worktree', 'lock', '--reason', 'aside', goneLegCopy.root);
+  await assert.rejects(removeWorktree({ basePath: goneBase, root: goneLegCopy.root }), /заблокирована в git/);
+  const goneLegRecord = findLegacyRecord(goneLegCopy.root);
+  assert.ok(goneLegRecord, 'legacy cleanup record exists before folder moves aside');
+  const goneLegAside = path.join(sandbox, 'r8-gone-leg-aside');
+  renameSync(goneLegCopy.root, goneLegAside);
+  await assert.rejects(removeWorktree({ basePath: goneBase, root: goneLegCopy.root }), /заблокирована в git/);
+  assert.equal(existsSync(goneLegRecord), true);
+  assert.equal(registered(r8GoneRepo, goneLegCopy.root), true);
+  sh(r8GoneRepo, 'worktree', 'unlock', goneLegCopy.root);
+  assert.deepEqual(await removeWorktree({ basePath: goneBase, root: goneLegCopy.root }), { removed: true });
+  assert.equal(existsSync(goneLegRecord), false);
+  assert.equal(registered(r8GoneRepo, goneLegCopy.root), false);
+  rmSync(goneLegAside, { recursive: true, force: true });
+
+  // 3. (5dfa498efc50) Valid worktree named `.stage-review` without a pathKey record must still be detected and refused
+  const stagePkKey = 'pk-r8-stage-review';
+  const stagePkFile = path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(stagePkKey).digest('hex')}.json`);
+  const stageCopy = await createWorktree({ basePath: goneBase, name: '.stage-review', pathKey: stagePkKey });
+  writeFileSync(path.join(stageCopy.path, 'wip.txt'), 'stage-wip\n');
+  unlinkSync(stagePkFile);
+  await assert.rejects(removeWorktree({ pathKey: stagePkKey }), /принадлежность не подтверждена/);
+  assert.equal(text(path.join(stageCopy.path, 'wip.txt')), 'stage-wip\n');
+  assert.deepEqual(await removeWorktree({ basePath: goneBase, root: stageCopy.root }), { removed: true });
+  assert.equal(existsSync(stageCopy.root), false);
+
+  // 4. (fc97687c181e) On a case-sensitive volume, removing `r8-task` with platform overridden to `darwin`
+  // must keep unavailable `r8-Task` registered
+  await t.test('case-sensitive volume keeps different-case registration when platform is darwin', async (st) => {
+    const probeDir = mkdtempSync(path.join(sandbox, 'r8-cs-probe-'));
+    writeFileSync(path.join(probeDir, 'probe-a'), 'a\n');
+    const isCaseSensitive = !existsSync(path.join(probeDir, 'PROBE-A'));
+    rmSync(probeDir, { recursive: true, force: true });
+    if (!isCaseSensitive) {
+      st.skip('sandbox volume is case-insensitive');
+      return;
+    }
+
+    const r8CsRepo = path.join(sandbox, 'r8-cs-repo');
+    mkdirSync(path.join(r8CsRepo, 'sub'), { recursive: true });
+    writeFileSync(path.join(r8CsRepo, 'sub', 'a.txt'), 'v1\n');
+    sh(r8CsRepo, 'init', '-q'); sh(r8CsRepo, 'add', '-A'); sh(r8CsRepo, 'commit', '-qm', 'c1');
+    const csBase = path.join(r8CsRepo, 'sub');
+
+    const upperCopy = await createWorktree({ basePath: csBase, name: 'r8-Task' });
+    const lowerCopy = await createWorktree({ basePath: csBase, name: 'r8-task' });
+    const upperAside = path.join(sandbox, 'r8-Task-aside');
+    renameSync(upperCopy.root, upperAside);
+    assert.equal(registered(r8CsRepo, upperCopy.root), true);
+    assert.equal(registered(r8CsRepo, lowerCopy.root), true);
+
+    const prevPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    try {
+      assert.deepEqual(await removeWorktree({ basePath: csBase, root: lowerCopy.root }), { removed: true });
+    } finally {
+      if (prevPlatform) {
+        Object.defineProperty(process, 'platform', prevPlatform);
+      }
+    }
+
+    assert.equal(existsSync(lowerCopy.root), false);
+    assert.equal(registered(r8CsRepo, lowerCopy.root), false);
+    assert.equal(registered(r8CsRepo, upperCopy.root), true, 'unavailable r8-Task registration stays intact');
+
+    renameSync(upperAside, upperCopy.root);
+    assert.deepEqual(await removeWorktree({ basePath: csBase, root: upperCopy.root }), { removed: true });
+    assert.equal(registered(r8CsRepo, upperCopy.root), false);
+  });
+});
