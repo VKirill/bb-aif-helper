@@ -555,7 +555,14 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
   const wake = async (reason: string): Promise<void> => {
     if (stopped) return;
     writeHandoffLog("info", LOG_PREFIX, "Waking handoff coordinator", { reason });
-    await pollOnce();
+    // Trigger an immediate serialized poll tick without blocking callers (RPC / message.dispatch hooks)
+    // for the full duration of long-running Handoff stages.
+    void pollOnce().catch((err) => {
+      writeHandoffLog("warn", LOG_PREFIX, "Background wake poll failed", {
+        reason,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
   };
 
   const stop = async (): Promise<void> => {

@@ -458,9 +458,18 @@ async function createSettingsHarness(opts: HarnessOptions) {
   };
 }
 
+async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
 async function startTaskInBridge(h: Awaited<ReturnType<typeof createSettingsHarness>>, text = 'Implement demo feature') {
   const mode = await h.rpc('enableHandoff', { threadId: h.threadId, previous: null });
   assertStrictJsonNoUndefined(mode, 'enableHandoff');
+  const spawnsBefore = h.spawnedCalls.length;
   const n = h.nextTurnSeq();
   const baseSeq = (n - 1) * 10;
   h.setParentEvents([
@@ -481,8 +490,20 @@ async function startTaskInBridge(h: Awaited<ReturnType<typeof createSettingsHarn
       data: { clientRequestId: `req_init_${n}` },
     },
   ]);
-  const view = await h.rpc('handoffStatus', { threadId: h.threadId });
+  let view = await h.rpc('handoffStatus', { threadId: h.threadId });
   assert.ok(view, 'handoffStatus should return active Run view');
+  // Wait for the background wake() pollOnce tick to settle at a pause/terminal state before tests mutate DB or count hostCalls
+  await waitUntil(async () => {
+    view = await h.rpc('handoffStatus', { threadId: h.threadId });
+    const st = view?.status;
+    return (
+      st === 'blocked_external' ||
+      st === 'done' ||
+      st === 'backlog' ||
+      (st === 'plan_ready' && !view?.autoMode) ||
+      (st === 'review' && Boolean(view?.manualReview?.required))
+    );
+  });
   return view;
 }
 
@@ -562,6 +583,11 @@ test('switching role models on pause (blocked_external, plan_ready, grilling, ma
       `Expected planning/plan_ready, got ${status.status} (block=${JSON.stringify(status.block)}, spawns=${JSON.stringify(h.spawnedCalls)}, logErrors=${JSON.stringify(h.logErrors)})`,
     );
     const taskId = status.id;
+    // Wait for background wake() pollOnce to spawn planner and finish its tick
+    await waitUntil(async () => {
+      status = await h.rpc('handoffStatus', { threadId: h.threadId });
+      return h.spawnedCalls.some(c => c.model === 'claude-planner') && status?.status !== 'planning';
+    });
 
     // Verify pre-task grilling overrides carried over into task (and planner spawn used claude-planner)!
     const resolveSelection = getBbRuntimeAdapterDeps()!.resolveStageSelection!;
@@ -1049,7 +1075,11 @@ test('all 13 Handoff RPCs return strict JSON without undefined keys (cleanRpcObj
         data: { clientRequestId: 'req_1' },
       },
     ]);
-    const view = await h.rpc('handoffStatus', { threadId: h.threadId });
+    let view = await h.rpc('handoffStatus', { threadId: h.threadId });
+    await waitUntil(async () => {
+      view = await h.rpc('handoffStatus', { threadId: h.threadId });
+      return view?.status !== 'planning';
+    });
     forceTaskState(view.id, { status: 'plan_ready', autoMode: false, updatedAt: new Date(Date.now() + 100).toISOString() });
     const readyView = await h.rpc('handoffStatus', { threadId: h.threadId });
     await h.rpc('handoffTaskEvent', {

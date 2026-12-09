@@ -182,6 +182,7 @@ export default async function plugin(bb: BbPluginApi) {
   const threadPanelSkills = new Set<string>();
   const threadExplicitAifMention = new Set<string>();
   const pendingPlanLaunches = new Map<string, Omit<LaunchFromPlanInput, 'threadId'>>();
+  const threadPendingPlanLaunch = new Set<string>();
   bb.events.on('experimental_thread.events', async ({ thread }) => {
     setBounded(threadSectionIds, thread.id, thread.sectionId ?? null);
   });
@@ -203,16 +204,10 @@ export default async function plugin(bb: BbPluginApi) {
     );
     if (handoffMarker && handoffMarker.kind === 'plugin') {
       if (handoffMarker.itemId.startsWith('handoff:launch/')) {
-        const launchId = handoffMarker.itemId.slice('handoff:launch/'.length);
-        const pending = pendingPlanLaunches.get(launchId);
-        if (pending) {
-          pendingPlanLaunches.delete(launchId);
-          await handoffCore.threadBridge.launchFromPlan({
-            ...pending,
-            threadId: ctx.thread.id,
-          });
-          bb.rpc.experimental_invalidate([threadTag(ctx.thread.id), projectTag(pending.projectId)]);
-        }
+        // Keep message.dispatch fast (<10s BB hook budget) and never create a Handoff task
+        // before bb.sdk.threads.spawn commits the parent thread. `handoffLaunchPlan` binds
+        // and starts the task immediately after threads.spawn returns.
+        addBounded(threadPendingPlanLaunch, ctx.thread.id);
       } else if (handoffMarker.itemId.startsWith('handoff:draft/')) {
         const draftId = handoffMarker.itemId.slice('handoff:draft/'.length);
         const draft = handoffCore.threadBridge.getDraft({ draftId });
@@ -2707,6 +2702,7 @@ export default async function plugin(bb: BbPluginApi) {
           }
         } finally {
           pendingPlanLaunches.delete(launchId);
+          if (spawnedThreadId) threadPendingPlanLaunch.delete(spawnedThreadId);
         }
 
         const bridgeView = handoffCore.threadBridge.view(spawnedThreadId);
@@ -3087,12 +3083,14 @@ export default async function plugin(bb: BbPluginApi) {
       return { tools: [], skills: [], instructions: '' };
     }
     const bridgeView = handoffCore.threadBridge.view(ctx.thread.id);
-    if (bridgeView.mode !== 'off' && !threadExplicitAifMention.has(ctx.thread.id)) {
-      const instructions = handoffCore.threadBridge.instructions(ctx.thread.id, {
-        providerId: ctx.provider?.id ?? null,
-        supportsNativeUserQuestion: ctx.provider?.capabilities?.supportsNativeUserQuestion ?? null,
-        nativeGrilling: null,
-      });
+    if ((bridgeView.mode !== 'off' || threadPendingPlanLaunch.has(ctx.thread.id)) && !threadExplicitAifMention.has(ctx.thread.id)) {
+      const instructions = bridgeView.mode !== 'off'
+        ? handoffCore.threadBridge.instructions(ctx.thread.id, {
+            providerId: ctx.provider?.id ?? null,
+            supportsNativeUserQuestion: ctx.provider?.capabilities?.supportsNativeUserQuestion ?? null,
+            nativeGrilling: null,
+          })
+        : 'Запущен цикл Handoff по готовому плану. Координатор ведёт задачу в фоне; коротко подтверди запуск и не начинай планирование или реализацию самостоятельно.';
       return { tools: ['handoff_start'], skills: [], instructions };
     }
     let modeOn = false;

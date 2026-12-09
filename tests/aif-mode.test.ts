@@ -654,16 +654,23 @@ test('handoffLaunchPlan spawns a new top-level Handoff thread adopting an existi
     updatedAt: 1,
     sources: [{ id: 's1', projectId: 'proj_launch', hostId: 'h1', path: '/workspace/demo', type: 'local_path', isDefault: true, createdAt: 1, updatedAt: 1 }],
   }));
+  let failNextSpawn = false;
+  let onSpawnAfterDispatch: ((newId: string) => Promise<void>) | null = null;
   h.harness.sdk.stub('threads.spawn', async (args: any) => {
     spawnedArgs.push(args);
     spawnCounter += 1;
-    const newId = `thr_hoff_${spawnCounter}`;
+    const newId = failNextSpawn ? 'thr_hoff_aborted' : `thr_hoff_${spawnCounter}`;
     await dispatchHook(makeMessageDispatchHookContext({
       thread: { id: newId, sectionId: args.sectionId ?? null, providerId: args.providerId ?? 'antigravity-pool', status: 'pending' },
       project: { id: args.projectId },
       initiator: 'user',
       input: { text: args.input[0].text, blocks: args.input },
     }));
+    if (onSpawnAfterDispatch) await onSpawnAfterDispatch(newId);
+    if (failNextSpawn) {
+      failNextSpawn = false;
+      throw new Error('simulated spawn failure');
+    }
     return makeThreadResponse({ id: newId, projectId: args.projectId, sectionId: args.sectionId ?? null, environmentId: 'env_launch', providerId: 'antigravity-pool', status: 'idle', runtime: { displayStatus: 'idle' } });
   });
 
@@ -739,6 +746,47 @@ test('handoffLaunchPlan spawns a new top-level Handoff thread adopting an existi
     assert.equal(verifyRes.status, 'verify');
     const verifyStatus = await rpc('handoffStatus', { threadId: 'thr_hoff_2' }) as any;
     assert.equal(verifyStatus.status, 'verify');
+
+    // If threads.spawn fails after message.dispatch runs, NO zombie task may be left behind
+    await rpc('stopHandoff', { threadId: 'thr_hoff_2', toAif: true, remember: true });
+    let cfgDuringDispatch: ReturnType<typeof provider> | null = null;
+    failNextSpawn = true;
+    onSpawnAfterDispatch = async (id) => {
+      // During spawn (before launchFromPlan runs), agents.configure already applies Handoff instructions
+      cfgDuringDispatch = provider(makePluginAgentConfigurationContext({
+        project: { id: 'proj_launch' },
+        thread: { id, parentThreadId: null },
+      }));
+      // And no task is created yet while dispatch is in flight
+      const preStatus = await rpc('handoffStatus', { threadId: id });
+      assert.equal(preStatus, null, 'message.dispatch must not create a Handoff task before threads.spawn commits');
+    };
+    try {
+      await assert.rejects(
+        rpc('handoffLaunchPlan', {
+          threadId: 'thr_plan_src',
+          planPath: '.ai-factory/plans/feature-demo.md',
+          planTitle: 'Aborted Launch',
+          planKind: 'full',
+        }),
+        /simulated spawn failure/,
+      );
+      onSpawnAfterDispatch = null;
+      assert.match((cfgDuringDispatch as any)?.instructions ?? '', /Координатор ведёт задачу в фоне/);
+      assert.deepEqual((cfgDuringDispatch as any)?.tools, ['handoff_start']);
+      // No active task left on the checkout -> subsequent launch succeeds cleanly
+      const retryRes = await rpc('handoffLaunchPlan', {
+        threadId: 'thr_plan_src',
+        planPath: '.ai-factory/plans/feature-demo.md',
+        planTitle: 'Retry After Abort',
+        planKind: 'full',
+      }) as any;
+      assert.equal(retryRes.threadId, 'thr_hoff_4');
+      assert.equal(retryRes.status, 'plan_ready');
+    } finally {
+      failNextSpawn = false;
+      onSpawnAfterDispatch = null;
+    }
   } finally {
     await h.harness.lifecycle.dispose();
   }

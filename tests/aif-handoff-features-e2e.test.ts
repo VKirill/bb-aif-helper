@@ -680,9 +680,25 @@ async function createE2EHarness(opts: E2EHarnessOptions) {
     });
   };
 
+  const waitForStatus = async (
+    predicate: (view: any) => boolean,
+    options?: { threadId?: string; timeoutMs?: number },
+  ): Promise<any> => {
+    const tid = options?.threadId ?? defaultThreadId;
+    const deadline = Date.now() + (options?.timeoutMs ?? 5000);
+    let last: any = null;
+    while (Date.now() < deadline) {
+      last = await rpc('handoffStatus', { threadId: tid });
+      if (predicate(last)) return last;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return last;
+  };
+
   return {
     h,
     rpc,
+    waitForStatus,
     db: h.bb.storage.database(),
     projectId,
     environmentId,
@@ -885,7 +901,7 @@ test('E2E Scenario 1: autoMode=true full pipeline (planning -> improve -> plan_r
     ],
   });
 
-  const doneView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  const doneView = await env.waitForStatus((v) => v?.status === 'done');
   assert.equal(
     doneView.status,
     'done',
@@ -999,8 +1015,8 @@ test('E2E Scenario 2: accept_existing_plan adopts existing file without planner,
   assert.equal(env.spawnedCalls.length, 0);
   assert.ok(readyView.permittedActions.includes('start_implementation'));
 
-  // Explicit start_implementation -> implementing -> review -> done
-  const afterStart = await env.rpc('handoffTaskEvent', {
+  // Explicit start_implementation -> returns immediately as implementing, background coordinator runs to done
+  const immediateStart = await env.rpc('handoffTaskEvent', {
     threadId: env.defaultThreadId,
     taskId: readyView.id,
     revision: readyView.revision,
@@ -1008,6 +1024,8 @@ test('E2E Scenario 2: accept_existing_plan adopts existing file without planner,
     comment: null,
     commitOnApprove: false,
   });
+  assert.ok(immediateStart.status === 'implementing' || immediateStart.status === 'done');
+  const afterStart = await env.waitForStatus((v) => v?.status === 'done');
   assert.equal(afterStart.status, 'done');
   assert.equal(env.spawnedCalls.filter((c) => c.workflowKind === 'planner').length, 0);
   assert.ok(env.spawnedCalls.some((c) => c.workflowKind === 'implementer'));
@@ -1106,7 +1124,7 @@ test('E2E Scenario 3: manual plan_ready supports fast_fix without planner restar
   await env.rpc('enableHandoff', { threadId: env.defaultThreadId, previous: null });
   await env.pushUserTurn('Build manual workflow feature');
 
-  let view = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  let view = await env.waitForStatus((v) => v?.status === 'plan_ready');
   assert.equal(view.status, 'plan_ready');
   assert.equal(env.spawnedCalls.filter((c) => c.workflowKind === 'planner').length, 1);
 
@@ -1126,8 +1144,8 @@ test('E2E Scenario 3: manual plan_ready supports fast_fix without planner restar
   const fastFixDisk = await fs.readFile(path.join(repoDir, view.planPath), 'utf8');
   assert.match(fastFixDisk, /Task C: Edge-case guard/);
 
-  // 2. request_replanning returns to planning with owner comment and restarts planner
-  view = await env.rpc('handoffTaskEvent', {
+  // 2. request_replanning returns to planning with owner comment and restarts planner in background
+  await env.rpc('handoffTaskEvent', {
     threadId: env.defaultThreadId,
     taskId: view.id,
     revision: view.revision,
@@ -1135,14 +1153,17 @@ test('E2E Scenario 3: manual plan_ready supports fast_fix without planner restar
     comment: 'Разбей Task A на два отдельных шага',
     commitOnApprove: false,
   });
+  view = await env.waitForStatus(
+    (v) => v?.status === 'plan_ready' && env.spawnedCalls.filter((c) => c.workflowKind === 'planner').length === 2,
+  );
   assert.equal(view.status, 'plan_ready');
   const plannerSpawns = env.spawnedCalls.filter((c) => c.workflowKind === 'planner');
   assert.equal(plannerSpawns.length, 2);
   assert.match(plannerSpawns[1]!.prompt, /Разбей Task A на два отдельных шага/);
 
-  // 3. start_implementation transitions to implementing and starts implementer
+  // 3. start_implementation transitions to implementing and returns without blocking on implementer
   holdImplementer = true;
-  const startImplPromise = env.rpc('handoffTaskEvent', {
+  const startedView = await env.rpc('handoffTaskEvent', {
     threadId: env.defaultThreadId,
     taskId: view.id,
     revision: view.revision,
@@ -1150,9 +1171,10 @@ test('E2E Scenario 3: manual plan_ready supports fast_fix without planner restar
     comment: null,
     commitOnApprove: false,
   });
+  assert.equal(startedView.status, 'implementing');
 
   // Wait until implementer child is spawned while still active
-  for (let i = 0; i < 40 && !implementerChildId; i += 1) {
+  for (let i = 0; i < 60 && !implementerChildId; i += 1) {
     await new Promise((r) => setTimeout(r, 20));
   }
   assert.ok(implementerChildId, 'implementer child must be spawned');
@@ -1160,13 +1182,13 @@ test('E2E Scenario 3: manual plan_ready supports fast_fix without planner restar
   const implStatus = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
   assert.equal(implStatus.status, 'implementing');
 
-  // Complete implementer child and let pipeline finish
+  // Complete implementer child and let background pipeline finish
   const absPlan = path.join(repoDir, view.planPath);
   const planTxt = await fs.readFile(absPlan, 'utf8');
   await fs.writeFile(absPlan, planTxt.replaceAll('- [ ] ', '- [x] '), 'utf8');
   env.completeActiveChild(implementerChildId, 'Implemented v2 plan.');
 
-  const finishedView = await startImplPromise;
+  const finishedView = await env.waitForStatus((v) => v?.status === 'done');
   assert.equal(
     finishedView.status,
     'done',
@@ -1241,7 +1263,7 @@ test('E2E Scenario 4: dirty_worktree -> handoffRecoveryFix -> auto retry, then H
   await env.pushUserTurn('Implement feature with dirty repo');
 
   // 1. Real Git dirty_worktree block
-  const dirtyBlockView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  const dirtyBlockView = await env.waitForStatus((v) => v?.status === 'blocked_external');
   assert.equal(dirtyBlockView.status, 'blocked_external');
   assert.equal(dirtyBlockView.block?.errorCategory, 'dirty_worktree');
   assert.equal(dirtyBlockView.block?.canSwitchModel, false);
@@ -1281,7 +1303,9 @@ test('E2E Scenario 4: dirty_worktree -> handoffRecoveryFix -> auto retry, then H
   });
 
   // 3. Planner succeeded cleanly, then implementer #1 hit HTTP 429 rate_limit
-  const rateLimitView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  const rateLimitView = await env.waitForStatus(
+    (v) => v?.status === 'blocked_external' && v?.block?.errorCategory === 'rate_limit',
+  );
   assert.equal(
     rateLimitView.status,
     'blocked_external',
@@ -1299,7 +1323,7 @@ test('E2E Scenario 4: dirty_worktree -> handoffRecoveryFix -> auto retry, then H
   });
 
   // 5. Retry from blocked -> next implementer threads.spawn gets anthropic / claude-coder and finishes!
-  const resumedView = await env.rpc('handoffTaskEvent', {
+  await env.rpc('handoffTaskEvent', {
     threadId: env.defaultThreadId,
     taskId: rateLimitView.id,
     revision: rateLimitView.revision,
@@ -1307,6 +1331,7 @@ test('E2E Scenario 4: dirty_worktree -> handoffRecoveryFix -> auto retry, then H
     comment: null,
     commitOnApprove: false,
   });
+  const resumedView = await env.waitForStatus((v) => v?.status === 'done');
   assert.equal(resumedView.status, 'done');
 
   const implSpawns = env.spawnedCalls.filter((c) => c.workflowKind === 'implementer');
@@ -1369,7 +1394,7 @@ test('E2E Scenario 5: done -> request_changes spawns rework in new child thread;
   await env.rpc('enableHandoff', { threadId: env.defaultThreadId, previous: null });
   await env.pushUserTurn('Build module');
 
-  const doneView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  const doneView = await env.waitForStatus((v) => v?.status === 'done');
   assert.equal(doneView.status, 'done');
   const firstImplSpawn = env.spawnedCalls.find((c) => c.workflowKind === 'implementer');
   assert.ok(firstImplSpawn, 'First implementer must have spawned');
@@ -1377,7 +1402,7 @@ test('E2E Scenario 5: done -> request_changes spawns rework in new child thread;
   // Request changes from done -> rework in NEW child session (never threads.send into old child)
   holdReworkImplementer = true;
   const sentBefore = env.sentCalls.length;
-  const reworkRpcPromise = env.rpc('handoffTaskEvent', {
+  await env.rpc('handoffTaskEvent', {
     threadId: env.defaultThreadId,
     taskId: doneView.id,
     revision: doneView.revision,
@@ -1386,7 +1411,7 @@ test('E2E Scenario 5: done -> request_changes spawns rework in new child thread;
     commitOnApprove: false,
   });
 
-  for (let i = 0; i < 40 && !reworkChildId; i += 1) {
+  for (let i = 0; i < 60 && !reworkChildId; i += 1) {
     await new Promise((r) => setTimeout(r, 20));
   }
   assert.ok(reworkChildId, 'Rework implementer must spawn a child thread');
@@ -1405,8 +1430,6 @@ test('E2E Scenario 5: done -> request_changes spawns rework in new child thread;
   // Stop while active worker is running; threads.stop fails with HTTP 500 first
   const stoppingMode = await env.rpc('stopHandoff', { threadId: env.defaultThreadId, toAif: false });
   assert.equal(stoppingMode.mode, 'stopping');
-
-  await reworkRpcPromise;
 
   const stoppingView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
   assert.equal(stoppingView.stopping, true, 'handoffStatus must report stopping: true when threads.stop returned 500');

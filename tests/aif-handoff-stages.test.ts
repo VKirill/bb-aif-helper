@@ -479,6 +479,38 @@ test("planChecker helpers normalize fences and convert plain bullets locally", (
   assert.equal(isPlanAlreadyChecklist("## Plan\n- [ ] A\n- [x] B"), true);
   assert.equal(isPlanAlreadyChecklist("- [ ] A\n- Plain bullet"), false);
   assert.equal(isPlanAlreadyChecklist("## Just a heading"), false);
+
+  // Structured AI Factory plan: Settings, Requirements Reconciliation, indented task sub-bullets,
+  // and Commit Plan must NOT be treated as convertible task bullets.
+  const structuredPlan = [
+    "# Implementation Plan: Demo",
+    "",
+    "## Settings",
+    "- Testing: yes",
+    "- Commit strategy: incremental",
+    "- Development methodology: implementation-first",
+    "",
+    "## Tasks",
+    "### Phase 1",
+    "- [ ] Task 1: Implement core",
+    "  - detail bullet one",
+    "  - detail bullet two",
+    "- [ ] Task 2: Add tests",
+    "",
+    "## Commit Plan",
+    "- **Commit 1** (after tasks 1-2): `feat: demo`",
+  ].join("\n");
+  assert.equal(countConvertibleBullets(structuredPlan), 0);
+  assert.equal(isPlanAlreadyChecklist(structuredPlan), true);
+  assert.equal(convertBulletsToCheckboxes(structuredPlan), structuredPlan);
+
+  // Structured AI Factory plan with top-level plain bullets in ## Tasks: only top-level task
+  // bullets inside ## Tasks are converted; Settings, sub-bullets, and Commit Plan stay untouched.
+  const structuredPlainTasks = structuredPlan.replace("- [ ] Task 1:", "- Task 1:");
+  assert.equal(countConvertibleBullets(structuredPlainTasks), 1);
+  assert.equal(isPlanAlreadyChecklist(structuredPlainTasks), false);
+  const convertedStructured = convertBulletsToCheckboxes(structuredPlainTasks);
+  assert.equal(convertedStructured, structuredPlan);
 });
 
 test("runPlanChecker normalizes mixed bullets locally without LLM and handles LLM fallback/fenced plans", async (t) => {
