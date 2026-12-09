@@ -1,2 +1,5 @@
 # Keep LF line endings in aif-scout reference files
 skills/aif-scout/references/*.md -text
+
+# Preserve vendored Handoff bytes for the SHA-256 checks in UPSTREAM.lock.json.
+lib/handoff-core/** -text
