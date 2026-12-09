@@ -2,11 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 // On Windows rmSync can silently keep a file whose path has Cyrillic in it; tests delete files with unlinkSync.
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, renameSync, rmSync, unlinkSync, chmodSync, statSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
+import { openSync, ftruncateSync, writeSync, closeSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, renameSync, rmSync, unlinkSync, chmodSync, statSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createWorktree, removeWorktree, worktreesRoot } from '../worktree.ts';
 import { bringBack } from '../parallel-git.ts';
+
+/**
+ * Overwrites an existing file in place. Git for Windows marks a worktree's `.git` file hidden, and opening a hidden file
+ * with the `w` flag fails with EPERM; `r+` opens the existing file, so truncate and write instead.
+ */
+function overwriteExisting(file: string, content: string): void {
+  const fd = openSync(file, 'r+');
+  try {
+    ftruncateSync(fd, 0);
+    writeSync(fd, content, 0, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
 
 const sandbox = realpathSync(mkdtempSync(path.join(tmpdir(), 'aif-wt-')));
 // os.homedir() reads HOME on POSIX and USERPROFILE on Windows.
@@ -957,11 +971,11 @@ test('rework safeguards: moved branch ref reuse, pre-git ownership persistence, 
   // 3. readGitMarker failure (corrupt .git pointer) preserves record and directory and rejects removeWorktree
   const gitFileInCopy = path.join(readyCopy.root, '.git');
   const savedGitPointer = readFileSync(gitFileInCopy, 'utf8');
-  writeFileSync(gitFileInCopy, 'gitdir: /nonexistent-bb-git-dir\n', 'utf8');
+  overwriteExisting(gitFileInCopy, 'gitdir: /nonexistent-bb-git-dir\n');
   await assert.rejects(removeWorktree({ pathKey: pkBranch }));
   assert.equal(existsSync(readyCopy.root), true);
   assert.equal(existsSync(pkFileBranch), true);
-  writeFileSync(gitFileInCopy, savedGitPointer, 'utf8');
+  overwriteExisting(gitFileInCopy, savedGitPointer);
   assert.deepEqual(await removeWorktree({ pathKey: pkBranch }), { removed: true });
   assert.equal(existsSync(readyCopy.root), false);
 
@@ -1689,7 +1703,7 @@ test('rework round 6 regressions: missing pathKey record refusal, unregistered r
   writeFileSync(path.join(fakeGitRepo, '.git', WORKTREE_READY), `${pkNoIdRemove}\n`, 'utf8');
   writeFileSync(path.join(fakeGitRepo, '.git', WORKTREE_OWNER), `${pkNoIdRemove}\n`, 'utf8');
   const savedGitPtr = readFileSync(path.join(noIdCopy.root, '.git'), 'utf8');
-  writeFileSync(path.join(noIdCopy.root, '.git'), `gitdir: ${path.join(fakeGitRepo, '.git')}\n`, 'utf8');
+  overwriteExisting(path.join(noIdCopy.root, '.git'), `gitdir: ${path.join(fakeGitRepo, '.git')}\n`);
   writeFileSync(pkNoIdFile, JSON.stringify(noIdRec), 'utf8');
   await assert.rejects(removeWorktree({ pathKey: pkNoIdRemove }), /Не удалось подтвердить принадлежность/);
   assert.equal(existsSync(noIdCopy.root), true);
@@ -1698,7 +1712,7 @@ test('rework round 6 regressions: missing pathKey record refusal, unregistered r
   await assert.rejects(removeWorktree({ pathKey: pkNoIdRemove, root: noIdCopy.root, basePath: base }), /Не удалось подтвердить принадлежность/);
   assert.equal(existsSync(noIdCopy.root), true);
   // Restore real git registration and ready:true record without dirIdentity -> git-confirmed legacy path succeeds
-  writeFileSync(path.join(noIdCopy.root, '.git'), savedGitPtr, 'utf8');
+  overwriteExisting(path.join(noIdCopy.root, '.git'), savedGitPtr);
   renameSync(asideGitDir, noIdGitDir);
   writeFileSync(pkNoIdFile, JSON.stringify(noIdRec), 'utf8');
   assert.deepEqual(await removeWorktree({ pathKey: pkNoIdRemove }), { removed: true });
