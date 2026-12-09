@@ -63,6 +63,7 @@ import {
   upsertPendingDelegationSync,
   writeStoredProfile,
   type PendingDelegationPayload,
+  type SubWorkerThreadInfo,
   type RecoveryFixRow,
 } from './handoff-server-bridge.ts';
 import { ensureAutoQueueTaskCommit } from './lib/handoff-core/agent/autoQueueCommit.ts';
@@ -1840,6 +1841,29 @@ export default async function plugin(bb: BbPluginApi) {
       bridgeView,
       effective: bundle.effective,
       questionText,
+      listChildThreads: async (parentThreadId) => {
+        const [open, archived] = await Promise.all([
+          bb.sdk.threads.list({ parentThreadId, archived: false, includeHidden: true, limit: 100 }).catch(() => []),
+          bb.sdk.threads.list({ parentThreadId, archived: true, includeHidden: true, limit: 100 }).catch(() => []),
+        ]);
+        const seen = new Set<string>();
+        const merged: SubWorkerThreadInfo[] = [];
+        for (const row of [...open, ...archived]) {
+          if (seen.has(row.id) || row.deletedAt != null) continue;
+          seen.add(row.id);
+          merged.push({
+            id: row.id,
+            parentThreadId: row.parentThreadId ?? parentThreadId,
+            title: row.title ?? null,
+            providerId: row.providerId ?? null,
+            status: row.status,
+            createdAt: row.createdAt,
+            updatedAt: row.updatedAt,
+            archivedAt: row.archivedAt ?? null,
+          });
+        }
+        return merged;
+      },
     });
   }
 

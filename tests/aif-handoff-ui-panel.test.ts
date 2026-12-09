@@ -17,6 +17,7 @@ import {
   type HandoffUiStatus,
   type HandoffWorkerChip,
 } from '../model.ts';
+import { groupWorkerChipsIntoColumns } from '../handoff-recovery-view.ts';
 import { workflowActions } from '../workflow.ts';
 import { snapshot } from './fixtures.ts';
 
@@ -359,15 +360,17 @@ test('worker chips hide raw threadId in label, keep full title on button and tru
     rpc: baseComposerRpc(() => run),
   });
   try {
-    const activeBtn = await slot.findByRole('button', { name: /Код · Task 2 · gpt-5\.4/ });
+    const activeBtn = await slot.findByRole('button', { name: /Код · Task 2/ });
     assert.equal(activeBtn.textContent?.includes('thr_'), false, 'visible chip label must not show raw thr_');
+    assert.equal(activeBtn.textContent?.includes('gpt-5.4'), false, 'visible chip label must stay compact without model');
     assert.match(activeBtn.title, /thr_worker_impl_999/);
-    assert.match(activeBtn.title, /Код · Task 2 · gpt-5\.4/);
+    assert.match(activeBtn.title, /Код · Task 2/);
+    assert.match(activeBtn.title, /gpt-5\.4/);
     assert.match(activeBtn.title, /выполняет правку/);
 
     const truncates = [...activeBtn.querySelectorAll('span.truncate')] as HTMLElement[];
     assert.equal(truncates.length, 2);
-    assert.equal(truncates[0].title, 'Код · Task 2 · gpt-5.4');
+    assert.equal(truncates[0].title, 'Код · Task 2');
     assert.equal(truncates[1].title, 'выполняет правку');
 
     fireEvent.click(activeBtn);
@@ -379,13 +382,15 @@ test('worker chips hide raw threadId in label, keep full title on button and tru
 
     fireEvent.click(slot.getByText('Отчёты исполнителей · 1'));
     const historyList = await slot.findByRole('list', { name: 'Хронология исполнителей' });
-    const doneBtn = within(historyList).getByRole('button', { name: /Планировщик · claude-opus-4-6/ });
+    const doneBtn = within(historyList).getByRole('button', { name: /^Планировщик$/ });
     assert.equal(doneBtn.textContent?.includes('thr_'), false, 'history chip must not show raw thr_');
+    assert.equal(doneBtn.textContent?.includes('claude-opus-4-6'), false, 'history chip label must stay compact');
     assert.match(doneBtn.title, /thr_worker_plan_888/);
-    assert.match(doneBtn.title, /Планировщик · claude-opus-4-6/);
+    assert.match(doneBtn.title, /Планировщик/);
+    assert.match(doneBtn.title, /claude-opus-4-6/);
     const doneTruncate = doneBtn.querySelector('span.truncate') as HTMLElement;
     assert.ok(doneTruncate);
-    assert.equal(doneTruncate.title, 'Планировщик · claude-opus-4-6');
+    assert.equal(doneTruncate.title, 'Планировщик');
 
     fireEvent.click(doneBtn);
     assert.deepEqual(slot.inspection.navigateCalls[1], {
@@ -393,6 +398,136 @@ test('worker chips hide raw threadId in label, keep full title on button and tru
       threadId: 'thr_worker_plan_888',
       options: { split: true },
     });
+    assertAllRpcCallsClean(slot);
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+test('coding sub-workers render compact labels and stack parallel layers vertically in columns', async () => {
+  const chips: HandoffWorkerChip[] = [
+    makeWorker({
+      attemptId: 'att_plan_1',
+      stage: 'planner',
+      role: 'planner',
+      threadId: 'thr_plan_1',
+      parentThreadId: null,
+      state: 'cancelled',
+      modelLabel: 'antigravity-pool · gemini-4-neon',
+      startedAt: 1000,
+      endedAt: null,
+    }),
+    makeWorker({
+      attemptId: 'att_plan_2',
+      stage: 'planner',
+      role: 'planner',
+      threadId: 'thr_plan_2',
+      parentThreadId: null,
+      state: 'completed',
+      modelLabel: 'antigravity-pool · gemini-4-neon',
+      startedAt: 2000,
+      endedAt: null,
+    }),
+    makeWorker({
+      attemptId: 'att_impl_1',
+      stage: 'implementer',
+      role: 'coder',
+      threadId: 'thr_impl_1',
+      parentThreadId: null,
+      state: 'completed',
+      modelLabel: 'antigravity-pool · gemini-4-hydrogen',
+      startedAt: 3000,
+      endedAt: null,
+    }),
+    makeWorker({
+      attemptId: 'sub:thr_task_1',
+      stage: 'coder-worker',
+      role: 'coder',
+      threadId: 'thr_task_1',
+      parentThreadId: 'thr_impl_1',
+      state: 'completed',
+      modelLabel: 'antigravity-pool',
+      taskLabel: '1',
+      startedAt: 3100,
+      endedAt: 3500,
+    }),
+    makeWorker({
+      attemptId: 'sub:thr_task_2',
+      stage: 'coder-worker',
+      role: 'coder',
+      threadId: 'thr_task_2',
+      parentThreadId: 'thr_impl_1',
+      state: 'completed',
+      modelLabel: 'antigravity-pool',
+      taskLabel: '2',
+      startedAt: 4000,
+      endedAt: 5000,
+    }),
+    makeWorker({
+      attemptId: 'sub:thr_task_3',
+      stage: 'coder-worker',
+      role: 'coder',
+      threadId: 'thr_task_3',
+      parentThreadId: 'thr_impl_1',
+      state: 'completed',
+      modelLabel: 'antigravity-pool',
+      taskLabel: '3',
+      startedAt: 4100,
+      endedAt: 4900,
+    }),
+    makeWorker({
+      attemptId: 'sub:thr_task_4',
+      stage: 'coder-worker',
+      role: 'coder',
+      threadId: 'thr_task_4',
+      parentThreadId: 'thr_impl_1',
+      state: 'completed',
+      modelLabel: 'antigravity-pool',
+      taskLabel: '4',
+      startedAt: 5200,
+      endedAt: 5800,
+    }),
+  ];
+
+  const grouped = groupWorkerChipsIntoColumns(chips);
+  assert.deepEqual(
+    grouped.map(col => col.map(c => c.attemptId)),
+    [
+      ['att_plan_1'],
+      ['att_plan_2'],
+      ['att_impl_1'],
+      ['sub:thr_task_1'],
+      ['sub:thr_task_2', 'sub:thr_task_3'],
+      ['sub:thr_task_4'],
+    ],
+  );
+
+  const run = makeRun({
+    status: 'review',
+    activeWorkers: [],
+    completedSources: chips,
+  });
+
+  const slot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'thread', threadId: 'thr_run' } },
+    rpc: baseComposerRpc(() => run),
+  });
+  try {
+    fireEvent.click(await slot.findByText('Отчёты исполнителей · 7'));
+    const historyList = await slot.findByRole('list', { name: 'Хронология исполнителей' });
+    const cols = [...historyList.querySelectorAll('li')];
+    assert.equal(cols.length, 6, 'parallel layer (tasks 2+3) must share one vertical column');
+    assert.equal(cols[0].textContent?.trim(), 'Планировщик #1');
+    assert.equal(cols[1].textContent?.trim(), 'Планировщик #2');
+    assert.equal(cols[2].textContent?.trim(), 'Код');
+    assert.equal(cols[3].textContent?.trim(), 'Кодер #1');
+    const parallelButtons = [...cols[4].querySelectorAll('button')];
+    assert.deepEqual(
+      parallelButtons.map(b => b.textContent?.trim()),
+      ['Кодер #2', 'Кодер #3'],
+    );
+    assert.equal(cols[5].textContent?.trim(), 'Кодер #4');
     assertAllRpcCallsClean(slot);
   } finally {
     slot.lifecycle.unmount();

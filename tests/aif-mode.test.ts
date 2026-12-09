@@ -337,7 +337,8 @@ test('systemInstructionsPreview returns exact tools, skills and instructions mat
     assert.equal(preview.modes.aif.instructions, liveAif.instructions);
     assert.match(liveNonNativeAif.instructions ?? '', /bb-bridge:AskUserQuestion/);
     assert.equal(liveAif.instructions?.includes('bb-bridge:AskUserQuestion'), false);
-    assert.match(preThreadInstallPrompt({ providerId: 'antigravity-pool' }), /--agents universal/);
+    assert.match(preThreadInstallPrompt({ providerId: 'antigravity-pool' }), /--agents claude,antigravity --skills all --symlinks/);
+    assert.match(preThreadInstallPrompt({ providerId: 'codex' }), /--agents claude,antigravity,codex --skills all --symlinks/);
     assert.deepEqual(preview.modes.handoff.tools, ['handoff_start']);
     assert.deepEqual(preview.modes.handoff.skills, []);
     assert.match(preview.modes.handoff.instructions, /Handoff/);

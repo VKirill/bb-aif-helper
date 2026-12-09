@@ -670,10 +670,56 @@ export async function buildHandoffBlockInfo(input: {
   });
 }
 
+export interface SubWorkerThreadInfo {
+  id: string;
+  parentThreadId: string | null;
+  title: string | null;
+  providerId: string | null;
+  status: string;
+  createdAt: number;
+  updatedAt: number;
+  archivedAt: number | null;
+}
+
+function parseIsoMs(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function parseSubWorkerMeta(
+  title: string | null,
+  parentWorkflowKind: string,
+  parentRole: string,
+): { stage: string; role: string; taskLabel: string | null } {
+  const trimmed = title?.trim() ?? '';
+  const researchMatch = /^AIF\s+research\s*·\s*([^·]+?)\s*·\s*(.+)$/i.exec(trimmed);
+  if (researchMatch) {
+    return { stage: 'research-worker', role: 'research', taskLabel: researchMatch[2].trim() || null };
+  }
+  const verifyMatch = /^AIF\s+verify\s*·\s*(.+)$/i.exec(trimmed);
+  if (verifyMatch) {
+    return { stage: 'verify-worker', role: 'verifier', taskLabel: verifyMatch[1].trim() || null };
+  }
+  const reviewMatch = /^AIF\s+review\s*·\s*(.+)$/i.exec(trimmed);
+  if (reviewMatch) {
+    return { stage: 'review-worker', role: 'reviewer', taskLabel: reviewMatch[1].trim() || null };
+  }
+  const coderMatch = /^AIF\s*·\s*.+?\s*·\s*(.+)$/i.exec(trimmed);
+  if (coderMatch) {
+    return { stage: 'coder-worker', role: 'coder', taskLabel: coderMatch[1].trim() || null };
+  }
+  if (parentWorkflowKind === 'implementer' || parentWorkflowKind === 'implementer-rework' || parentWorkflowKind === 'rework') {
+    return { stage: 'coder-worker', role: 'coder', taskLabel: trimmed || null };
+  }
+  return { stage: 'sub-worker', role: parentRole, taskLabel: trimmed || null };
+}
+
 function mapCallsToWorkerChips(
   calls: RuntimeCallRecord[],
   effective: HandoffSettings,
   reworkRequested: boolean,
+  subWorkersByParent: ReadonlyMap<string, readonly SubWorkerThreadInfo[]> = new Map(),
 ): { activeWorkers: HandoffWorkerChip[]; completedSources: HandoffWorkerChip[] } {
   const activeWorkers: HandoffWorkerChip[] = [];
   const completedSources: HandoffWorkerChip[] = [];
@@ -699,22 +745,67 @@ function mapCallsToWorkerChips(
       }
     }
 
+    const startedAt = parseIsoMs(call.createdAt);
+    // Batch archival overwrites `updatedAt` with `archivedAt` on every completed call,
+    // so only treat `updatedAt` as an accurate finish timestamp when not batch-archived.
+    const endedAt = state === 'reserved' || state === 'sent'
+      ? null
+      : (call.archivedAt && call.archivedAt === call.updatedAt ? null : parseIsoMs(call.updatedAt));
+
     const chip: HandoffWorkerChip = cleanRpcObject({
       attemptId: call.callId,
       stage: call.workflowKind,
       role,
       threadId: call.bbThreadId ?? null,
+      parentThreadId: null,
       state,
       modelLabel: call.model ? `${call.providerId} · ${call.model}` : call.providerId,
       taskLabel: call.logicalSlot || null,
       round: call.iteration ?? null,
       reason,
+      startedAt,
+      endedAt,
     });
 
-    if (state === 'reserved' || state === 'sent') {
+    const isParentActive = state === 'reserved' || state === 'sent';
+    if (isParentActive) {
       activeWorkers.push(chip);
     } else {
       completedSources.push(chip);
+    }
+
+    if (call.bbThreadId) {
+      const children = [...(subWorkersByParent.get(call.bbThreadId) ?? [])]
+        .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+      for (const child of children) {
+        const meta = parseSubWorkerMeta(child.title, call.workflowKind, role);
+        const childFinished = !isParentActive || child.archivedAt !== null || child.status === 'error';
+        const childState: HandoffWorkerChip['state'] = childFinished
+          ? (child.status === 'error' ? 'failed' : 'completed')
+          : 'sent';
+        const childEndedAt = childFinished
+          ? (child.archivedAt ?? child.updatedAt)
+          : null;
+        const childChip: HandoffWorkerChip = cleanRpcObject({
+          attemptId: `sub:${child.id}`,
+          stage: meta.stage,
+          role: meta.role,
+          threadId: child.id,
+          parentThreadId: call.bbThreadId,
+          state: childState,
+          modelLabel: child.providerId ?? null,
+          taskLabel: meta.taskLabel,
+          round: null,
+          reason: null,
+          startedAt: child.createdAt,
+          endedAt: childEndedAt,
+        });
+        if (childState === 'sent') {
+          activeWorkers.push(childChip);
+        } else {
+          completedSources.push(childChip);
+        }
+      }
     }
   }
 
@@ -796,8 +887,9 @@ export async function buildHandoffRunView(input: {
   bridgeView: HandoffThreadBridgeView;
   effective: HandoffSettings;
   questionText: string | null;
+  listChildThreads?: (parentThreadId: string) => Promise<SubWorkerThreadInfo[]>;
 }): Promise<HandoffRunView | null> {
-  const { db, threadId, bridgeView, effective, questionText } = input;
+  const { db, threadId, bridgeView, effective, questionText, listChildThreads } = input;
 
   if (bridgeView.mode === 'off') return null;
 
@@ -901,10 +993,30 @@ export async function buildHandoffRunView(input: {
 
   const revision = readTaskRevision(db, task);
   const calls = listCallsForTask(db, task.id);
+  const subWorkersByParent = new Map<string, SubWorkerThreadInfo[]>();
+  if (listChildThreads) {
+    const parentIds = [...new Set(
+      calls
+        .filter(c => c.bbThreadId && c.state !== 'cancelled')
+        .map(c => c.bbThreadId as string),
+    )].slice(-20);
+    if (parentIds.length > 0) {
+      const entries = await Promise.all(
+        parentIds.map(async (parentId) => {
+          const rows = await listChildThreads(parentId).catch(() => []);
+          return [parentId, rows] as const;
+        }),
+      );
+      for (const [parentId, rows] of entries) {
+        if (rows.length > 0) subWorkersByParent.set(parentId, rows);
+      }
+    }
+  }
   const { activeWorkers, completedSources } = mapCallsToWorkerChips(
     calls,
     effective,
     Boolean(task.reworkRequested),
+    subWorkersByParent,
   );
   const verifyFixAttempt = calls.filter(c => c.workflowKind === 'verify-fix').length;
   const uiStatus: HandoffUiStatus =

@@ -43,7 +43,7 @@ import {
   type ProviderRateLimitState,
   type RuntimeCallRecord,
 } from "./call-journal.js";
-import { getProjectConfig } from "./host-config.js";
+import { getCachedArtifactsLanguage } from "./host-config.js";
 import { writeHandoffLog } from "./log-sink.js";
 
 type ProviderInfo = Awaited<ReturnType<PluginBbSdk["providers"]["list"]>>[number];
@@ -2371,14 +2371,11 @@ export function createBbRuntimeAdapter(
         ...(ctx.permissionMode ? { permissionMode: "explicit" } : {}),
       };
       const projectRootForTitle = ctx.taskCtx.rootPath ?? runInput.projectRoot ?? runInput.cwd;
-      const projectCfg = projectRootForTitle
-        ? await getProjectConfig(projectRootForTitle).catch(() => null)
-        : null;
       const title = formatHandoffChildTitle({
         workflowKind: ctx.workflowKind,
         iteration: call.iteration,
         model: ctx.explicitModel ?? ctx.canonicalModel,
-        artifactsLanguage: projectCfg?.language.artifacts ?? null,
+        artifactsLanguage: getCachedArtifactsLanguage(projectRootForTitle),
       });
 
       let spawned: ThreadResponse;

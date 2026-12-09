@@ -6,6 +6,7 @@ import type {
   HandoffErrorCategory,
   HandoffGrillingStallKind,
   HandoffRecoveryFixKind,
+  HandoffWorkerChip,
 } from './model.ts';
 
 export type HandoffRecoveryAction =
@@ -488,4 +489,61 @@ export function handoffGrillingGuidance(
       return assertNever(_exhaustive);
     }
   }
+}
+
+/**
+ * Group chronologically ordered worker chips into sequential columns where
+ * concurrent sibling sessions (same `parentThreadId` and overlapping time
+ * intervals, explicit `parallelGroup`, or simultaneously active) are stacked
+ * vertically inside a single column.
+ */
+export function groupWorkerChipsIntoColumns(
+  chips: readonly HandoffWorkerChip[],
+): HandoffWorkerChip[][] {
+  const columns: {
+    parentKey: string;
+    groupKey: string | null;
+    maxEnd: number;
+    items: HandoffWorkerChip[];
+  }[] = [];
+
+  for (const chip of chips) {
+    const parentKey = chip.parentThreadId ?? '';
+    const groupKey = chip.parallelGroup ?? null;
+    const isActive = chip.state === 'reserved' || chip.state === 'sent';
+    const start = typeof chip.startedAt === 'number' && Number.isFinite(chip.startedAt)
+      ? chip.startedAt
+      : null;
+    const end = typeof chip.endedAt === 'number' && Number.isFinite(chip.endedAt)
+      ? chip.endedAt
+      : (isActive ? Number.POSITIVE_INFINITY : null);
+    const prev = columns.at(-1);
+
+    let joinPrev = false;
+    if (prev && prev.parentKey === parentKey) {
+      if (groupKey && prev.groupKey === groupKey) {
+        joinPrev = true;
+      } else if (start !== null && Number.isFinite(prev.maxEnd) && start < prev.maxEnd) {
+        joinPrev = true;
+      } else if (prev.maxEnd === Number.POSITIVE_INFINITY && isActive) {
+        joinPrev = true;
+      }
+    }
+
+    if (joinPrev && prev) {
+      prev.items.push(chip);
+      if (end !== null && end > prev.maxEnd) {
+        prev.maxEnd = end;
+      }
+    } else {
+      columns.push({
+        parentKey,
+        groupKey,
+        maxEnd: end ?? (start ?? Number.NEGATIVE_INFINITY),
+        items: [chip],
+      });
+    }
+  }
+
+  return columns.map(col => col.items);
 }

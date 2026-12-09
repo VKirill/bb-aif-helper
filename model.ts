@@ -287,11 +287,15 @@ export const handoffWorkerChipSchema = z.object({
   stage: z.string(),
   role: z.string(),
   threadId: z.string().nullable(),
+  parentThreadId: z.string().nullable().optional(),
   state: z.enum(['reserved', 'sent', 'completed', 'failed', 'cancelled']),
   modelLabel: z.string().nullable(),
   taskLabel: z.string().nullable(),
   round: z.number().int().nullable(),
   reason: z.string().nullable(),
+  startedAt: z.number().int().nullable().optional(),
+  endedAt: z.number().int().nullable().optional(),
+  parallelGroup: z.string().nullable().optional(),
 });
 export type HandoffWorkerChip = z.infer<typeof handoffWorkerChipSchema>;
 

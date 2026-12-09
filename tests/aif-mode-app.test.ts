@@ -638,7 +638,7 @@ test('NewThreadSetupCard offers install for existing unconfigured project and bo
     fireEvent.click(await existingSlot.findByRole('button', { name: 'Установить AI Factory' }));
     await waitFor(() => assert.equal(existingSlot.inspection.composer.submits.length, 1));
     assert.match(capturedInstall, /^@AI Factory /);
-    assert.match(capturedInstall, /ai-factory init --agents codex --skills all/);
+    assert.match(capturedInstall, /ai-factory init --agents claude,antigravity,codex --skills all --symlinks/);
     assert.equal(capturedInstallMentions.length, 1);
     assert.equal((capturedInstallMentions[0] as any).provider, 'aif-mode');
   } finally { existingSlot.lifecycle.unmount(); }

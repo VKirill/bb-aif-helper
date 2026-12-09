@@ -11,11 +11,21 @@ export type {
   AifProjectWorkflow,
 } from "../shared/projectConfig.js";
 
+const lastArtifactsLanguage = new Map<string, string>();
+
+export function getCachedArtifactsLanguage(projectRoot: string | null | undefined): string | null {
+  if (!projectRoot) return null;
+  return lastArtifactsLanguage.get(projectRoot) ?? null;
+}
+
 export async function getProjectConfig(projectRoot: string): Promise<AifProjectConfig> {
   const [raw, gitOverride] = await Promise.all([
     callHost("hwaGetProjectConfig", projectRoot, { projectRoot }),
     resolveGitOverride({ projectRoot }),
   ]);
+  if (raw.language?.artifacts) {
+    lastArtifactsLanguage.set(projectRoot, raw.language.artifacts);
+  }
   const hostGitOverride = toHostGitOverride(gitOverride);
   return {
     paths: raw.paths,
@@ -33,6 +43,7 @@ export async function getProjectConfig(projectRoot: string): Promise<AifProjectC
   };
 }
 
-export function clearProjectConfigCache(_projectRoot?: string): void {
-  // Host owns project config reading without server-side state.
+export function clearProjectConfigCache(projectRoot?: string): void {
+  if (projectRoot) lastArtifactsLanguage.delete(projectRoot);
+  else lastArtifactsLanguage.clear();
 }

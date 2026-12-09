@@ -4,7 +4,7 @@ import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_useThre
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
 import { CHECKER_ROLES, cleanRpcObject, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type HandoffBlockInfo, type HandoffRunView, type HandoffUiStatus, type HandoffWorkerChip, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
 import { GIT_SETTING_KEYS, HANDOFF_ROLE_KEYS, profileSchema, roleHelp, roleNames, type HandoffProfile, type HandoffRoleKey, type HandoffSelection, type HandoffSettings, type Research, type Scope } from './handoff-settings.ts';
-import { handoffBlockGuidance, handoffGrillingGuidance, type HandoffRecoveryAction } from './handoff-recovery-view.ts';
+import { groupWorkerChipsIntoColumns, handoffBlockGuidance, handoffGrillingGuidance, type HandoffRecoveryAction } from './handoff-recovery-view.ts';
 import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessHelp, type SkippableStepId } from './readiness.ts';
 import { parseReplyGate } from './gate.ts';
 import { checkHelp, rowActions, supplementaryChecks, toolHelp } from './check-actions.ts';
@@ -3221,15 +3221,20 @@ const handoffChipStageLabels: Record<string, string> = {
   'fast-fix': 'Правка плана',
   improver: 'Улучшение плана',
   implementer: 'Код',
+  'coder-worker': 'Кодер',
+  'research-worker': 'Разведчик',
+  'verify-worker': 'Верификация',
+  'review-worker': 'Ревью',
+  'sub-worker': 'Воркер',
   'implementer-rework': 'Код (доработка)',
   rework: 'Код (доработка)',
   implementer_checklist_sync: 'Синхронизация плана',
   verifier: 'Верификация',
   'verify-fix': 'Фикс верификации',
-  reviewer: 'Ревью кода',
-  'review-security': 'Аудит безопасности',
-  'security-sidecar': 'Аудит безопасности',
-  'review-gate': 'Проверка ревью',
+  reviewer: 'Ревью',
+  'review-security': 'Безопасность',
+  'security-sidecar': 'Безопасность',
+  'review-gate': 'Review Gate',
   commit: 'Коммит',
 };
 
@@ -3253,18 +3258,53 @@ function formatWorkerChipPresentation(
   const baseStage =
     handoffChipStageLabels[chip.stage]
     ?? (chip.role in roleNames ? roleNames[chip.role as HandoffRoleKey] : chip.stage || chip.role);
-  const sameStageCount = all.filter(c => c.stage === chip.stage && c.taskLabel === chip.taskLabel).length;
-  const roundNum = typeof chip.round === 'number' && chip.round > 0 ? chip.round : null;
-  const showRound = roundNum !== null && (roundNum > 1 || sameStageCount > 1);
-  const stageLabel = showRound ? `${baseStage} #${roundNum}` : baseStage;
-  const taskPart = chip.taskLabel && chip.taskLabel !== chip.stage && chip.taskLabel !== chip.role ? chip.taskLabel : null;
-  const label = [stageLabel, taskPart, chip.modelLabel].filter(Boolean).join(' · ');
+
+  let label: string;
+  if (chip.stage === 'coder-worker') {
+    const rawTask = chip.taskLabel?.trim() ?? '';
+    const numMatch = /^(?:Task\s+#?|#)?(\d+(?:\.\d+)*)\b/i.exec(rawTask);
+    if (numMatch) {
+      label = `${baseStage} #${numMatch[1]}`;
+    } else if (rawTask) {
+      label = `${baseStage} · ${rawTask}`;
+    } else {
+      const sameIdx = all.slice(0, index + 1).filter(c => c.stage === chip.stage && c.parentThreadId === chip.parentThreadId).length;
+      label = `${baseStage} #${sameIdx}`;
+    }
+  } else if (chip.stage === 'research-worker') {
+    const siblings = all.filter(c => c.stage === chip.stage && c.parentThreadId === chip.parentThreadId);
+    const sameIdx = all.slice(0, index + 1).filter(c => c.stage === chip.stage && c.parentThreadId === chip.parentThreadId).length;
+    label = siblings.length > 1 ? `${baseStage} #${sameIdx}` : baseStage;
+  } else {
+    const sameStage = all.filter(
+      c => c.stage === chip.stage && (c.parentThreadId ?? null) === (chip.parentThreadId ?? null),
+    );
+    const occurrence = all
+      .slice(0, index + 1)
+      .filter(c => c.stage === chip.stage && (c.parentThreadId ?? null) === (chip.parentThreadId ?? null)).length;
+    const taskPart = chip.taskLabel && chip.taskLabel !== chip.stage && chip.taskLabel !== chip.role
+      ? chip.taskLabel
+      : null;
+    if (sameStage.length > 1) {
+      label = `${baseStage} #${occurrence}`;
+    } else if (taskPart) {
+      label = `${baseStage} · ${taskPart}`;
+    } else {
+      label = baseStage;
+    }
+  }
+
+  const fullSummary = [
+    label,
+    chip.stage === 'research-worker' && chip.taskLabel ? chip.taskLabel : null,
+    chip.modelLabel,
+  ].filter(Boolean).join(' · ');
   const title = [
     chip.threadId ? `Открыть фоновый тред ${chip.threadId}` : 'Фоновый воркер',
-    label,
+    fullSummary,
+    chip.state === 'cancelled' ? 'отменён' : chip.state === 'failed' ? 'ошибка' : null,
     chip.reason ? `(${chip.reason})` : null,
   ].filter(Boolean).join(' · ');
-  void index;
   return { label, title };
 }
 
@@ -3678,42 +3718,53 @@ function HandoffRunCard() {
                 </div>
               )}
 
-              {run.activeWorkers.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {run.activeWorkers.map((w, i) => {
-                    const { label, title } = formatWorkerChipPresentation(w, i, run.activeWorkers);
-                    const dotClass = w.reason
-                      ? 'bg-amber-500'
-                      : 'animate-pulse bg-emerald-500 motion-reduce:animate-none';
-                    return w.threadId ? (
-                      <button
-                        key={w.attemptId}
-                        type="button"
-                        title={title}
-                        onClick={() => navigate.toThread(w.threadId!, { split: true })}
-                        className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border/80 bg-muted/50 px-2 py-1 text-left text-xs text-foreground transition-colors hover:bg-muted"
-                      >
-                        <span className={cn('inline-block size-1.5 shrink-0 rounded-full', dotClass)} aria-hidden="true" />
-                        <span className="truncate font-medium" title={label}>{label}</span>
-                        {w.reason && (
-                          <span className="truncate text-muted-foreground" title={w.reason}>· {w.reason}</span>
-                        )}
-                        <Icon name="ExternalLink" className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                      </button>
-                    ) : (
-                      <span
-                        key={w.attemptId}
-                        title={title}
-                        className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/60 bg-muted/40 px-2 py-1 text-xs text-muted-foreground"
-                      >
-                        <span className={cn('inline-block size-1.5 shrink-0 rounded-full', dotClass)} aria-hidden="true" />
-                        <span className="truncate" title={label}>{label}</span>
-                        {w.reason && <span className="truncate" title={w.reason}>· {w.reason}</span>}
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
+              {run.activeWorkers.length > 0 && (() => {
+                const activeColumns = groupWorkerChipsIntoColumns(run.activeWorkers);
+                return (
+                  <ol aria-label="Активные исполнители" className="m-0 flex list-none flex-wrap items-center gap-1.5 p-0">
+                    {activeColumns.map((col, colIdx) => (
+                      <Fragment key={`active-col:${col[0]?.attemptId ?? colIdx}`}>
+                        {colIdx > 0 && <span className="text-[11px] text-muted-foreground/45 select-none" aria-hidden="true">→</span>}
+                        <li className="flex min-w-0 max-w-full flex-col gap-1">
+                          {col.map((w) => {
+                            const flatIndex = run.activeWorkers.indexOf(w);
+                            const { label, title } = formatWorkerChipPresentation(w, flatIndex, run.activeWorkers);
+                            const dotClass = w.reason
+                              ? 'bg-amber-500'
+                              : 'animate-pulse bg-emerald-500 motion-reduce:animate-none';
+                            return w.threadId ? (
+                              <button
+                                key={w.attemptId}
+                                type="button"
+                                title={title}
+                                onClick={() => navigate.toThread(w.threadId!, { split: true })}
+                                className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border/80 bg-muted/50 px-2 py-1 text-left text-xs text-foreground transition-colors hover:bg-muted"
+                              >
+                                <span className={cn('inline-block size-1.5 shrink-0 rounded-full', dotClass)} aria-hidden="true" />
+                                <span className="truncate font-medium" title={label}>{label}</span>
+                                {w.reason && (
+                                  <span className="truncate text-muted-foreground" title={w.reason}>· {w.reason}</span>
+                                )}
+                                <Icon name="ExternalLink" className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                              </button>
+                            ) : (
+                              <span
+                                key={w.attemptId}
+                                title={title}
+                                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/60 bg-muted/40 px-2 py-1 text-xs text-muted-foreground"
+                              >
+                                <span className={cn('inline-block size-1.5 shrink-0 rounded-full', dotClass)} aria-hidden="true" />
+                                <span className="truncate" title={label}>{label}</span>
+                                {w.reason && <span className="truncate" title={w.reason}>· {w.reason}</span>}
+                              </span>
+                            );
+                          })}
+                        </li>
+                      </Fragment>
+                    ))}
+                  </ol>
+                );
+              })()}
 
               {run.status === 'plan_ready' && !run.autoMode && (
                 <div className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted/25 p-2">
@@ -4201,36 +4252,51 @@ function HandoffRunCard() {
                       <Icon name="ChevronRight" className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-open:rotate-90" aria-hidden="true" />
                       <span>Отчёты исполнителей · {run.completedSources.length}</span>
                     </summary>
-                    <ol aria-label="Хронология исполнителей" className="m-0 flex list-none flex-wrap items-center gap-1 pt-1.5 pl-5">
-                      {run.completedSources.map((s, i) => {
-                        const { label, title } = formatWorkerChipPresentation(s, i, run.completedSources);
-                        return (
-                          <Fragment key={`${s.attemptId}:${i}`}>
-                            {i > 0 && <span className="text-[11px] text-muted-foreground/45 select-none" aria-hidden="true">→</span>}
-                            <li className="min-w-0 max-w-full">
-                              {s.threadId ? (
-                                <button
-                                  type="button"
-                                  title={title}
-                                  onClick={() => navigate.toThread(s.threadId!, { split: true })}
-                                  className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-left text-[11px] font-medium text-foreground transition-colors hover:border-border hover:bg-muted"
-                                >
-                                  <span className="truncate" title={label}>{label}</span>
-                                  <Icon name="ExternalLink" className="size-2.5 shrink-0 text-muted-foreground/70" aria-hidden="true" />
-                                </button>
-                              ) : (
-                                <span
-                                  title={title}
-                                  className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/60 bg-muted/30 px-2 py-0.5 text-[11px] text-muted-foreground"
-                                >
-                                  <span className="truncate" title={label}>{label}</span>
-                                </span>
-                              )}
-                            </li>
-                          </Fragment>
-                        );
-                      })}
-                    </ol>
+                    {(() => {
+                      const historyColumns = groupWorkerChipsIntoColumns(run.completedSources);
+                      return (
+                        <ol aria-label="Хронология исполнителей" className="m-0 flex list-none flex-wrap items-center gap-1.5 pt-1.5 pl-5">
+                          {historyColumns.map((col, colIdx) => (
+                            <Fragment key={`hist-col:${col[0]?.attemptId ?? colIdx}`}>
+                              {colIdx > 0 && <span className="text-[11px] text-muted-foreground/45 select-none" aria-hidden="true">→</span>}
+                              <li className="flex min-w-0 max-w-full flex-col gap-1">
+                                {col.map((s) => {
+                                  const flatIndex = run.completedSources.indexOf(s);
+                                  const { label, title } = formatWorkerChipPresentation(s, flatIndex, run.completedSources);
+                                  const dotClass = s.state === 'failed'
+                                    ? 'bg-destructive/80'
+                                    : s.state === 'cancelled'
+                                      ? 'bg-muted-foreground/45'
+                                      : 'bg-emerald-500/75';
+                                  return s.threadId ? (
+                                    <button
+                                      key={s.attemptId}
+                                      type="button"
+                                      title={title}
+                                      onClick={() => navigate.toThread(s.threadId!, { split: true })}
+                                      className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-left text-[11px] font-medium text-foreground transition-colors hover:border-border hover:bg-muted"
+                                    >
+                                      <span className={cn('inline-block size-1.5 shrink-0 rounded-full', dotClass)} aria-hidden="true" />
+                                      <span className="truncate" title={label}>{label}</span>
+                                      <Icon name="ExternalLink" className="size-2.5 shrink-0 text-muted-foreground/70" aria-hidden="true" />
+                                    </button>
+                                  ) : (
+                                    <span
+                                      key={s.attemptId}
+                                      title={title}
+                                      className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/60 bg-muted/30 px-2 py-0.5 text-[11px] text-muted-foreground"
+                                    >
+                                      <span className={cn('inline-block size-1.5 shrink-0 rounded-full', dotClass)} aria-hidden="true" />
+                                      <span className="truncate" title={label}>{label}</span>
+                                    </span>
+                                  );
+                                })}
+                              </li>
+                            </Fragment>
+                          ))}
+                        </ol>
+                      );
+                    })()}
                   </details>
                 )}
                 <details className="group min-w-0">

@@ -59,7 +59,7 @@ export function basicActions(s: Snapshot): Action[] {
 export function basicPrompt(s: Snapshot, action: Action): string | null {
   if (!usesBasicWorkflow(s) || !action.id.startsWith('basic-')) return null;
   if (action.id === 'basic-install') {
-    const runtime = ['codex', 'codex-app', 'claude', 'cursor', 'opencode', 'gemini', 'devin', 'windsurf'].includes(s.runtime) ? s.runtime : null;
+    const runtime = ['codex', 'codex-app', 'claude', 'antigravity', 'cursor', 'opencode', 'gemini', 'devin', 'windsurf'].includes(s.runtime) ? s.runtime : null;
     return [
       `Пользователь выбрал установку AI Factory в текущем проекте. Контекст: ${JSON.stringify({ root: s.root, runtime: s.runtime, globalCli: s.versions.globalCli })}.`,
       'Сначала перечитай инструкции проекта, проверь текущую установку CLI, package manager и локальные изменения. Используй существующий CLI, если он уже доступен. Если CLI отсутствует, установи официальный ai-factory обычным менеджером установки; для npm — npm install -g ai-factory. Не заменяй linked/source установку и не создавай второй CLI.',
@@ -109,19 +109,35 @@ function aifInitAgentTarget(providerId?: string | null): string | null {
   const id = providerId.trim().toLowerCase();
   if (id === 'claude' || id === 'claude-code' || id.startsWith('claude-')) return 'claude';
   if (id === 'codex' || id === 'codex-app' || id.startsWith('codex-')) return 'codex';
+  if (id === 'acp-antigravity' || id === 'antigravity' || id === 'antigravity-pool' || id.startsWith('antigravity-')) return 'antigravity';
   if (id === 'cursor' || id === 'opencode' || id === 'gemini' || id === 'devin' || id === 'windsurf') return id;
-  if (id === 'acp-antigravity' || id === 'antigravity' || id === 'antigravity-pool' || id.startsWith('antigravity-') || id.startsWith('acp-')) return 'universal';
+  if (id.startsWith('acp-')) return 'universal';
   return null;
 }
 
+/**
+ * BB users switch freely between Claude, Antigravity, and Codex in the same project.
+ * Install the shared `.agents/skills` + `.claude/skills` (symlinked) + subagents for both
+ * `claude` and `antigravity`, plus any additional active provider target.
+ */
+function aifInitMultiProviderCommand(providerId?: string | null): string | null {
+  const agent = aifInitAgentTarget(providerId);
+  if (!agent) return null;
+  const targets = ['claude', 'antigravity'];
+  if (agent !== 'claude' && agent !== 'antigravity' && agent !== 'universal') {
+    targets.push(agent);
+  }
+  return `ai-factory init --agents ${targets.join(',')} --skills all --symlinks`;
+}
+
 export function preThreadInstallPrompt(options: { providerId?: string | null; isEmpty?: boolean; hasGit?: boolean; hasGitHead?: boolean } = {}): string {
-  const agent = aifInitAgentTarget(options.providerId);
+  const initCmd = aifInitMultiProviderCommand(options.providerId);
   return [
     'Пользователь выбрал установку AI Factory в текущем проекте/разделе до начала работы.',
     'Сначала перечитай инструкции проекта/рабочего пространства, проверь текущую установку CLI `ai-factory`, package manager и локальные изменения. Используй существующий CLI, если он уже доступен; если CLI отсутствует, установи официальный `ai-factory` обычным менеджером пакетов (для npm — `npm install -g ai-factory`). Не заменяй linked/source установку и не создавай второй CLI.',
     ...(options.hasGit === false ? ['Если в этой папке ещё нет Git-репозитория и она предназначена для нового проекта/раздела, выполни `git init` и добавь минимальный `.gitignore`.'] : []),
-    agent
-      ? `Выполни в корне рабочей папки \`ai-factory init --agents ${agent} --skills all\`. Сохрани существующие пользовательские файлы, не используй \`--force\` и не добавляй MCP/расширения без отдельного выбора.`
+    initCmd
+      ? `Выполни в корне рабочей папки \`${initCmd}\` (общие skills в \`.agents/skills\` с симлинками в \`.claude/skills\` и субагентами для провайдеров BB). Сохрани существующие пользовательские файлы, не используй \`--force\` и не добавляй MCP/расширения без отдельного выбора.`
       : 'Определи поддерживаемую AI Factory цель (`--agents ...`) для текущего провайдера; если соответствие неясно, уточни его у пользователя до `ai-factory init`. Не выбирай другой агент молча.',
     'Проверь созданный `.ai-factory.json`, версию и фактическое наличие skills.',
     options.isEmpty
@@ -132,7 +148,7 @@ export function preThreadInstallPrompt(options: { providerId?: string | null; is
 }
 
 export function preThreadBootstrapPlanPrompt(options: { idea: string; providerId?: string | null; hasGit?: boolean; hasGitHead?: boolean }): string {
-  const agent = aifInitAgentTarget(options.providerId);
+  const initCmd = aifInitMultiProviderCommand(options.providerId);
   const idea = options.idea.trim();
   return [
     'Пользователь начинает новый проект/раздел с нуля и выбрал инициализацию AI Factory с переходом к первому плану.',
@@ -140,7 +156,7 @@ export function preThreadBootstrapPlanPrompt(options: { idea: string; providerId
     options.hasGit === false
       ? '1. Инициализируй Git-репозиторий (`git init`) и создай базовый `.gitignore` под выбранный стек.'
       : '1. Проверь состояние Git в текущей папке (не трогай чужие файлы и незакоммиченные изменения).',
-    `2. Проверь наличие CLI \`ai-factory\` (если отсутствует — установи \`npm install -g ai-factory\`) и выполни ${agent ? `\`ai-factory init --agents ${agent} --skills all\`` : '`ai-factory init` для текущего провайдера'} без \`--force\`.`,
+    `2. Проверь наличие CLI \`ai-factory\` (если отсутствует — установи \`npm install -g ai-factory\`) и выполни ${initCmd ? `\`${initCmd}\`` : '`ai-factory init` для текущего провайдера'} без \`--force\`.`,
     '3. На основе описания задачи ниже сформируй стартовые `.ai-factory/DESCRIPTION.md` и `.ai-factory/ARCHITECTURE.md` (если для выбора стека или ключевых решений не хватает данных — сначала задай 3–5 коротких уточняющих вопросов и дождись ответа до создания плана).',
     options.hasGitHead === false
       ? '4. После инициализации сделай базовый начальный коммит (`chore: init project and AI Factory`), чтобы работали ветки, worktree и Handoff.'

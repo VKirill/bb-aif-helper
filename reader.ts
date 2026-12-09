@@ -347,17 +347,29 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     if ('fix_mode' in workflow && mode !== workflow.fix_mode) s.diagnostics.push('workflow.fix_mode некорректен; AI Factory использует ask.');
     if ('fix_patch' in workflow && typeof workflow.fix_patch !== 'boolean') s.diagnostics.push('workflow.fix_patch должен быть boolean; AI Factory использует true.');
   }
-  const normalizedRuntime = input.runtime === 'claude-code' ? 'claude' : input.runtime;
+  const normalizedRuntime =
+    input.runtime === 'claude-code'
+      ? 'claude'
+      : (input.runtime === 'acp-antigravity' || input.runtime === 'antigravity-pool' || input.runtime.startsWith('antigravity-'))
+        ? 'antigravity'
+        : input.runtime;
   let agent = installs.find((v: any) => v.id === normalizedRuntime);
   if (agent && input.runtime !== normalizedRuntime) s.runtime = normalizedRuntime;
-  // AI Factory can register the shared .agents/skills target as codex or universal,
-  // while BB exposes the same Codex installation as codex-app. Prefer exact IDs;
-  // never borrow another runtime's private skill directory.
-  if (!agent && ['codex', 'codex-app'].includes(input.runtime)) {
-    const sibling = input.runtime === 'codex-app' ? 'codex' : 'codex-app';
-    const shared = installs.filter((v: any) => [sibling, 'universal'].includes(v.id)
+  // AI Factory can register the shared .agents/skills target as codex, codex-app,
+  // antigravity, or universal. Prefer exact IDs; never borrow another runtime's
+  // private skill directory.
+  if (!agent && ['codex', 'codex-app', 'antigravity'].includes(normalizedRuntime)) {
+    const siblings = normalizedRuntime === 'codex-app'
+      ? ['codex', 'antigravity', 'universal']
+      : normalizedRuntime === 'codex'
+        ? ['codex-app', 'antigravity', 'universal']
+        : ['codex-app', 'universal', 'codex'];
+    const shared = installs.filter((v: any) => siblings.includes(v.id)
       && str(v.skillsDir)?.replaceAll('\\', '/') === '.agents/skills');
-    agent = shared.find((v: any) => v.id === sibling) ?? shared.find((v: any) => v.id === 'universal');
+    for (const candidateId of siblings) {
+      agent = shared.find((v: any) => v.id === candidateId);
+      if (agent) break;
+    }
     if (agent) s.diagnostics.push(`Для ${input.runtime} используется общая установка ${agent.id} в .agents/skills.`);
   }
   if (!agent && !input.providerSkills?.length && installs.length === 1) {
@@ -365,8 +377,11 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     if (input.providerSkills === undefined) s.runtime = String(agent.id);
     else s.diagnostics.push(`Для ${input.runtime} использованы проектные навыки из ${agent.id} (${str(agent.skillsDir) ?? '.ai-factory.json'}).`);
   }
-  if (!agent && !input.providerSkills?.length && input.runtime.startsWith('acp-') && installs.length > 1) {
-    agent = installs.find((v: any) => v.id === 'universal') ?? installs.find((v: any) => v.id === 'claude') ?? installs[0];
+  if (!agent && !input.providerSkills?.length && (input.runtime.startsWith('acp-') || normalizedRuntime === 'antigravity') && installs.length > 1) {
+    agent = installs.find((v: any) => v.id === 'antigravity')
+      ?? installs.find((v: any) => v.id === 'universal')
+      ?? installs.find((v: any) => v.id === 'claude')
+      ?? installs[0];
     if (agent) s.diagnostics.push(`Для ${input.runtime} использованы проектные навыки из ${agent.id} (${str(agent.skillsDir) ?? '.ai-factory.json'}).`);
   }
   if (!agent && s.configured && input.providerSkills?.length) {
