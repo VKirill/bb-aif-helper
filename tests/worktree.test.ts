@@ -2119,3 +2119,119 @@ test('rework round 9 regressions: a missing copy folder with an unreachable sour
   assert.equal(registered(r9Repo, copy.root), false);
   rmSync(copyAside, { recursive: true, force: true });
 });
+
+test('rework round 10 regressions: a source repository replaced by a new clone at the same path never authorizes removing a locked copy', async () => {
+  const { createHash } = await import('node:crypto');
+  const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
+  const norm = (p: string) => {
+    const resolved = path.resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const registered = (repoRoot: string, wtRoot: string) => sh(repoRoot, 'worktree', 'list', '--porcelain')
+    .split(/\r?\n/)
+    .filter(line => line.startsWith('worktree '))
+    .some(line => norm(line.slice('worktree '.length)) === norm(wtRoot));
+  const recordFileFor = (key: string) => path.join(worktreesRoot(), '.path-keys', `${createHash('sha256').update(key).digest('hex')}.json`);
+  const legacyDir = path.join(worktreesRoot(), '.legacy-cleanup');
+  const findLegacyRecord = (wtRoot: string) => existsSync(legacyDir)
+    ? readdirSync(legacyDir)
+      .map(name => path.join(legacyDir, name))
+      .find(file => (JSON.parse(readFileSync(file, 'utf8')) as { root?: string }).root === wtRoot)
+    : undefined;
+
+  const r10Repo = path.join(sandbox, 'r10-replaced-repo');
+  const r10Aside = path.join(sandbox, 'r10-replaced-repo-original');
+  const r10Clone = path.join(sandbox, 'r10-replaced-repo-clone');
+  mkdirSync(path.join(r10Repo, 'sub'), { recursive: true });
+  writeFileSync(path.join(r10Repo, 'sub', 'a.txt'), 'v1\n');
+  sh(r10Repo, 'init', '-q'); sh(r10Repo, 'add', '-A'); sh(r10Repo, 'commit', '-qm', 'c1');
+  const base = path.join(r10Repo, 'sub');
+  // The original repository moves away and a fresh clone takes its path: same `.git` path, another folder.
+  const replaceWithClone = () => {
+    renameSync(r10Repo, r10Aside);
+    execFileSync('git', ['clone', '-q', r10Aside, r10Repo]);
+  };
+  const restoreOriginal = () => {
+    renameSync(r10Repo, r10Clone);
+    renameSync(r10Aside, r10Repo);
+    rmSync(r10Clone, { recursive: true, force: true });
+  };
+
+  // 1. A locked pathKey copy that still has its `.git`: the new clone does not know it, so its silence is no permission.
+  const keyGit = 'pk-r10-replaced-with-git';
+  const withGit = await createWorktree({ basePath: base, name: 'r10-with-git', pathKey: keyGit });
+  const savedRecord = JSON.parse(readFileSync(recordFileFor(keyGit), 'utf8')) as { gitCommonDir?: string; gitCommonDirIdentity?: { dev?: string; ino?: string } };
+  assert.ok(savedRecord.gitCommonDir, 'the record saves the source git folder');
+  assert.ok(savedRecord.gitCommonDirIdentity?.dev && savedRecord.gitCommonDirIdentity?.ino, 'the record saves the identity of the source git folder');
+  sh(r10Repo, 'worktree', 'lock', '--reason', 'kept', withGit.root);
+  writeFileSync(path.join(withGit.root, 'sub', 'unsaved.txt'), 'keep-with-git\n');
+
+  // 2. A locked pathKey copy whose `.git` an earlier attempt already deleted.
+  const keyNoGit = 'pk-r10-replaced-without-git';
+  const noGit = await createWorktree({ basePath: base, name: 'r10-no-git', pathKey: keyNoGit });
+  sh(r10Repo, 'worktree', 'lock', '--reason', 'kept', noGit.root);
+  unlinkSync(path.join(noGit.root, '.git'));
+  writeFileSync(path.join(noGit.root, 'unsaved.txt'), 'keep-no-git\n');
+
+  // 3. A locked pathKey copy whose folder is already gone: the record must outlive the new clone's silence.
+  const keyGone = 'pk-r10-replaced-folder-gone';
+  const gone = await createWorktree({ basePath: base, name: 'r10-gone', pathKey: keyGone });
+  sh(r10Repo, 'worktree', 'lock', '--reason', 'kept', gone.root);
+  const goneAside = path.join(sandbox, 'r10-gone-aside');
+  renameSync(gone.root, goneAside);
+
+  // 4. A locked legacy { basePath, root } copy with a cleanup record left by a refused removal, `.git` deleted since.
+  const legacy = await createWorktree({ basePath: base, name: 'r10-legacy' });
+  sh(r10Repo, 'worktree', 'lock', '--reason', 'kept', legacy.root);
+  await assert.rejects(removeWorktree({ basePath: base, root: legacy.root }), /заблокирована в git/);
+  const legacyRecordFile = findLegacyRecord(legacy.root);
+  assert.ok(legacyRecordFile, 'a refused legacy removal saves its cleanup record');
+  const legacyRecord = JSON.parse(readFileSync(legacyRecordFile, 'utf8')) as { gitCommonDirIdentity?: unknown };
+  assert.ok(legacyRecord.gitCommonDirIdentity, 'the legacy cleanup record saves the identity of the source git folder');
+  unlinkSync(path.join(legacy.root, '.git'));
+  writeFileSync(path.join(legacy.root, 'unsaved.txt'), 'keep-legacy\n');
+
+  replaceWithClone();
+  assert.equal(existsSync(path.join(r10Repo, '.git')), true, 'the new clone has a .git folder at the saved path');
+  assert.equal(registered(r10Repo, withGit.root), false, 'the new clone knows nothing of the copies');
+
+  await assert.rejects(removeWorktree({ pathKey: keyGit }), /репозиторий заменён/);
+  assert.equal(text(path.join(withGit.root, 'sub', 'unsaved.txt')), 'keep-with-git\n', 'the copy with .git keeps its files');
+  assert.equal(existsSync(recordFileFor(keyGit)), true, 'its pathKey record stays');
+
+  await assert.rejects(removeWorktree({ pathKey: keyNoGit }), /репозиторий заменён/);
+  assert.equal(text(path.join(noGit.root, 'unsaved.txt')), 'keep-no-git\n', 'the copy without .git keeps its files');
+  assert.equal(existsSync(recordFileFor(keyNoGit)), true, 'its pathKey record stays');
+
+  await assert.rejects(removeWorktree({ pathKey: keyGone }), /репозиторий заменён/);
+  assert.equal(existsSync(recordFileFor(keyGone)), true, 'a record of a missing copy folder stays');
+
+  await assert.rejects(removeWorktree({ basePath: base, root: legacy.root }), /репозиторий заменён/);
+  assert.equal(text(path.join(legacy.root, 'unsaved.txt')), 'keep-legacy\n', 'the legacy copy keeps its files');
+  assert.equal(existsSync(legacyRecordFile), true, 'the legacy cleanup record stays');
+
+  // A retry with the same pathKey refuses to wipe the copy as well.
+  await assert.rejects(createWorktree({ basePath: base, name: 'r10-with-git', pathKey: keyGit }));
+  assert.equal(text(path.join(withGit.root, 'sub', 'unsaved.txt')), 'keep-with-git\n');
+
+  // The original repository comes back: its locks are still there and are respected, then cleanup goes through.
+  restoreOriginal();
+  renameSync(goneAside, gone.root);
+  for (const root of [withGit.root, noGit.root, gone.root, legacy.root]) {
+    assert.equal(registered(r10Repo, root), true, `the original repository still registers ${root}`);
+  }
+  await assert.rejects(removeWorktree({ pathKey: keyGit }), /заблокирована в git/);
+  for (const root of [withGit.root, noGit.root, gone.root, legacy.root]) {
+    sh(r10Repo, 'worktree', 'unlock', root);
+  }
+  assert.deepEqual(await removeWorktree({ pathKey: keyGit }), { removed: true });
+  assert.deepEqual(await removeWorktree({ pathKey: keyNoGit }), { removed: true });
+  assert.deepEqual(await removeWorktree({ pathKey: keyGone }), { removed: true });
+  assert.deepEqual(await removeWorktree({ basePath: base, root: legacy.root }), { removed: true });
+  for (const root of [withGit.root, noGit.root, gone.root, legacy.root]) {
+    assert.equal(existsSync(root), false, `${root} is removed`);
+    assert.equal(registered(r10Repo, root), false, `${root} is unregistered`);
+  }
+  for (const key of [keyGit, keyNoGit, keyGone]) assert.equal(existsSync(recordFileFor(key)), false);
+  assert.equal(existsSync(legacyRecordFile), false);
+});

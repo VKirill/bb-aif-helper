@@ -72,6 +72,8 @@ type LegacyCleanupRecord = {
   gitUnregistered: boolean;
   markerKey?: string;
   gitCommonDir?: string;
+  /** Identity of `gitCommonDir` when it was saved: a new clone at the same path has another one. */
+  gitCommonDirIdentity?: DirIdentity;
   gitAdminDir?: string;
 };
 
@@ -86,6 +88,8 @@ type PathKeyRecord = {
   legacyCleanup?: boolean;
   dirIdentity?: DirIdentity;
   gitCommonDir?: string;
+  /** Identity of `gitCommonDir` when it was saved: a new clone at the same path has another one. */
+  gitCommonDirIdentity?: DirIdentity;
   gitAdminDir?: string;
   name?: string;
   ref?: string | null;
@@ -245,6 +249,7 @@ async function readPathKeyRecord(pathKey: string): Promise<PathKeyRecord | null>
     (candidate.legacyCleanup !== undefined && typeof candidate.legacyCleanup !== 'boolean') ||
     (candidate.dirIdentity !== undefined && !isValidDirIdentity(candidate.dirIdentity)) ||
     (candidate.gitCommonDir !== undefined && (typeof candidate.gitCommonDir !== 'string' || !candidate.gitCommonDir)) ||
+    (candidate.gitCommonDirIdentity !== undefined && !isValidDirIdentity(candidate.gitCommonDirIdentity)) ||
     (candidate.gitAdminDir !== undefined && (typeof candidate.gitAdminDir !== 'string' || !candidate.gitAdminDir)) ||
     (candidate.name !== undefined && typeof candidate.name !== 'string') ||
     (candidate.ref !== undefined && candidate.ref !== null && typeof candidate.ref !== 'string') ||
@@ -264,6 +269,7 @@ async function readPathKeyRecord(pathKey: string): Promise<PathKeyRecord | null>
     ...(candidate.legacyCleanup !== undefined ? { legacyCleanup: candidate.legacyCleanup } : {}),
     ...(candidate.dirIdentity !== undefined ? { dirIdentity: candidate.dirIdentity } : {}),
     ...(candidate.gitCommonDir !== undefined ? { gitCommonDir: candidate.gitCommonDir } : {}),
+    ...(candidate.gitCommonDirIdentity !== undefined ? { gitCommonDirIdentity: candidate.gitCommonDirIdentity } : {}),
     ...(candidate.gitAdminDir !== undefined ? { gitAdminDir: candidate.gitAdminDir } : {}),
     ...(candidate.name !== undefined ? { name: candidate.name } : {}),
     ...(candidate.ref !== undefined ? { ref: candidate.ref } : {}),
@@ -344,6 +350,7 @@ async function readLegacyCleanupRecord(targetRoot: string): Promise<LegacyCleanu
     typeof candidate.gitUnregistered !== 'boolean' ||
     (candidate.markerKey !== undefined && typeof candidate.markerKey !== 'string') ||
     (candidate.gitCommonDir !== undefined && (typeof candidate.gitCommonDir !== 'string' || !candidate.gitCommonDir)) ||
+    (candidate.gitCommonDirIdentity !== undefined && !isValidDirIdentity(candidate.gitCommonDirIdentity)) ||
     (candidate.gitAdminDir !== undefined && (typeof candidate.gitAdminDir !== 'string' || !candidate.gitAdminDir))
   ) {
     throw new Error(`Повреждённая запись очистки ${file}: неверный формат метаданных`);
@@ -356,6 +363,7 @@ async function readLegacyCleanupRecord(targetRoot: string): Promise<LegacyCleanu
     gitUnregistered: candidate.gitUnregistered,
     ...(candidate.markerKey !== undefined ? { markerKey: candidate.markerKey } : {}),
     ...(candidate.gitCommonDir !== undefined ? { gitCommonDir: candidate.gitCommonDir } : {}),
+    ...(candidate.gitCommonDirIdentity !== undefined ? { gitCommonDirIdentity: candidate.gitCommonDirIdentity } : {}),
     ...(candidate.gitAdminDir !== undefined ? { gitAdminDir: candidate.gitAdminDir } : {}),
   };
 }
@@ -676,23 +684,51 @@ async function findRegisteredEntry(
   return null;
 }
 
+/** Reads the identity of a repository's shared git folder, saved next to its path in a cleanup record. */
+async function readGitCommonDirIdentity(common: string): Promise<DirIdentity> {
+  return readDirIdentity(await resolveCanonicalPath(common));
+}
+
+/**
+ * A repository moved away and replaced by a new clone at the same path keeps the path of its git folder but not the
+ * folder: the copy's registration and lock stay with the original, and the new clone knows nothing of them, so its
+ * silence is no permission to delete. When the record saved the folder's identity, any git folder about to answer for
+ * the copy must be that very folder; otherwise the copy and its record stay as they are.
+ */
+async function assertOriginalGitCommonDir(
+  common: string,
+  expected: DirIdentity | undefined,
+  targetRoot: string,
+): Promise<string> {
+  if (!expected) return common;
+  if (!(await matchesDirIdentity(common, expected))) {
+    throw new Error(
+      `Git-каталог ${common} не совпадает с сохранённым при создании копии ${targetRoot}: репозиторий заменён, копия и запись оставлены без изменений`,
+    );
+  }
+  return common;
+}
+
 async function resolveCommonDirForCheck(
   targetRoot: string,
   basePath?: string,
   savedGitCommonDir?: string,
   allowCopyGitFallback = true,
+  savedGitCommonDirIdentity?: DirIdentity,
 ): Promise<{ common: string; copyGitDir: string | null }> {
   // The git folder saved when the copy was made names the repository it was registered in; it wins over a section
   // folder that may since have been renamed or replaced, and over the mutable `.git` inside the copy.
   if (savedGitCommonDir && (await pathExistsLstat(savedGitCommonDir))) {
-    return { common: await resolveCanonicalPath(savedGitCommonDir), copyGitDir: null };
+    const common = await resolveCanonicalPath(savedGitCommonDir);
+    return { common: await assertOriginalGitCommonDir(common, savedGitCommonDirIdentity, targetRoot), copyGitDir: null };
   }
   if (basePath && (await pathExistsLstat(basePath))) {
     const common = await git(basePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
     if (!common) {
       throw new Error(`Не удалось определить общий git-каталог для ${basePath}`);
     }
-    return { common: await resolveCanonicalPath(common), copyGitDir: null };
+    const canonical = await resolveCanonicalPath(common);
+    return { common: await assertOriginalGitCommonDir(canonical, savedGitCommonDirIdentity, targetRoot), copyGitDir: null };
   }
   if (allowCopyGitFallback && (await hasGitEntry(targetRoot))) {
     const common = await git(targetRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
@@ -700,8 +736,9 @@ async function resolveCommonDirForCheck(
     if (!common) {
       throw new Error(`Не удалось определить общий git-каталог для ${targetRoot}`);
     }
+    const canonical = await resolveCanonicalPath(common);
     return {
-      common: await resolveCanonicalPath(common),
+      common: await assertOriginalGitCommonDir(canonical, savedGitCommonDirIdentity, targetRoot),
       copyGitDir: copyGitDir ? await resolveCanonicalPath(copyGitDir) : null,
     };
   }
@@ -713,12 +750,14 @@ async function isWorktreeRegisteredInBasePath(
   basePath: string | undefined,
   savedGitCommonDir?: string,
   allowCopyGitFallback = true,
+  savedGitCommonDirIdentity?: DirIdentity,
 ): Promise<boolean> {
   const { common } = await resolveCommonDirForCheck(
     targetRoot,
     basePath,
     savedGitCommonDir,
     allowCopyGitFallback,
+    savedGitCommonDirIdentity,
   );
   const entries = await listRegisteredWorktreesInGitDir({ flag: '--git-dir', dir: common });
   return (await findRegisteredEntry(entries, targetRoot)) !== null;
@@ -819,20 +858,31 @@ async function unregisterAfterRemoval(
   options: {
     basePath?: string;
     gitCommonDir?: string;
+    gitCommonDirIdentity?: DirIdentity;
     gitAdminDir?: string;
     hasRecord: boolean;
   },
 ): Promise<void> {
   if (options.gitCommonDir && (await pathExistsLstat(options.gitCommonDir))) {
-    await unregisterWorktreePath(await resolveCanonicalPath(options.gitCommonDir), targetRoot, options.gitAdminDir);
+    const common = await assertOriginalGitCommonDir(
+      await resolveCanonicalPath(options.gitCommonDir),
+      options.gitCommonDirIdentity,
+      targetRoot,
+    );
+    await unregisterWorktreePath(common, targetRoot, options.gitAdminDir);
     return;
   }
   if (options.basePath && (await pathExistsLstat(options.basePath))) {
-    const common = await git(options.basePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-    if (!common) {
+    const rawCommon = await git(options.basePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+    if (!rawCommon) {
       throw new Error(`Не удалось определить общий git-каталог для ${options.basePath}`);
     }
-    await unregisterWorktreePath(await resolveCanonicalPath(common), targetRoot, options.gitAdminDir);
+    const common = await assertOriginalGitCommonDir(
+      await resolveCanonicalPath(rawCommon),
+      options.gitCommonDirIdentity,
+      targetRoot,
+    );
+    await unregisterWorktreePath(common, targetRoot, options.gitAdminDir);
     return;
   }
   // Neither the saved git folder nor the section folder is reachable. A deleted repository and a disk that is only
@@ -879,13 +929,20 @@ async function isRegisteredLinkedWorktree(
   basePath?: string,
   savedGitCommonDir?: string,
   savedGitAdminDir?: string,
+  savedGitCommonDirIdentity?: DirIdentity,
 ): Promise<{
   registered: boolean;
   common: string | null;
   gitDir: string | null;
   locked: boolean;
 }> {
-  const { common, copyGitDir } = await resolveCommonDirForCheck(targetRoot, basePath, savedGitCommonDir);
+  const { common, copyGitDir } = await resolveCommonDirForCheck(
+    targetRoot,
+    basePath,
+    savedGitCommonDir,
+    true,
+    savedGitCommonDirIdentity,
+  );
   const entries = await listRegisteredWorktreesInGitDir({ flag: '--git-dir', dir: common });
   const match = await findRegisteredEntry(entries, targetRoot);
 
@@ -1391,6 +1448,7 @@ async function deleteExistingWorktree(
     expectedDirIdentity: DirIdentity;
     requireRegistered?: boolean;
     gitCommonDir?: string;
+    gitCommonDirIdentity?: DirIdentity;
     gitAdminDir?: string;
     allowUncheckedReserve?: boolean;
   },
@@ -1426,6 +1484,7 @@ async function deleteExistingWorktree(
     options.basePath,
     options.gitCommonDir,
     options.gitAdminDir,
+    options.gitCommonDirIdentity,
   );
   if (options.requireRegistered && !reg.registered) {
     throw new Error(`Копия ${targetRoot} не зарегистрирована как рабочая копия git`);
@@ -1633,6 +1692,7 @@ export async function createWorktree(input: {
       throw new Error(`Не удалось определить общий git-каталог для ${input.basePath}`);
     }
     const inputGitCommonDir = await resolveCanonicalPath(rawInputCommon);
+    const inputGitCommonDirIdentity = await readGitCommonDirIdentity(inputGitCommonDir);
     // `git` trims its answer; a section name may start with a space, so the prefix is read untrimmed.
     const prefix = (await run('git', ['-C', input.basePath, 'rev-parse', '--show-prefix'], { timeout: 120_000 })).stdout.replace(/\r?\n$/, '');
     const repoDir = repoDirForTop(top);
@@ -1651,13 +1711,22 @@ export async function createWorktree(input: {
           if (!existing.dirIdentity || !(await matchesDirIdentity(existing.root, existing.dirIdentity))) {
             throw new Error(`Копия ${existing.root} уже существует`);
           }
-          if (await isWorktreeRegisteredInBasePath(existing.root, existing.basePath, existing.gitCommonDir)) {
+          if (
+            await isWorktreeRegisteredInBasePath(
+              existing.root,
+              existing.basePath,
+              existing.gitCommonDir,
+              true,
+              existing.gitCommonDirIdentity,
+            )
+          ) {
             throw new Error(`Копия ${existing.root} всё ещё зарегистрирована в git`);
           }
           await removeDirectorySafely(existing.root, existing.dirIdentity);
           await unregisterAfterRemoval(existing.root, {
             basePath: existing.basePath,
             gitCommonDir: existing.gitCommonDir,
+            gitCommonDirIdentity: existing.gitCommonDirIdentity,
             gitAdminDir: existing.gitAdminDir,
             hasRecord: true,
           });
@@ -1710,15 +1779,27 @@ export async function createWorktree(input: {
               throw new Error(`Папка исполнителя ${existing.path} не совпадает с ожидаемым путём ${expectedExistingWorker}`);
             }
             const verifiedWorker = await assertWorkerPathInsideCopy(existing.root, expectedExistingWorker);
-            if (!(await isWorktreeRegisteredInBasePath(existing.root, existing.basePath, existing.gitCommonDir))) {
+            if (
+              !(await isWorktreeRegisteredInBasePath(
+                existing.root,
+                existing.basePath,
+                existing.gitCommonDir,
+                true,
+                existing.gitCommonDirIdentity,
+              ))
+            ) {
               throw new Error(`Копия ${existing.root} не зарегистрирована в исходном репозитории`);
             }
             if (!existing.ready) {
               let reusedCommonDir = existing.gitCommonDir;
+              let reusedCommonDirIdentity = existing.gitCommonDirIdentity;
               let reusedAdminDir = existing.gitAdminDir;
               if (!reusedCommonDir) {
                 const rawCommon = await git(existing.root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).catch(() => '');
                 if (rawCommon) reusedCommonDir = await resolveCanonicalPath(rawCommon);
+              }
+              if (reusedCommonDir && !reusedCommonDirIdentity) {
+                reusedCommonDirIdentity = await readGitCommonDirIdentity(reusedCommonDir);
               }
               if (!reusedAdminDir) {
                 const rawAdmin = await git(existing.root, ['rev-parse', '--path-format=absolute', '--git-dir']).catch(() => '');
@@ -1737,6 +1818,7 @@ export async function createWorktree(input: {
                 ready: true,
                 dirIdentity: existing.dirIdentity,
                 ...(reusedCommonDir ? { gitCommonDir: reusedCommonDir } : {}),
+                ...(reusedCommonDirIdentity ? { gitCommonDirIdentity: reusedCommonDirIdentity } : {}),
                 ...(reusedAdminDir ? { gitAdminDir: reusedAdminDir } : {}),
                 name: existing.name ?? input.name,
                 ref: existing.ref !== undefined ? existing.ref : (input.ref ?? null),
@@ -1771,6 +1853,7 @@ export async function createWorktree(input: {
               basePath: existing.basePath,
               expectedDirIdentity: existing.dirIdentity,
               gitCommonDir: existing.gitCommonDir,
+              gitCommonDirIdentity: existing.gitCommonDirIdentity,
               gitAdminDir: existing.gitAdminDir,
               allowUncheckedReserve: isUnstartedReserve,
             });
@@ -1780,6 +1863,7 @@ export async function createWorktree(input: {
             await unregisterAfterRemoval(existing.root, {
               basePath: existing.basePath,
               gitCommonDir: existing.gitCommonDir ?? deletedCommon ?? undefined,
+              gitCommonDirIdentity: existing.gitCommonDirIdentity,
               gitAdminDir: existing.gitAdminDir,
               hasRecord: true,
             });
@@ -1841,18 +1925,21 @@ export async function createWorktree(input: {
     // A copy that fails before completion is removed; if cleanup itself fails, keep the pathKey record
     // so a subsequent removeWorktree({ pathKey }) can retry, and surface the cleanup error.
     let createdGitCommonDir: string | undefined;
+    let createdGitCommonDirIdentity: DirIdentity | undefined;
     let createdGitAdminDir: string | undefined;
     const discard = async (): Promise<void> => {
       const deleted = await deleteExistingWorktree(root, {
         basePath: input.basePath,
         expectedDirIdentity: createdDirIdentity,
         gitCommonDir: createdGitCommonDir ?? inputGitCommonDir,
+        gitCommonDirIdentity: createdGitCommonDirIdentity ?? inputGitCommonDirIdentity,
         gitAdminDir: createdGitAdminDir,
         allowUncheckedReserve: !createdGitCommonDir,
       });
       await unregisterAfterRemoval(root, {
         basePath: input.basePath,
         gitCommonDir: createdGitCommonDir ?? deleted.common ?? inputGitCommonDir,
+        gitCommonDirIdentity: createdGitCommonDirIdentity ?? inputGitCommonDirIdentity,
         gitAdminDir: createdGitAdminDir,
         hasRecord: Boolean(pathKey),
       });
@@ -1889,6 +1976,7 @@ export async function createWorktree(input: {
           throw new Error(`Не удалось определить git-каталог копии ${root}`);
         }
         createdGitCommonDir = await resolveCanonicalPath(rawCommon);
+        createdGitCommonDirIdentity = await readGitCommonDirIdentity(createdGitCommonDir);
         createdGitAdminDir = await assertAdminDirChildOfCommon(createdGitCommonDir, rawAdmin);
         await writePathKeyRecord({
           pathKey,
@@ -1899,6 +1987,7 @@ export async function createWorktree(input: {
           ready: false,
           dirIdentity: createdDirIdentity,
           gitCommonDir: createdGitCommonDir,
+          gitCommonDirIdentity: createdGitCommonDirIdentity,
           gitAdminDir: createdGitAdminDir,
           name: input.name,
           ref: input.ref ?? null,
@@ -1925,6 +2014,7 @@ export async function createWorktree(input: {
           ready: true,
           dirIdentity: createdDirIdentity,
           ...(createdGitCommonDir ? { gitCommonDir: createdGitCommonDir } : {}),
+          ...(createdGitCommonDirIdentity ? { gitCommonDirIdentity: createdGitCommonDirIdentity } : {}),
           ...(createdGitAdminDir ? { gitAdminDir: createdGitAdminDir } : {}),
           name: input.name,
           ref: input.ref ?? null,
@@ -1986,6 +2076,7 @@ export async function removeWorktree(input: {
         await unregisterAfterRemoval(targetRoot, {
           basePath: targetBasePath,
           gitCommonDir: record?.gitCommonDir,
+          gitCommonDirIdentity: record?.gitCommonDirIdentity,
           gitAdminDir: record?.gitAdminDir,
           hasRecord: Boolean(record),
         });
@@ -1997,13 +2088,22 @@ export async function removeWorktree(input: {
         if (!record.dirIdentity || !(await matchesDirIdentity(targetRoot, record.dirIdentity))) {
           throw new Error(`Не удалось подтвердить принадлежность копии ${targetRoot}`);
         }
-        if (await isWorktreeRegisteredInBasePath(targetRoot, targetBasePath, record.gitCommonDir)) {
+        if (
+          await isWorktreeRegisteredInBasePath(
+            targetRoot,
+            targetBasePath,
+            record.gitCommonDir,
+            true,
+            record.gitCommonDirIdentity,
+          )
+        ) {
           throw new Error(`Копия ${targetRoot} всё ещё зарегистрирована в git`);
         }
         await removeDirectorySafely(targetRoot, record.dirIdentity);
         await unregisterAfterRemoval(targetRoot, {
           basePath: targetBasePath,
           gitCommonDir: record.gitCommonDir,
+          gitCommonDirIdentity: record.gitCommonDirIdentity,
           gitAdminDir: record.gitAdminDir,
           hasRecord: true,
         });
@@ -2019,12 +2119,15 @@ export async function removeWorktree(input: {
           targetRoot,
           targetBasePath,
           record.gitCommonDir,
+          true,
+          record.gitCommonDirIdentity,
         );
         if (!stillRegistered) {
           await removeDirectorySafely(targetRoot, record.dirIdentity);
           await unregisterAfterRemoval(targetRoot, {
             basePath: targetBasePath,
             gitCommonDir: record.gitCommonDir,
+            gitCommonDirIdentity: record.gitCommonDirIdentity,
             gitAdminDir: record.gitAdminDir,
             hasRecord: true,
           });
@@ -2036,11 +2139,13 @@ export async function removeWorktree(input: {
           expectedDirIdentity: record.dirIdentity,
           requireRegistered: true,
           gitCommonDir: record.gitCommonDir,
+          gitCommonDirIdentity: record.gitCommonDirIdentity,
           gitAdminDir: record.gitAdminDir,
         });
         await unregisterAfterRemoval(targetRoot, {
           basePath: targetBasePath,
           gitCommonDir: record.gitCommonDir ?? deleted.common ?? undefined,
+          gitCommonDirIdentity: record.gitCommonDirIdentity,
           gitAdminDir: record.gitAdminDir,
           hasRecord: true,
         });
@@ -2061,12 +2166,19 @@ export async function removeWorktree(input: {
           record?.dirIdentity &&
           hasAuthoritativeRepo &&
           (await matchesDirIdentity(targetRoot, record.dirIdentity)) &&
-          !(await isWorktreeRegisteredInBasePath(targetRoot, targetBasePath, record.gitCommonDir, false))
+          !(await isWorktreeRegisteredInBasePath(
+            targetRoot,
+            targetBasePath,
+            record.gitCommonDir,
+            false,
+            record.gitCommonDirIdentity,
+          ))
         ) {
           await removeDirectorySafely(targetRoot, record.dirIdentity);
           await unregisterAfterRemoval(targetRoot, {
             basePath: targetBasePath,
             gitCommonDir: record.gitCommonDir,
+            gitCommonDirIdentity: record.gitCommonDirIdentity,
             gitAdminDir: record.gitAdminDir,
             hasRecord: true,
           });
@@ -2119,6 +2231,7 @@ export async function removeWorktree(input: {
       }
 
       let legacyGitCommonDir: string | undefined;
+      let legacyGitCommonDirIdentity: DirIdentity | undefined;
       let legacyGitAdminDir: string | undefined;
       if (legacyOwned) {
         const legacyIdentity = await readDirIdentity(targetRoot);
@@ -2131,6 +2244,7 @@ export async function removeWorktree(input: {
           throw new Error(`Не удалось определить git-каталог копии ${targetRoot}`);
         }
         legacyGitCommonDir = await resolveCanonicalPath(rawCommon);
+        legacyGitCommonDirIdentity = await readGitCommonDirIdentity(legacyGitCommonDir);
         legacyGitAdminDir = await assertAdminDirChildOfCommon(legacyGitCommonDir, rawAdmin);
         await writePathKeyRecord({
           pathKey,
@@ -2142,6 +2256,7 @@ export async function removeWorktree(input: {
           legacyCleanup: true,
           dirIdentity: legacyIdentity,
           gitCommonDir: legacyGitCommonDir,
+          gitCommonDirIdentity: legacyGitCommonDirIdentity,
           gitAdminDir: legacyGitAdminDir,
         });
         confirmedIdentity = legacyIdentity;
@@ -2163,6 +2278,7 @@ export async function removeWorktree(input: {
         expectedDirIdentity: confirmedIdentity,
         requireRegistered: legacyOwned,
         gitCommonDir: legacyGitCommonDir ?? record?.gitCommonDir,
+        gitCommonDirIdentity: legacyGitCommonDirIdentity ?? record?.gitCommonDirIdentity,
         gitAdminDir: legacyGitAdminDir ?? record?.gitAdminDir,
         allowUncheckedReserve: isUnstartedReserve,
       });
@@ -2170,6 +2286,7 @@ export async function removeWorktree(input: {
         await unregisterAfterRemoval(targetRoot, {
           basePath: targetBasePath,
           gitCommonDir: legacyGitCommonDir ?? record?.gitCommonDir ?? deleted.common ?? undefined,
+          gitCommonDirIdentity: legacyGitCommonDirIdentity ?? record?.gitCommonDirIdentity,
           gitAdminDir: legacyGitAdminDir ?? record?.gitAdminDir,
           hasRecord: Boolean(record) || legacyOwned,
         });
@@ -2191,6 +2308,7 @@ export async function removeWorktree(input: {
       await unregisterAfterRemoval(targetRoot, {
         basePath: targetBasePath,
         gitCommonDir: legacyRecord?.gitCommonDir,
+        gitCommonDirIdentity: legacyRecord?.gitCommonDirIdentity,
         gitAdminDir: legacyRecord?.gitAdminDir,
         hasRecord: Boolean(legacyRecord),
       });
@@ -2210,6 +2328,7 @@ export async function removeWorktree(input: {
         targetBasePath,
         legacyRecord.gitCommonDir,
         legacyRecord.gitAdminDir,
+        legacyRecord.gitCommonDirIdentity,
       );
       if (reg.registered) {
         if (legacyRecord.gitUnregistered) {
@@ -2230,6 +2349,7 @@ export async function removeWorktree(input: {
           expectedDirIdentity: legacyRecord.dirIdentity,
           requireRegistered: true,
           gitCommonDir: legacyRecord.gitCommonDir,
+          gitCommonDirIdentity: legacyRecord.gitCommonDirIdentity,
           gitAdminDir: legacyRecord.gitAdminDir,
         });
       } else {
@@ -2238,6 +2358,7 @@ export async function removeWorktree(input: {
       await unregisterAfterRemoval(targetRoot, {
         basePath: targetBasePath,
         gitCommonDir: legacyRecord.gitCommonDir ?? reg.common ?? undefined,
+        gitCommonDirIdentity: legacyRecord.gitCommonDirIdentity,
         gitAdminDir: legacyRecord.gitAdminDir,
         hasRecord: true,
       });
@@ -2267,6 +2388,7 @@ export async function removeWorktree(input: {
       throw new Error(`Не удалось определить git-каталог копии ${targetRoot}`);
     }
     const legacyGitCommonDir = await resolveCanonicalPath(rawLegacyCommon);
+    const legacyGitCommonDirIdentity = await readGitCommonDirIdentity(legacyGitCommonDir);
     const legacyGitAdminDir = await assertAdminDirChildOfCommon(legacyGitCommonDir, rawLegacyAdmin);
     const newLegacyRecord: LegacyCleanupRecord = {
       root: targetRoot,
@@ -2274,6 +2396,7 @@ export async function removeWorktree(input: {
       dirIdentity: legacyIdentity,
       gitUnregistered: false,
       gitCommonDir: legacyGitCommonDir,
+      gitCommonDirIdentity: legacyGitCommonDirIdentity,
       gitAdminDir: legacyGitAdminDir,
       ...(markerKey ? { markerKey } : {}),
     };
@@ -2284,11 +2407,13 @@ export async function removeWorktree(input: {
       expectedDirIdentity: legacyIdentity,
       requireRegistered: true,
       gitCommonDir: legacyGitCommonDir,
+      gitCommonDirIdentity: legacyGitCommonDirIdentity,
       gitAdminDir: legacyGitAdminDir,
     });
     await unregisterAfterRemoval(targetRoot, {
       basePath: targetBasePath,
       gitCommonDir: legacyGitCommonDir,
+      gitCommonDirIdentity: legacyGitCommonDirIdentity,
       gitAdminDir: legacyGitAdminDir,
       hasRecord: true,
     });
