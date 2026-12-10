@@ -30,6 +30,7 @@ const DEFAULT_CONFIGURABLE_ENV: Readonly<Record<string, string>> = {
   AGENT_STAGE_RUN_TIMEOUT_MS: String(60 * 60 * 1000),
   AGENT_FIRST_ACTIVITY_TIMEOUT_MS: String(180 * 1000),
   AGENT_VERIFY_MAX_FIX_ATTEMPTS: "2",
+  AGENT_AUTO_REVIEW_STRATEGY: "closure_first",
   LOG_LEVEL: "debug",
 };
 

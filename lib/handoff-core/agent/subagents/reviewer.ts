@@ -119,11 +119,19 @@ or
 - none
 
 Rules:
-- Blocking Findings must list only issues that should block automatic completion for this review source.
-- Advisories are non-blocking suggestions or follow-ups.
+- Blocking Findings must list ONLY critical merge-blocking issues (data loss/corruption, security vulnerabilities, broken core user paths, or failing builds/tests/contracts).
+- Advisories are non-blocking suggestions, minor edge-case hardening, defensive polish, style, refactors, or follow-ups.
+- When Previous Findings Input is not "- none", include an entry in Previous Findings for EVERY listed ID (resolved or still_blocking), and do not repeat resolved items in Blocking Findings.
 - Reuse only IDs provided in the Previous Findings input below.
 - Do not add any headings before, between, or after these sections.
 - Do not use code fences.`;
+
+  const closureGuidance =
+    strategy === "closure_first" && reviewIteration > 1
+      ? `
+
+Closure-first rework check (iteration ${reviewIteration}): focus on verifying whether every item in Previous Findings Input is resolved and whether the rework introduced any critical regression. Do NOT promote prior Advisories or invent minor edge-case blockers if the previous findings are fixed.`
+      : "";
 
   const reviewPromptBase = `Review the implementation for this task:
 
@@ -141,7 +149,7 @@ Auto-review strategy: ${strategy}
 Review iteration: ${reviewIteration}
 
 Previous Findings Input:
-${reviewPreviousFindings}
+${reviewPreviousFindings}${closureGuidance}
 
 Review changed code for correctness, regression risks, performance, and maintainability.
 
@@ -160,7 +168,7 @@ Auto-review strategy: ${strategy}
 Review iteration: ${reviewIteration}
 
 Previous Findings Input:
-${securityPreviousFindings}
+${securityPreviousFindings}${closureGuidance}
 
 Focus on auth, validation, secrets, injection, and unsafe shell/file handling in changed code.
 

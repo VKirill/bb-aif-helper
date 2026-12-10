@@ -915,7 +915,7 @@ test('E2E Scenario 1: autoMode=true full pipeline (planning -> improve -> plan_r
   assert.ok(doneView.branchName?.startsWith('feature/'), `Expected feature/ branch, got ${doneView.branchName}`);
   assert.equal(runGit(repoDir, ['branch', '--show-current']), doneView.branchName);
 
-  // Verify exact sequence of coordinator stages including improve, plan-checker, verify remediation, and review
+  // Verify exact sequence of coordinator stages including improve, plan-checker, verify remediation, and structured review (no fallback review-gate call)
   const kinds = env.spawnedCalls.map((c) => c.workflowKind);
   assert.deepEqual(kinds, [
     'planner',
@@ -927,7 +927,6 @@ test('E2E Scenario 1: autoMode=true full pipeline (planning -> improve -> plan_r
     'verifier',
     'reviewer',
     'review-security',
-    'review-gate',
   ]);
 
   // Verify `.ai-factory/config.yaml` language.artifacts: ru + technical_terms: keep reached every worker prompt 1:1

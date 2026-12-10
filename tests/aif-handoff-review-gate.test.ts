@@ -596,7 +596,7 @@ test("evaluateReviewCommentsForAutoMode legacy fallback handles bullets, SUCCESS
 // ---------------------------------------------------------------------------
 
 test("handleAutoReviewGate returns null when autoMode is false or task is human-owned", async (t) => {
-  const { project } = setupReviewGateRuntimeEnv(t, []);
+  const { project, spawnedCalls } = setupReviewGateRuntimeEnv(t, []);
 
   const manualTask = await createTask({
     projectId: project.id,
@@ -633,7 +633,7 @@ test("handleAutoReviewGate returns null when autoMode is false or task is human-
 });
 
 test("handleAutoReviewGate handles accepted, rework_requested, and manual_review_required (max_iterations + new_blockers_after_rework + malformed fallback)", async (t) => {
-  const { project } = setupReviewGateRuntimeEnv(t, ["- Fallback blocker"]);
+  const { project, spawnedCalls } = setupReviewGateRuntimeEnv(t, ["- Fallback blocker"]);
 
   // 1. accepted (leads coordinator to transition review -> done)
   const acceptedTask = await createTask({
@@ -837,4 +837,72 @@ test("handleAutoReviewGate handles accepted, rework_requested, and manual_review
       "Handoff reason: malformed_review_output_fallback",
     ),
   );
+});
+
+test("parseStructuredReviewComments ignores nested headings inside Raw Code Review, Raw Security Audit, and Verification", async (t) => {
+  const { project, spawnedCalls } = setupReviewGateRuntimeEnv(t, []);
+  const task = await createTask({
+    projectId: project.id,
+    title: "Structured Roundtrip With Raw Headings",
+    description: "Desc",
+    autoMode: true,
+  });
+  assert.ok(task);
+
+  const rawCodeReview = [
+    "## Blocking Findings",
+    "- Export allows invalid XML characters",
+    "",
+    "## Advisories",
+    "- Consider caching parsed rows",
+    "",
+    "## Previous Findings",
+    "- none",
+  ].join("\n");
+  const rawSecurityAudit = [
+    "## Blocking Findings",
+    "- CSV import replaces invalid UTF-8 bytes silently",
+    "",
+    "## Advisories",
+    "- none",
+    "",
+    "## Previous Findings",
+    "- none",
+  ].join("\n");
+
+  const parsedCode = parseStructuredSidecarOutput(rawCodeReview, "code_review");
+  const parsedSec = parseStructuredSidecarOutput(rawSecurityAudit, "security_audit");
+  assert.ok(parsedCode);
+  assert.ok(parsedSec);
+
+  const combined =
+    buildStructuredReviewComments({
+      strategy: "closure_first",
+      iteration: 1,
+      codeReview: parsedCode,
+      securityAudit: parsedSec,
+      rawCodeReview,
+      rawSecurityAudit,
+    }) + "\n\n## Verification\n\n## Blocking Findings\n- Verification noise";
+
+  const parsed = parseStructuredReviewComments(combined);
+  assert.ok(parsed, "canonical sections must parse even when raw sidecar blocks repeat ## headings");
+  assert.equal(parsed.strategy, "closure_first");
+  assert.equal(parsed.iteration, 1);
+  assert.equal(parsed.blockingFindings.length, 2);
+  assert.equal(parsed.advisories.length, 1);
+  assert.deepEqual(parsed.previousFindings, []);
+
+  // Structured parsing succeeds without spawning a fallback review-gate call.
+  const gate = await evaluateReviewCommentsForAutoMode({
+    taskId: task.id,
+    projectRoot: project.rootPath,
+    reviewComments: combined,
+    strategy: "closure_first",
+    iteration: 1,
+    previousFindings: [],
+  });
+  assert.equal(gate.status, "request_changes");
+  assert.equal(gate.metrics.parserMode, "structured");
+  assert.equal(gate.blockingFindings.length, 2);
 });

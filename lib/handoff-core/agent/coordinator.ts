@@ -798,12 +798,16 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
     }
     clearTaskActiveRuntimeSelection(task.id);
     clearTaskRuntimeLimitSnapshot(task.id);
+    const preserveAutoReview =
+      (stage.label === "implementer" || stage.label === "verifier") &&
+      (successStatus === "verify" || successStatus === "review");
     updateTaskStatus(
       task.id,
       successStatus,
       {
         ...CLEAN_STATE_RESET,
-        reviewIterationCount: stage.label === "implementer" ? (task.reviewIterationCount ?? 0) : 0,
+        reviewIterationCount: preserveAutoReview ? (task.reviewIterationCount ?? 0) : 0,
+        autoReviewState: preserveAutoReview ? undefined : null,
       },
       { title: taskTitle, fromStatus: stage.inProgress },
     );

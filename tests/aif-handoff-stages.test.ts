@@ -14,8 +14,11 @@ import {
   createTaskComment,
   findTaskById,
   handoffTaskExecution,
+  listTaskComments,
   setTaskFields,
+  updateTaskStatus,
 } from "../lib/handoff-core/data/index.ts";
+import { pollAndProcess } from "../lib/handoff-core/agent/coordinator.ts";
 import {
   computePendingPlanLayers,
   computePlanLayers,
@@ -32,6 +35,10 @@ import {
 import { runImplementer } from "../lib/handoff-core/agent/subagents/implementer.ts";
 import { runVerifier } from "../lib/handoff-core/agent/subagents/verifier.ts";
 import { runReviewer } from "../lib/handoff-core/agent/subagents/reviewer.ts";
+import {
+  createAutoReviewFindingId,
+  parseStructuredReviewComments,
+} from "../lib/handoff-core/agent/reviewContract.ts";
 import { isBranchIsolationError } from "../lib/handoff-core/agent/gitBranch.ts";
 import {
   classifyStageError,
@@ -40,7 +47,11 @@ import {
 import { bindProject, initHandoffCoreDb } from "../lib/handoff-core/seam/bindings.ts";
 import type { BbRuntimeSdk } from "../lib/handoff-core/seam/bb-runtime-adapter.ts";
 import type { ThreadEventRow } from "../lib/handoff-core/seam/call-journal.ts";
-import { configureHandoffEnv, resetHandoffEnv } from "../lib/handoff-core/seam/env-source.ts";
+import {
+  configureHandoffEnv,
+  handoffEnvSource,
+  resetHandoffEnv,
+} from "../lib/handoff-core/seam/env-source.ts";
 import { setHandoffHostClient } from "../lib/handoff-core/seam/host-client.ts";
 import { hwaHandlers } from "../lib/handoff-core/seam/host-handlers.ts";
 import { setHandoffLogSink } from "../lib/handoff-core/seam/log-sink.ts";
@@ -1087,6 +1098,15 @@ test("runReviewer preserves existing Verification history and formats structured
       type: "ok",
       text: "## Blocking Findings\n- none\n\n## Advisories\n- none\n\n## Previous Findings\n- none",
     },
+    // Task 1b: rework iteration 2 responses
+    {
+      type: "ok",
+      text: "## Blocking Findings\n- none\n\n## Advisories\n- none\n\n## Previous Findings\n- none",
+    },
+    {
+      type: "ok",
+      text: "## Blocking Findings\n- none\n\n## Advisories\n- none\n\n## Previous Findings\n- none",
+    },
     // Task 2: unstructured fallback
     { type: "ok", text: "Review OK" },
     { type: "ok", text: "Security OK" },
@@ -1120,6 +1140,33 @@ test("runReviewer preserves existing Verification history and formats structured
   assert.ok(updatedStructured?.reviewComments?.includes("## Verification"));
   assert.ok(updatedStructured?.reviewComments?.includes("Verification passed with advisory"));
   assert.ok(updatedStructured?.reviewComments?.includes(verificationHistory));
+  const parsedStructured = parseStructuredReviewComments(updatedStructured?.reviewComments ?? null);
+  assert.ok(parsedStructured, "runReviewer structured output with Verification tail must parse cleanly");
+  assert.equal(parsedStructured.strategy, "closure_first");
+  assert.equal(parsedStructured.blockingFindings.length, 0);
+  assert.equal(parsedStructured.advisories.length, 1);
+
+  // Rework iteration (iteration 2) passes Previous Findings IDs and closure-first rework guidance
+  const prevId = createAutoReviewFindingId("code_review", "Fix null dereference");
+  const reworkTask = await createTask({
+    projectId: project.id,
+    title: "Rework Reviewer",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(reworkTask);
+  setTaskFields(reworkTask.id, {
+    implementationLog: "Fixed null dereference",
+    reviewIterationCount: 1,
+    autoReviewState: {
+      strategy: "closure_first",
+      iteration: 1,
+      findings: [{ id: prevId, source: "code_review", text: "Fix null dereference" }],
+    },
+  });
+  await runReviewer(reworkTask.id, projectRoot);
+  assert.ok(spawnedCalls[2]!.promptText.includes(`[${prevId}] Fix null dereference`));
+  assert.ok(spawnedCalls[2]!.promptText.includes("Closure-first rework check (iteration 2)"));
 
   // Unstructured sidecars fall back to legacy headings while still running both sidecars
   const legacyTask = await createTask({
@@ -1144,4 +1191,96 @@ test("runReviewer preserves existing Verification history and formats structured
   const updatedLegacy = findTaskById(legacyTask.id);
   assert.ok(updatedLegacy?.reviewComments?.includes("## Code Review\n\nReview OK"));
   assert.ok(updatedLegacy?.reviewComments?.includes("## Security Audit\n\nSecurity OK"));
+});
+
+test("coordinator preserves autoReviewState across implementing -> review rework and converges via structured closure_first gate", async (t) => {
+  assert.equal(handoffEnvSource().AGENT_AUTO_REVIEW_STRATEGY, "closure_first");
+
+  const prevBlocker = {
+    id: createAutoReviewFindingId("code_review", "Fix strict CSV raw check"),
+    source: "code_review" as const,
+    text: "Fix strict CSV raw check",
+  };
+
+  const { project, spawnedCalls } = setupStageEnv(t, [
+    // 1. implementer rework completes
+    { type: "ok", text: "Fixed strict CSV raw check and added regression tests." },
+    // 2. code reviewer marks previous blocker resolved and reports no new blockers
+    {
+      type: "ok",
+      text: [
+        "## Blocking Findings",
+        "- none",
+        "",
+        "## Advisories",
+        "- none",
+        "",
+        "## Previous Findings",
+        `- [${prevBlocker.id}] resolved | Verified raw category and tags before trim`,
+      ].join("\n"),
+    },
+    // 3. security auditor reports no findings
+    {
+      type: "ok",
+      text: [
+        "## Blocking Findings",
+        "- none",
+        "",
+        "## Advisories",
+        "- none",
+        "",
+        "## Previous Findings",
+        "- none",
+      ].join("\n"),
+    },
+  ]);
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Rework Preserves AutoReviewState",
+    description: "Desc",
+    autoMode: true,
+    skipReview: false,
+    useSubagents: false,
+    runPostVerify: false,
+  });
+  assert.ok(task);
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "implementing", {
+    plan: "# Plan\n- [x] Fix strict CSV raw check",
+    reworkRequested: true,
+    reviewIterationCount: 1,
+    maxReviewIterations: 3,
+    autoReviewState: {
+      strategy: "closure_first",
+      iteration: 1,
+      findings: [prevBlocker],
+    },
+  });
+
+  await pollAndProcess();
+  const afterPoll = findTaskById(task.id);
+  assert.ok(afterPoll);
+  assert.equal(afterPoll.status, "done");
+  assert.equal(afterPoll.autoReviewState, null);
+  assert.equal(spawnedCalls.length, 3, "implementer + reviewer + security only (0 fallback review-gate)");
+  assert.ok(
+    spawnedCalls[1]!.promptText.includes(`[${prevBlocker.id}] ${prevBlocker.text}`),
+    "reviewer must receive persisted Previous Findings ID after implementer finishes",
+  );
+  assert.ok(
+    spawnedCalls[1]!.promptText.includes("Closure-first rework check (iteration 2)"),
+    "reviewer must receive closure-first rework instruction on iteration 2",
+  );
+  const comments = listTaskComments(task.id);
+  assert.ok(comments.some((c) => c.message.includes("Parser mode: structured")));
+  assert.ok(comments.some((c) => c.message.includes("Outcome: success")));
 });
