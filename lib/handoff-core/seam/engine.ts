@@ -21,6 +21,7 @@ import {
   createInitialCallReducerState,
   ensureRuntimeJournalTables,
   getRuntimeCallById,
+  hasCompletedCallsForAttempt,
   listActiveCallsForTask,
   listInFlightCalls,
   reduceCallEvents,
@@ -193,6 +194,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
   let stopped = false;
   let scheduler: PollScheduler | null = null;
   let tickChain: Promise<unknown> = Promise.resolve();
+  const engineShutdownController = new AbortController();
   const settledListeners = new Map<string, Set<(outcome?: string) => void>>();
 
   const subscribeThreadSettled = (
@@ -240,6 +242,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     retryDecisionWaitMs: deps.retryDecisionWaitMs,
     retryDecisionGraceMs: deps.retryDecisionGraceMs,
     subscribeThreadSettled,
+    engineShutdownSignal: engineShutdownController.signal,
     now: nowFn,
   });
 
@@ -277,17 +280,25 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
       .run();
   };
 
-  const releaseOrphanedTaskBarrierIfIdle = (taskId: string): void => {
+  const releaseOrphanedTaskBarrierIfIdle = (
+    taskId: string,
+    options?: { preserveStageAttemptId?: string | null },
+  ): void => {
     if (!taskId || taskId === "standalone") return;
     if (getActiveStageAbortController(taskId) !== null) return;
     if (listActiveCallsForTask(sqlite, taskId).length > 0) return;
 
+    const patch: { lockedBy: null; lockedUntil: null; stageAttemptId?: string | null } = {
+      lockedBy: null,
+      lockedUntil: null,
+    };
+    if (options?.preserveStageAttemptId !== undefined) {
+      patch.stageAttemptId = options.preserveStageAttemptId;
+    }
+
     getDb()
       .update(tasks)
-      .set({
-        lockedBy: null,
-        lockedUntil: null,
-      })
+      .set(patch)
       .where(and(eq(tasks.id, taskId)))
       .run();
   };
@@ -362,7 +373,11 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             blockInfoJson: JSON.stringify(blockInfo),
             now: nowIso,
           });
-          releaseOrphanedTaskBarrierIfIdle(call.taskId);
+          releaseOrphanedTaskBarrierIfIdle(call.taskId, {
+            preserveStageAttemptId: hasCompletedCallsForAttempt(sqlite, call.stageAttemptId)
+              ? call.stageAttemptId
+              : null,
+          });
           summary.failedDispatchUnknown += 1;
           writeHandoffLog("warn", LOG_PREFIX, "Marked unlocated dispatch_unknown call as failed for retry", {
             callId: call.callId,
@@ -493,7 +508,9 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             cursorSeq: reducerState.cursorSeq,
             now: nowIso,
           });
-          releaseOrphanedTaskBarrierIfIdle(call.taskId);
+          releaseOrphanedTaskBarrierIfIdle(call.taskId, {
+            preserveStageAttemptId: call.stageAttemptId,
+          });
           summary.settledOrphaned += 1;
           writeHandoffLog("info", LOG_PREFIX, "Recovered completed orphaned runtime call", {
             callId: call.callId,
@@ -543,7 +560,11 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             blockInfoJson: JSON.stringify(blockInfo),
             now: nowIso,
           });
-          releaseOrphanedTaskBarrierIfIdle(call.taskId);
+          releaseOrphanedTaskBarrierIfIdle(call.taskId, {
+            preserveStageAttemptId: hasCompletedCallsForAttempt(sqlite, call.stageAttemptId)
+              ? call.stageAttemptId
+              : null,
+          });
           summary.settledOrphaned += 1;
           continue;
         }
@@ -607,6 +628,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
   const notifyThreadSettled = (event: { threadId: string; outcome?: string }): void => {
     if (stopped || !event.threadId) return;
     const listeners = settledListeners.get(event.threadId);
+    const hasActiveObserver = Boolean(listeners && listeners.size > 0);
     const hasStopPending = Boolean(
       sqlite
         .prepare("SELECT 1 FROM aifh_runtime_calls WHERE bb_thread_id = ? AND state = 'stop_pending' LIMIT 1")
@@ -615,12 +637,18 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           .prepare("SELECT 1 FROM aifh_thread_intake WHERE parent_thread_id = ? AND state = 'stopping' LIMIT 1")
           .get(event.threadId),
     );
-    if ((listeners && listeners.size > 0) || hasStopPending) {
+    const hasOrphanedRunning = !hasActiveObserver && Boolean(
+      sqlite
+        .prepare("SELECT 1 FROM aifh_runtime_calls WHERE bb_thread_id = ? AND state = 'running' LIMIT 1")
+        .get(event.threadId),
+    );
+    if (hasActiveObserver || hasStopPending || hasOrphanedRunning) {
       writeHandoffLog("debug", LOG_PREFIX, "Processed experimental_thread.settled wake", {
         threadId: event.threadId,
         outcome: event.outcome ?? null,
         activeObservers: listeners?.size ?? 0,
         hasStopPending,
+        hasOrphanedRunning,
       });
     }
     if (listeners) {
@@ -632,7 +660,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         }
       }
     }
-    if (hasStopPending) {
+    if (hasStopPending || hasOrphanedRunning) {
       void wake("experimental_thread.settled");
     }
   };
@@ -642,9 +670,23 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     stopped = true;
     scheduler?.stop();
     scheduler = null;
+    if (!engineShutdownController.signal.aborted) {
+      engineShutdownController.abort(new Error("handoff_engine_stopped"));
+    }
+    // Wait briefly for in-flight observers & subagentQuery finally blocks (clearing heartbeat timers)
+    // to unwind cleanly before BB closes the plugin's SQLite connection.
+    await Promise.race([
+      tickChain.catch(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+    ]);
     settledListeners.clear();
+    setBbRuntimeAdapterDeps(null);
     setHandoffRuntimeSettingsResolver(null);
-    flushAllActivityQueues();
+    try {
+      flushAllActivityQueues();
+    } catch {
+      // SQLite may already be closing during plugin dispose
+    }
     writeHandoffLog("info", LOG_PREFIX, "Stopped handoff coordinator engine", {
       coordinatorId: COORDINATOR_ID,
     });
