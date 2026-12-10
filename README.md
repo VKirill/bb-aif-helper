@@ -2,7 +2,7 @@
 
 **Постоянная панель, автоматический цикл Handoff, контроль планов и проверок AI Factory / AIFHub — прямо в чате BB.**
 
-![Версия](https://img.shields.io/badge/версия-0.8.39-18181b)
+![Версия](https://img.shields.io/badge/версия-0.8.40-18181b)
 ![BB](https://img.shields.io/badge/BB-%E2%89%A5%200.51-2563eb)
 ![Plugin SDK](https://img.shields.io/badge/Plugin%20SDK-%E2%89%A5%200.6.216-0f766e)
 ![Интерфейс](https://img.shields.io/badge/%D0%B8%D0%BD%D1%82%D0%B5%D1%80%D1%84%D0%B5%D0%B9%D1%81-%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9-475569)
