@@ -1533,13 +1533,13 @@ test('«Другие команды» in the tab offers roadmap and archive with
 });
 
 function delegView(patch: {
-  children?: any[]; defaults?: any; appliedDefaults?: string | null;
-  verify?: any; review?: any; checkersEnabled?: { verify: boolean; review: boolean };
+  children?: any[]; defaults?: any; handoffDefaults?: any; appliedDefaults?: string | null;
+  providers?: any[]; verify?: any; review?: any; checkersEnabled?: { verify: boolean; review: boolean };
 } = {}) {
   return { choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' },
     verify: { mode: 'self' }, review: { mode: 'self' }, checkersEnabled: { verify: true, review: true },
     configured: true, foreign: null, error: null, providers: [{ id: 'codex', name: 'Codex' }],
-    children: [], defaults: null, appliedDefaults: null, ...patch };
+    children: [], defaults: null, handoffDefaults: null, appliedDefaults: null, ...patch };
 }
 
 test('the panel tab splits navigation and settings between current work and one-time configuration', async () => {
@@ -2125,12 +2125,61 @@ test('Settings tab shows «Заданы» on populated «По умолчанию
     await slot.findByText('Режим запоминается для проекта или раздела и подставляется в новые треды.');
     slot.getByText('Модель для выполнения задач плана (/aif-implement)');
     slot.getByText('Модели для веб- и код-разведки (/aif-plan, /aif-scout)');
-    slot.getByText('Модели по умолчанию для новых проектов');
+    slot.getByText('Модели и настройки Handoff для новых проектов');
     slot.getByText('Проценты вероятности на кнопках-подсказках');
 
     fireEvent.click(hintsBtn);
     assert.equal(hintsBtn.getAttribute('aria-pressed'), 'false');
     assert.equal(slot.queryByText('Модель для выполнения задач плана (/aif-implement)'), null);
+  } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
+});
+
+test('DefaultsSection displays saved Handoff defaults and enables Apply/Clear even without AI Factory role defaults', async () => {
+  const tab = app.tabs.find(t => t.id === 'workflow')!;
+  const s = data();
+  const slot = renderSlot(tab as any, { threadId: 'thr_hoff_defaults', environment: { id: 'env_hoff_defaults' } }, {
+    rpc: {
+      status: () => s,
+      delegation: () => delegView({
+        defaults: null,
+        handoffDefaults: {
+          planner: { providerId: 'codex', model: 'gpt-6.2-pro', reasoningLevel: 'high', serviceTier: null },
+          fixerModel: { providerId: 'devin', model: 'swe-2-1-medium', reasoningLevel: 'max', serviceTier: null },
+          explore: true,
+          autoReworkDelayMinutes: 5,
+        },
+        providers: [
+          { id: 'codex', name: 'Codex' },
+          { id: 'devin', name: 'Devin' },
+        ],
+      }),
+      workflowMode: () => ({
+        projectId: 'proj_test', mode: 'aif', scopeKey: 'project:proj_test',
+        scopeLevel: 'project', scopeLabel: 'demo', inherited: false, projectMode: 'aif',
+      }),
+      handoffSettings: () => ({
+        effective: { ...DEFAULT_HANDOFF_SETTINGS },
+        overrides: {},
+        inheritedVerify: 'normal',
+        inheritedGit: { ...DEFAULT_PROJECT_GIT },
+        gitInherited: true,
+        issues: [],
+        permissions: { canEditRoles: true, canEditPlanMode: true, canEditCycle: true, lockReason: null },
+      }),
+      chipScoring: () => scoringView(),
+    },
+  });
+  try {
+    fireEvent.click(await slot.findByRole('tab', { name: /Настройки/ }));
+    const defaultsRow = await slot.findByRole('button', { name: /По умолчанию.*Заданы/ });
+    fireEvent.click(defaultsRow);
+    await slot.findByText(/Планировщик — Codex · gpt-6\.2-pro · high/);
+    slot.getByText(/Фиксер 1-го уровня \(L1\) — Devin · swe-2-1-medium · max/);
+    slot.getByText(/Исследование: вкл · Автодоработка: 5 мин/);
+    const applyBtn = slot.getByRole('button', { name: 'Применить к этому проекту' }) as HTMLButtonElement;
+    const clearBtn = slot.getByRole('button', { name: 'Очистить' }) as HTMLButtonElement;
+    assert.equal(applyBtn.disabled, false);
+    assert.equal(clearBtn.disabled, false);
   } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
 });
 

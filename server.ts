@@ -704,6 +704,20 @@ export default async function plugin(bb: BbPluginApi) {
       };
       return !readLocalVersions(versionKey) || dirty?.key === versionKey ? serial(`local-versions:${versionKey}`, collect) : collect();
     }, fresh || checkUpdates);
+    // When AI Factory is newly installed in a folder, auto-apply saved defaults once (AI Factory roles + Handoff profile)
+    // without requiring the owner to open the "Исполнители" settings panel manually.
+    if (
+      snapshot.configured &&
+      snapshot.profile !== 'invalid' &&
+      environment.path &&
+      !hasActiveHandoffRunOnCheckout(db, environment.hostId, environment.path) &&
+      !(await bb.storage.kv.get(appliedDefaultsKey(environment)))
+    ) {
+      await autoApplyDefaults(input.threadId).catch(error => {
+        bb.log.warn(`aif-chat: status defaults auto-apply failed thread=${input.threadId}: ${error instanceof Error ? error.message : String(error)}`);
+        return null;
+      });
+    }
     // After installation, basic plans remain files but are not AI Factory plans.
     // Release only our managed selection, never reinterpret it as a native plan.
     if (snapshot.configured && isBasicPlanPath(target)) {
@@ -1047,12 +1061,15 @@ export default async function plugin(bb: BbPluginApi) {
       target.threadId ? listAllThreads({ parentThreadId: target.threadId }, { label: 'delegationView' }).catch(() => []) : Promise.resolve([]),
       readCheckerToggle(environment),
     ]);
+    const rawGlobalHandoff = readStoredProfile(db, 'global', ['']);
+    const handoffDefaults = Object.keys(rawGlobalHandoff).length > 0 ? rawGlobalHandoff : null;
     const state = overlayDelegationPendingSync(rawState, readPendingDelegationSync(db, environment.hostId, environment.path));
     return { ...state,
       providers: providers.filter(p => p.available).map(p => ({ id: p.id, name: p.displayName })),
       children: await Promise.all(children.map(async c => ({ id: c.id, title: c.title ?? null, status: c.status, providerId: c.providerId ?? null, updatedAt: String(c.updatedAt), worktree: c.environmentIsWorktree === true,
         ...await childModelFor(c, state) }))),
       defaults: defaults.success ? defaults.data : null,
+      handoffDefaults,
       appliedDefaults: null,
       checkersEnabled };
   }
@@ -1099,30 +1116,67 @@ export default async function plugin(bb: BbPluginApi) {
     const root = environment.path;
     const hostId = environment.hostId;
     const activeRun = hasActiveHandoffRunOnCheckout(db, hostId, root);
+    const { projectId, scopeKey } = await resolveHandoffScopeKey(targetInput);
     let touchedThreadIds: string[] = [];
     if (action === 'clear') {
       await bb.storage.kv.delete('delegation-defaults');
+      writeStoredProfile(db, 'global', '', {});
     } else if (action === 'from-project') {
       const rawState = await host.call('delegation', { root, ...(activeRun ? { readOnly: true } : {}) }, { hostId });
       const state = overlayDelegationPendingSync(rawState, readPendingDelegationSync(db, hostId, root));
       const defaults: DelegationDefaults = { implement: state.choice, research: state.research, research2: state.research2, research3: state.research3, verify: state.verify, review: state.review };
-      if (DELEGATION_ROLES.every(role => defaults[role].mode === 'self')) throw new Error('В этом проекте у всех ролей «Этот агент» — брать нечего.');
-      await bb.storage.kv.set('delegation-defaults', defaults);
+      const hasDelegation = DELEGATION_ROLES.some(role => defaults[role].mode === 'bb');
+      const projectHandoff = readStoredProfile(db, 'project', [scopeKey, projectId]);
+      const handoffSnapshot: Record<string, unknown> = { ...projectHandoff };
+      for (const role of DELEGATION_ROLES) {
+        const mapped = DELEGATION_TO_HANDOFF_ROLE[role];
+        if (!mapped || handoffSnapshot[mapped] !== undefined) continue;
+        const choice = defaults[role];
+        if (choice.mode === 'bb') {
+          handoffSnapshot[mapped] = {
+            providerId: choice.providerId,
+            model: choice.model,
+            reasoningLevel: choice.reasoning ?? null,
+            serviceTier: choice.tier ?? null,
+          };
+        }
+      }
+      const hasHandoff = Object.keys(handoffSnapshot).length > 0;
+      if (!hasDelegation && !hasHandoff) {
+        throw new Error('В этом проекте у всех ролей «Этот агент» и нет настроек Handoff — брать нечего.');
+      }
+      if (hasDelegation) await bb.storage.kv.set('delegation-defaults', defaults);
+      else await bb.storage.kv.delete('delegation-defaults');
+      writeStoredProfile(db, 'global', '', handoffSnapshot as HandoffProfile);
     } else {
       const parsed = delegationDefaultsSchema.safeParse(await bb.storage.kv.get<DelegationDefaults>('delegation-defaults'));
-      if (!parsed.success) throw new Error('Модели по умолчанию не заданы.');
-      const rawState = await host.call('delegation', { root, ...(activeRun ? { readOnly: true } : {}) }, { hostId });
-      const state = overlayDelegationPendingSync(rawState, readPendingDelegationSync(db, hostId, root));
-      const updates: PendingDelegationPayload = {};
-      for (const role of DELEGATION_ROLES) {
-        if (role === 'implement' && state.foreign) continue;
-        updates[role] = parsed.data[role];
+      const globalHandoff = readStoredProfile(db, 'global', ['']);
+      const hasDelegationDefaults = parsed.success && DELEGATION_ROLES.some(role => parsed.data[role].mode === 'bb');
+      const hasHandoffDefaults = Object.keys(globalHandoff).length > 0;
+      if (!hasDelegationDefaults && !hasHandoffDefaults) throw new Error('Модели и настройки по умолчанию не заданы.');
+      if (hasDelegationDefaults) {
+        const rawState = await host.call('delegation', { root, ...(activeRun ? { readOnly: true } : {}) }, { hostId });
+        const state = overlayDelegationPendingSync(rawState, readPendingDelegationSync(db, hostId, root));
+        const updates: PendingDelegationPayload = {};
+        for (const role of DELEGATION_ROLES) {
+          if (role === 'implement' && state.foreign) continue;
+          updates[role] = parsed.data[role];
+        }
+        const syncedThreads = await syncProjectProfileForDelegation(targetInput, updates);
+        touchedThreadIds = [...new Set([...touchedThreadIds, ...syncedThreads])];
+        if (activeRun) {
+          upsertPendingDelegationSync(db, hostId, root, updates);
+        } else {
+          await applyDefaults(root, hostId, parsed.data, state.foreign);
+        }
       }
-      touchedThreadIds = await syncProjectProfileForDelegation(targetInput, updates);
-      if (activeRun) {
-        upsertPendingDelegationSync(db, hostId, root, updates);
-      } else {
-        await applyDefaults(root, hostId, parsed.data, state.foreign);
+      if (hasHandoffDefaults) {
+        const currentProjectProfile = readStoredProfile(db, 'project', [scopeKey, projectId]);
+        writeStoredProfile(db, 'project', scopeKey, { ...currentProjectProfile, ...globalHandoff } as HandoffProfile);
+        const changedHandoffRoles = HANDOFF_ROLE_KEYS.filter(key => key in globalHandoff);
+        if (changedHandoffRoles.length > 0) {
+          touchedThreadIds = [...new Set([...touchedThreadIds, ...clearPausedTaskRoleOverridesForProject(db, projectId, changedHandoffRoles)])];
+        }
       }
     }
     if (action !== 'clear') await markApplied(environment);
@@ -1159,27 +1213,56 @@ export default async function plugin(bb: BbPluginApi) {
     const hostId = environment.hostId;
     return serial(`defaults-apply:${hostId}:${root}`, async () => {
       const parsed = delegationDefaultsSchema.safeParse(await bb.storage.kv.get<DelegationDefaults>('delegation-defaults'));
-      if (!parsed.success || !DELEGATION_ROLES.some(role => parsed.data[role].mode === 'bb')) return null;
+      const globalHandoff = readStoredProfile(db, 'global', ['']);
+      const hasDelegationDefaults = parsed.success && DELEGATION_ROLES.some(role => parsed.data[role].mode === 'bb');
+      const hasHandoffDefaults = Object.keys(globalHandoff).length > 0;
+      if (!hasDelegationDefaults && !hasHandoffDefaults) return null;
       if (await bb.storage.kv.get(appliedDefaultsKey(environment))) return null;
       const state = await host.call('delegation', { root }, { hostId });
-      if (!state.configured || state.error !== null
-        || !DELEGATION_ROLES.every(role => (role === 'implement' ? state.choice : state[role]).mode === 'self')) return null;
-      let roles: DelegationRole[];
-      try {
-        roles = await applyDefaults(root, hostId, parsed.data, state.foreign);
-      } catch (error) {
-        bb.log.warn(`aif-chat: delegation defaults auto-apply failed target=${target.threadId ?? target.projectId}: ${error instanceof Error ? error.message : String(error)}`);
-        return null;
+      if (!state.configured || state.error !== null) return null;
+      const delegationUntouched = DELEGATION_ROLES.every(role => (role === 'implement' ? state.choice : state[role]).mode === 'self');
+      if (!delegationUntouched) return null;
+      const { projectId, scopeKey } = await resolveHandoffScopeKey(targetInput);
+      const existingProjectHandoff = readStoredProfile(db, 'project', [scopeKey, projectId]);
+      const handoffUntouched = Object.keys(existingProjectHandoff).length === 0;
+      const shouldApplyDelegation = hasDelegationDefaults;
+      const shouldApplyHandoff = hasHandoffDefaults && handoffUntouched;
+      if (!shouldApplyDelegation && !shouldApplyHandoff) return null;
+      let roles: DelegationRole[] = [];
+      if (shouldApplyDelegation) {
+        try {
+          roles = await applyDefaults(root, hostId, parsed.data, state.foreign);
+        } catch (error) {
+          bb.log.warn(`aif-chat: delegation defaults auto-apply failed target=${target.threadId ?? target.projectId}: ${error instanceof Error ? error.message : String(error)}`);
+          return null;
+        }
+        const updates: PendingDelegationPayload = {};
+        for (const role of roles) {
+          updates[role] = parsed.data[role];
+        }
+        await syncProjectProfileForDelegation(targetInput, updates);
+      }
+      if (shouldApplyHandoff) {
+        const syncedProjectHandoff = readStoredProfile(db, 'project', [scopeKey, projectId]);
+        writeStoredProfile(db, 'project', scopeKey, { ...syncedProjectHandoff, ...globalHandoff } as HandoffProfile);
       }
       await markApplied(environment);
-      bb.log.info(`aif-chat: delegation defaults auto-applied target=${target.threadId ?? target.projectId} roles=${roles.join(',')}`);
+      bb.log.info(`aif-chat: delegation defaults auto-applied target=${target.threadId ?? target.projectId} roles=${roles.join(',')} handoff=${shouldApplyHandoff}`);
       if (target.threadId) cache.invalidate(key => !!watchers.get(key)?.has(target.threadId!));
       else invalidateRoot(hostId, root);
-      bb.rpc.experimental_invalidate([projectTag(target.projectId), ...(target.threadId ? [threadTag(target.threadId)] : [])]);
-      const parts = roles.flatMap(role => {
-        const choice = parsed.data[role];
-        return choice.mode === 'bb' ? [`${ROLE_NAMES[role]} — ${modelSpec(choice)}`] : [];
-      });
+      bb.rpc.experimental_invalidate(['handoff-settings', projectTag(target.projectId), ...(target.threadId ? [threadTag(target.threadId)] : [])]);
+      const parts = parsed.success
+        ? roles.flatMap(role => {
+            const choice = parsed.data[role];
+            return choice.mode === 'bb' ? [`${ROLE_NAMES[role]} — ${modelSpec(choice)}`] : [];
+          })
+        : [];
+      if (shouldApplyHandoff && parts.length > 0) {
+        return `Применены модели по умолчанию: ${parts.join(', ')} и настройки Handoff`;
+      }
+      if (shouldApplyHandoff) {
+        return 'Применены настройки Handoff по умолчанию';
+      }
       return `Применены модели по умолчанию: ${parts.join(', ')}`;
     });
   }
@@ -1986,6 +2069,16 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function armOpenThreadHandoff(threadId: string) {
     const { thread, environment } = await context(threadId);
+    if (
+      environment.path &&
+      !hasActiveHandoffRunOnCheckout(db, environment.hostId, environment.path) &&
+      !(await bb.storage.kv.get(appliedDefaultsKey(environment)))
+    ) {
+      await autoApplyDefaults(threadId).catch(error => {
+        bb.log.warn(`aif-chat: handoff arm defaults auto-apply failed thread=${threadId}: ${error instanceof Error ? error.message : String(error)}`);
+        return null;
+      });
+    }
     const bundle = await readHandoffSettingsBundle({ threadId, scope: 'task' }).catch(() => null);
     const effective = bundle?.effective ?? resolveEffectiveSettings({});
     await handoffCore.threadBridge.enable({
@@ -2730,6 +2823,15 @@ export default async function plugin(bb: BbPluginApi) {
           }
         }
 
+        if (
+          !hasActiveHandoffRunOnCheckout(db, environment.hostId, rootPath) &&
+          !(await bb.storage.kv.get(appliedDefaultsKey(environment)))
+        ) {
+          await autoApplyDefaults(input.threadId).catch(error => {
+            bb.log.warn(`aif-chat: handoff launch defaults auto-apply failed thread=${input.threadId}: ${error instanceof Error ? error.message : String(error)}`);
+            return null;
+          });
+        }
         const bundle = await readHandoffSettingsBundle({ threadId: input.threadId, scope: 'task' }).catch(() => null);
         const effective = bundle?.effective ?? resolveEffectiveSettings({});
         const fallbackTitle = cleanPlanPath.split('/').pop()?.replace(/\.md$/i, '') || 'Handoff plan';
