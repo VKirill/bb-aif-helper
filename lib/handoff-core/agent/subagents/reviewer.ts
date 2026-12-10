@@ -3,7 +3,10 @@ import { createRuntimeWorkflowSpec, type RuntimeWorkflowSpec } from "@aif/runtim
 import { getEnv, logger, formatAttachmentsForPrompt } from "@aif/shared";
 import { assertCurrentBranch, restorePersistedBranch } from "../gitBranch.js";
 import { logActivity } from "../hooks.js";
-import { resolveReviewSettingsOverride } from "../../seam/settings-overlay.js";
+import {
+  resolveEffectiveAutoReviewStrategy,
+  resolveReviewSettingsOverride,
+} from "../../seam/settings-overlay.js";
 import { executeSubagentQuery, startHeartbeat } from "../subagentQuery.js";
 import {
   buildStructuredReviewComments,
@@ -81,9 +84,15 @@ export async function runReviewer(taskId: string, projectRoot: string): Promise<
   const sidecarBudget = project?.reviewSidecarMaxBudgetUsd ?? null;
   const useSubagents = task.useSubagents;
   const reviewSettings = await resolveReviewSettingsOverride(taskId);
-  const strategy = reviewSettings?.reviewStrategy ?? env.AGENT_AUTO_REVIEW_STRATEGY;
-  const runSecurityAudit = reviewSettings?.runSecurityAudit ?? true;
   const reviewIteration = (task.reviewIterationCount ?? 0) + 1;
+  const maxIterations = task.maxReviewIterations ?? env.AGENT_MAX_REVIEW_ITERATIONS;
+  const strategy = resolveEffectiveAutoReviewStrategy(
+    reviewSettings?.reviewStrategy,
+    env.AGENT_AUTO_REVIEW_STRATEGY,
+    reviewIteration,
+    maxIterations,
+  );
+  const runSecurityAudit = reviewSettings?.runSecurityAudit ?? true;
   const previousFindings = task.autoReviewState?.findings ?? [];
   const reviewPreviousFindingState = previousFindings.filter((finding) =>
     ["code_review", "review_gate"].includes(finding.source),

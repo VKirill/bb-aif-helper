@@ -1161,6 +1161,10 @@ test('Handoff settings Checks section edits reviewStrategy and runSecurityAudit 
       ...DEFAULT_HANDOFF_SETTINGS,
       reviewStrategy: 'closure_first',
       runSecurityAudit: true,
+      fixerStrongModel: { providerId: 'pi', model: 'openai-codex/gpt-6.2-astra', reasoningLevel: 'high', serviceTier: null },
+      verifyMaxFixAttempts: 3,
+      fixEscalateAfter: 3,
+      maxReviewIterations: 3,
     },
   });
 
@@ -1218,10 +1222,27 @@ test('Handoff settings Checks section edits reviewStrategy and runSecurityAudit 
     const cycle = within(await slot.findByRole('region', { name: 'Цикл Handoff' }));
 
     fireEvent.click(await cycle.findByRole('button', { name: /^Параметры цикла/ }));
+
+    // L1->L2 threshold warning appears when fixerStrongModel is set and fixEscalateAfter >= verify/review caps
+    fireEvent.click(await cycle.findByRole('button', { name: /^Исправления/ }));
+    assert.ok(cycle.getByText(/Фиксер L2 не успеет включиться в основном цикле/));
+    const escalateGuideBtn = cycle.getByRole('button', { name: 'Справка: Попыток L1 до L2' });
+    assert.equal(escalateGuideBtn.getAttribute('aria-expanded'), 'false');
+    fireEvent.click(escalateGuideBtn);
+    assert.equal(escalateGuideBtn.getAttribute('aria-expanded'), 'true');
+    assert.ok(cycle.getByText(/Показывает, после какой попытки внутри общего лимита/));
+
     fireEvent.click(await cycle.findByRole('button', { name: /^Проверки/ }));
     const strategyGroup = within(cycle.getByRole('group', { name: 'Режим повторного ревью' }));
     assert.ok(strategyGroup.getByRole('button', { name: 'Сначала закрытие' }));
-    fireEvent.click(strategyGroup.getByRole('button', { name: 'Полный пересмотр' }));
+    assert.ok(strategyGroup.getByRole('button', { name: 'Поиск → закрытие' }));
+    fireEvent.click(strategyGroup.getByRole('button', { name: 'Поиск → закрытие' }));
+    assert.ok(cycle.getByText(/Круги 1–2 ищут ошибки и чинят их/));
+
+    // Expandable guide on security audit explains when to enable vs skip
+    const secGuideBtn = cycle.getByRole('button', { name: 'Справка: Аудит безопасности (/aif-security-checklist)' });
+    fireEvent.click(secGuideBtn);
+    assert.ok(cycle.getByText(/Для публичных сайтов, серверов, API/));
 
     // Security model picker is visible while audit is enabled
     assert.ok(cycle.getByRole('button', { name: 'Аудитор безопасности' }));
@@ -1233,7 +1254,7 @@ test('Handoff settings Checks section edits reviewStrategy and runSecurityAudit 
     fireEvent.click(cycle.getByRole('button', { name: 'Сохранить' }));
     await waitFor(() => assert.equal(settingsCalls.length, 1));
     assert.deepEqual(settingsCalls[0].patch, {
-      reviewStrategy: 'full_re_review',
+      reviewStrategy: 'search_then_close',
       runSecurityAudit: false,
     });
     assertAllRpcCallsClean(slot);

@@ -6,7 +6,10 @@
 import { createTaskComment, findTaskById } from "@aif/data";
 import { getEnv, logger, type AutoReviewState } from "@aif/shared";
 import { logActivity } from "./hooks.js";
-import { resolveReviewSettingsOverride } from "../seam/settings-overlay.js";
+import {
+  resolveEffectiveAutoReviewStrategy,
+  resolveReviewSettingsOverride,
+} from "../seam/settings-overlay.js";
 import {
   evaluateReviewCommentsForAutoMode,
   type ReviewGateManualHandoffReason,
@@ -132,7 +135,12 @@ export async function handleAutoReviewGate(
   );
 
   const reviewSettings = await resolveReviewSettingsOverride(input.taskId);
-  const strategy = reviewSettings?.reviewStrategy ?? env.AGENT_AUTO_REVIEW_STRATEGY;
+  const strategy = resolveEffectiveAutoReviewStrategy(
+    reviewSettings?.reviewStrategy,
+    env.AGENT_AUTO_REVIEW_STRATEGY,
+    currentIteration,
+    maxIterations,
+  );
 
   const reviewGate = await evaluateReviewCommentsForAutoMode({
     taskId: input.taskId,

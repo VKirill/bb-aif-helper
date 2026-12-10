@@ -1387,3 +1387,89 @@ test("runReviewer and handleAutoReviewGate honor per-task runSecurityAudit=false
   assert.equal(fullReviewGate.metrics.strategy, "full_re_review");
   assert.equal(fullReviewGate.metrics.parserMode, "structured");
 });
+
+test("search_then_close runs full_re_review on rounds 1..N-1 and switches to closure_first on final round N", async (t) => {
+  const prev1 = createAutoReviewFindingId("code_review", "Bug from round 1");
+  const prev2 = createAutoReviewFindingId("code_review", "Bug from round 2");
+  const { project, projectRoot, spawnedCalls } = setupStageEnv(t, [
+    // Round 2 of 3 (2 < 3 -> full_re_review): old bug resolved, new bug discovered -> triggers rework_requested
+    {
+      type: "ok",
+      text: [
+        "## Blocking Findings",
+        "- Bug from round 2",
+        "",
+        "## Advisories",
+        "- none",
+        "",
+        "## Previous Findings",
+        `- [${prev1}] resolved | Fixed round 1 bug`,
+      ].join("\n"),
+    },
+    // Round 3 of 3 (3 >= 3 -> closure_first): round 2 bug resolved, no new blockers -> accepted -> done
+    {
+      type: "ok",
+      text: [
+        "## Blocking Findings",
+        "- none",
+        "",
+        "## Advisories",
+        "- Minor edge-case hardening",
+        "",
+        "## Previous Findings",
+        `- [${prev2}] resolved | Fixed round 2 bug`,
+      ].join("\n"),
+    },
+  ]);
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+
+  setHandoffRuntimeSettingsResolver({
+    resolveReviewSettings: () => ({ reviewStrategy: "search_then_close", runSecurityAudit: false }),
+  });
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Search Then Close Task",
+    description: "Desc",
+    autoMode: true,
+    skipReview: false,
+    useSubagents: false,
+  });
+  assert.ok(task);
+
+  // Round 2 of 3: full_re_review active
+  setTaskFields(task.id, {
+    reviewIterationCount: 1,
+    maxReviewIterations: 3,
+    autoReviewState: {
+      strategy: "full_re_review",
+      iteration: 1,
+      findings: [{ id: prev1, source: "code_review", text: "Bug from round 1" }],
+    },
+  });
+  await runReviewer(task.id, projectRoot);
+  assert.ok(spawnedCalls[0]!.promptText.includes("Auto-review strategy: full_re_review"));
+  const round2Gate = await handleAutoReviewGate({ taskId: task.id, projectRoot });
+  assert.ok(round2Gate);
+  assert.equal(round2Gate.status, "rework_requested");
+  assert.equal(round2Gate.metrics.strategy, "full_re_review");
+  assert.equal(round2Gate.metrics.parserMode, "structured");
+
+  // Round 3 of 3: automatically switches to closure_first
+  setTaskFields(task.id, {
+    reviewIterationCount: 2,
+    maxReviewIterations: 3,
+    autoReviewState: round2Gate.autoReviewState,
+  });
+  await runReviewer(task.id, projectRoot);
+  assert.ok(spawnedCalls[1]!.promptText.includes("Auto-review strategy: closure_first"));
+  assert.ok(spawnedCalls[1]!.promptText.includes("Closure-first rework check (iteration 3)"));
+  const round3Gate = await handleAutoReviewGate({ taskId: task.id, projectRoot });
+  assert.ok(round3Gate);
+  assert.equal(round3Gate.status, "accepted");
+  assert.equal(round3Gate.metrics.strategy, "closure_first");
+  assert.equal(round3Gate.metrics.parserMode, "structured");
+});

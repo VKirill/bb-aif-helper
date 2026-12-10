@@ -1,14 +1,17 @@
 --- a/packages/agent/src/subagents/reviewer.ts
 +++ lib/handoff-core/agent/subagents/reviewer.ts
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,10 @@
  import { getEnv, logger, formatAttachmentsForPrompt } from "@aif/shared";
  import { assertCurrentBranch, restorePersistedBranch } from "../gitBranch.js";
  import { logActivity } from "../hooks.js";
-+import { resolveReviewSettingsOverride } from "../../seam/settings-overlay.js";
++import {
++  resolveEffectiveAutoReviewStrategy,
++  resolveReviewSettingsOverride,
++} from "../../seam/settings-overlay.js";
  import { executeSubagentQuery, startHeartbeat } from "../subagentQuery.js";
  import {
    buildStructuredReviewComments,
-@@ -68,7 +69,7 @@
+@@ -68,7 +72,7 @@
    // Reviewer must diff against the task's feature branch — not whatever HEAD
    // happens to be. Same mandatory-restore contract as implementer/plan-checker.
    if (task.branchName && !task.isFix) {
@@ -17,18 +20,25 @@
        projectRoot,
        taskId,
        persistedBranchName: task.branchName,
-@@ -79,7 +80,9 @@
+@@ -79,8 +83,16 @@
    const project = findProjectById(task.projectId);
    const sidecarBudget = project?.reviewSidecarMaxBudgetUsd ?? null;
    const useSubagents = task.useSubagents;
 -  const strategy = env.AGENT_AUTO_REVIEW_STRATEGY;
 +  const reviewSettings = await resolveReviewSettingsOverride(taskId);
-+  const strategy = reviewSettings?.reviewStrategy ?? env.AGENT_AUTO_REVIEW_STRATEGY;
-+  const runSecurityAudit = reviewSettings?.runSecurityAudit ?? true;
    const reviewIteration = (task.reviewIterationCount ?? 0) + 1;
++  const maxIterations = task.maxReviewIterations ?? env.AGENT_MAX_REVIEW_ITERATIONS;
++  const strategy = resolveEffectiveAutoReviewStrategy(
++    reviewSettings?.reviewStrategy,
++    env.AGENT_AUTO_REVIEW_STRATEGY,
++    reviewIteration,
++    maxIterations,
++  );
++  const runSecurityAudit = reviewSettings?.runSecurityAudit ?? true;
    const previousFindings = task.autoReviewState?.findings ?? [];
    const reviewPreviousFindingState = previousFindings.filter((finding) =>
-@@ -119,12 +122,20 @@
+     ["code_review", "review_gate"].includes(finding.source),
+@@ -119,12 +131,20 @@
  - none
  
  Rules:
@@ -51,7 +61,7 @@
    const reviewPromptBase = `Review the implementation for this task:
  
  ${scopeConstraint}
-@@ -141,7 +152,7 @@
+@@ -141,7 +161,7 @@
  Review iteration: ${reviewIteration}
  
  Previous Findings Input:
@@ -60,7 +70,7 @@
  
  Review changed code for correctness, regression risks, performance, and maintainability.
  
-@@ -160,7 +171,7 @@
+@@ -160,7 +180,7 @@
  Review iteration: ${reviewIteration}
  
  Previous Findings Input:
@@ -69,7 +79,7 @@
  
  Focus on auth, validation, secrets, injection, and unsafe shell/file handling in changed code.
  
-@@ -200,7 +211,19 @@
+@@ -200,7 +220,19 @@
      let reviewResult = "";
      let securityResult = "";
      try {
@@ -90,7 +100,7 @@
          [reviewResult, securityResult] = await Promise.all([
            runSidecar(
              reviewPrompt,
-@@ -255,21 +278,23 @@
+@@ -255,21 +287,23 @@
  
      // Post-run drift check: review sidecars must not have switched HEAD.
      if (task.branchName && !task.isFix) {
@@ -121,7 +131,7 @@
  
      const combinedReview =
        parsedReview && parsedSecurity
-@@ -281,7 +306,9 @@
+@@ -281,7 +315,9 @@
              rawCodeReview: reviewResult,
              rawSecurityAudit: securityResult,
            })
@@ -132,7 +142,7 @@
  
      if (!parsedReview || !parsedSecurity) {
        log.warn(
-@@ -302,9 +329,13 @@
+@@ -302,9 +338,13 @@
      logActivity(
        taskId,
        "Agent",

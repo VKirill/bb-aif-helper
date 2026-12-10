@@ -1,4 +1,4 @@
-import { createContext, isValidElement, useContext, type ReactElement, type ReactNode } from 'react';
+import { createContext, isValidElement, useContext, useId, useState, type ReactElement, type ReactNode } from 'react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { Icon } from '@/components/ui/icon';
 import { cn } from '@/lib/utils';
@@ -268,11 +268,128 @@ export function DisclosureRow({
   );
 }
 
+export interface SettingGuideContent {
+  summary: string;
+  whenToEnable?: string;
+  whenToSkip?: string;
+  note?: string;
+}
+
+function SettingGuidePanel({ id, guide }: { id: string; guide: SettingGuideContent }) {
+  return (
+    <div
+      id={id}
+      className="mt-2 flex flex-col gap-1.5 rounded-md border border-border/70 bg-background/80 px-2.5 py-2 text-xs leading-relaxed text-muted-foreground"
+    >
+      <p className="m-0 text-foreground/90">{guide.summary}</p>
+      {guide.whenToEnable && (
+        <p className="m-0">
+          <span className="font-medium text-foreground">Когда включать:</span> {guide.whenToEnable}
+        </p>
+      )}
+      {guide.whenToSkip && (
+        <p className="m-0">
+          <span className="font-medium text-foreground">Когда лишнее:</span> {guide.whenToSkip}
+        </p>
+      )}
+      {guide.note && <p className="m-0 text-muted-foreground">{guide.note}</p>}
+    </div>
+  );
+}
+
+function SettingGuideButton({
+  label,
+  open,
+  controlsId,
+  onToggle,
+}: {
+  label: string;
+  open: boolean;
+  controlsId: string;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={`Справка: ${label}`}
+      aria-expanded={open}
+      aria-controls={controlsId}
+      onClick={onToggle}
+      className={cn(
+        'inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-full border text-[10px] font-semibold leading-none transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+        open
+          ? 'border-primary/60 bg-primary/10 text-primary'
+          : 'border-border text-muted-foreground hover:border-foreground/40 hover:text-foreground',
+      )}
+    >
+      ?
+    </button>
+  );
+}
+
+/** Settings row wrapper with an optional expandable `?` beginner guide panel. */
+export function SettingGuideRow({
+  label,
+  guide,
+  htmlFor,
+  stacked = false,
+  className,
+  children,
+  footer,
+}: {
+  label: ReactNode;
+  guide?: SettingGuideContent;
+  htmlFor?: string;
+  stacked?: boolean;
+  className?: string;
+  children: ReactNode;
+  footer?: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+  const labelText = typeof label === 'string' ? label : 'параметр';
+  const heading = htmlFor ? (
+    <label htmlFor={htmlFor} className="cursor-pointer text-sm font-medium leading-snug">
+      {label}
+    </label>
+  ) : (
+    <span className="text-sm font-medium leading-snug">{label}</span>
+  );
+
+  return (
+    <div className={cn('py-2', className)}>
+      <div
+        className={cn(
+          stacked
+            ? 'flex min-w-0 flex-col gap-2'
+            : 'flex min-h-7 min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5',
+        )}
+      >
+        <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+          {heading}
+          {guide && (
+            <SettingGuideButton
+              label={labelText}
+              open={open}
+              controlsId={panelId}
+              onToggle={() => setOpen((v) => !v)}
+            />
+          )}
+        </span>
+        {children}
+      </div>
+      {footer}
+      {guide && open && <SettingGuidePanel id={panelId} guide={guide} />}
+    </div>
+  );
+}
+
 /** Settings toggle row whose checkbox always stays right-aligned on the same line. */
 export function FlagToggleRow({
   id,
   label,
   description,
+  guide,
   checked,
   onChange,
   disabled = false,
@@ -280,32 +397,81 @@ export function FlagToggleRow({
   id: string;
   label: string;
   description?: string;
+  guide?: SettingGuideContent;
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
 }) {
-  return (
-    <label
-      htmlFor={id}
-      className={cn(
-        'flex min-h-11 min-w-0 cursor-pointer items-center justify-between gap-3 py-2',
-        disabled && 'cursor-not-allowed opacity-60',
-      )}
-    >
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="text-sm font-medium leading-snug">{label}</span>
-        {description && (
-          <span className="text-xs leading-snug text-muted-foreground">{description}</span>
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+
+  if (!guide) {
+    return (
+      <label
+        htmlFor={id}
+        className={cn(
+          'flex min-h-11 min-w-0 cursor-pointer items-center justify-between gap-3 py-2',
+          disabled && 'cursor-not-allowed opacity-60',
         )}
-      </span>
-      <input
-        id={id}
-        type="checkbox"
-        checked={checked}
-        disabled={disabled}
-        onChange={(e) => onChange(e.target.checked)}
-        className="size-4 shrink-0 accent-primary"
-      />
-    </label>
+      >
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="text-sm font-medium leading-snug">{label}</span>
+          {description && (
+            <span className="text-xs leading-snug text-muted-foreground">{description}</span>
+          )}
+        </span>
+        <input
+          id={id}
+          type="checkbox"
+          checked={checked}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.checked)}
+          className="size-4 shrink-0 accent-primary"
+        />
+      </label>
+    );
+  }
+
+  return (
+    <div className="py-2">
+      <div
+        className={cn(
+          'flex min-h-7 min-w-0 items-center justify-between gap-3',
+          disabled && 'opacity-60',
+        )}
+      >
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+            <label
+              htmlFor={id}
+              className={cn(
+                'text-sm font-medium leading-snug',
+                disabled ? 'cursor-not-allowed' : 'cursor-pointer',
+              )}
+            >
+              {label}
+            </label>
+            <SettingGuideButton
+              label={label}
+              open={open}
+              controlsId={panelId}
+              onToggle={() => setOpen((v) => !v)}
+            />
+          </span>
+          {description && (
+            <span className="text-xs leading-snug text-muted-foreground">{description}</span>
+          )}
+        </div>
+        <input
+          id={id}
+          type="checkbox"
+          checked={checked}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.checked)}
+          className={cn('size-4 shrink-0 accent-primary', disabled && 'cursor-not-allowed')}
+        />
+      </div>
+      {open && <SettingGuidePanel id={panelId} guide={guide} />}
+    </div>
   );
 }

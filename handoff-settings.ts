@@ -76,7 +76,7 @@ export const settingsSchema = z.object({
   runPlanImprove: z.boolean(),
   runPostVerify: z.boolean(),
   skipReview: z.boolean(),
-  reviewStrategy: z.enum(['closure_first', 'full_re_review']),
+  reviewStrategy: z.enum(['closure_first', 'search_then_close', 'full_re_review']),
   runSecurityAudit: z.boolean(),
   maxReviewIterations: z.number().int().min(1).max(50),
   verifyMaxFixAttempts: z.number().int().min(0).max(10),

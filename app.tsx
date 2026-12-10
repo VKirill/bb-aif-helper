@@ -27,7 +27,7 @@ import { Input } from '@/components/ui/input';
 import { Icon } from '@/components/ui/icon';
 import { useIsCompactViewport } from '@/components/ui/hooks/use-compact-viewport';
 import { cn } from '@/lib/utils';
-import { Callout, Disclosure, DisclosureRow, FlagToggleRow, Hint, NumberStepper, RowHint, Section, SegmentedControl, StatusDot, SurfaceProvider, useSurface, type Tone } from '@/components/aif/layout';
+import { Callout, Disclosure, DisclosureRow, FlagToggleRow, Hint, NumberStepper, RowHint, Section, SegmentedControl, SettingGuideRow, StatusDot, SurfaceProvider, useSurface, type SettingGuideContent, type Tone } from '@/components/aif/layout';
 import './aif-chat.css';
 
 const phaseNames: Record<Phase, string> = { unknown: 'Контекст задачи', explore: 'Исследование', plan: 'Планирование', improve: 'Уточнение плана', implement: 'Выполнение плана', verify: 'Проверка', fix: 'Исправление замечаний', done: 'Финализация' };
@@ -1340,6 +1340,100 @@ const HANDOFF_CYCLE_KEYS = [
   ...GIT_SETTING_KEYS,
 ] as const satisfies readonly (keyof HandoffSettings)[];
 
+const HANDOFF_SETTING_GUIDES: Record<string, SettingGuideContent> = {
+  planMode: {
+    summary: 'Lite создаёт короткий временный план (.ai-factory/PLAN.md) и быстрее переходит к коду. Full делает подробный план по фазам в .ai-factory/plans/ с отдельными проверками.',
+    whenToEnable: 'Lite — для быстрых правок в 1–3 файлах; Full — для новых фич, крупных переделок и задач с несколькими шагами.',
+    whenToSkip: 'Full будет лишней нагрузкой для мелких правок текста, стилей или одного понятного бага.',
+  },
+  autoMode: {
+    summary: 'В режиме «Авто» Handoff сам ведёт задачу от плана через код, проверки и ревью до «Готово». В режиме «По шагам» останавливается после плана и ждёт вашего подтверждения.',
+    whenToEnable: '«Авто» — для понятных задач, которые можно оставить работать в фоне; «По шагам» — когда хочется проверить план до правок кода.',
+    whenToSkip: '«По шагам» замедляет работу на типовых и хорошо описанных задачах.',
+  },
+  explore: {
+    summary: 'Перед планированием агент в текущем чате читает проект, собирает контекст и фиксирует ограничения задачи.',
+    whenToEnable: 'Для больших задач в незнакомом коде или когда задача затрагивает сразу несколько модулей.',
+    whenToSkip: 'Если вы уже сами объяснили задачу, запускаете готовый план или делаете мелкий фикс — сэкономит время и токены.',
+  },
+  grilling: {
+    summary: 'Уточняющее интервью: исследователь задаёт вопросы по спорным деталям и крайним случаям до составления плана.',
+    whenToEnable: 'Когда идея описана общими словами и важно заранее договориться о деталях.',
+    whenToSkip: 'Если требования уже точно расписаны или вы запускаете задачу без участия человека.',
+  },
+  runPlanImprove: {
+    summary: 'После планирования отдельный агент перечитывает план и ищет пробелы, забытые крайние случаи и риски ещё до написания кода.',
+    whenToEnable: 'Для крупных планов (5+ задач) и сложных архитектурных изменений, где ошибка в плане стоит дорого.',
+    whenToSkip: 'Для небольших задач на 1–3 шага — только добавит лишний круг и расход токенов.',
+  },
+  useSubagents: {
+    summary: 'Включает нативных субагентов провайдера внутри планирования, кода и параллельного ревью, но отключает отдельные стадии Improve, Post-Verify и авто-фикс Verify.',
+    whenToEnable: 'Только если вы сознательно хотите нативный режим провайдера и параллельный запуск ревью и аудита.',
+    whenToSkip: 'В большинстве случаев держите выключенным — без него работают все стадии Handoff, пост-верификация и лестница фиксеров L1 → L2.',
+  },
+  planTests: {
+    summary: 'Просит планировщика обязательно заложить в план написание и прогон автотестов.',
+    whenToEnable: 'Для бизнес-логики, серверных API, парсеров и модулей, где важно не сломать существующее поведение.',
+    whenToSkip: 'Для разовых скриптов, прототипов и косметических правок текста/вёрстки.',
+  },
+  planDocs: {
+    summary: 'Просит планировщика включить шаг обновления README и документации проекта.',
+    whenToEnable: 'Для публичных инструментов, новых команд, настроек и изменений интерфейса для пользователей.',
+    whenToSkip: 'Для внутренних рефакторингов и мелких багфиксов, где документация не меняется.',
+  },
+  verifyMaxFixAttempts: {
+    summary: 'Общий потолок попыток автоисправления на этапе Verify (проверки соответствия плану). При 0 задача при ошибке сразу встаёт на паузу.',
+    whenToEnable: '2–3 попытки — хороший баланс для средних и крупных планов.',
+    whenToSkip: 'Больше 3 попыток редко помогает без смены модели: лучше подключить Фиксер L2 раньше.',
+    note: 'Важно: попытки L1 и L2 не складываются, а делят этот общий потолок.',
+  },
+  fixEscalateAfter: {
+    summary: 'Показывает, после какой попытки внутри общего лимита работа переходит с Фиксера L1 на более сильного Фиксера L2 (работает и на Verify, и на доработках Review).',
+    whenToEnable: 'Ставьте 1 или 2 (при общем лимите 3) — тогда первую ошибку быстро чинит L1, а если не справился, задачу добивает сильный L2. При 0 все исправления идут сразу на L2.',
+    whenToSkip: 'Если поставить порог ≥ лимита Verify (или ≥ «Круги Review − 1»), Фиксер L2 в основном цикле вообще не успеет включиться.',
+  },
+  runPostVerify: {
+    summary: 'После написания кода отдельный агент (/aif-verify) проверяет, выполнены ли все пункты плана и тесты, и при провале сам запускает фиксера до лимита Verify.',
+    whenToEnable: 'Для средних и крупных планов, когда нужно гарантировать выполнение каждого пункта плана ещё до ревью кода.',
+    whenToSkip: 'Для мелких правок в 1–2 файлах — там достаточно одного этапа Review.',
+  },
+  skipReview: {
+    summary: 'Полностью отключает независимую проверку кода и аудит безопасности — задача уходит в «Готово» сразу после кода или Verify.',
+    whenToEnable: 'Для черновиков, одноразовых скриптов, экспериментов и правок текстов.',
+    whenToSkip: 'Для рабочего и боевого кода лучше держать выключенным — ревью ловит реальные баги и регрессии.',
+  },
+  maxReviewIterations: {
+    summary: 'Общее число кругов ревью. При значении 3 бывает максимум 2 автоматических доработки (после 1-го и 2-го ревью); если на 3-м круге остались блокеры, задача ждёт вашего решения.',
+    whenToEnable: '2–3 круга — оптимальный стандарт; 4–5 — только для сложных критичных модулей.',
+    whenToSkip: 'Больше 3 кругов в повседневных задачах часто тратит время на второстепенные придирки.',
+  },
+  reviewStrategy: {
+    summary: 'Определяет, как проверяющий ведёт себя на повторных кругах ревью после работы фиксера.',
+    whenToEnable: '«Сначала закрытие» — лучший выбор по умолчанию (1-й круг ищет ошибки, со 2-го проверяет только закрытие старых). «Поиск → закрытие» — для крупных планов (круги 1..N−1 ищут ошибки, последний круг N только закрывает найденное и выпускает в «Готово»). «Полный пересмотр» — только для критичных задач (оплата, авторизация, миграции).',
+    whenToSkip: '«Полный пересмотр» на обычных задачах часто доводит цикл до ручной паузы на мелких крайних случаях.',
+  },
+  runSecurityAudit: {
+    summary: 'Запускает второй проход ревью по чеклисту безопасности (/aif-security-checklist): проверяет инъекции, утечки секретов, права доступа, работу с файлами и сетью.',
+    whenToEnable: 'Для публичных сайтов, серверов, API, ботов, вебхуков, авторизации и работы с данными пользователей.',
+    whenToSkip: 'Для внутренних скриптов, локальной вёрстки и мелких правок интерфейса — отключение ускоряет ревью почти вдвое и убирает лишние придирки.',
+  },
+  autoReworkDelayMinutes: {
+    summary: 'Если после лимита кругов ревью задача остановилась и ждёт вас, через указанное число минут Handoff сам отправит её на дополнительную доработку (на Фиксере L2, если задан).',
+    whenToEnable: 'Для ночных и фоновых запусков (5–10 мин, 1 раунд), когда вы не можете быстро заглянуть в чат.',
+    whenToSkip: 'Днём за компьютером лучше держать «Выкл» — быстрее самому нажать «Принять», чем тратить токены на спорные мелочи.',
+  },
+  autoReworkMaxRounds: {
+    summary: 'Сколько дополнительных автодоработок может запустить таймер после остановки на ручном ревью (от 1 до 3).',
+    whenToEnable: '1 раунд — обычно достаточно, чтобы сильный Фиксер L2 добил остаток замечаний.',
+    whenToSkip: '2–3 раунда могут заметно увеличить расход токенов, если проверяющий продолжает находить редкие придирки.',
+  },
+  gitMode: {
+    summary: 'Управляет тем, создаёт ли Handoff отдельную ветку для задачи и делает ли автокоммит при завершении. По умолчанию наследует настройки проекта из .ai-factory/config.yaml.',
+    whenToEnable: 'Отдельная ветка защищает основную ветку от незавершённых правок; режим коммита «Вручную» безопаснее всего, «Коммит» удобен для потока задач.',
+    whenToSkip: '«Коммит и push» включайте осторожно — он сразу отправляет изменения в удалённый репозиторий без вашей финальной проверки.',
+  },
+};
+
 function formatModelSelection(current: HandoffSelection | null, emptyLabel = 'Выбрать модель'): string {
   if (!current) return emptyLabel;
   const providerLabel = current.providerId === 'codex'
@@ -1692,11 +1786,26 @@ function HandoffSettingsForm({
     min = 1,
     max = 50,
   ) => (
-    <div className="flex min-h-11 min-w-0 items-center justify-between gap-3 py-2">
-      <span className="text-sm font-medium leading-snug">{label}</span>
+    <SettingGuideRow label={label} guide={HANDOFF_SETTING_GUIDES[key]}>
       <NumberStepper label={label} value={s[key]} min={min} max={max} onChange={v => change(key, v)} disabled={cycleDisabled} />
-    </div>
+    </SettingGuideRow>
   );
+
+  const l2VerifyUnreachable = Boolean(s.fixerStrongModel) && s.verifyMaxFixAttempts > 0 && s.fixEscalateAfter >= s.verifyMaxFixAttempts;
+  const reviewAutoReworks = Math.max(0, s.maxReviewIterations - 1);
+  const l2ReviewUnreachable = Boolean(s.fixerStrongModel) && !s.skipReview && reviewAutoReworks > 0 && s.fixEscalateAfter >= reviewAutoReworks;
+  const l2ThresholdWarning = l2VerifyUnreachable || l2ReviewUnreachable
+    ? (() => {
+        const parts: string[] = [];
+        if (l2VerifyUnreachable) parts.push(`Verify (всего ${s.verifyMaxFixAttempts} попыт.)`);
+        if (l2ReviewUnreachable) parts.push(`Review (до ${reviewAutoReworks} автодоработок при ${s.maxReviewIterations} кругах)`);
+        const suggested = Math.max(1, Math.min(
+          s.verifyMaxFixAttempts > 1 ? s.verifyMaxFixAttempts - 1 : 1,
+          reviewAutoReworks > 1 ? reviewAutoReworks - 1 : 1,
+        ));
+        return `Фиксер L2 не успеет включиться в основном цикле на ${parts.join(' и ')}: попытки L1 и L2 не складываются, а делят общий лимит. Снизьте «Попыток L1 до L2» до ${suggested} (или 0 для старта сразу с L2).`;
+      })()
+    : null;
 
   const planModeLabel = s.planMode === 'fast' ? 'Lite' : 'Full';
   const controlLabel = s.autoMode ? 'Авто' : 'По шагам';
@@ -1724,40 +1833,37 @@ function HandoffSettingsForm({
         <Callout tone="info" role="status">{permissions.lockReason}</Callout>
       )}
       <div className="min-w-0 divide-y divide-border">
-        <div className="flex min-h-11 min-w-0 flex-col justify-center gap-1 py-2.5 first:pt-0">
-          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
-            <RowHint hint="Lite — быстрый план без веток, Full — полный цикл" showHint={showHints}>
-              <span className="shrink-0 whitespace-nowrap text-sm font-medium leading-snug">Уровень</span>
-            </RowHint>
-            <SegmentedControl
-              compact
-              translate="no"
-              value={s.planMode}
-              options={[{ value: 'fast', label: 'Lite' }, { value: 'full', label: 'Full' }]}
-              onChange={v => change('planMode', v)}
-              ariaLabel="Уровень плана"
-              disabled={planModeDisabled}
-            />
-          </div>
-          {showHints && <span className="text-[11px] leading-snug text-primary/80">Lite — быстрый план без веток, Full — полный цикл</span>}
-        </div>
+        <SettingGuideRow
+          label="Уровень"
+          guide={HANDOFF_SETTING_GUIDES.planMode}
+          className="first:pt-0"
+          footer={showHints ? <span className="mt-1 block text-[11px] leading-snug text-primary/80">Lite — быстрый план без веток, Full — полный цикл</span> : undefined}
+        >
+          <SegmentedControl
+            compact
+            translate="no"
+            value={s.planMode}
+            options={[{ value: 'fast', label: 'Lite' }, { value: 'full', label: 'Full' }]}
+            onChange={v => change('planMode', v)}
+            ariaLabel="Уровень плана"
+            disabled={planModeDisabled}
+          />
+        </SettingGuideRow>
 
-        <div className="flex min-h-11 min-w-0 flex-col justify-center gap-1 py-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
-            <RowHint hint="Авто — ведёт цикл сам, По шагам — ждёт подтверждения" showHint={showHints}>
-              <span className="shrink-0 whitespace-nowrap text-sm font-medium leading-snug">Управление</span>
-            </RowHint>
-            <SegmentedControl
-              compact
-              value={s.autoMode ? 'auto' : 'manual'}
-              options={[{ value: 'auto', label: 'Авто' }, { value: 'manual', label: 'По шагам' }]}
-              onChange={v => change('autoMode', v === 'auto')}
-              ariaLabel="Управление"
-              disabled={cycleDisabled}
-            />
-          </div>
-          {showHints && <span className="text-[11px] leading-snug text-primary/80">Авто — ведёт цикл сам, По шагам — ждёт подтверждения</span>}
-        </div>
+        <SettingGuideRow
+          label="Управление"
+          guide={HANDOFF_SETTING_GUIDES.autoMode}
+          footer={showHints ? <span className="mt-1 block text-[11px] leading-snug text-primary/80">Авто — ведёт цикл сам, По шагам — ждёт подтверждения</span> : undefined}
+        >
+          <SegmentedControl
+            compact
+            value={s.autoMode ? 'auto' : 'manual'}
+            options={[{ value: 'auto', label: 'Авто' }, { value: 'manual', label: 'По шагам' }]}
+            onChange={v => change('autoMode', v === 'auto')}
+            ariaLabel="Управление"
+            disabled={cycleDisabled}
+          />
+        </SettingGuideRow>
 
         <DisclosureRow
           title="Explore"
@@ -1772,6 +1878,7 @@ function HandoffSettingsForm({
             <FlagToggleRow
               id={formId + 'explore'}
               label="Включить этап исследования"
+              guide={HANDOFF_SETTING_GUIDES.explore}
               checked={s.explore}
               disabled={cycleDisabled}
               onChange={v => change('explore', v)}
@@ -1781,6 +1888,7 @@ function HandoffSettingsForm({
                 id={formId + 'grilling'}
                 label="Прожарка требований (Grilling)"
                 description="Исследователь задаёт уточняющие вопросы до составления плана"
+                guide={HANDOFF_SETTING_GUIDES.grilling}
                 checked={s.grilling}
                 disabled={cycleDisabled}
                 onChange={v => change('grilling', v)}
@@ -1807,6 +1915,7 @@ function HandoffSettingsForm({
               id={formId + 'runPlanImprove'}
               label="Включить Improve"
               description="После планирования агент ищет пробелы и усиливает план"
+              guide={HANDOFF_SETTING_GUIDES.runPlanImprove}
               checked={s.runPlanImprove}
               disabled={cycleDisabled}
               onChange={v => change('runPlanImprove', v)}
@@ -1816,6 +1925,7 @@ function HandoffSettingsForm({
               id={formId + 'useSubagents'}
               label="Субагенты на этапах цикла"
               description="Включает нативных субагентов на планировании, реализации и параллельном ревью + аудите безопасности; отключает отдельные стадии Improve, Post-Verify и авто-фикс Verify."
+              guide={HANDOFF_SETTING_GUIDES.useSubagents}
               checked={s.useSubagents}
               disabled={cycleDisabled}
               onChange={v => change('useSubagents', v)}
@@ -1823,6 +1933,7 @@ function HandoffSettingsForm({
             <FlagToggleRow
               id={formId + 'planTests'}
               label="Включать тесты в план"
+              guide={HANDOFF_SETTING_GUIDES.planTests}
               checked={s.planTests}
               disabled={cycleDisabled}
               onChange={v => change('planTests', v)}
@@ -1830,6 +1941,7 @@ function HandoffSettingsForm({
             <FlagToggleRow
               id={formId + 'planDocs'}
               label="Включать документацию в план"
+              guide={HANDOFF_SETTING_GUIDES.planDocs}
               checked={s.planDocs}
               disabled={cycleDisabled}
               onChange={v => change('planDocs', v)}
@@ -1853,15 +1965,22 @@ function HandoffSettingsForm({
             {modelRow('coder', undefined, { emptyLabel: 'Агент этого чата', clearable: true })}
             {stepperRow('verifyMaxFixAttempts', 'Повторы исправлений Verify', 0, 10)}
             {stepperRow('fixEscalateAfter', 'Попыток L1 до L2', 0, 10)}
-            <p className="m-0 py-2 text-xs text-muted-foreground">
-              {s.verifyMaxFixAttempts === 0
-                ? 'Авто-фикс на Verify отключён (сразу пауза). Лестница L1 → L2 применяется при доработках Review.'
-                : s.fixEscalateAfter === 0
-                  ? `Все ${s.verifyMaxFixAttempts} авто-исправлений Verify идут сразу на Фиксер L2 (если выбран).`
-                  : s.fixEscalateAfter >= s.verifyMaxFixAttempts
-                    ? `Все ${s.verifyMaxFixAttempts} авто-исправлений Verify идут на Фиксер L1; в Review эскалация на L2 после ${s.fixEscalateAfter}-го раунда.`
-                    : `Попытки 1–${s.fixEscalateAfter} → Фиксер L1, попытки ${s.fixEscalateAfter + 1}–${s.verifyMaxFixAttempts} → Фиксер L2.`}
-            </p>
+            <div className="flex flex-col gap-2 py-2">
+              <p className="m-0 text-xs text-muted-foreground">
+                {s.verifyMaxFixAttempts === 0
+                  ? 'Авто-фикс на Verify отключён (сразу пауза). Лестница L1 → L2 применяется при доработках Review.'
+                  : s.fixEscalateAfter === 0
+                    ? `Все ${s.verifyMaxFixAttempts} авто-исправлений Verify идут сразу на Фиксер L2 (если выбран).`
+                    : s.fixEscalateAfter >= s.verifyMaxFixAttempts
+                      ? `Все ${s.verifyMaxFixAttempts} авто-исправлений Verify идут на Фиксер L1; в Review эскалация на L2 после ${s.fixEscalateAfter}-го раунда.`
+                      : `Попытки 1–${s.fixEscalateAfter} → Фиксер L1, попытки ${s.fixEscalateAfter + 1}–${s.verifyMaxFixAttempts} → Фиксер L2.`}
+              </p>
+              {l2ThresholdWarning && (
+                <p role="note" className="m-0 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-700 dark:text-amber-300">
+                  {l2ThresholdWarning}
+                </p>
+              )}
+            </div>
             {modelRow('fixerModel', undefined, { emptyLabel: 'Как Кодер', clearable: true })}
             {modelRow('fixerStrongModel', undefined, { emptyLabel: 'Не задан (использует L1 / Кодер)', clearable: true })}
           </div>
@@ -1880,6 +1999,7 @@ function HandoffSettingsForm({
               id={formId + 'runPostVerify'}
               label="Пост-верификация (/aif-verify)"
               description="Проверяет реализацию против критериев плана после кода/ревью"
+              guide={HANDOFF_SETTING_GUIDES.runPostVerify}
               checked={s.runPostVerify}
               disabled={cycleDisabled}
               onChange={v => change('runPostVerify', v)}
@@ -1889,6 +2009,7 @@ function HandoffSettingsForm({
               id={formId + 'skipReview'}
               label="Пропускать ревью кода"
               description="Пропустить этап code review и аудит безопасности"
+              guide={HANDOFF_SETTING_GUIDES.skipReview}
               checked={s.skipReview}
               disabled={cycleDisabled}
               onChange={v => change('skipReview', v)}
@@ -1896,40 +2017,52 @@ function HandoffSettingsForm({
             {!s.skipReview && (
               <>
                 {stepperRow('maxReviewIterations', 'Круги Review', 1, 50)}
-                <div className="py-2">
-                  <div className="flex min-h-9 min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
-                    <span className="text-sm font-medium leading-snug">Режим повторного ревью</span>
-                    <SegmentedControl
-                      compact
-                      ariaLabel="Режим повторного ревью"
-                      disabled={cycleDisabled}
-                      value={s.reviewStrategy}
-                      options={[
-                        { value: 'closure_first', label: 'Сначала закрытие' },
-                        { value: 'full_re_review', label: 'Полный пересмотр' },
-                      ]}
-                      onChange={v => change('reviewStrategy', v)}
-                    />
-                  </div>
-                  <p className="m-0 pt-1 text-xs text-muted-foreground">
-                    {s.reviewStrategy === 'closure_first'
-                      ? 'Повторные круги проверяют закрытие прошлых замечаний и останавливаются, если появились новые.'
-                      : 'На каждом круге проверяющий заново анализирует весь код до исчерпания лимита кругов.'}
-                  </p>
-                </div>
+                <SettingGuideRow
+                  label="Режим повторного ревью"
+                  guide={HANDOFF_SETTING_GUIDES.reviewStrategy}
+                  stacked
+                  footer={
+                    <p className="m-0 pt-1.5 text-xs text-muted-foreground">
+                      {s.reviewStrategy === 'closure_first'
+                        ? 'Повторные круги проверяют закрытие прошлых замечаний и останавливаются, если появились новые.'
+                        : s.reviewStrategy === 'search_then_close'
+                          ? `Круги 1–${Math.max(1, s.maxReviewIterations - 1)} ищут ошибки и чинят их, а последний круг (${s.maxReviewIterations}) проверяет только закрытие найденного и ведёт к «Готово».`
+                          : 'На каждом круге проверяющий заново анализирует весь код до исчерпания лимита кругов.'}
+                    </p>
+                  }
+                >
+                  <SegmentedControl
+                    compact
+                    ariaLabel="Режим повторного ревью"
+                    className="flex flex-wrap"
+                    disabled={cycleDisabled}
+                    value={s.reviewStrategy}
+                    options={[
+                      { value: 'closure_first', label: 'Сначала закрытие' },
+                      { value: 'search_then_close', label: 'Поиск → закрытие' },
+                      { value: 'full_re_review', label: 'Полный пересмотр' },
+                    ]}
+                    onChange={v => change('reviewStrategy', v)}
+                  />
+                </SettingGuideRow>
                 {modelRow('reviewer', undefined, { emptyLabel: 'Как Кодер', clearable: true })}
                 <FlagToggleRow
                   id={formId + 'runSecurityAudit'}
                   label="Аудит безопасности (/aif-security-checklist)"
                   description="Запускать второй проход ревью по чеклисту безопасности"
+                  guide={HANDOFF_SETTING_GUIDES.runSecurityAudit}
                   checked={s.runSecurityAudit}
                   disabled={cycleDisabled}
                   onChange={v => change('runSecurityAudit', v)}
                 />
                 {s.runSecurityAudit && modelRow('securityModel', undefined, { emptyLabel: 'Как Проверяющий (Review)', clearable: true })}
-                <label className={handoffSettingRow}>
-                  <span className="font-medium leading-snug">Автодоработка при ручном ревью</span>
+                <SettingGuideRow
+                  label="Автодоработка при ручном ревью"
+                  htmlFor={formId + 'autoReworkDelayMinutes'}
+                  guide={HANDOFF_SETTING_GUIDES.autoReworkDelayMinutes}
+                >
                   <select
+                    id={formId + 'autoReworkDelayMinutes'}
                     aria-label="Автодоработка при ручном ревью"
                     disabled={cycleDisabled}
                     value={String(s.autoReworkDelayMinutes)}
@@ -1942,7 +2075,7 @@ function HandoffSettingsForm({
                     <option value="10">Через 10 мин</option>
                     <option value="15">Через 15 мин</option>
                   </select>
-                </label>
+                </SettingGuideRow>
                 {s.autoReworkDelayMinutes > 0 && (
                   <>
                     {stepperRow('autoReworkMaxRounds', 'Макс. авто-доработок после лимита', 1, 3)}
@@ -1968,8 +2101,7 @@ function HandoffSettingsForm({
           onToggle={() => toggleStage('git')}
         >
           <div className="flex min-w-0 flex-col divide-y divide-border">
-            <div className="flex min-h-11 min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 py-2">
-              <span className="shrink-0 whitespace-nowrap text-sm font-medium leading-snug">Параметры Git</span>
+            <SettingGuideRow label="Параметры Git" guide={HANDOFF_SETTING_GUIDES.gitMode}>
               <SegmentedControl
                 compact
                 value={gitCustom ? 'custom' : 'project'}
@@ -1981,7 +2113,7 @@ function HandoffSettingsForm({
                 ariaLabel="Источник настроек Git"
                 disabled={cycleDisabled}
               />
-            </div>
+            </SettingGuideRow>
             {gitModeInherited ? (
               <p className="m-0 py-2 text-xs text-muted-foreground">
                 {s.git
@@ -2627,7 +2759,15 @@ function summarizeHandoffCycleDefaults(profile: HandoffProfile): string[] {
   if (profile.runPostVerify !== undefined) items.push(`Пост-верификация: ${profile.runPostVerify ? 'вкл' : 'выкл'}`);
   if (profile.skipReview !== undefined) items.push(`Ревью: ${profile.skipReview ? 'выкл' : 'вкл'}`);
   if (profile.reviewStrategy !== undefined) {
-    items.push(`Режим ревью: ${profile.reviewStrategy === 'closure_first' ? 'сначала закрытие' : 'полный пересмотр'}`);
+    items.push(
+      `Режим ревью: ${
+        profile.reviewStrategy === 'closure_first'
+          ? 'сначала закрытие'
+          : profile.reviewStrategy === 'search_then_close'
+            ? 'поиск → закрытие'
+            : 'полный пересмотр'
+      }`,
+    );
   }
   if (profile.runSecurityAudit !== undefined) items.push(`Аудит безопасности: ${profile.runSecurityAudit ? 'вкл' : 'выкл'}`);
   if (profile.maxReviewIterations !== undefined) items.push(`Ревью до ${profile.maxReviewIterations}`);
