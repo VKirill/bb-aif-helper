@@ -492,6 +492,60 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           }
         }
 
+        if (threadAlive && !hasLocalLiveStage) {
+          const createdMs = Date.parse(call.createdAt);
+          const ageMs = Number.isFinite(createdMs) ? nowFn() - createdMs : 0;
+          if (ageMs >= env.AGENT_STAGE_RUN_TIMEOUT_MS) {
+            writeHandoffLog("warn", LOG_PREFIX, "Stopping timed-out orphaned runtime call", {
+              callId: call.callId,
+              taskId: call.taskId,
+              bbThreadId,
+              ageMs,
+              timeoutMs: env.AGENT_STAGE_RUN_TIMEOUT_MS,
+            });
+            let stopConfirmed = false;
+            try {
+              const stopRes = await sdk.threads.stop({ threadId: bbThreadId });
+              if (stopRes && typeof stopRes === "object" && "progress" in stopRes && stopRes.progress === "complete") {
+                stopConfirmed = true;
+              } else {
+                const postThread = await sdk.threads.get({ threadId: bbThreadId });
+                const postQueued = await sdk.threads.queuedMessages.list({ threadId: bbThreadId });
+                stopConfirmed = !isChildThreadAliveForBarrier(postThread, postQueued, knownRequestIds, call.marker);
+              }
+            } catch {
+              stopConfirmed = false;
+            }
+            if (!stopConfirmed) {
+              holdTaskBarrier(call.taskId, call.stageAttemptId);
+              summary.heldBarriers += 1;
+              continue;
+            }
+            const failure: BbFailure = {
+              op: "turn_completed",
+              providerCode: "stage_timeout",
+              message: `Orphaned BB child thread "${bbThreadId}" exceeded stage timeout (${env.AGENT_STAGE_RUN_TIMEOUT_MS} ms) and was stopped`,
+            };
+            const { blockInfo } = mapBbFailureToRuntimeError(failure, {
+              providerId: call.providerId,
+              nowMs: nowFn(),
+            });
+            updateRuntimeCall(sqlite, call.callId, {
+              state: "failed",
+              errorJson: JSON.stringify(failure),
+              blockInfoJson: JSON.stringify(blockInfo),
+              now: nowIso,
+            });
+            releaseOrphanedTaskBarrierIfIdle(call.taskId, {
+              preserveStageAttemptId: hasCompletedCallsForAttempt(sqlite, call.stageAttemptId)
+                ? call.stageAttemptId
+                : null,
+            });
+            summary.settledOrphaned += 1;
+            continue;
+          }
+        }
+
         if (threadAlive || hasLocalLiveStage) {
           holdTaskBarrier(call.taskId, call.stageAttemptId);
           summary.heldBarriers += 1;
@@ -517,6 +571,37 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             taskId: call.taskId,
             bbThreadId,
             turnId: reducerState.finalResultTurnId,
+          });
+          continue;
+        }
+
+        // Respect manual-stop on an orphaned child thread: cancel the call and pause the task
+        // instead of treating the owner's stop as a transient failure and spawning a retry.
+        if (reducerState.lastInterruptedReason === "manual-stop") {
+          updateRuntimeCall(sqlite, call.callId, {
+            state: "cancelled",
+            stopRequested: true,
+            now: nowIso,
+          });
+          if (call.taskId && call.taskId !== "standalone") {
+            getDb()
+              .update(tasks)
+              .set({
+                paused: true,
+                lockedBy: null,
+                lockedUntil: null,
+                stageAttemptId: null,
+                updatedAt: nowIso,
+              })
+              .where(eq(tasks.id, call.taskId))
+              .run();
+          }
+          await threadBridge.finalizeStopForTask(call.taskId);
+          summary.confirmedStops += 1;
+          writeHandoffLog("info", LOG_PREFIX, "Paused task after manual-stop of orphaned child thread", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId,
           });
           continue;
         }

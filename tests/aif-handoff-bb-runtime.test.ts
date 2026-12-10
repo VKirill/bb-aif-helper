@@ -3865,3 +3865,200 @@ test("notifyThreadSettled wakes reconciliation immediately for orphaned running 
   assert.equal(settled?.state, "completed", "notifyThreadSettled must wake reconciliation for orphaned running calls");
   assert.equal(settled?.resultText, "DONE_ORPHAN_SETTLED");
 });
+
+test("Orphaned child thread stopped with manual-stop cancels the call and pauses the task instead of spawning a retry", async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aif-orphan-manual-stop-"));
+  const sqlite = new Database(":memory:");
+  t.after(() => {
+    unbindDb();
+    sqlite.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    resetHandoffEnv();
+  });
+
+  initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  const project = createProject({ name: "Manual Stop Orphan", rootPath: tmpRoot })!;
+  assert.ok(project);
+
+  const taskId = "task_orphan_manual_stop";
+  const nowIso = new Date().toISOString();
+  sqlite
+    .prepare(
+      `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, locked_by, locked_until, stage_attempt_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'implementing', 'ai', 0, 'old_coord', ?, 'attempt_ms_1', ?, ?)`,
+    )
+    .run(taskId, project.id, "Manual stop test", new Date(Date.now() + 60_000).toISOString(), nowIso, nowIso);
+
+  const marker = "aifh_ms_marker";
+  const call = createRuntimeCall(sqlite, {
+    taskId,
+    stageAttemptId: "attempt_ms_1",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    bbThreadId: "thr_orphan_ms",
+    environmentId: "env_ms_1",
+    providerId: "devin",
+    model: "swe-2-1-medium",
+    marker,
+    state: "running",
+    now: nowIso,
+  });
+
+  const events: ThreadEventRow[] = [
+    evRequested("thr_orphan_ms", 1, { requestId: "req_ms_1", marker, text: "work" }),
+    evAccepted("thr_orphan_ms", 2, "req_ms_1", "turn_ms_1"),
+    evTurnStarted("thr_orphan_ms", 3, "turn_ms_1"),
+    {
+      id: "ev_thr_orphan_ms_4",
+      threadId: "thr_orphan_ms",
+      seq: 4,
+      createdAt: 10_004,
+      scope: { kind: "thread" },
+      type: "system/thread/interrupted",
+      data: { reason: "manual-stop" },
+    },
+    evTurnCompleted("thr_orphan_ms", 5, "turn_ms_1", "interrupted"),
+  ];
+
+  const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: { list: async () => [], models: async () => makeModelsResponse("swe-2-1-medium") },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => { throw new Error("manual-stop must not spawn a retry"); },
+      send: async () => { throw new Error("manual-stop must not send"); },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_ms",
+          parentThreadId: "thr_parent_ms",
+          environmentId: "env_ms_1",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      stop: async () => stopOk(),
+      archive: async ({ threadId }) => ({ ok: true, archivedThreadIds: [threadId] }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: { list: async (args) => queryMockEvents(events, args) },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk,
+    autoStart: false,
+    pollIntervalMs: 60_000,
+    upstreamSha: UPSTREAM_SHA,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  const summary = await engine.reconcileNow();
+  assert.equal(summary.confirmedStops, 1);
+
+  const updatedCall = getRuntimeCallById(sqlite, call.callId);
+  assert.equal(updatedCall?.state, "cancelled");
+  assert.equal(updatedCall?.stopRequested, true);
+
+  const updatedTask = findTaskById(taskId);
+  assert.equal(updatedTask?.paused, true, "task must be paused after owner manual-stop of orphaned child");
+  assert.equal(updatedTask?.lockedBy, null);
+  assert.equal(updatedTask?.stageAttemptId, null);
+});
+
+test("Orphaned running child thread exceeding AGENT_STAGE_RUN_TIMEOUT_MS is stopped and released instead of hanging forever", async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aif-orphan-timeout-"));
+  const sqlite = new Database(":memory:");
+  t.after(() => {
+    unbindDb();
+    sqlite.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    resetHandoffEnv();
+  });
+
+  initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  const project = createProject({ name: "Hung Orphan", rootPath: tmpRoot })!;
+  assert.ok(project);
+
+  const taskId = "task_orphan_timeout";
+  const createdMs = Date.parse("2026-12-10T02:00:00.000Z");
+  const nowMs = createdMs + 65 * 60 * 1000; // 65 minutes > 60 min stage timeout
+  const createdIso = new Date(createdMs).toISOString();
+  sqlite
+    .prepare(
+      `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, locked_by, locked_until, stage_attempt_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'implementing', 'ai', 0, 'old_coord', ?, 'attempt_to_1', ?, ?)`,
+    )
+    .run(taskId, project.id, "Hung orphan test", new Date(nowMs + 60_000).toISOString(), createdIso, createdIso);
+
+  const call = createRuntimeCall(sqlite, {
+    taskId,
+    stageAttemptId: "attempt_to_1",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    bbThreadId: "thr_orphan_hung",
+    environmentId: "env_to_1",
+    providerId: "devin",
+    model: "swe-2-1-medium",
+    marker: "aifh_to_marker",
+    state: "running",
+    now: createdIso,
+  });
+
+  let stopCalls = 0;
+  const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: { list: async () => [], models: async () => makeModelsResponse("swe-2-1-medium") },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => { throw new Error("unexpected spawn"); },
+      send: async () => { throw new Error("unexpected send"); },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_to",
+          parentThreadId: "thr_parent_to",
+          environmentId: "env_to_1",
+          status: stopCalls === 0 ? "active" : "idle",
+          runtime: threadRuntime(stopCalls === 0 ? "active" : "idle"),
+        }),
+      stop: async () => {
+        stopCalls += 1;
+        return stopOk();
+      },
+      archive: async ({ threadId }) => ({ ok: true, archivedThreadIds: [threadId] }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: { list: async () => [] },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk,
+    autoStart: false,
+    pollIntervalMs: 60_000,
+    upstreamSha: UPSTREAM_SHA,
+    now: () => nowMs,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  const summary = await engine.reconcileNow();
+  assert.equal(stopCalls, 1, "must call sdk.threads.stop() on timed-out orphaned child");
+  assert.equal(summary.settledOrphaned, 1);
+  assert.equal(summary.heldBarriers, 0);
+
+  const failedCall = getRuntimeCallById(sqlite, call.callId);
+  assert.equal(failedCall?.state, "failed");
+  assert.match(failedCall?.errorJson ?? "", /stage_timeout/);
+
+  const releasedTask = findTaskById(taskId);
+  assert.equal(releasedTask?.lockedBy, null);
+  assert.equal(releasedTask?.stageAttemptId, null);
+});
