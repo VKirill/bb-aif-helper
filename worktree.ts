@@ -1086,7 +1086,7 @@ const POSIX_BOUND_CLEANUP_SCRIPT = [
 
 const WINDOWS_BOUND_CLEANUP_SCRIPT = `
 $ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @"
+$source = @'
 using System;
 using System.ComponentModel;
 using System.IO;
@@ -1313,7 +1313,18 @@ public static class AifBoundCleanup {
     return 0;
   }
 }
-"@
+'@
+# Windows PowerShell 5.1's Add-Type/CodeDOM launcher can fail before compiling under the hosted Windows runner.
+# Call the same .NET Framework compiler directly, with explicit paths inside this invocation's private temp folder.
+$compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+$sourceFile = Join-Path $PSScriptRoot 'cleanup.cs'
+$assemblyFile = Join-Path $PSScriptRoot 'cleanup.dll'
+[IO.File]::WriteAllText($sourceFile, $source, [Text.Encoding]::UTF8)
+$diagnostics = & $compiler /nologo /target:library "/out:$assemblyFile" $sourceFile
+if ($LASTEXITCODE -ne 0) {
+  throw "Windows cleanup helper compilation failed (exit $LASTEXITCODE): $diagnostics"
+}
+[void][Reflection.Assembly]::LoadFrom($assemblyFile)
 $rc = [AifBoundCleanup]::RemoveVerifiedRoot($env:AIF_CLEAN_TARGET, $env:AIF_CLEAN_DEV, $env:AIF_CLEAN_INO, $env:AIF_CLEAN_BIRTH)
 exit $rc
 `;
