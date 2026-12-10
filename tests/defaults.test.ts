@@ -19,7 +19,8 @@ const APPLIED_KEY = 'delegation-defaults-applied:host_test:/project';
 const writes = (h: { hostCalls: { method: string; input: any }[] }) =>
   h.hostCalls.filter(c => c.method === 'setDelegation').map(c => c.input as { role?: DelegationRole; choice: DelegationChoice });
 
-async function setup() {
+async function setup(options?: { configured?: boolean }) {
+  const configured = options?.configured ?? true;
   const state: DelegationState = {
     choice: { mode: 'self' },
     research: { mode: 'self' },
@@ -27,10 +28,11 @@ async function setup() {
     research3: { mode: 'self' },
     verify: { mode: 'self' },
     review: { mode: 'self' },
-    configured: true, foreign: null, error: null,
+    configured, foreign: null, error: null,
   };
   const hostCalls: { method: string; input: any }[] = [];
-  const value = snapshot(); value.actions = workflowActions(value);
+  const value = snapshot({ configured, profile: configured ? 'upstream' : 'none' });
+  value.actions = workflowActions(value);
   const thread = makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: threadRuntime('idle') });
   const h = createFakePluginHost({ pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
     sdk: {
@@ -48,11 +50,13 @@ async function setup() {
         if (role === 'implement') state.choice = input.choice; else state[role] = input.choice;
         return structuredClone(state);
       }
+      if (call.method === 'localVersions') return { aif: null, aifhub: null, aifhubProfile: null };
+      if (call.method === 'handoffReadProjectConfig') return { exists: false, raw: null, parsed: null, trackedInGit: false, error: null };
       throw new Error(`unexpected host rpc ${call.method}`);
     },
   });
   await plugin(h.bb);
-  return { ...h, state, hostCalls };
+  return { ...h, state, value, hostCalls };
 }
 
 test('from-project stores all six project roles as plugin-wide defaults; an all-self project has nothing to take', async () => {
@@ -170,5 +174,121 @@ test('legacy 4-key delegation-defaults in KV parses cleanly and auto-applies wit
     assert.deepEqual(h.state.review, { mode: 'self' });
     assert.deepEqual(h.state.choice, legacy.implement);
     assert.deepEqual(h.state.research, legacy.research);
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('from-project captures Handoff settings alongside AI Factory roles, apply restores both, and clear removes both', async () => {
+  const h = await setup();
+  try {
+    h.state.choice = pick('devin', 'swe-2-flash');
+    h.state.verify = pick('anthropic', 'claude-opus-4-5');
+    await h.harness.behavior.callRpc('setHandoffSettings', {
+      threadId: 'thr_test',
+      scope: 'project',
+      patch: {
+        planner: { providerId: 'codex', model: 'gpt-6.2-pro', reasoningLevel: 'high', serviceTier: null },
+        fixerModel: { providerId: 'devin', model: 'swe-2-1-medium', reasoningLevel: 'max', serviceTier: null },
+        fixerStrongModel: { providerId: 'anthropic', model: 'claude-opus-4-5', reasoningLevel: 'high', serviceTier: null },
+        explore: true,
+        grilling: true,
+        runPostVerify: true,
+        autoReworkDelayMinutes: 5,
+      },
+    });
+    const saved = await h.harness.behavior.callRpc('setDelegationDefaults', { threadId: 'thr_test', action: 'from-project' }) as any;
+    assert.equal(saved.handoffDefaults.planner.model, 'gpt-6.2-pro');
+    assert.equal(saved.handoffDefaults.fixerModel.model, 'swe-2-1-medium');
+    assert.equal(saved.handoffDefaults.fixerStrongModel.model, 'claude-opus-4-5');
+    assert.equal(saved.handoffDefaults.coder.model, 'swe-2-flash');
+    assert.equal(saved.handoffDefaults.verifier.model, 'claude-opus-4-5');
+    assert.equal(saved.handoffDefaults.explore, true);
+    assert.equal(saved.handoffDefaults.grilling, true);
+    assert.equal(saved.handoffDefaults.autoReworkDelayMinutes, 5);
+
+    // Wipe project Handoff overrides and delegation roles, then apply defaults back.
+    await h.harness.behavior.callRpc('setHandoffSettings', {
+      threadId: 'thr_test',
+      scope: 'project',
+      patch: {},
+      inheritKeys: ['planner', 'fixerModel', 'fixerStrongModel', 'coder', 'verifier', 'explore', 'grilling', 'runPostVerify', 'autoReworkDelayMinutes'],
+    });
+    h.state.choice = { mode: 'self' };
+    h.state.verify = { mode: 'self' };
+    await h.harness.behavior.callRpc('setDelegationDefaults', { threadId: 'thr_test', action: 'apply' });
+    const bundle = await h.harness.behavior.callRpc('handoffSettings', { threadId: 'thr_test', scope: 'project' }) as any;
+    assert.equal(bundle.overrides.planner.model, 'gpt-6.2-pro');
+    assert.equal(bundle.overrides.fixerModel.model, 'swe-2-1-medium');
+    assert.equal(bundle.overrides.fixerStrongModel.model, 'claude-opus-4-5');
+    assert.equal(bundle.overrides.explore, true);
+    assert.equal(bundle.overrides.autoReworkDelayMinutes, 5);
+    assert.equal(h.state.choice.mode, 'bb');
+    assert.equal(h.state.verify.mode, 'bb');
+
+    const cleared = await h.harness.behavior.callRpc('setDelegationDefaults', { threadId: 'thr_test', action: 'clear' }) as any;
+    assert.equal(cleared.defaults, null);
+    assert.equal(cleared.handoffDefaults, null);
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('from-project succeeds when AI Factory roles are all self if Handoff overrides exist', async () => {
+  const h = await setup();
+  try {
+    await h.harness.behavior.callRpc('setHandoffSettings', {
+      threadId: 'thr_test',
+      scope: 'project',
+      patch: {
+        fixerModel: { providerId: 'devin', model: 'swe-2-1-medium', reasoningLevel: 'max', serviceTier: null },
+        autoReworkDelayMinutes: 3,
+      },
+    });
+    const saved = await h.harness.behavior.callRpc('setDelegationDefaults', { threadId: 'thr_test', action: 'from-project' }) as any;
+    assert.equal(saved.defaults, null);
+    assert.equal(saved.handoffDefaults.fixerModel.model, 'swe-2-1-medium');
+    assert.equal(saved.handoffDefaults.autoReworkDelayMinutes, 3);
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('status RPC auto-applies saved AI Factory and Handoff defaults once AI Factory is installed from scratch', async () => {
+  const h = await setup({ configured: false });
+  try {
+    await h.bb.storage.kv.set('delegation-defaults', DEFAULTS);
+    await h.harness.behavior.callRpc('setHandoffSettings', {
+      threadId: 'thr_test',
+      scope: 'global',
+      patch: {
+        planner: { providerId: 'codex', model: 'gpt-6.2-pro', reasoningLevel: 'high', serviceTier: null },
+        fixerModel: { providerId: 'devin', model: 'swe-2-1-medium', reasoningLevel: 'max', serviceTier: null },
+        explore: true,
+        autoReworkDelayMinutes: 4,
+      },
+    });
+
+    // Before AI Factory is installed in the folder, status must NOT apply or mark defaults.
+    await h.harness.behavior.callRpc('status', { threadId: 'thr_test', force: true });
+    assert.equal(writes(h).length, 0);
+    assert.equal(await h.bb.storage.kv.get(APPLIED_KEY), undefined);
+
+    // Simulate AI Factory freshly installed in this folder.
+    h.state.configured = true;
+    h.value.configured = true;
+    h.value.profile = 'upstream';
+    h.value.actions = workflowActions(h.value);
+
+    // First status call after installation applies both AI Factory roles and Handoff project overrides without opening settings.
+    await h.harness.behavior.callRpc('status', { threadId: 'thr_test', force: true });
+    assert.equal(writes(h).length, 6);
+    assert.equal(h.state.choice.mode, 'bb');
+    assert.equal(h.state.verify.mode, 'bb');
+    assert.ok(await h.bb.storage.kv.get(APPLIED_KEY));
+
+    const projectSettings = await h.harness.behavior.callRpc('handoffSettings', { threadId: 'thr_test', scope: 'project' }) as any;
+    assert.equal(projectSettings.overrides.planner.model, 'gpt-6.2-pro');
+    assert.equal(projectSettings.overrides.fixerModel.model, 'swe-2-1-medium');
+    assert.equal(projectSettings.overrides.explore, true);
+    assert.equal(projectSettings.overrides.autoReworkDelayMinutes, 4);
+
+    // Subsequent status calls do not re-apply.
+    await h.harness.behavior.callRpc('status', { threadId: 'thr_test', force: true });
+    assert.equal(writes(h).length, 6);
   } finally { await h.harness.lifecycle.dispose(); }
 });

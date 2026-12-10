@@ -1151,3 +1151,94 @@ test('HandoffSettingsForm respects granular permissions flags, shows lockReason,
     window.sessionStorage.clear();
   }
 });
+
+test('Handoff settings Checks section edits reviewStrategy and runSecurityAudit and hides securityModel when audit is off', async () => {
+  const s = snapshot();
+  s.actions = workflowActions(s);
+  const settingsCalls: any[] = [];
+  let currentSettings = makeSettingsView({
+    effective: {
+      ...DEFAULT_HANDOFF_SETTINGS,
+      reviewStrategy: 'closure_first',
+      runSecurityAudit: true,
+    },
+  });
+
+  const slot = renderPanelSlot(workflowTab as any, { threadId: 'thr_checks', environment: { id: 'env_test' } }, {
+    rpc: {
+      status: () => s,
+      delegation: () => ({
+        choice: { mode: 'self' },
+        research: { mode: 'self' },
+        research2: { mode: 'self' },
+        research3: { mode: 'self' },
+        verify: { mode: 'self' },
+        review: { mode: 'self' },
+        foreign: null,
+        error: null,
+        providers: [],
+        defaults: null,
+        handoffDefaults: null,
+      }),
+      workflowMode: () => ({
+        mode: 'handoff',
+        scopeKey: 'project:proj_test',
+        scopeLevel: 'project',
+        scopeLabel: 'demo',
+        inherited: false,
+        projectMode: 'handoff',
+      }),
+      handoffSettings: () => currentSettings,
+      setHandoffSettings: (input: any) => {
+        settingsCalls.push(input);
+        currentSettings = makeSettingsView({
+          ...currentSettings,
+          effective: { ...currentSettings.effective, ...input.patch },
+        });
+        return currentSettings;
+      },
+      chipScoring: () => ({
+        connection: null,
+        enabled: false,
+        suggestFromContext: false,
+        source: 'manual',
+        catalogName: null,
+        catalogAvailable: false,
+        catalogNames: [],
+        manualKeySet: false,
+        lastError: null,
+        lastScoredAt: null,
+        lastRequestAt: null,
+      }),
+    },
+  });
+
+  try {
+    fireEvent.click(await slot.findByRole('tab', { name: /Настройки/ }));
+    const cycle = within(await slot.findByRole('region', { name: 'Цикл Handoff' }));
+
+    fireEvent.click(await cycle.findByRole('button', { name: /^Параметры цикла/ }));
+    fireEvent.click(await cycle.findByRole('button', { name: /^Проверки/ }));
+    const strategyGroup = within(cycle.getByRole('group', { name: 'Режим повторного ревью' }));
+    assert.ok(strategyGroup.getByRole('button', { name: 'Сначала закрытие' }));
+    fireEvent.click(strategyGroup.getByRole('button', { name: 'Полный пересмотр' }));
+
+    // Security model picker is visible while audit is enabled
+    assert.ok(cycle.getByRole('button', { name: 'Аудитор безопасности' }));
+    const secToggle = cycle.getByRole('checkbox', { name: /Аудит безопасности/ }) as HTMLInputElement;
+    assert.equal(secToggle.checked, true);
+    fireEvent.click(secToggle);
+    assert.equal(cycle.queryByRole('button', { name: 'Аудитор безопасности' }), null);
+
+    fireEvent.click(cycle.getByRole('button', { name: 'Сохранить' }));
+    await waitFor(() => assert.equal(settingsCalls.length, 1));
+    assert.deepEqual(settingsCalls[0].patch, {
+      reviewStrategy: 'full_re_review',
+      runSecurityAudit: false,
+    });
+    assertAllRpcCallsClean(slot);
+  } finally {
+    slot.lifecycle.unmount();
+    window.sessionStorage.clear();
+  }
+});

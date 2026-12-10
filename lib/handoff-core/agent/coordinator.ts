@@ -798,12 +798,16 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
     }
     clearTaskActiveRuntimeSelection(task.id);
     clearTaskRuntimeLimitSnapshot(task.id);
+    const preserveAutoReview =
+      (stage.label === "implementer" || stage.label === "verifier") &&
+      (successStatus === "verify" || successStatus === "review");
     updateTaskStatus(
       task.id,
       successStatus,
       {
         ...CLEAN_STATE_RESET,
-        reviewIterationCount: stage.label === "implementer" ? (task.reviewIterationCount ?? 0) : 0,
+        reviewIterationCount: preserveAutoReview ? (task.reviewIterationCount ?? 0) : 0,
+        autoReviewState: preserveAutoReview ? undefined : null,
       },
       { title: taskTitle, fromStatus: stage.inProgress },
     );
@@ -814,6 +818,9 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
     );
     return true;
   } catch (err) {
+    if (err instanceof RuntimeExecutionError && err.adapterCode === "bb_engine_stopped") {
+      throw err;
+    }
     if (!isTaskAttemptCurrent(task.id)) {
       log.info(
         { taskId: task.id, stage: stage.label },
@@ -1422,8 +1429,9 @@ async function runPollCycle(
           let claimOutcomeUncertain = false;
           let cleanupOwnedByTaskPromise = false;
 
-          const releaseOwnedResources = (): void => {
+          const releaseOwnedResources = (skipDbRelease = false): void => {
             try {
+              if (skipDbRelease) return;
               const taskIdToRelease =
                 claimedTask?.id ?? (claimOutcomeUncertain ? task.id : undefined);
               if (taskIdToRelease) {
@@ -1521,18 +1529,27 @@ async function runPollCycle(
                   execute,
                 )
               : execute();
+            let detachedOnEngineStop = false;
             const taskPromise = execution
               .then((success) => {
                 if (!success) failedInCycle.add(executionTask.id);
               })
               .catch((err) => {
+                if (err instanceof RuntimeExecutionError && err.adapterCode === "bb_engine_stopped") {
+                  detachedOnEngineStop = true;
+                  log.info(
+                    { taskId: executionTask.id, stage: stage.label },
+                    "Detached active stage cleanly during Handoff engine shutdown",
+                  );
+                  return;
+                }
                 failedInCycle.add(executionTask.id);
                 log.error(
                   { taskId: executionTask.id, stage: stage.label, err },
                   "Unexpected error in task processing",
                 );
               })
-              .finally(releaseOwnedResources);
+              .finally(() => releaseOwnedResources(detachedOnEngineStop));
 
             spawned.push(taskPromise);
             cleanupOwnedByTaskPromise = true;

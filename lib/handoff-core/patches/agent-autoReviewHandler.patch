@@ -1,0 +1,27 @@
+--- a/packages/agent/src/autoReviewHandler.ts
++++ lib/handoff-core/agent/autoReviewHandler.ts
+@@ -6,6 +6,7 @@
+ import { createTaskComment, findTaskById } from "@aif/data";
+ import { getEnv, logger, type AutoReviewState } from "@aif/shared";
+ import { logActivity } from "./hooks.js";
++import { resolveReviewSettingsOverride } from "../seam/settings-overlay.js";
+ import {
+   evaluateReviewCommentsForAutoMode,
+   type ReviewGateManualHandoffReason,
+@@ -129,12 +130,15 @@
+     "Agent",
+     "coordinator auto review gate started: validating structured review output before done transition",
+   );
++
++  const reviewSettings = await resolveReviewSettingsOverride(input.taskId);
++  const strategy = reviewSettings?.reviewStrategy ?? env.AGENT_AUTO_REVIEW_STRATEGY;
+ 
+   const reviewGate = await evaluateReviewCommentsForAutoMode({
+     taskId: input.taskId,
+     projectRoot: input.projectRoot,
+     reviewComments: refreshedTask.reviewComments,
+-    strategy: env.AGENT_AUTO_REVIEW_STRATEGY,
++    strategy,
+     iteration: currentIteration,
+     previousFindings: refreshedTask.autoReviewState?.findings ?? [],
+   });

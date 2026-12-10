@@ -1329,6 +1329,54 @@ $rc = [AifBoundCleanup]::RemoveVerifiedRoot($env:AIF_CLEAN_TARGET, $env:AIF_CLEA
 exit $rc
 `;
 
+const isAsciiPath = (p: string) => /^[\x20-\x7e]+$/.test(p);
+
+/**
+ * Creates a temporary directory for PowerShell `.ps1` scripts and `Add-Type` compilation.
+ * Windows PowerShell 5.1's `Add-Type` invokes `csc.exe` via `TEMP`/`TMP` using the active ANSI code page;
+ * a temp path with non-ASCII letters (e.g. Cyrillic `ё`) makes `Add-Type` fail with `Win32Exception`.
+ * Prefer an ASCII-only writable directory when `tmpdir()` contains non-ASCII characters.
+ */
+async function createPowerShellTempDir(): Promise<string> {
+  const defaultTmp = tmpdir();
+  const candidates: string[] = [];
+  if (isAsciiPath(defaultTmp)) {
+    candidates.push(defaultTmp);
+  } else {
+    for (const candidate of [
+      process.env.RUNNER_TEMP,
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Temp') : undefined,
+      path.join(homedir(), '.bb-aif-helper', 'ps-tmp'),
+      process.env.PUBLIC ? path.join(process.env.PUBLIC, 'aif-ps-tmp') : undefined,
+      process.env.SystemRoot ? path.join(process.env.SystemRoot, 'Temp') : undefined,
+    ]) {
+      if (candidate && isAsciiPath(candidate) && !candidates.includes(candidate)) {
+        candidates.push(candidate);
+      }
+    }
+    candidates.push(defaultTmp);
+  }
+  let lastErr: unknown;
+  for (const base of candidates) {
+    try {
+      await mkdir(base, { recursive: true });
+      return await mkdtemp(path.join(base, 'aif-ps-'));
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
+function buildPowerShellEnv(extra: Record<string, string>, psTmpDir: string): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (/^(temp|tmp|tmpdir)$/i.test(k)) continue;
+    childEnv[k] = v;
+  }
+  return { ...childEnv, ...extra, TEMP: psTmpDir, TMP: psTmpDir, TMPDIR: psTmpDir };
+}
+
 /**
  * Runs a PowerShell script from a temporary `.ps1` file. `-Command -` reads stdin line by line, and Windows PowerShell 5.1
  * may skip a multi-line block (`try { } catch { }`, a here-string) that is not followed by an empty line; `-File` runs the
@@ -1339,7 +1387,7 @@ async function runPowerShellScript(
   env: Record<string, string>,
   timeoutMs: number,
 ): Promise<{ code: number | null; stderr: string }> {
-  const dir = await mkdtemp(path.join(tmpdir(), 'aif-ps-'));
+  const dir = await createPowerShellTempDir();
   const file = path.join(dir, 'script.ps1');
   try {
     // BOM: Windows PowerShell 5.1 reads a file without it in the ANSI code page.
@@ -1348,7 +1396,7 @@ async function runPowerShellScript(
       const res = await run(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file],
-        { timeout: timeoutMs, maxBuffer: 4 << 20, env: { ...process.env, ...env } },
+        { timeout: timeoutMs, maxBuffer: 4 << 20, env: buildPowerShellEnv(env, dir) },
       );
       return { code: 0, stderr: res.stderr };
     } catch (err) {

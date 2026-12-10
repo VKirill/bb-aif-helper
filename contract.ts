@@ -39,6 +39,7 @@ export const delegationViewSchema = delegationStateSchema.extend({
     fallback: z.object({ from: z.string(), to: z.string(), reason: z.string() }).nullable(),
     mismatch: z.string().nullable() })),
   defaults: delegationDefaultsSchema.nullable(),
+  handoffDefaults: profileSchema.nullable().optional(),
   appliedDefaults: z.string().nullable(),
   checkersEnabled: checkerToggleSchema,
 });

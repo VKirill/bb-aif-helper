@@ -1333,6 +1333,7 @@ const HANDOFF_CYCLE_KEYS = [
   'explore', 'grilling',
   'planMode', 'autoMode',
   'runPlanImprove', 'runPostVerify', 'skipReview',
+  'reviewStrategy', 'runSecurityAudit',
   'maxReviewIterations', 'verifyMaxFixAttempts', 'fixEscalateAfter',
   'autoReworkDelayMinutes', 'autoReworkMaxRounds',
   'useSubagents', 'planTests', 'planDocs',
@@ -1868,7 +1869,7 @@ function HandoffSettingsForm({
 
         <DisclosureRow
           title="Проверки"
-          summary={`${s.runPostVerify ? 'Verify' : 'Без Verify'} · ${s.skipReview ? 'без Review' : `Review ×${s.maxReviewIterations}`} · ${data.inheritedVerify}`}
+          summary={`${s.runPostVerify ? 'Verify' : 'Без Verify'} · ${s.skipReview ? 'без Review' : `Review ×${s.maxReviewIterations}${s.runSecurityAudit ? '' : ' · без Sec'}`} · ${data.inheritedVerify}`}
           hint="Пост-верификация, круги Review и аудит безопасности"
           showHint={showHints}
           open={stagesOpen.checks}
@@ -1895,8 +1896,37 @@ function HandoffSettingsForm({
             {!s.skipReview && (
               <>
                 {stepperRow('maxReviewIterations', 'Круги Review', 1, 50)}
+                <div className="py-2">
+                  <div className="flex min-h-9 min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+                    <span className="text-sm font-medium leading-snug">Режим повторного ревью</span>
+                    <SegmentedControl
+                      compact
+                      ariaLabel="Режим повторного ревью"
+                      disabled={cycleDisabled}
+                      value={s.reviewStrategy}
+                      options={[
+                        { value: 'closure_first', label: 'Сначала закрытие' },
+                        { value: 'full_re_review', label: 'Полный пересмотр' },
+                      ]}
+                      onChange={v => change('reviewStrategy', v)}
+                    />
+                  </div>
+                  <p className="m-0 pt-1 text-xs text-muted-foreground">
+                    {s.reviewStrategy === 'closure_first'
+                      ? 'Повторные круги проверяют закрытие прошлых замечаний и останавливаются, если появились новые.'
+                      : 'На каждом круге проверяющий заново анализирует весь код до исчерпания лимита кругов.'}
+                  </p>
+                </div>
                 {modelRow('reviewer', undefined, { emptyLabel: 'Как Кодер', clearable: true })}
-                {modelRow('securityModel', undefined, { emptyLabel: 'Как Проверяющий (Review)', clearable: true })}
+                <FlagToggleRow
+                  id={formId + 'runSecurityAudit'}
+                  label="Аудит безопасности (/aif-security-checklist)"
+                  description="Запускать второй проход ревью по чеклисту безопасности"
+                  checked={s.runSecurityAudit}
+                  disabled={cycleDisabled}
+                  onChange={v => change('runSecurityAudit', v)}
+                />
+                {s.runSecurityAudit && modelRow('securityModel', undefined, { emptyLabel: 'Как Проверяющий (Review)', clearable: true })}
                 <label className={handoffSettingRow}>
                   <span className="font-medium leading-snug">Автодоработка при ручном ревью</span>
                   <select
@@ -2569,7 +2599,58 @@ function DelegationSection({ threadId, target, environmentId, hostId = null, bus
 
 type DefaultsAction = 'from-project' | 'apply' | 'clear';
 
-/** Plugin-wide default executor models for new AI Factory projects; the owner picks them from a real project's settings. */
+const HANDOFF_TO_DELEGATION_ROLE: Partial<Record<HandoffRoleKey, DelegationRole>> = {
+  coder: 'implement',
+  verifier: 'verify',
+  reviewer: 'review',
+};
+
+function selectionMatchesDelegationChoice(selection: HandoffSelection | null, choice: DelegationChoice | undefined): boolean {
+  if (!choice) return false;
+  if (selection === null) return choice.mode === 'self';
+  if (choice.mode !== 'bb') return false;
+  return (
+    selection.providerId === choice.providerId &&
+    selection.model === choice.model &&
+    (selection.reasoningLevel ?? null) === (choice.reasoning ?? null) &&
+    (selection.serviceTier ?? null) === (choice.tier ?? null)
+  );
+}
+
+function summarizeHandoffCycleDefaults(profile: HandoffProfile): string[] {
+  const items: string[] = [];
+  if (profile.planMode !== undefined) items.push(`Уровень: ${profile.planMode === 'fast' ? 'Lite' : 'Full'}`);
+  if (profile.autoMode !== undefined) items.push(`Управление: ${profile.autoMode ? 'Авто' : 'По шагам'}`);
+  if (profile.explore !== undefined) items.push(`Исследование: ${profile.explore ? 'вкл' : 'выкл'}`);
+  if (profile.grilling !== undefined) items.push(`Уточнения: ${profile.grilling ? 'вкл' : 'выкл'}`);
+  if (profile.runPlanImprove !== undefined) items.push(`Улучшение плана: ${profile.runPlanImprove ? 'вкл' : 'выкл'}`);
+  if (profile.runPostVerify !== undefined) items.push(`Пост-верификация: ${profile.runPostVerify ? 'вкл' : 'выкл'}`);
+  if (profile.skipReview !== undefined) items.push(`Ревью: ${profile.skipReview ? 'выкл' : 'вкл'}`);
+  if (profile.reviewStrategy !== undefined) {
+    items.push(`Режим ревью: ${profile.reviewStrategy === 'closure_first' ? 'сначала закрытие' : 'полный пересмотр'}`);
+  }
+  if (profile.runSecurityAudit !== undefined) items.push(`Аудит безопасности: ${profile.runSecurityAudit ? 'вкл' : 'выкл'}`);
+  if (profile.maxReviewIterations !== undefined) items.push(`Ревью до ${profile.maxReviewIterations}`);
+  if (profile.verifyMaxFixAttempts !== undefined) items.push(`Verify-фиксы до ${profile.verifyMaxFixAttempts}`);
+  if (profile.fixEscalateAfter !== undefined) items.push(`L1→L2 после ${profile.fixEscalateAfter}`);
+  if (profile.autoReworkDelayMinutes !== undefined) {
+    items.push(`Автодоработка: ${profile.autoReworkDelayMinutes > 0 ? `${profile.autoReworkDelayMinutes} мин` : 'выкл'}`);
+  }
+  if (profile.autoReworkMaxRounds !== undefined) items.push(`Кругов автодоработки: ${profile.autoReworkMaxRounds}`);
+  if (profile.useSubagents !== undefined) items.push(`Подагенты: ${profile.useSubagents ? 'вкл' : 'выкл'}`);
+  if (profile.planTests !== undefined) items.push(`Тесты в плане: ${profile.planTests ? 'вкл' : 'выкл'}`);
+  if (profile.planDocs !== undefined) items.push(`Документация в плане: ${profile.planDocs ? 'вкл' : 'выкл'}`);
+  if (profile.git !== undefined) items.push(`Git: ${profile.git ? 'вкл' : 'выкл'}`);
+  if (profile.baseBranch !== undefined) items.push(`Ветка: ${profile.baseBranch}`);
+  if (profile.branchPrefix !== undefined) items.push(`Префикс: ${profile.branchPrefix}`);
+  if (profile.createBranches !== undefined) items.push(`Ветки плана: ${profile.createBranches ? 'вкл' : 'выкл'}`);
+  if (profile.commitMode !== undefined) {
+    items.push(`Коммиты: ${profile.commitMode === 'none' ? 'выкл' : profile.commitMode === 'commit' ? 'коммит' : 'коммит и push'}`);
+  }
+  return items;
+}
+
+/** Plugin-wide default executor models and Handoff settings for new AI Factory projects. */
 function DefaultsSection({ view, busy, showHints = false, onChange }: { view: DelegationView; busy: boolean; showHints?: boolean; onChange: (action: DefaultsAction) => Promise<void> }) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
@@ -2579,22 +2660,54 @@ function DefaultsSection({ view, busy, showHints = false, onChange }: { view: De
     if (!choice) return '';
     return choice.mode === 'bb' ? [providerName(choice.providerId), choice.model, choice.reasoning, choice.tier && choice.tier !== 'default' ? choice.tier : null].filter(Boolean).join(' · ') : (roleText[role] as { selfBadge?: string }).selfBadge ?? 'агент этого чата';
   };
+  const handoffDefaults = view.handoffDefaults && Object.keys(view.handoffDefaults).length > 0 ? view.handoffDefaults : null;
+  const hasAnyDefaults = Boolean(view.defaults || handoffDefaults);
+  const handoffRoleLabel = (selection: HandoffSelection | null) =>
+    selection
+      ? [providerName(selection.providerId), selection.model, selection.reasoningLevel, selection.serviceTier && selection.serviceTier !== 'default' ? selection.serviceTier : null].filter(Boolean).join(' · ')
+      : 'агент этого чата';
+  const visibleHandoffRoles = handoffDefaults
+    ? HANDOFF_ROLE_KEYS.filter(role => {
+        if (handoffDefaults[role] === undefined) return false;
+        const mappedDelegation = HANDOFF_TO_DELEGATION_ROLE[role];
+        if (mappedDelegation && view.defaults && selectionMatchesDelegationChoice(handoffDefaults[role] ?? null, view.defaults[mappedDelegation])) {
+          return false;
+        }
+        return true;
+      })
+    : [];
+  const handoffCycleItems = handoffDefaults ? summarizeHandoffCycleDefaults(handoffDefaults) : [];
   async function act(action: DefaultsAction) {
     if (pending || busy) return;
     setPending(true);
     try { await onChange(action); } finally { setPending(false); }
   }
-  return <DisclosureRow title="По умолчанию" summary={view.defaults ? 'Заданы' : 'Не заданы'} summaryAccent={!!view.defaults}
-    hint="Модели по умолчанию для новых проектов" showHint={showHints} open={open} onToggle={() => setOpen(v => !v)}>
+  return <DisclosureRow title="По умолчанию" summary={hasAnyDefaults ? 'Заданы' : 'Не заданы'} summaryAccent={hasAnyDefaults}
+    hint="Модели и настройки Handoff для новых проектов" showHint={showHints} open={open} onToggle={() => setOpen(v => !v)}>
     <div className="flex flex-col gap-3">
-      <p className="m-0 text-xs text-muted-foreground">Применяются один раз в проекте с AI Factory, где у всех ролей «Этот агент». Дальше проект живёт своей настройкой.</p>
+      <p className="m-0 text-xs text-muted-foreground">Применяются один раз сразу после установки AI Factory в новой папке, где роли ещё не настроены. Сохраняют и роли AI Factory, и настройки Handoff. Дальше проект живёт своей настройкой.</p>
       {view.defaults && <ul className="m-0 flex list-none flex-col gap-1 p-0 text-xs">
         {(Object.keys(roleText) as DelegationRole[]).map(role => <li key={role}>{roleText[role].title} — {label(role)}</li>)}
       </ul>}
+      {handoffDefaults && (visibleHandoffRoles.length > 0 || handoffCycleItems.length > 0) && (
+        <div className={cn('flex flex-col gap-1 text-xs', view.defaults && 'border-t border-border pt-2')}>
+          <span className="font-medium text-muted-foreground">Handoff</span>
+          {visibleHandoffRoles.length > 0 && (
+            <ul className="m-0 flex list-none flex-col gap-1 p-0 text-xs">
+              {visibleHandoffRoles.map(role => (
+                <li key={role}>{roleNames[role]} — {handoffRoleLabel(handoffDefaults[role] ?? null)}</li>
+              ))}
+            </ul>
+          )}
+          {handoffCycleItems.length > 0 && (
+            <p className="m-0 text-xs text-muted-foreground">{handoffCycleItems.join(' · ')}</p>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap gap-2">
         <Button type="button" size="sm" variant="outline" disabled={pending || busy} onClick={() => void act('from-project')}>Взять из этого проекта</Button>
-        <Button type="button" size="sm" variant="outline" disabled={pending || busy || !view.defaults} onClick={() => void act('apply')}>Применить к этому проекту</Button>
-        <Button type="button" size="sm" variant="outline" disabled={pending || busy || !view.defaults} onClick={() => void act('clear')}>Очистить</Button>
+        <Button type="button" size="sm" variant="outline" disabled={pending || busy || !hasAnyDefaults} onClick={() => void act('apply')}>Применить к этому проекту</Button>
+        <Button type="button" size="sm" variant="outline" disabled={pending || busy || !hasAnyDefaults} onClick={() => void act('clear')}>Очистить</Button>
       </div>
     </div>
   </DisclosureRow>;

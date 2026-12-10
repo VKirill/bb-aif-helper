@@ -1,5 +1,5 @@
 --- a/packages/agent/src/coordinator.ts
-+++ b/lib/handoff-core/agent/coordinator.ts
++++ lib/handoff-core/agent/coordinator.ts
 @@ -35,7 +35,7 @@
    type TaskFieldsPatch,
    type TaskRow,
@@ -62,7 +62,35 @@
    if (!dirtyPreview) {
      return false;
    }
-@@ -896,7 +898,7 @@
+@@ -796,12 +798,16 @@
+     }
+     clearTaskActiveRuntimeSelection(task.id);
+     clearTaskRuntimeLimitSnapshot(task.id);
++    const preserveAutoReview =
++      (stage.label === "implementer" || stage.label === "verifier") &&
++      (successStatus === "verify" || successStatus === "review");
+     updateTaskStatus(
+       task.id,
+       successStatus,
+       {
+         ...CLEAN_STATE_RESET,
+-        reviewIterationCount: stage.label === "implementer" ? (task.reviewIterationCount ?? 0) : 0,
++        reviewIterationCount: preserveAutoReview ? (task.reviewIterationCount ?? 0) : 0,
++        autoReviewState: preserveAutoReview ? undefined : null,
+       },
+       { title: taskTitle, fromStatus: stage.inProgress },
+     );
+@@ -812,6 +818,9 @@
+     );
+     return true;
+   } catch (err) {
++    if (err instanceof RuntimeExecutionError && err.adapterCode === "bb_engine_stopped") {
++      throw err;
++    }
+     if (!isTaskAttemptCurrent(task.id)) {
+       log.info(
+         { taskId: task.id, stage: stage.label },
+@@ -896,7 +905,7 @@
   * as the human `start_ai` event). Clears `scheduledAt` atomically, records an
   * activity-log entry, and broadcasts `task:scheduled_fired`.
   */
@@ -71,7 +99,7 @@
    const nowIso = new Date().toISOString();
    const due = listDueScheduledTasks(nowIso);
    if (due.length === 0) {
-@@ -910,12 +912,12 @@
+@@ -910,12 +919,12 @@
    for (const task of due) {
      try {
        const project = findProjectById(task.projectId);
@@ -86,7 +114,7 @@
            : undefined;
        // CAS-style claim: only proceed if the row is still backlog+unpaused
        // at the moment of the write. Prevents racing with auto-queue or with
-@@ -947,6 +949,13 @@
+@@ -947,6 +956,13 @@
          "Scheduled task fired",
        );
      } catch (err) {
@@ -100,7 +128,7 @@
        log.error({ taskId: task.id, err }, "Failed to fire scheduled task");
      }
    }
-@@ -971,7 +980,7 @@
+@@ -971,7 +987,7 @@
   * blocked_external). Terminal = done/verified. Backlog itself is the source
   * pool and doesn't count.
   */
@@ -109,7 +137,7 @@
    const projects = listAutoQueueProjects();
    if (projects.length === 0) {
      log.debug("No projects with auto-queue mode enabled");
-@@ -980,124 +989,138 @@
+@@ -980,124 +996,138 @@
  
    let advanced = 0;
    for (const project of projects) {
@@ -352,7 +380,7 @@
      }
    }
  
-@@ -1136,16 +1159,16 @@
+@@ -1136,16 +1166,16 @@
    }
  }
  
@@ -372,7 +400,7 @@
      activeTasks.length >= env.COORDINATOR_MAX_CONCURRENT_TASKS_PER_PROJECT
    )
      return null;
-@@ -1186,17 +1209,17 @@
+@@ -1186,17 +1216,17 @@
    }
  }
  
@@ -394,7 +422,7 @@
    if (!canRun) return false;
    return PIPELINE.some(
      (stage) =>
-@@ -1262,9 +1285,9 @@
+@@ -1262,9 +1292,9 @@
  
    releaseDueBlockedTasks();
    recoverStaleInProgressTasks();
@@ -406,7 +434,7 @@
  
    const maxProjectLanes = env.COORDINATOR_MAX_CONCURRENT_PROJECTS;
    const globalMaxTasks = env.COORDINATOR_MAX_CONCURRENT_TASKS;
-@@ -1276,13 +1299,17 @@
+@@ -1276,13 +1306,17 @@
    // Legacy branch-bound tasks without worktreePath still mutate one shared
    // projectRoot, so those projects stay serial until the legacy task drains.
    const projectConcurrencyCache = new Map<string, { parallel: boolean; max: number }>();
@@ -426,7 +454,7 @@
        cached = {
          parallel: configuredParallel && !requiresSerialExecution,
          max:
-@@ -1304,9 +1331,14 @@
+@@ -1304,9 +1338,14 @@
    // Exclude busy projects before the SQL limit so they cannot hide an idle lane.
    // The isolated-admission rollout permits only work that can run in a distinct
    // task worktree; shared checkouts preserve project-local stage order.
@@ -444,7 +472,7 @@
    const projectIds = listCoordinatorActionableProjectIds(maxProjectLanes, { excludeProjectIds });
    if (projectIds.length === 0) {
      log.debug({ overlapping: options.overlapping }, "No actionable project lanes");
-@@ -1325,13 +1357,13 @@
+@@ -1325,13 +1364,13 @@
  
    async function processProjectLane(projectId: string): Promise<void> {
      for (const stage of PIPELINE) {
@@ -460,7 +488,18 @@
        const candidates = canRun
          ? findRunnableProjectCandidates(
              projectId,
-@@ -1432,7 +1464,7 @@
+@@ -1390,8 +1429,9 @@
+           let claimOutcomeUncertain = false;
+           let cleanupOwnedByTaskPromise = false;
+ 
+-          const releaseOwnedResources = (): void => {
++          const releaseOwnedResources = (skipDbRelease = false): void => {
+             try {
++              if (skipDbRelease) return;
+               const taskIdToRelease =
+                 claimedTask?.id ?? (claimOutcomeUncertain ? task.id : undefined);
+               if (taskIdToRelease) {
+@@ -1432,7 +1472,7 @@
  
              // Re-read isolation after waiting for capacity; queued candidates may have changed.
              const currentTask = isIsolatedProjectAdmissionEnabled() ? findTaskById(task.id) : task;
@@ -469,3 +508,32 @@
              if (!currentTask || !canRunNow || !canRunNow(currentTask, stage)) {
                log.debug(
                  { taskId: task.id, projectId, stage: stage.label },
+@@ -1489,18 +1529,27 @@
+                   execute,
+                 )
+               : execute();
++            let detachedOnEngineStop = false;
+             const taskPromise = execution
+               .then((success) => {
+                 if (!success) failedInCycle.add(executionTask.id);
+               })
+               .catch((err) => {
++                if (err instanceof RuntimeExecutionError && err.adapterCode === "bb_engine_stopped") {
++                  detachedOnEngineStop = true;
++                  log.info(
++                    { taskId: executionTask.id, stage: stage.label },
++                    "Detached active stage cleanly during Handoff engine shutdown",
++                  );
++                  return;
++                }
+                 failedInCycle.add(executionTask.id);
+                 log.error(
+                   { taskId: executionTask.id, stage: stage.label, err },
+                   "Unexpected error in task processing",
+                 );
+               })
+-              .finally(releaseOwnedResources);
++              .finally(() => releaseOwnedResources(detachedOnEngineStop));
+ 
+             spawned.push(taskPromise);
+             cleanupOwnedByTaskPromise = true;

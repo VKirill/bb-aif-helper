@@ -2327,7 +2327,9 @@ export function claimCoordinatorTaskIfEligible(
       stageStartedAt: nowIso,
       lastHeartbeatAt: nowIso,
       updatedAt: nowIso,
-      ...(isTaskAttemptRecoveryEnabled() ? { stageAttemptId: crypto.randomUUID() } : {}),
+      ...(isTaskAttemptRecoveryEnabled()
+        ? { stageAttemptId: sql`COALESCE(${tasks.stageAttemptId}, ${crypto.randomUUID()})` }
+        : {}),
     })
     .where(and(...conditions))
     .returning()
@@ -2626,7 +2628,11 @@ export function releaseTaskClaim(taskId: string, coordinatorId?: string, attempt
   }
   getDb()
     .update(tasks)
-    .set({ lockedBy: null, lockedUntil: null })
+    .set({
+      lockedBy: null,
+      lockedUntil: null,
+      ...(isTaskAttemptRecoveryEnabled() ? { stageAttemptId: null } : {}),
+    })
     .where(and(...conditions))
     .run();
 }

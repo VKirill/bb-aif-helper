@@ -10,8 +10,9 @@
     },
     "agent/autoReviewHandler.ts": {
       "sourcePath": "packages/agent/src/autoReviewHandler.ts",
-      "class": "V",
-      "upstreamSha256": "c2ec75e371b5e96e2230d50d31f7f79824f7cbc6d0e7be166c6a2b4d08a519a5"
+      "class": "N",
+      "upstreamSha256": "c2ec75e371b5e96e2230d50d31f7f79824f7cbc6d0e7be166c6a2b4d08a519a5",
+      "patch": "agent-autoReviewHandler.patch"
     },
     "agent/constants.ts": {
       "sourcePath": "packages/agent/src/constants.ts",
@@ -66,8 +67,9 @@
     },
     "agent/reviewContract.ts": {
       "sourcePath": "packages/agent/src/reviewContract.ts",
-      "class": "V",
-      "upstreamSha256": "1c41573f1a16baac2682d0bc0670e41d58d915dd000582bff7850b408db63705"
+      "class": "N",
+      "upstreamSha256": "1c41573f1a16baac2682d0bc0670e41d58d915dd000582bff7850b408db63705",
+      "patch": "agent-reviewContract.patch"
     },
     "agent/reviewGate.ts": {
       "sourcePath": "packages/agent/src/reviewGate.ts",

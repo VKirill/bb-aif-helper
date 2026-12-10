@@ -34,6 +34,7 @@ import {
   findReusableChildThreadCall,
   getNextCallIteration,
   getRuntimeCallById,
+  listCompletedCallsBySlot,
   reduceCallEvents,
   updateRuntimeCall,
   type BbFailure,
@@ -122,6 +123,8 @@ export interface BbRuntimeAdapterDeps {
     threadId: string,
     listener: (outcome?: string) => void,
   ) => () => void;
+  /** Aborted when the plugin/engine is reloading: detaches observers without stopping child threads or touching SQLite. */
+  engineShutdownSignal?: AbortSignal;
   now?: () => number;
 }
 
@@ -844,6 +847,32 @@ export function formatHandoffChildTitle(input: {
   const stageWithIter = input.iteration > 1 ? `${stageLabel} #${input.iteration}` : stageLabel;
   const modelLabel = compactModelLabel(input.model);
   return modelLabel ? `HOFF · ${stageWithIter} · ${modelLabel}` : `HOFF · ${stageWithIter}`;
+}
+
+const consumedCompletedCallsByDeps = new WeakMap<BbRuntimeAdapterDeps, Set<string>>();
+
+function getConsumedCompletedCalls(deps: BbRuntimeAdapterDeps): Set<string> {
+  let set = consumedCompletedCallsByDeps.get(deps);
+  if (!set) {
+    set = new Set<string>();
+    consumedCompletedCallsByDeps.set(deps, set);
+  }
+  if (set.size > 1000) {
+    const first = set.values().next().value;
+    if (first !== undefined) set.delete(first);
+  }
+  return set;
+}
+
+function throwIfEngineStopped(deps: BbRuntimeAdapterDeps): void {
+  if (deps.engineShutdownSignal?.aborted) {
+    throw new RuntimeExecutionError(
+      "Handoff engine stopped during plugin reload",
+      deps.engineShutdownSignal.reason,
+      "transport",
+      { adapterCode: "bb_engine_stopped" },
+    );
+  }
 }
 
 export function createBbRuntimeAdapter(
@@ -1827,6 +1856,7 @@ export function createBbRuntimeAdapter(
     });
 
     const waitNextPoll = async (): Promise<void> => {
+      throwIfEngineStopped(deps);
       if (pendingSettledOutcome !== null) {
         const outcome = pendingSettledOutcome;
         pendingSettledOutcome = null;
@@ -1845,6 +1875,19 @@ export function createBbRuntimeAdapter(
           })
         : null;
 
+      const shutdownSignal = deps.engineShutdownSignal;
+      let onShutdown: (() => void) | null = null;
+      const shutdownPromise = shutdownSignal
+        ? new Promise<"shutdown">((resolve) => {
+            if (shutdownSignal.aborted) {
+              resolve("shutdown");
+              return;
+            }
+            onShutdown = () => resolve("shutdown");
+            shutdownSignal.addEventListener("abort", onShutdown, { once: true });
+          })
+        : null;
+
       try {
         const waitBase =
           deps.sdk.threads.events.wait && !isAbortErrorLike(abortSignal)
@@ -1859,9 +1902,14 @@ export function createBbRuntimeAdapter(
                 .catch(() => "poll" as const)
             : sleepWithAbort(pollMs, abortSignal).then(() => "poll" as const);
 
-        const winner = settledPromise
-          ? await Promise.race([waitBase, settledPromise])
-          : await waitBase;
+        const racers: Promise<string>[] = [waitBase];
+        if (settledPromise) racers.push(settledPromise);
+        if (shutdownPromise) racers.push(shutdownPromise);
+        const winner = await Promise.race(racers);
+
+        if (winner === "shutdown" || shutdownSignal?.aborted) {
+          throwIfEngineStopped(deps);
+        }
 
         if (winner !== "poll") {
           pendingSettledOutcome = null;
@@ -1873,11 +1921,15 @@ export function createBbRuntimeAdapter(
         }
       } finally {
         wakeSettledWaiter = null;
+        if (shutdownSignal && onShutdown) {
+          shutdownSignal.removeEventListener("abort", onShutdown);
+        }
       }
     };
 
     try {
     while (true) {
+      throwIfEngineStopped(deps);
       if (isAbortErrorLike(abortSignal)) {
         await confirmStopProtocol(deps, call, bbThreadId, state, resolveAbortKind(abortSignal));
       }
@@ -1885,6 +1937,7 @@ export function createBbRuntimeAdapter(
       try {
         await drainEvents();
       } catch (eventsErr) {
+        throwIfEngineStopped(deps);
         const details = readHttpErrorDetails(eventsErr);
         if (details.httpStatus === 404) {
           return failWithBbFailure(
@@ -1901,7 +1954,7 @@ export function createBbRuntimeAdapter(
         if (isAbortErrorLike(abortSignal)) {
           await confirmStopProtocol(deps, call, bbThreadId, state, resolveAbortKind(abortSignal));
         }
-        await sleepWithAbort(pollMs, abortSignal);
+        await waitNextPoll();
         continue;
       }
 
@@ -2017,6 +2070,7 @@ export function createBbRuntimeAdapter(
           });
         }
 
+        throwIfEngineStopped(deps);
         const completedAt = new Date(nowFn()).toISOString();
         updateRuntimeCall(deps.sqlite, call.callId, {
           state: "completed",
@@ -2060,6 +2114,7 @@ export function createBbRuntimeAdapter(
         thread = t as ThreadResponse;
         queuedRows = q;
       } catch (getErr) {
+        throwIfEngineStopped(deps);
         const details = readHttpErrorDetails(getErr);
         if (details.httpStatus === 404) {
           return failWithBbFailure(
@@ -2072,7 +2127,7 @@ export function createBbRuntimeAdapter(
             getErr,
           );
         }
-        await sleepWithAbort(pollMs, abortSignal);
+        await waitNextPoll();
         continue;
       }
 
@@ -2296,6 +2351,7 @@ export function createBbRuntimeAdapter(
     });
 
     if (existingInFlight) {
+      getConsumedCompletedCalls(deps).add(existingInFlight.callId);
       writeHandoffLog("info", LOG_PREFIX, "Reattaching to existing in-flight BB runtime call", {
         callId: existingInFlight.callId,
         taskId: existingInFlight.taskId,
@@ -2378,6 +2434,37 @@ export function createBbRuntimeAdapter(
         providerId: existingInFlight.providerId,
         startedAtMs,
       });
+    }
+
+    throwIfEngineStopped(deps);
+
+    if (!prelimStageAttemptId.startsWith("standalone:")) {
+      const consumed = getConsumedCompletedCalls(deps);
+      const completedCalls = listCompletedCallsBySlot(deps.sqlite, {
+        stageAttemptId: prelimStageAttemptId,
+        workflowKind: prelimWorkflowKind,
+        logicalSlot: prelimLogicalSlot,
+      });
+      const recoveredCompleted = completedCalls.find(
+        (candidate) => candidate.resultText !== null && !consumed.has(candidate.callId),
+      );
+      if (recoveredCompleted) {
+        consumed.add(recoveredCompleted.callId);
+        writeHandoffLog("info", LOG_PREFIX, "Replaying recovered completed BB runtime call without respawning child thread", {
+          callId: recoveredCompleted.callId,
+          taskId: recoveredCompleted.taskId,
+          stageAttemptId: recoveredCompleted.stageAttemptId,
+          workflowKind: recoveredCompleted.workflowKind,
+          logicalSlot: recoveredCompleted.logicalSlot,
+          bbThreadId: recoveredCompleted.bbThreadId,
+          turnId: recoveredCompleted.turnId,
+        });
+        return {
+          outputText: recoveredCompleted.resultText ?? "",
+          sessionId: recoveredCompleted.bbThreadId ?? undefined,
+          usage: null,
+        };
+      }
     }
 
     if (isAbortErrorLike(abortSignal)) {
@@ -2503,6 +2590,7 @@ export function createBbRuntimeAdapter(
       cursorSeq: resumeMinSeq,
       now: new Date(nowFn()).toISOString(),
     });
+    getConsumedCompletedCalls(deps).add(call.callId);
 
     writeHandoffLog("info", LOG_PREFIX, "Starting BB runtime call", {
       callId: call.callId,

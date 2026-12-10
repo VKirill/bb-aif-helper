@@ -401,6 +401,50 @@ export function findInFlightCallBySlot(
   return row ? rowToRuntimeCall(row) : null;
 }
 
+export function listCompletedCallsBySlot(
+  sqlite: Database.Database,
+  slot: {
+    stageAttemptId: string;
+    workflowKind: string;
+    logicalSlot: string;
+  },
+): RuntimeCallRecord[] {
+  ensureRuntimeJournalTables(sqlite);
+  const rows = sqlite
+    .prepare(
+      `
+      SELECT * FROM aifh_runtime_calls
+      WHERE stage_attempt_id = ?
+        AND workflow_kind = ?
+        AND logical_slot = ?
+        AND state = 'completed'
+        AND result_text IS NOT NULL
+      ORDER BY iteration ASC
+      `,
+    )
+    .all(slot.stageAttemptId, slot.workflowKind, slot.logicalSlot) as RuntimeCallDbRow[];
+  return rows.map(rowToRuntimeCall);
+}
+
+export function hasCompletedCallsForAttempt(
+  sqlite: Database.Database,
+  stageAttemptId: string,
+): boolean {
+  ensureRuntimeJournalTables(sqlite);
+  const row = sqlite
+    .prepare(
+      `
+      SELECT 1 AS found FROM aifh_runtime_calls
+      WHERE stage_attempt_id = ?
+        AND state = 'completed'
+        AND result_text IS NOT NULL
+      LIMIT 1
+      `,
+    )
+    .get(stageAttemptId) as { found: number } | undefined;
+  return Boolean(row?.found);
+}
+
 export function getNextCallIteration(
   sqlite: Database.Database,
   slot: {
