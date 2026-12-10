@@ -443,3 +443,100 @@ test('spawn-worker refuses to launch when threads.list reaches the pagination pa
     ));
   } finally { await h.harness.lifecycle.dispose(); }
 });
+
+test('server-side lock blocks spawn-worker inside Handoff fixers/reworks while allowing pass-1 base implementer, and short-circuits spawn-checker inside Handoff checkers', async () => {
+  const { h, spawns, setChoice, setVerify } = await setup();
+  try {
+    setChoice({ mode: 'bb', providerId: 'antigravity-pool', model: 'gemini-4-hydrogen', reasoning: 'high', parallel: 2 });
+    setVerify({ mode: 'bb', providerId: 'claude-code', model: 'claude-opus-5-5', reasoning: 'high' });
+
+    const db = h.bb.storage.database();
+    const now = '2026-12-10T01:00:00.000Z';
+
+    // 1. Pass-1 base implementer matching .ai-factory.json (0 prior finished implementer calls) -> ALLOWED
+    db.prepare(`
+      INSERT INTO aifh_runtime_calls (
+        call_id, task_id, stage_attempt_id, workflow_kind, logical_slot, iteration,
+        bb_thread_id, environment_id, provider_id, model, marker, cursor_seq, state, stop_requested, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)
+    `).run(
+      'call_base_1',
+      'task_lock_1',
+      'att_1',
+      'implementer',
+      'main',
+      1,
+      'thr_test',
+      'env_test',
+      'antigravity-pool',
+      'gemini-4-hydrogen',
+      'm_base_1',
+      'running',
+      now,
+      now,
+    );
+
+    const pass1 = await h.harness.behavior.runCli(['spawn-worker', '--thread', 'thr_test', '--target', 'demo', '--task', '1', '--brief', 'C:\\Temp\\brief.md', '--json']);
+    assert.equal(pass1.exitCode, 0, pass1.stderr);
+    assert.equal(spawns.length, 1);
+
+    // 2. Fixer L2 (different model from .ai-factory.json) -> HARD BLOCKED
+    db.prepare(`
+      UPDATE aifh_runtime_calls
+      SET provider_id = 'claude-code', model = 'claude-opus-5-5', created_at = '2026-12-10T01:01:00.000Z'
+      WHERE call_id = 'call_base_1'
+    `).run();
+
+    const blockedFixer = await h.harness.behavior.runCli(['spawn-worker', '--thread', 'thr_test', '--target', 'demo', '--task', '2', '--brief', 'C:\\Temp\\brief.md', '--json']);
+    assert.equal(blockedFixer.exitCode, 1);
+    assert.match(blockedFixer.stderr ?? '', /фиксер или доработка Handoff/);
+    assert.equal(spawns.length, 1, 'blocked fixer must not spawn any child worker');
+
+    // 3. Rework pass on same base model (prior finished implementer call exists) -> HARD BLOCKED
+    db.prepare(`
+      INSERT INTO aifh_runtime_calls (
+        call_id, task_id, stage_attempt_id, workflow_kind, logical_slot, iteration,
+        bb_thread_id, environment_id, provider_id, model, marker, cursor_seq, state, stop_requested, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)
+    `).run(
+      'call_prev_done',
+      'task_lock_1',
+      'att_0',
+      'implementer',
+      'main',
+      1,
+      'thr_prev',
+      'env_test',
+      'antigravity-pool',
+      'gemini-4-hydrogen',
+      'm_prev',
+      'completed',
+      '2026-12-10T00:50:00.000Z',
+      '2026-12-10T00:55:00.000Z',
+    );
+    db.prepare(`
+      UPDATE aifh_runtime_calls
+      SET provider_id = 'antigravity-pool', model = 'gemini-4-hydrogen'
+      WHERE call_id = 'call_base_1'
+    `).run();
+
+    const blockedRework = await h.harness.behavior.runCli(['spawn-worker', '--thread', 'thr_test', '--target', 'demo', '--task', '3', '--brief', 'C:\\Temp\\brief.md', '--json']);
+    assert.equal(blockedRework.exitCode, 1);
+    assert.match(blockedRework.stderr ?? '', /фиксер или доработка Handoff/);
+    assert.equal(spawns.length, 1);
+
+    // 4. Handoff verifier calling spawn-checker -> short-circuits cleanly with delegated: false
+    db.prepare(`
+      UPDATE aifh_runtime_calls
+      SET workflow_kind = 'verifier', provider_id = 'claude-code', model = 'claude-opus-5-5'
+      WHERE call_id = 'call_base_1'
+    `).run();
+
+    const checkerRes = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'thr_test', '--role', 'verify', '--target', 'demo', '--brief', 'C:\\Temp\\verify.md', '--json']);
+    assert.equal(checkerRes.exitCode, 0, checkerRes.stderr);
+    const checkerJson = JSON.parse(checkerRes.stdout!);
+    assert.equal(checkerJson.delegated, false);
+    assert.match(checkerJson.reason, /координатором Handoff как проверяющий/);
+    assert.equal(spawns.length, 1, 'short-circuited checker must not spawn a nested checker thread');
+  } finally { await h.harness.lifecycle.dispose(); }
+});

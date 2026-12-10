@@ -64,6 +64,7 @@ export interface BbRuntimeSdk {
       Partial<Pick<PluginBbSdk["threads"]["queuedMessages"], "delete">>;
     interactions?: Partial<Pick<PluginBbSdk["threads"]["interactions"], "list">>;
     getPluginMetadata?: PluginBbSdk["threads"]["getPluginMetadata"];
+    archive?: PluginBbSdk["threads"]["archive"];
   };
   providers: Pick<PluginBbSdk["providers"], "list" | "models">;
   projects: Pick<PluginBbSdk["projects"], "commands">;
@@ -1406,11 +1407,31 @@ export function createBbRuntimeAdapter(
       // Proceed to stop anyway
     }
 
-    const finalizeConfirmedStop = (): never => {
+    const finalizeConfirmedStop = async (): Promise<never> => {
       const stoppedAt = new Date(nowFn()).toISOString();
+      let archivedAt: string | undefined;
+      if (abortKind === "stall" && deps.sdk.threads.archive) {
+        try {
+          await deps.sdk.threads.archive({ threadId: bbThreadId });
+          archivedAt = stoppedAt;
+          writeHandoffLog("info", LOG_PREFIX, "Archived cancelled child thread after stall stop", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId,
+          });
+        } catch (archiveErr) {
+          writeHandoffLog("warn", LOG_PREFIX, "Failed to archive cancelled child thread after stall stop", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId,
+            error: archiveErr instanceof Error ? archiveErr.message : String(archiveErr),
+          });
+        }
+      }
       updateRuntimeCall(deps.sqlite, call.callId, {
         state: "cancelled",
         stopRequested: true,
+        ...(archivedAt ? { archivedAt } : {}),
         now: stoppedAt,
       });
       const category: RuntimeErrorCategory = abortKind === "owner_stop" ? "unknown" : "timeout";
@@ -1472,7 +1493,11 @@ export function createBbRuntimeAdapter(
       });
     }
 
+    const hadAcceptedTurn = Boolean(reducerState.turnId || call.turnId);
+    const requiresPreTurnSettleCheck = abortKind === "stall" && !hadAcceptedTurn;
+
     if (
+      !requiresPreTurnSettleCheck &&
       stopResult?.progress === "complete" &&
       (stopResult.status === "idle" || stopResult.status === "error")
     ) {
@@ -1494,7 +1519,7 @@ export function createBbRuntimeAdapter(
           progress: stopResult.progress,
           status: stopResult.status,
         });
-        return finalizeConfirmedStop();
+        return await finalizeConfirmedStop();
       }
 
       writeHandoffLog("warn", LOG_PREFIX, "stop().progress=complete but owned queue is non-empty or unreadable; polling stop confirmation", {
@@ -1504,11 +1529,22 @@ export function createBbRuntimeAdapter(
         progress: stopResult.progress,
         status: stopResult.status,
       });
+    } else if (requiresPreTurnSettleCheck && stopResult?.progress === "complete") {
+      writeHandoffLog("info", LOG_PREFIX, "Pre-turn stall stop requires settle verification before confirming", {
+        callId: call.callId,
+        taskId: call.taskId,
+        bbThreadId,
+        progress: stopResult.progress,
+        status: stopResult.status,
+      });
     }
 
     // 3. Verify BOTH status and runtime.displayStatus + empty owned queue when stop progress is in-progress
+    //    or when a pre-turn stall could race with a slow-booting provider waking up after initial stop().
     const deadline = nowFn() + confirmTimeoutMs;
+    const preTurnSettleMs = Math.min(Math.max(pollMs * 2, 100), 1_500);
     let lastThread: ThreadResponse | null = null;
+    let firstConfirmedIdleAtMs: number | null = null;
     while (true) {
       try {
         const [thread, queuedRows] = await Promise.all([
@@ -1527,6 +1563,19 @@ export function createBbRuntimeAdapter(
         });
 
         if (isThreadConfirmedStopped(lastThread, queuedRows, knownRequestIds, call.marker)) {
+          if (requiresPreTurnSettleCheck) {
+            if (firstConfirmedIdleAtMs === null) {
+              firstConfirmedIdleAtMs = nowFn();
+              const remainingMs = deadline - nowFn();
+              if (remainingMs > 0) {
+                await sleepWithAbort(Math.min(preTurnSettleMs, remainingMs));
+                continue;
+              }
+            } else if (nowFn() - firstConfirmedIdleAtMs < preTurnSettleMs && nowFn() < deadline) {
+              await sleepWithAbort(Math.min(pollMs, Math.max(10, deadline - nowFn())));
+              continue;
+            }
+          }
           writeHandoffLog("info", LOG_PREFIX, "Confirmed child thread stop", {
             callId: call.callId,
             taskId: call.taskId,
@@ -1534,7 +1583,25 @@ export function createBbRuntimeAdapter(
             status: lastThread.status,
             displayStatus: lastThread.runtime.displayStatus,
           });
-          return finalizeConfirmedStop();
+          return await finalizeConfirmedStop();
+        }
+
+        // Thread woke up or remained active/starting after a prior stop(): re-issue stop().
+        firstConfirmedIdleAtMs = null;
+        const stillLive =
+          lastThread.status === "active" ||
+          lastThread.status === "starting" ||
+          lastThread.runtime.displayStatus === "active" ||
+          lastThread.runtime.displayStatus === "starting";
+        if (stillLive && stopResult?.progress === "complete") {
+          writeHandoffLog("warn", LOG_PREFIX, "Child thread stayed live after stop().progress=complete; re-issuing stop()", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId,
+            status: lastThread.status,
+            displayStatus: lastThread.runtime.displayStatus,
+          });
+          stopResult = await deps.sdk.threads.stop({ threadId: bbThreadId }).catch(() => stopResult);
         }
       } catch (err) {
         if (err instanceof RuntimeExecutionError) throw err;

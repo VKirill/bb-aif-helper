@@ -28,6 +28,7 @@ import {
   claimManualReviewAutoRework,
   clearManualReviewAutoReworkSchedule,
   listDueManualReviewAutoReworks,
+  listManualReviewWaitingTasks,
   syncManualReviewAutoReworkTimer,
 } from '../handoff-server-bridge.ts';
 
@@ -409,6 +410,41 @@ test('manual review auto-rework timer stays off by default, arms when enabled, r
 
     clearManualReviewAutoReworkSchedule(db, 'task_2');
     assert.equal(DEFAULT_AIF_PROJECT_CONFIG.workflow.verify_mode, 'normal');
+
+    // Verify background scanner listManualReviewWaitingTasks returns only active unpaused manual-review tasks
+    db.exec(`
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        manual_review_required INTEGER NOT NULL DEFAULT 0,
+        paused INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    db.prepare('INSERT INTO tasks (id, status, manual_review_required, paused, updated_at) VALUES (?, ?, ?, ?, ?)').run(
+      'task_wait_1',
+      'review',
+      1,
+      0,
+      '2026-12-10T01:00:00.000Z',
+    );
+    db.prepare('INSERT INTO tasks (id, status, manual_review_required, paused, updated_at) VALUES (?, ?, ?, ?, ?)').run(
+      'task_paused',
+      'review',
+      1,
+      1,
+      '2026-12-10T01:01:00.000Z',
+    );
+    db.prepare('INSERT INTO tasks (id, status, manual_review_required, paused, updated_at) VALUES (?, ?, ?, ?, ?)').run(
+      'task_other',
+      'implementing',
+      0,
+      0,
+      '2026-12-10T01:02:00.000Z',
+    );
+    assert.deepEqual(listManualReviewWaitingTasks(db), [
+      { taskId: 'task_wait_1', updatedAt: '2026-12-10T01:00:00.000Z' },
+    ]);
   } finally {
     db.close();
   }

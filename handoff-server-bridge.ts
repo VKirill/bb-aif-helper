@@ -252,6 +252,18 @@ export function clearManualReviewAutoReworkSchedule(
     .run(nowIso, taskId);
 }
 
+export function listManualReviewWaitingTasks(
+  db: Database.Database,
+): Array<{ taskId: string; updatedAt: string }> {
+  if (!tableExists(db, 'tasks')) return [];
+  const rows = db
+    .prepare(
+      "SELECT id, updated_at FROM tasks WHERE status = 'review' AND manual_review_required = 1 AND paused = 0 ORDER BY updated_at ASC LIMIT 50",
+    )
+    .all() as Array<{ id: string; updated_at: string }>;
+  return rows.map(r => ({ taskId: r.id, updatedAt: r.updated_at }));
+}
+
 export function listDueManualReviewAutoReworks(
   db: Database.Database,
   nowIso = new Date().toISOString(),

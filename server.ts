@@ -57,6 +57,7 @@ import {
   ensureHandoffServerTables,
   hasActiveHandoffRunOnCheckout,
   listDueManualReviewAutoReworks,
+  listManualReviewWaitingTasks,
   overlayDelegationPendingSync,
   projectConfigToHandoffLayer,
   projectConfigToInheritedGit,
@@ -65,6 +66,7 @@ import {
   readStoredProfile,
   readTaskRevision,
   runNativeFastFix,
+  syncManualReviewAutoReworkTimer,
   upsertPendingDelegationSync,
   writeStoredProfile,
   type PendingDelegationPayload,
@@ -1641,6 +1643,9 @@ export default async function plugin(bb: BbPluginApi) {
           ...(parentThreadId ? [threadTag(parentThreadId)] : []),
           ...(binding?.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
         ]);
+        if (parentThreadId && task && task.status === 'review' && task.manualReviewRequired && !task.paused) {
+          void syncManualReviewTimerForTask(task.id, parentThreadId, task.updatedAt).catch(() => undefined);
+        }
       } else if (event.kind === 'project') {
         const binding = getProjectBinding(event.projectId);
         if (binding?.bbProjectId) bb.rpc.experimental_invalidate([projectTag(binding.bbProjectId)]);
@@ -3277,6 +3282,63 @@ export default async function plugin(bb: BbPluginApi) {
       const state = await host.call('delegation', { root }, { hostId });
       if (state.choice.mode !== 'bb') throw new Error('Делегирование кода выключено: выполняйте задачи сами.');
       const choice = state.choice;
+      const recoveryFixThread = db
+        .prepare('SELECT 1 FROM aifh_recovery_fixes WHERE child_thread_id = ? LIMIT 1')
+        .get(threadId);
+      if (recoveryFixThread) {
+        bb.log.warn(`aif-chat: spawn-worker blocked inside Handoff recovery-fix thread threadId=${threadId}`);
+        throw new Error('Этот тред запущен как Handoff Recovery Fix: правьте код напрямую в этом треде без spawn-worker.');
+      }
+      const handoffCall = db
+        .prepare(
+          'SELECT call_id, task_id, workflow_kind, provider_id, model FROM aifh_runtime_calls WHERE bb_thread_id = ? ORDER BY created_at DESC LIMIT 1',
+        )
+        .get(threadId) as
+        | { call_id: string; task_id: string; workflow_kind: string; provider_id: string; model: string }
+        | undefined;
+      if (handoffCall) {
+        const wf = handoffCall.workflow_kind;
+        const alwaysDirectStage =
+          wf === 'verify-fix' ||
+          wf === 'implementer-rework' ||
+          wf === 'rework' ||
+          wf === 'implementer_checklist_sync' ||
+          wf === 'verifier' ||
+          wf === 'reviewer' ||
+          wf === 'review-security' ||
+          wf === 'review-gate' ||
+          wf === 'planner' ||
+          wf === 'improver' ||
+          wf === 'plan-checker';
+        let blockReason: string | null = alwaysDirectStage ? `stage=${wf}` : null;
+        if (!blockReason && wf === 'implementer') {
+          const hTask = findTaskById(handoffCall.task_id);
+          const priorFinishedRow = db
+            .prepare(
+              "SELECT COUNT(*) AS cnt FROM aifh_runtime_calls WHERE task_id = ? AND workflow_kind = 'implementer' AND call_id != ? AND state IN ('completed', 'failed')",
+            )
+            .get(handoffCall.task_id, handoffCall.call_id) as { cnt: number } | undefined;
+          const priorFinished = priorFinishedRow?.cnt ?? 0;
+          const differsFromDelegated =
+            handoffCall.provider_id !== choice.providerId ||
+            handoffCall.model !== choice.model;
+          if (hTask?.reworkRequested || priorFinished > 0 || differsFromDelegated) {
+            blockReason = hTask?.reworkRequested
+              ? 'reworkRequested'
+              : priorFinished > 0
+                ? `priorFinishedImplementerCalls=${priorFinished}`
+                : `model=${handoffCall.provider_id}/${handoffCall.model}`;
+          }
+        }
+        if (blockReason) {
+          bb.log.warn(
+            `aif-chat: spawn-worker blocked inside Handoff direct-execution thread threadId=${threadId} workflowKind=${wf} provider=${handoffCall.provider_id} model=${handoffCall.model} reason=${blockReason}`,
+          );
+          throw new Error(
+            `Этот тред запущен как фиксер или доработка Handoff (${handoffCall.provider_id}/${handoffCall.model}): правьте код напрямую в этом треде без spawn-worker.`,
+          );
+        }
+      }
       // The setting is read at each launch: a coordinator still following the parallel block after the owner turned it off must not spawn.
       if (!choice.parallel) throw new Error('Параллельный режим выключен: перечитайте блок в .ai-factory/skill-context/aif-implement/SKILL.md и работайте одним исполнителем.');
       // BB's own record, not a list kept here: every unarchived child this plugin spawned under the chat counts — renamed,
@@ -3336,6 +3398,26 @@ export default async function plugin(bb: BbPluginApi) {
     if (roleRaw !== 'verify' && roleRaw !== 'review') throw new Error('Укажите роль проверки: --role verify или --role review.');
     const role: CheckerRole = roleRaw;
     if (!brief?.trim()) throw new Error('Укажите файл задания: --brief <файл>.');
+    const handoffCheckerCall = db
+      .prepare(
+        'SELECT workflow_kind, provider_id, model FROM aifh_runtime_calls WHERE bb_thread_id = ? ORDER BY created_at DESC LIMIT 1',
+      )
+      .get(threadId) as
+      | { workflow_kind: string; provider_id: string; model: string }
+      | undefined;
+    if (
+      handoffCheckerCall &&
+      (handoffCheckerCall.workflow_kind === 'verifier' ||
+        handoffCheckerCall.workflow_kind === 'reviewer' ||
+        handoffCheckerCall.workflow_kind === 'review-security' ||
+        handoffCheckerCall.workflow_kind === 'review-gate')
+    ) {
+      const reason = `Этот тред уже запущен координатором Handoff как проверяющий (${handoffCheckerCall.workflow_kind}): выполните проверку напрямую в этом треде.`;
+      bb.log.info(
+        `aif-chat: spawn-checker short-circuited inside Handoff checker thread threadId=${threadId} workflowKind=${handoffCheckerCall.workflow_kind} role=${role}`,
+      );
+      return { exitCode: 0, data: { delegated: false as const, role, reason }, text: reason };
+    }
     const { thread, environment } = await context(threadId);
     const root = environment.path!, hostId = environment.hostId;
     const state = await host.call('delegation', { root }, { hostId });
@@ -3575,8 +3657,47 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.delete(`suggestions-dismissed:${thread.id}`);
     await bb.storage.kv.delete(`updating-versions:${thread.id}`); versionScopes.delete(thread.id);
   });
+  async function syncManualReviewTimerForTask(
+    taskId: string,
+    parentThreadId: string,
+    taskUpdatedAt: string,
+  ): Promise<void> {
+    if (disposed) return;
+    const bridgeView = handoffCore.threadBridge.view(parentThreadId);
+    if (bridgeView.mode !== 'active') return;
+    const bundle = await readHandoffSettingsBundle({ threadId: parentThreadId, scope: 'task' }).catch(() => null);
+    if (!bundle) return;
+    const timerState = syncManualReviewAutoReworkTimer(db, {
+      taskId,
+      parentThreadId,
+      taskUpdatedAt,
+      delayMinutes: bundle.effective.autoReworkDelayMinutes,
+      maxRounds: bundle.effective.autoReworkMaxRounds,
+      eligible: true,
+    });
+    if (timerState.autoReworkAt) {
+      writeHandoffLog('debug', '[handoff:auto-rework]', 'Synced background manual-review auto-rework timer', {
+        taskId,
+        threadId: parentThreadId,
+        autoReworkAt: timerState.autoReworkAt,
+        roundsUsed: timerState.autoReworkRoundsUsed,
+        maxRounds: timerState.autoReworkMaxRounds,
+      });
+    }
+  }
+  async function syncPendingManualReviewAutoReworks(): Promise<void> {
+    if (disposed) return;
+    const waiting = listManualReviewWaitingTasks(db);
+    for (const row of waiting) {
+      if (disposed) return;
+      const parentThreadId = handoffCore.threadBridge.getParentThreadId(row.taskId);
+      if (!parentThreadId) continue;
+      await syncManualReviewTimerForTask(row.taskId, parentThreadId, row.updatedAt).catch(() => undefined);
+    }
+  }
   async function processDueManualReviewAutoReworks(): Promise<void> {
     if (disposed) return;
+    await syncPendingManualReviewAutoReworks();
     const due = listDueManualReviewAutoReworks(db);
     for (const entry of due) {
       if (disposed) return;

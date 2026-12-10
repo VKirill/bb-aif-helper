@@ -38,7 +38,7 @@ import {
   type ChildArchiverSdk,
 } from "../lib/handoff-core/seam/child-archiver.ts";
 import { startHandoffCore } from "../lib/handoff-core/seam/engine.ts";
-import { resetHandoffEnv } from "../lib/handoff-core/seam/env-source.ts";
+import { handoffEnvSource, resetHandoffEnv } from "../lib/handoff-core/seam/env-source.ts";
 import { setHandoffHostClient } from "../lib/handoff-core/seam/host-client.ts";
 import { hwaHandlers } from "../lib/handoff-core/seam/host-handlers.ts";
 import { setHandoffLogSink } from "../lib/handoff-core/seam/log-sink.ts";
@@ -3336,4 +3336,113 @@ test("Handoff direct-execution guard in agent-only context forbids re-delegation
     usageContext: { source: UsageSource.SUBAGENT, taskId: "task_guard_4" },
   });
   assert.match(spawnedInputs[3]!.agentOnly, /do NOT call `spawn-checker`/);
+});
+
+test("handoffEnvSource raises AGENT_FIRST_ACTIVITY_TIMEOUT_MS to 180s for slow-starting BB providers", () => {
+  resetHandoffEnv();
+  const envMap = handoffEnvSource();
+  assert.equal(envMap.AGENT_FIRST_ACTIVITY_TIMEOUT_MS, String(180 * 1000));
+});
+
+test("confirmStopProtocol on pre-turn stall verifies settle, re-stops a waking child, and archives it immediately", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  let stopCalls = 0;
+  let getCalls = 0;
+  const archived: string[] = [];
+  const ac = new AbortController();
+
+  // Simulate devin cold-start race:
+  // 1st stop() returns progress=complete/idle while turnId is still null,
+  // then on 1st threads.get() the child wakes up into "active" (as devin did),
+  // confirmStopProtocol re-issues stop() (2nd call), after which threads.get() stays "idle" and archives it.
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("devin")],
+      models: async () => makeModelsResponse("swe-2-1-medium"),
+    },
+    projects: {
+      commands: async () => ({ commands: [] }),
+    },
+    threads: {
+      spawn: async () =>
+        makeThreadResponse({
+          id: "thr_devin_stall_race",
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_stall_race",
+          environmentId: "env_1",
+          status: "starting",
+          runtime: threadRuntime("starting"),
+        }),
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async () => {
+        getCalls += 1;
+        // Before 2nd stop: thread woke up into active right after 1st stop!
+        const live = stopCalls < 2;
+        return makeThreadResponse({
+          id: "thr_devin_stall_race",
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_stall_race",
+          environmentId: "env_1",
+          status: live ? "active" : "idle",
+          runtime: threadRuntime(live ? "active" : "idle"),
+        });
+      },
+      stop: async () => {
+        stopCalls += 1;
+        return { ok: true, progress: "complete", status: "idle" };
+      },
+      archive: async ({ threadId }) => {
+        archived.push(threadId);
+        return { ok: true, archivedThreadIds: [threadId] };
+      },
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: {
+        list: async () => {
+          if (!ac.signal.aborted) {
+            ac.abort(new Error("first_activity_timeout"));
+          }
+          return [];
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    pollIntervalMs: 10,
+    stopConfirmTimeoutMs: 1_000,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_stall_race",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "devin", model: "swe-2-1-medium" }),
+  });
+
+  await assert.rejects(
+    () =>
+      adapter.run({
+        runtimeId: "devin",
+        providerId: "devin",
+        transport: RuntimeTransport.SDK,
+        projectRoot: tmpRoot,
+        workflowKind: "implementer",
+        prompt: "Fix review findings",
+        execution: { abortController: ac },
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "task_devin_stall" },
+      }),
+    (err: unknown) =>
+      err instanceof RuntimeExecutionError && err.adapterCode === "bb_first_activity_stall",
+  );
+
+  assert.equal(stopCalls, 2, "must re-issue stop() when pre-turn child wakes up after initial stop");
+  assert.ok(getCalls >= 3, `must poll and settle-verify via threads.get (got ${getCalls})`);
+  assert.deepEqual(archived, ["thr_devin_stall_race"], "must archive cancelled stall retry thread immediately");
 });
