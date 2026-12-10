@@ -416,9 +416,10 @@
 [data-bb-plugin="aif-chat"] .aif-context-banner-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   max-width: 100%;
+  overflow: hidden;
   border: 0;
   padding: 2px 4px;
   border-radius: 6px;
@@ -433,6 +434,9 @@
   background: var(--muted, var(--background));
 }
 [data-bb-plugin="aif-chat"] .aif-context-banner-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-weight: 500;
   white-space: nowrap;
 }
@@ -451,13 +455,21 @@
 [data-bb-plugin="aif-chat"] .aif-context-banner-actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
+  gap: 4px;
+  flex: none;
 }
 [data-bb-plugin="aif-chat"] .aif-context-banner-action {
   height: 24px;
   padding: 0 8px;
+  flex: none;
   font-size: 12px;
+}
+[data-bb-plugin="aif-chat"] .aif-context-banner-action-icon {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+  flex: none;
 }
 [data-bb-plugin="aif-chat"] .aif-context-banner-error {
   color: var(--destructive);

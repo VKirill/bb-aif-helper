@@ -3114,13 +3114,25 @@ function ContextBannerSummary({ threadId, isExpanded, onToggle, toggleRef }: Exp
   const tasks = plan?.tasks ?? [];
   const completed = tasks.filter(task => task.done).length;
   const setupTodo = !snapshot.configured && (snapshot.preparation?.filter(step => !step.optional && step.state === 'missing').length ?? 0) > 0;
+  const fullSummary = [
+    phaseNames[snapshot.phase],
+    title || (setupTodo ? 'подготовка' : ''),
+    tasks.length > 0 ? `${completed}/${tasks.length}` : '',
+  ].filter(Boolean).join(' · ');
   return (
-    <button ref={toggleRef} type="button" className="aif-context-banner-toggle" aria-expanded={isExpanded} onClick={onToggle}>
+    <button
+      ref={toggleRef}
+      type="button"
+      className="aif-context-banner-toggle"
+      aria-expanded={isExpanded}
+      aria-label={fullSummary}
+      title={fullSummary}
+      onClick={onToggle}
+    >
       <StatusDot tone={tone} />
       <span className="aif-context-banner-label">{phaseNames[snapshot.phase]}</span>
-      {title && <span className="aif-context-banner-meta">· {title}</span>}
       {tasks.length > 0 && <span className="aif-context-banner-count">· {completed}/{tasks.length}</span>}
-      {!title && setupTodo && <span className="aif-context-banner-meta">· подготовка</span>}
+      {!tasks.length && !title && setupTodo && <span className="aif-context-banner-meta">· подготовка</span>}
     </button>
   );
 }
@@ -3206,21 +3218,32 @@ function ContextBannerAction({ threadId, isExpanded, onToggle }: ExperimentalThr
   return (
     <div className="aif-context-banner-actions">
       {primary ? (
-        <Button
-          type="button"
-          size="sm"
-          variant="default"
-          className="aif-context-banner-action"
-          disabled={sending || busy || !primary.available}
-          onClick={() => void runPrimary(primary)}
-        >
-          <ActionIcon id={primary.id} command={primary.command} />
-          <span>{primary.label}</span>
-        </Button>
+        <Hint text={primary.label} direct>
+          <Button
+            type="button"
+            size="icon"
+            variant="default"
+            className="aif-context-banner-action-icon"
+            aria-label={primary.label}
+            disabled={sending || busy || !primary.available}
+            onClick={() => void runPrimary(primary)}
+          >
+            <ActionIcon id={primary.id} command={primary.command} />
+          </Button>
+        </Hint>
       ) : (
-        <Button type="button" size="sm" variant="outline" className="aif-context-banner-action" onClick={openPanel}>
-          Подробнее
-        </Button>
+        <Hint text="Подробнее — выбор плана, проверки и настройки AI Factory" direct>
+          <Button
+            type="button"
+            size="icon"
+            variant="outline"
+            className="aif-context-banner-action-icon"
+            aria-label="Подробнее"
+            onClick={openPanel}
+          >
+            <Icon name="ExternalLink" className="size-3.5" aria-hidden="true" />
+          </Button>
+        </Hint>
       )}
       {error && <span role="alert" className="aif-context-banner-error">{error}</span>}
     </div>

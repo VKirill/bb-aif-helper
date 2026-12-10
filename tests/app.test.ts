@@ -259,6 +259,10 @@ test('threadContextItem registers InfoSection card and compact banner without du
   try {
     const toggle = await summarySlot.findByRole('button', { name: /Планирование.*Demo.*0\/1/ });
     assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    // Compact single-line chip keeps only phase + progress visible so long plan titles do not squish sibling segments
+    assert.doesNotMatch(toggle.textContent!, /Demo/);
+    assert.match(toggle.textContent!, /Планирование/);
+    assert.match(toggle.textContent!, /0\/1/);
   } finally { summarySlot.lifecycle.unmount(); }
 
   let runs = 0;
@@ -267,6 +271,8 @@ test('threadContextItem registers InfoSection card and compact banner without du
   });
   try {
     const btn = await actionSlot.findByRole('button', { name: 'Выполнить план' });
+    assert.equal(btn.textContent, '', 'banner action renders compact icon-only button without overflowing narrow rows');
+    assert.ok(btn.querySelector('[data-icon]'));
     fireEvent.click(btn);
     await waitFor(() => assert.equal(runs, 1));
   } finally { actionSlot.lifecycle.unmount(); }
