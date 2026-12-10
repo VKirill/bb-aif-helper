@@ -3,6 +3,7 @@ import { createRuntimeWorkflowSpec, type RuntimeWorkflowSpec } from "@aif/runtim
 import { getEnv, logger, formatAttachmentsForPrompt } from "@aif/shared";
 import { assertCurrentBranch, restorePersistedBranch } from "../gitBranch.js";
 import { logActivity } from "../hooks.js";
+import { resolveReviewSettingsOverride } from "../../seam/settings-overlay.js";
 import { executeSubagentQuery, startHeartbeat } from "../subagentQuery.js";
 import {
   buildStructuredReviewComments,
@@ -79,7 +80,9 @@ export async function runReviewer(taskId: string, projectRoot: string): Promise<
   const project = findProjectById(task.projectId);
   const sidecarBudget = project?.reviewSidecarMaxBudgetUsd ?? null;
   const useSubagents = task.useSubagents;
-  const strategy = env.AGENT_AUTO_REVIEW_STRATEGY;
+  const reviewSettings = await resolveReviewSettingsOverride(taskId);
+  const strategy = reviewSettings?.reviewStrategy ?? env.AGENT_AUTO_REVIEW_STRATEGY;
+  const runSecurityAudit = reviewSettings?.runSecurityAudit ?? true;
   const reviewIteration = (task.reviewIterationCount ?? 0) + 1;
   const previousFindings = task.autoReviewState?.findings ?? [];
   const reviewPreviousFindingState = previousFindings.filter((finding) =>
@@ -208,7 +211,19 @@ ${reviewOutputContract}`;
     let reviewResult = "";
     let securityResult = "";
     try {
-      if (useSubagents) {
+      if (!runSecurityAudit) {
+        reviewResult = await runSidecar(
+          reviewPrompt,
+          taskId,
+          projectRoot,
+          reviewAgentName,
+          sidecarBudget,
+          useSubagents,
+          reviewWorkflow,
+          "/aif-review",
+        );
+        securityResult = "Skipped (security audit disabled in Handoff settings).";
+      } else if (useSubagents) {
         [reviewResult, securityResult] = await Promise.all([
           runSidecar(
             reviewPrompt,
@@ -266,18 +281,20 @@ ${reviewOutputContract}`;
       await assertCurrentBranch(projectRoot, task.branchName);
     }
 
-    log.info({ taskId }, "Review and security sidecars completed");
+    log.info({ taskId, runSecurityAudit }, "Review and security sidecars completed");
 
     const parsedReview = parseStructuredSidecarOutput(
       reviewResult,
       "code_review",
       reviewPreviousFindingState,
     );
-    const parsedSecurity = parseStructuredSidecarOutput(
-      securityResult,
-      "security_audit",
-      securityPreviousFindingState,
-    );
+    const parsedSecurity = runSecurityAudit
+      ? parseStructuredSidecarOutput(
+          securityResult,
+          "security_audit",
+          securityPreviousFindingState,
+        )
+      : { blockingFindings: [], advisories: [], previousFindings: [] };
 
     const combinedReview =
       parsedReview && parsedSecurity
@@ -289,7 +306,9 @@ ${reviewOutputContract}`;
             rawCodeReview: reviewResult,
             rawSecurityAudit: securityResult,
           })
-        : `## Code Review\n\n${reviewResult}\n\n## Security Audit\n\n${securityResult}`;
+        : runSecurityAudit
+          ? `## Code Review\n\n${reviewResult}\n\n## Security Audit\n\n${securityResult}`
+          : `## Code Review\n\n${reviewResult}`;
 
     if (!parsedReview || !parsedSecurity) {
       log.warn(
@@ -310,9 +329,13 @@ ${reviewOutputContract}`;
     logActivity(
       taskId,
       "Agent",
-      useSubagents
-        ? "review stage complete (review-sidecar + security-sidecar)"
-        : "review stage complete (aif-review + aif-security-checklist)",
+      runSecurityAudit
+        ? useSubagents
+          ? "review stage complete (review-sidecar + security-sidecar)"
+          : "review stage complete (aif-review + aif-security-checklist)"
+        : useSubagents
+          ? "review stage complete (review-sidecar; security audit disabled)"
+          : "review stage complete (aif-review; security audit disabled)",
     );
     log.debug({ taskId }, "Review comments saved to task");
   } catch (err) {

@@ -1712,6 +1712,58 @@ export default async function plugin(bb: BbPluginApi) {
     return { seed, parentProviderId };
   }
 
+  async function resolveRuntimeTaskEffectiveSettings(taskId: string): Promise<HandoffSettings> {
+    const task = findTaskById(taskId);
+    const taskCtx = handoffCore.threadBridge.resolveTaskThreadContext(taskId);
+    const binding = task ? getProjectBinding(task.projectId) : null;
+    const bbProjectId = taskCtx?.projectId ?? binding?.bbProjectId ?? '';
+    const hostId = taskCtx?.hostId ?? binding?.hostId ?? null;
+    const rootPath = taskCtx?.rootPath ?? binding?.rootPath ?? null;
+    const parentThreadId = taskCtx?.parentThreadId ?? null;
+
+    let scopeKey = bbProjectId ? projectScopeKey(bbProjectId) : '';
+    let sectionId: string | null = null;
+    if (parentThreadId) {
+      sectionId = threadSectionIds.get(parentThreadId) ?? null;
+      if (!sectionId) {
+        const parentThread = await bb.sdk.threads.get({ threadId: parentThreadId }).catch(() => null);
+        sectionId = parentThread?.sectionId ?? null;
+      }
+    }
+    if (bbProjectId) {
+      const proj = await bb.sdk.projects.get({ projectId: bbProjectId }).catch(() => null);
+      const sources = proj?.sources?.map(s => ({ hostId: s.hostId, path: s.path })) ?? null;
+      const resolvedScope = resolveCanonicalScope({ projectId: bbProjectId, hostId, path: rootPath, sectionId }, sources);
+      scopeKey =
+        resolvedScope.projectId === 'proj_personal' && resolvedScope.scopeLevel === 'project' && hostId && rootPath
+          ? folderScopeKey(resolvedScope.projectId, hostId, rootPath)
+          : resolvedScope.scopeKey;
+    }
+
+    const globalProfile = readStoredProfile(db, 'global', ['']);
+    const projectKeys = bbProjectId
+      ? (scopeKey === projectScopeKey(bbProjectId)
+          ? [scopeKey, bbProjectId]
+          : [scopeKey, projectScopeKey(bbProjectId), bbProjectId])
+      : [];
+    const projectProfile = bbProjectId ? readStoredProfile(db, 'project', projectKeys) : {};
+    const preTaskKey = parentThreadId
+      ? (() => {
+          const b = handoffCore.threadBridge.view(parentThreadId);
+          return b.activation ? `thread:${parentThreadId}:${b.activation}` : `thread:${parentThreadId}`;
+        })()
+      : null;
+    const taskProfile = preTaskKey
+      ? promotePreTaskProfile(db, preTaskKey, taskId)
+      : readStoredProfile(db, 'task', [taskId]);
+
+    return resolveEffectiveSettings({
+      global: globalProfile,
+      project: projectProfile,
+      task: taskProfile,
+    });
+  }
+
   handoffCore = startHandoffCore({
     sqlite: db,
     bb: bb as unknown as Parameters<typeof startHandoffCore>[0]['bb'],
@@ -1755,56 +1807,15 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
     resolveVerifyMaxFixAttempts: async (taskId) => {
-      const task = findTaskById(taskId);
-      const taskCtx = handoffCore.threadBridge.resolveTaskThreadContext(taskId);
-      const binding = task ? getProjectBinding(task.projectId) : null;
-      const bbProjectId = taskCtx?.projectId ?? binding?.bbProjectId ?? '';
-      const hostId = taskCtx?.hostId ?? binding?.hostId ?? null;
-      const rootPath = taskCtx?.rootPath ?? binding?.rootPath ?? null;
-      const parentThreadId = taskCtx?.parentThreadId ?? null;
-
-      let scopeKey = bbProjectId ? projectScopeKey(bbProjectId) : '';
-      let sectionId: string | null = null;
-      if (parentThreadId) {
-        sectionId = threadSectionIds.get(parentThreadId) ?? null;
-        if (!sectionId) {
-          const parentThread = await bb.sdk.threads.get({ threadId: parentThreadId }).catch(() => null);
-          sectionId = parentThread?.sectionId ?? null;
-        }
-      }
-      if (bbProjectId) {
-        const proj = await bb.sdk.projects.get({ projectId: bbProjectId }).catch(() => null);
-        const sources = proj?.sources?.map(s => ({ hostId: s.hostId, path: s.path })) ?? null;
-        const resolvedScope = resolveCanonicalScope({ projectId: bbProjectId, hostId, path: rootPath, sectionId }, sources);
-        scopeKey =
-          resolvedScope.projectId === 'proj_personal' && resolvedScope.scopeLevel === 'project' && hostId && rootPath
-            ? folderScopeKey(resolvedScope.projectId, hostId, rootPath)
-            : resolvedScope.scopeKey;
-      }
-
-      const globalProfile = readStoredProfile(db, 'global', ['']);
-      const projectKeys = bbProjectId
-        ? (scopeKey === projectScopeKey(bbProjectId)
-            ? [scopeKey, bbProjectId]
-            : [scopeKey, projectScopeKey(bbProjectId), bbProjectId])
-        : [];
-      const projectProfile = bbProjectId ? readStoredProfile(db, 'project', projectKeys) : {};
-      const preTaskKey = parentThreadId
-        ? (() => {
-            const b = handoffCore.threadBridge.view(parentThreadId);
-            return b.activation ? `thread:${parentThreadId}:${b.activation}` : `thread:${parentThreadId}`;
-          })()
-        : null;
-      const taskProfile = preTaskKey
-        ? promotePreTaskProfile(db, preTaskKey, taskId)
-        : readStoredProfile(db, 'task', [taskId]);
-
-      const effective = resolveEffectiveSettings({
-        global: globalProfile,
-        project: projectProfile,
-        task: taskProfile,
-      });
+      const effective = await resolveRuntimeTaskEffectiveSettings(taskId);
       return effective.verifyMaxFixAttempts;
+    },
+    resolveReviewSettings: async (taskId) => {
+      const effective = await resolveRuntimeTaskEffectiveSettings(taskId);
+      return {
+        reviewStrategy: effective.reviewStrategy,
+        runSecurityAudit: effective.runSecurityAudit,
+      };
     },
     resolveGitOverride: async ({ taskId, projectRoot }) => {
       const task = taskId ? findTaskById(taskId) : undefined;

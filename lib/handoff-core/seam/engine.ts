@@ -71,6 +71,7 @@ export interface HandoffCoreDeps {
   resolveSkillFile?: BbRuntimeAdapterDeps["resolveSkillFile"];
   resolveIntakeSettings?: ThreadBridgeDeps["resolveIntakeSettings"];
   resolveVerifyMaxFixAttempts?: HandoffRuntimeSettingsResolver["resolveVerifyMaxFixAttempts"];
+  resolveReviewSettings?: HandoffRuntimeSettingsResolver["resolveReviewSettings"];
   resolveGitOverride?: HandoffRuntimeSettingsResolver["resolveGitOverride"];
   invalidateThread?: ThreadBridgeDeps["invalidateThread"];
   registerBackgroundService?: (
@@ -182,9 +183,14 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     setHandoffBroadcastHandler(deps.broadcastHandler);
   }
 
-  if (deps.resolveVerifyMaxFixAttempts !== undefined || deps.resolveGitOverride !== undefined) {
+  if (
+    deps.resolveVerifyMaxFixAttempts !== undefined ||
+    deps.resolveReviewSettings !== undefined ||
+    deps.resolveGitOverride !== undefined
+  ) {
     setHandoffRuntimeSettingsResolver({
       resolveVerifyMaxFixAttempts: deps.resolveVerifyMaxFixAttempts,
+      resolveReviewSettings: deps.resolveReviewSettings,
       resolveGitOverride: deps.resolveGitOverride,
     });
   } else {

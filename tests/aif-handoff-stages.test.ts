@@ -19,6 +19,7 @@ import {
   updateTaskStatus,
 } from "../lib/handoff-core/data/index.ts";
 import { pollAndProcess } from "../lib/handoff-core/agent/coordinator.ts";
+import { handleAutoReviewGate } from "../lib/handoff-core/agent/autoReviewHandler.ts";
 import {
   computePendingPlanLayers,
   computePlanLayers,
@@ -1283,4 +1284,106 @@ test("coordinator preserves autoReviewState across implementing -> review rework
   const comments = listTaskComments(task.id);
   assert.ok(comments.some((c) => c.message.includes("Parser mode: structured")));
   assert.ok(comments.some((c) => c.message.includes("Outcome: success")));
+});
+
+test("runReviewer and handleAutoReviewGate honor per-task runSecurityAudit=false and reviewStrategy=full_re_review overrides", async (t) => {
+  const prevId = createAutoReviewFindingId("code_review", "Fix edge case A");
+  const { project, projectRoot, spawnedCalls } = setupStageEnv(t, [
+    // Task 1: runSecurityAudit=false -> only code review sidecar spawns
+    {
+      type: "ok",
+      text: [
+        "## Blocking Findings",
+        "- none",
+        "",
+        "## Advisories",
+        "- none",
+        "",
+        "## Previous Findings",
+        "- none",
+      ].join("\n"),
+    },
+    // Task 2: reviewStrategy=full_re_review override -> new blocker after resolving old one still triggers rework_requested
+    {
+      type: "ok",
+      text: [
+        "## Blocking Findings",
+        "- New blocker discovered on full re-review",
+        "",
+        "## Advisories",
+        "- none",
+        "",
+        "## Previous Findings",
+        `- [${prevId}] resolved | Fixed edge case A`,
+      ].join("\n"),
+    },
+  ]);
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+
+  // 1. Security audit disabled -> only 1 sidecar call, structured gate still passes cleanly
+  const noSecTask = await createTask({
+    projectId: project.id,
+    title: "Review Without Security Audit",
+    description: "Desc",
+    autoMode: true,
+    skipReview: false,
+    useSubagents: false,
+  });
+  assert.ok(noSecTask);
+  setHandoffRuntimeSettingsResolver({
+    resolveReviewSettings: () => ({ reviewStrategy: "closure_first", runSecurityAudit: false }),
+  });
+
+  await runReviewer(noSecTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 1, "security audit sidecar must be skipped when runSecurityAudit=false");
+  assert.ok(spawnedCalls[0]!.promptText.startsWith("/aif-review"));
+  const noSecAfter = findTaskById(noSecTask.id);
+  const parsedNoSec = parseStructuredReviewComments(noSecAfter?.reviewComments ?? null);
+  assert.ok(parsedNoSec);
+  assert.equal(parsedNoSec.strategy, "closure_first");
+  assert.equal(parsedNoSec.blockingFindings.length, 0);
+  const noSecGate = await handleAutoReviewGate({ taskId: noSecTask.id, projectRoot });
+  assert.ok(noSecGate);
+  assert.equal(noSecGate.status, "accepted");
+  assert.equal(noSecGate.metrics.parserMode, "structured");
+
+  // 2. Per-task reviewStrategy='full_re_review' overrides default closure_first
+  const fullReviewTask = await createTask({
+    projectId: project.id,
+    title: "Full Re-Review Override",
+    description: "Desc",
+    autoMode: true,
+    skipReview: false,
+    useSubagents: false,
+  });
+  assert.ok(fullReviewTask);
+  setTaskFields(fullReviewTask.id, {
+    reviewIterationCount: 1,
+    maxReviewIterations: 3,
+    autoReviewState: {
+      strategy: "full_re_review",
+      iteration: 1,
+      findings: [{ id: prevId, source: "code_review", text: "Fix edge case A" }],
+    },
+  });
+  setHandoffRuntimeSettingsResolver({
+    resolveReviewSettings: () => ({ reviewStrategy: "full_re_review", runSecurityAudit: false }),
+  });
+
+  await runReviewer(fullReviewTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 2);
+  assert.ok(spawnedCalls[1]!.promptText.includes("Auto-review strategy: full_re_review"));
+  assert.equal(
+    spawnedCalls[1]!.promptText.includes("Closure-first rework check"),
+    false,
+    "full_re_review must not inject closure_first rework note",
+  );
+  const fullReviewGate = await handleAutoReviewGate({ taskId: fullReviewTask.id, projectRoot });
+  assert.ok(fullReviewGate);
+  assert.equal(fullReviewGate.status, "rework_requested");
+  assert.equal(fullReviewGate.metrics.strategy, "full_re_review");
+  assert.equal(fullReviewGate.metrics.parserMode, "structured");
 });

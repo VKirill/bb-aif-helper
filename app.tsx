@@ -1333,6 +1333,7 @@ const HANDOFF_CYCLE_KEYS = [
   'explore', 'grilling',
   'planMode', 'autoMode',
   'runPlanImprove', 'runPostVerify', 'skipReview',
+  'reviewStrategy', 'runSecurityAudit',
   'maxReviewIterations', 'verifyMaxFixAttempts', 'fixEscalateAfter',
   'autoReworkDelayMinutes', 'autoReworkMaxRounds',
   'useSubagents', 'planTests', 'planDocs',
@@ -1868,7 +1869,7 @@ function HandoffSettingsForm({
 
         <DisclosureRow
           title="Проверки"
-          summary={`${s.runPostVerify ? 'Verify' : 'Без Verify'} · ${s.skipReview ? 'без Review' : `Review ×${s.maxReviewIterations}`} · ${data.inheritedVerify}`}
+          summary={`${s.runPostVerify ? 'Verify' : 'Без Verify'} · ${s.skipReview ? 'без Review' : `Review ×${s.maxReviewIterations}${s.runSecurityAudit ? '' : ' · без Sec'}`} · ${data.inheritedVerify}`}
           hint="Пост-верификация, круги Review и аудит безопасности"
           showHint={showHints}
           open={stagesOpen.checks}
@@ -1895,8 +1896,37 @@ function HandoffSettingsForm({
             {!s.skipReview && (
               <>
                 {stepperRow('maxReviewIterations', 'Круги Review', 1, 50)}
+                <div className="py-2">
+                  <div className="flex min-h-9 min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+                    <span className="text-sm font-medium leading-snug">Режим повторного ревью</span>
+                    <SegmentedControl
+                      compact
+                      ariaLabel="Режим повторного ревью"
+                      disabled={cycleDisabled}
+                      value={s.reviewStrategy}
+                      options={[
+                        { value: 'closure_first', label: 'Сначала закрытие' },
+                        { value: 'full_re_review', label: 'Полный пересмотр' },
+                      ]}
+                      onChange={v => change('reviewStrategy', v)}
+                    />
+                  </div>
+                  <p className="m-0 pt-1 text-xs text-muted-foreground">
+                    {s.reviewStrategy === 'closure_first'
+                      ? 'Повторные круги проверяют закрытие прошлых замечаний и останавливаются, если появились новые.'
+                      : 'На каждом круге проверяющий заново анализирует весь код до исчерпания лимита кругов.'}
+                  </p>
+                </div>
                 {modelRow('reviewer', undefined, { emptyLabel: 'Как Кодер', clearable: true })}
-                {modelRow('securityModel', undefined, { emptyLabel: 'Как Проверяющий (Review)', clearable: true })}
+                <FlagToggleRow
+                  id={formId + 'runSecurityAudit'}
+                  label="Аудит безопасности (/aif-security-checklist)"
+                  description="Запускать второй проход ревью по чеклисту безопасности"
+                  checked={s.runSecurityAudit}
+                  disabled={cycleDisabled}
+                  onChange={v => change('runSecurityAudit', v)}
+                />
+                {s.runSecurityAudit && modelRow('securityModel', undefined, { emptyLabel: 'Как Проверяющий (Review)', clearable: true })}
                 <label className={handoffSettingRow}>
                   <span className="font-medium leading-snug">Автодоработка при ручном ревью</span>
                   <select
@@ -2596,6 +2626,10 @@ function summarizeHandoffCycleDefaults(profile: HandoffProfile): string[] {
   if (profile.runPlanImprove !== undefined) items.push(`Улучшение плана: ${profile.runPlanImprove ? 'вкл' : 'выкл'}`);
   if (profile.runPostVerify !== undefined) items.push(`Пост-верификация: ${profile.runPostVerify ? 'вкл' : 'выкл'}`);
   if (profile.skipReview !== undefined) items.push(`Ревью: ${profile.skipReview ? 'выкл' : 'вкл'}`);
+  if (profile.reviewStrategy !== undefined) {
+    items.push(`Режим ревью: ${profile.reviewStrategy === 'closure_first' ? 'сначала закрытие' : 'полный пересмотр'}`);
+  }
+  if (profile.runSecurityAudit !== undefined) items.push(`Аудит безопасности: ${profile.runSecurityAudit ? 'вкл' : 'выкл'}`);
   if (profile.maxReviewIterations !== undefined) items.push(`Ревью до ${profile.maxReviewIterations}`);
   if (profile.verifyMaxFixAttempts !== undefined) items.push(`Verify-фиксы до ${profile.verifyMaxFixAttempts}`);
   if (profile.fixEscalateAfter !== undefined) items.push(`L1→L2 после ${profile.fixEscalateAfter}`);
