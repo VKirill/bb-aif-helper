@@ -430,7 +430,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     const hint = [onOpenDetails && a.label, a.reason, onOpenDetails && waitReason && `Сейчас: ${waitReason}`, a.command].filter(Boolean).join('\n');
     return <Hint key={a.id} text={hint} direct={!!onOpenDetails}><Button type="button" size={onOpenDetails ? 'icon' : 'sm'} variant={a.id === primaryId ? 'default' : 'outline'}
       aria-label={onOpenDetails ? a.label : undefined}
-      className={onOpenDetails ? 'aria-disabled:cursor-default aria-disabled:opacity-50' : 'h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left'}
+      className={onOpenDetails ? 'size-7 aria-disabled:cursor-default aria-disabled:opacity-50' : 'h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left'}
       disabled={!onOpenDetails && disabled} aria-disabled={onOpenDetails && disabled ? true : undefined} onClick={() => {
         if (disabled) return;
         if (a.id === 'basic-explore') { setResearchOpen(true); setScoutOpen(false); setError(''); setNotice(''); }
@@ -466,7 +466,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     const title = plan?.kind === 'openspec' ? plan.id : plan?.title ?? snapshot?.chatPlan?.title;
     const steps = snapshot?.actions.filter(action => action.group === 'next') ?? [];
     const shortcuts = [...steps.filter(a => a.available), ...steps.filter(a => !a.available)].slice(0, 3);
-    return <section aria-label="AI Factory workflow" className="flex min-w-0 flex-col items-start gap-1.5 text-sm">
+    return <section aria-label="AI Factory workflow" className="flex w-full min-w-0 flex-col items-start gap-1.5 text-xs">
       {snapshot && <>
         {stageLine}
         {title && <div className="flex w-full min-w-0 items-baseline justify-between gap-2 text-xs">
@@ -477,10 +477,10 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
           <p className="m-0 text-xs text-muted-foreground">Выберите план во вкладке AI Factory.</p>}
         {snapshot.profile === 'invalid' && <p className="m-0 text-xs text-destructive">Проверьте конфигурацию во вкладке AI Factory.</p>}
         {sessionBriefBlocked(snapshot) && <p className="m-0 text-xs text-destructive">Выполнение заблокировано · SessionBrief {snapshot.sessionBrief!.status}</p>}
-        {!researchOpen && <div role="group" aria-label="Действия AI Factory" className="flex max-w-full flex-wrap gap-1">
+        {!researchOpen && <div role="group" aria-label="Действия AI Factory" className="flex max-w-full flex-wrap items-center gap-1 pt-0.5">
           {shortcuts.map(renderAction)}
-          <Hint direct text="Подробнее — выбор плана, проверки и настройки AI Factory"><Button type="button" size="icon" variant="ghost" aria-label="Подробнее" onClick={onOpenDetails}>
-            <Icon name="ExternalLink" className="size-4" aria-hidden="true" />
+          <Hint direct text="Подробнее — выбор плана, проверки и настройки AI Factory"><Button type="button" size="icon" variant="ghost" className="size-7" aria-label="Подробнее" onClick={onOpenDetails}>
+            <Icon name="ExternalLink" className="size-3.5" aria-hidden="true" />
           </Button></Hint>
         </div>}
         {researchForm}
@@ -3276,7 +3276,9 @@ function ContextCard({ threadId }: ExperimentalThreadContextCardProps) {
   );
   return (
     <InfoSection label="AI Factory">
-      <WorkflowCard key={threadId} threadId={threadId} onOpenDetails={openDetails} />
+      <div className="px-2 pb-1.5">
+        <WorkflowCard key={threadId} threadId={threadId} onOpenDetails={openDetails} />
+      </div>
     </InfoSection>
   );
 }
