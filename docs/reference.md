@@ -12,7 +12,7 @@ bb plugin config aif-chat set runtime codex-app
 bb plugin config aif-chat unset runtime
 ```
 
-Настройки относятся к установленному плагину (требуется BB `≥ 0.51` и `@get-bb/plugin-sdk ≥ 0.6.216`). Рабочая папка определяется средой каждого чата; источник Git-версии и upstream задаются отдельно. На широких экранах карточка контекста отображается под блоком **Changes** в `experimental_InfoSection`, на узких — компактным баннером `experimental_threadContextItem` над полем ввода. Для параллельного `/aif-implement` используется провайдер среды `aif-chat-worktree` (`apiVersion: 2`) с идемпотентностью попыток по `pathKey`.
+Настройки относятся к установленному плагину (требуется BB `≥ 0.51` и `@get-bb/plugin-sdk ≥ 0.6.216`; собрано и проверено с BB `0.52` и SDK `0.6.255`). Рабочая папка определяется средой каждого чата; источник Git-версии и upstream задаются отдельно. На широких экранах карточка контекста отображается под блоком **Changes** в `experimental_InfoSection`, на узких — компактным баннером `experimental_threadContextItem` над полем ввода. Для параллельного `/aif-implement` используется провайдер среды `aif-chat-worktree` (`apiVersion: 2`) с идемпотентностью попыток по `pathKey`. Через `lib/bb-sdk-compat.ts` на BB `0.52` дополнительно включаются: обрамление документа плана `experimental_WideBlock` (`PlanDocument`), метаданные среды `workspaceTag`/`unavailableLabel` в `WorkflowPanel` (`experimental_useEnvironment`) и opt-in бейджи Handoff в боковой панели тредов (`experimental_threadRowMetadata` через пакетный RPC `sidebarThreadStatuses` без обращений к хосту).
 
 ### `enabled`
 
@@ -51,7 +51,7 @@ bb plugin config aif-chat unset upstreamRef
 
 ### Системные инструкции при старте сессии
 
-В нижней части страницы **Settings → Plugins → AI Factory Chat** встроен read-only предпросмотр системных инструкций для каждого из трёх режимов (`AI Factory`, `Handoff`, `Выкл`). Он показывает точный список инструментов (`aif_chat_status`), встроенных навыков (`aif-chat`, `aif-scout`), размер текста в символах — либо пометку **«0 токенов»** в режиме `Выкл` (и при выключенном `enabled`) — и полный текст системного сообщения без скрытых добавок.
+В нижней части страницы **Settings → Plugins → AI Factory Chat** встроен read-only предпросмотр системных инструкций для каждого из трёх режимов (`AI Factory`, `Handoff`, `Выкл`). Он показывает точный список инструментов (`aif_chat_status`, а в режиме Handoff также `handoff_start` — оба инструмента объявлены с `experimental_alwaysListed: true` для прямой доступности в Antigravity и других агентах), встроенных навыков (`aif-chat`, `aif-scout`), размер текста в символах — либо пометку **«0 токенов»** в режиме `Выкл` (и при выключенном `enabled`) — и полный текст системного сообщения без скрытых добавок. В тредах без хоста (`bb harness`, nullable `ctx.environment`/`ctx.host`) сервер использует fallback на `workEnvironmentIds[0]` (`resolveThreadEnvironmentId`).
 
 ### Вкладка «Настройки» в панели чата
 

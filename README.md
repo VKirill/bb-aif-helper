@@ -136,7 +136,7 @@ flowchart LR
 
 ### Требования
 
-- **[BB](https://getbb.app/) `0.51+`** с совместимым Plugin SDK **`0.6.216+`**.
+- **[BB](https://getbb.app/) `0.51+`** с совместимым Plugin SDK **`0.6.216+`** (собрано и проверено на BB `0.52` и `@get-bb/plugin-sdk@0.6.255`).
 - **Git** на хосте проекта (для определения незакоммиченных правок, коммитов, параллельных worktree и режима Handoff).
 - **[AI Factory](https://github.com/lee-to/ai-factory)** в проекте — для полного workflow и Handoff (опционально: без него сразу работает встроенный базовый flow, а установить AI Factory можно прямо из интерфейса). **AIFHub** необязателен.
 
@@ -444,7 +444,7 @@ bb plugin update aif-chat
 <details>
 <summary><strong>Сборка, тесты и разработка</strong></summary>
 
-Требуется BB `≥ 0.51` и Plugin SDK `≥ 0.6.216` (React предоставляется самим BB).
+Требуется BB `≥ 0.51` и Plugin SDK `≥ 0.6.216` (текущая сборка и типы проверяются на BB `0.52` и `@get-bb/plugin-sdk@0.6.255` с проверкой обратной сборки под BB `0.51`; React предоставляется самим BB).
 
 ```bash
 npm ci --include=dev

@@ -4,7 +4,7 @@
 
 ## Локальная сборка
 
-Нужны Git, Node.js/npm и BB. Проверенная среда: Linux, macOS и Windows, Node.js 24.15.0, BB 0.51.0, Plugin SDK 0.6.216. Для тестов нужен `node:module.registerHooks`; используйте Node 24. `better-sqlite3` может потребовать подходящий prebuilt binary или инструменты нативной сборки.
+Нужны Git, Node.js/npm и BB. Проверенная среда: Linux, macOS и Windows, Node.js 24.15.0, BB 0.52.0 (с сохранением совместимости BB 0.51+), `@get-bb/plugin-sdk 0.6.255`. Для тестов нужен `node:module.registerHooks`; используйте Node 24. `better-sqlite3` может потребовать подходящий prebuilt binary или инструменты нативной сборки.
 
 ```text
 git clone https://github.com/ichinya/bb-aif-helper.git
@@ -27,7 +27,7 @@ React и frontend SDK предоставляет BB. Не коммитьте `no
 
 ## CI и автоматические теги
 
-`.github/workflows/ci.yml` запускает typecheck, проверку пина SDK (`bb plugin types --check .`), тесты и сборку на Linux, macOS и Windows для pull request и push в `main`. Используются Node 24 и зафиксированный CLI `bb-app@0.51.0`; сборка не требует работающего BB-сервера.
+`.github/workflows/ci.yml` запускает typecheck, проверку пина SDK (`bb plugin types --check .`), тесты и сборку на Linux, macOS и Windows для pull request и push в `main`. Используются Node 24 и зафиксированный CLI `bb-app@0.52.0` (например, `npm exec --yes --package=bb-app@0.52.0 -- bb plugin types --check .` и `bb plugin build .`), а также контрольная build-only проверка совместимости на `bb-app@0.51.0` (`npm exec --yes --package=bb-app@0.51.0 -- bb plugin build .`); сборка не требует работающего BB-сервера.
 
 `.github/workflows/own-runners.yml` работает только в форке `VKirill/bb-aif-helper`: при push в `main` и `dev` и при ручном запуске он прогоняет typecheck и тесты на своих машинах сопровождающего (`linux-ci`, `macos-ci`, `windows-ci`). Триггера `pull_request` нет, поэтому код из форков на эти машины не попадает. Ресурсы ограничены в службах раннеров: Linux — `CPUQuota=400%`, `MemoryMax=6G`, `Nice=10`; macOS — `Nice=15`, `LowPriorityIO`, `ProcessType=Background`; Windows — VM на 4 vCPU и 12 ГБ.
 
