@@ -293,7 +293,7 @@ const LINKED_STATUS_RU: Record<HandoffUiStatus, string> = {
 };
 
 export function buildHandoffLinkedRunView(
-  db: Database.Database,
+  _db: Database.Database,
   linkRow: HandoffThreadLinkRow,
   handoffBridgeView?: Pick<HandoffThreadBridgeView, 'mode' | 'errorText'> | null,
   livePlanText?: string | null,
@@ -306,8 +306,9 @@ export function buildHandoffLinkedRunView(
   const manualReviewRequired = uiStatus === 'review' && Boolean(task.manualReviewRequired);
   const blockingCount = task.autoReviewState?.findings?.length ?? 0;
   const commitStatus = task.autoQueueCommitStatus ?? null;
-  const commitInProgress = commitStatus === 'pending' || commitStatus === 'running';
-  const commitFailed = commitStatus === 'failed';
+  const commitInProgress =
+    uiStatus === 'done' && (commitStatus === 'pending' || commitStatus === 'running');
+  const commitFailed = uiStatus === 'done' && commitStatus === 'failed';
   const paused = Boolean(task.paused) && uiStatus !== 'verified' && uiStatus !== 'stopped';
   const modeError = handoffBridgeView?.mode === 'error' ? (handoffBridgeView.errorText ?? 'Ошибка Handoff') : null;
   const needsAttention =

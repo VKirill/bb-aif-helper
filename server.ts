@@ -3136,9 +3136,18 @@ export default async function plugin(bb: BbPluginApi) {
           const commitAbort = new AbortController();
           setActiveStageAbortController(task.id, commitAbort);
           try {
-            await ensureAutoQueueTaskCommit({ taskId: task.id, projectRoot });
+            const commitOutcome = await ensureAutoQueueTaskCommit({ taskId: task.id, projectRoot });
             const latest = findTaskById(task.id);
             if (!latest || latest.status !== 'done') return;
+            if (
+              latest.autoQueueCommitStatus === 'running' ||
+              latest.autoQueueCommitStatus === 'pending'
+            ) {
+              setTaskFields(task.id, {
+                autoQueueCommitStatus: null,
+                updatedAt: new Date().toISOString(),
+              });
+            }
             const bgTransition = applyTaskAction({
               taskId: task.id,
               event: 'approve_done',
@@ -3150,6 +3159,18 @@ export default async function plugin(bb: BbPluginApi) {
                 await flushPendingDelegationSyncForCheckout(binding.hostId, binding.rootPath).catch(() => undefined);
               }
               await handoffCore.wake('task_event:approve_done_committed').catch(() => undefined);
+            } else {
+              setTaskFields(task.id, {
+                autoQueueCommitStatus: 'failed',
+                autoQueueCommitError: bgTransition.message,
+                updatedAt: new Date().toISOString(),
+              });
+              writeHandoffLog('warn', '[handoff:rpc]', 'Background approve_done transition rejected after commit', {
+                threadId: input.threadId,
+                taskId: task.id,
+                commitOutcome: commitOutcome.status,
+                error: bgTransition.message,
+              });
             }
           } catch (commitErr) {
             const msg = commitErr instanceof Error ? commitErr.message : String(commitErr);

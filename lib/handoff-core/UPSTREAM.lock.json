@@ -278,8 +278,9 @@
     },
     "runtime/timeouts.ts": {
       "sourcePath": "packages/runtime/src/timeouts.ts",
-      "class": "V",
-      "upstreamSha256": "28e1111ef09964ec5984af12f4ded121f507740c350534246c6ed1eb8fc90ff5"
+      "class": "N",
+      "upstreamSha256": "28e1111ef09964ec5984af12f4ded121f507740c350534246c6ed1eb8fc90ff5",
+      "patch": "runtime-timeouts.patch"
     },
     "runtime/toolEvents.ts": {
       "sourcePath": "packages/runtime/src/toolEvents.ts",

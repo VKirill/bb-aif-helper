@@ -209,6 +209,14 @@ export async function ensureAutoQueueTaskCommit(input: {
   try {
     const executionBoundaryTask = findTaskById(task.id);
     if (!executionBoundaryTask || executionBoundaryTask.executionOwner !== "ai") {
+      if (
+        executionBoundaryTask &&
+        (executionBoundaryTask.autoQueueCommitStatus === "pending" ||
+          executionBoundaryTask.autoQueueCommitStatus === "running")
+      ) {
+        setTaskFields(task.id, { autoQueueCommitStatus: null, updatedAt: new Date().toISOString() });
+        void notifyTaskBroadcast(task.id, "task:updated", {});
+      }
       log.warn(
         {
           taskId: task.id,

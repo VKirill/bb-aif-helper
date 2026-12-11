@@ -676,13 +676,25 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       clearTaskActiveRuntimeSelection(task.id);
       clearTaskRuntimeLimitSnapshot(task.id);
       const doneStatus = shouldRunSkillsModeVerify(task) ? "verify" : "done";
+      const clearStalePendingCommit =
+        doneStatus === "done" && !AUTO_QUEUE_COMMIT_GATE_ENABLED
+          ? { autoQueueCommitStatus: null }
+          : {};
       if (doneStatus === "done") {
         await ensureCommitBeforeTerminalStatus(task, project.rootPath);
       }
-      updateTaskStatus(task.id, doneStatus, CLEAN_STATE_RESET, {
-        title: taskTitle,
-        fromStatus: stage.inProgress,
-      });
+      updateTaskStatus(
+        task.id,
+        doneStatus,
+        {
+          ...CLEAN_STATE_RESET,
+          ...clearStalePendingCommit,
+        },
+        {
+          title: taskTitle,
+          fromStatus: stage.inProgress,
+        },
+      );
       log.info(
         { taskId: task.id, from: stage.inProgress, to: doneStatus },
         shouldRunSkillsModeVerify(task)
@@ -760,6 +772,8 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       if (outcome?.status === "rework_requested") {
         clearTaskActiveRuntimeSelection(task.id);
         clearTaskRuntimeLimitSnapshot(task.id);
+        const shouldArmAutoQueueCommit =
+          AUTO_QUEUE_COMMIT_GATE_ENABLED && project.autoQueueMode === true;
         updateTaskStatus(
           task.id,
           "implementing",
@@ -772,8 +786,10 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
             reviewIterationCount: outcome.currentIteration,
             manualReviewRequired: false,
             autoReviewState: outcome.autoReviewState,
-            autoQueueCommitStatus: "pending",
-            autoQueueCommitBaseSha: findTaskById(task.id)?.commitSha ?? null,
+            autoQueueCommitStatus: shouldArmAutoQueueCommit ? "pending" : null,
+            autoQueueCommitBaseSha: shouldArmAutoQueueCommit
+              ? (findTaskById(task.id)?.commitSha ?? null)
+              : null,
             commitSha: null,
             autoQueueCommitError: null,
             autoQueueCommitCompletedAt: null,
@@ -786,6 +802,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
             from: stage.inProgress,
             to: "implementing",
             reviewIteration: outcome.currentIteration,
+            armedAutoQueueCommit: shouldArmAutoQueueCommit,
           },
           "Auto review gate requested changes, restarting implementing stage",
         );
@@ -796,10 +813,18 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
         await ensureCommitBeforeTerminalStatus(task, project.rootPath);
         clearTaskActiveRuntimeSelection(task.id);
         clearTaskRuntimeLimitSnapshot(task.id);
-        updateTaskStatus(task.id, "done", CLEAN_STATE_RESET, {
-          title: taskTitle,
-          fromStatus: stage.inProgress,
-        });
+        updateTaskStatus(
+          task.id,
+          "done",
+          {
+            ...CLEAN_STATE_RESET,
+            ...(!AUTO_QUEUE_COMMIT_GATE_ENABLED ? { autoQueueCommitStatus: null } : {}),
+          },
+          {
+            title: taskTitle,
+            fromStatus: stage.inProgress,
+          },
+        );
         log.info(
           { taskId: task.id, from: stage.inProgress, to: "done" },
           "Auto review gate accepted review, moving to done",
@@ -823,6 +848,9 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       successStatus,
       {
         ...CLEAN_STATE_RESET,
+        ...(successStatus === "done" && !AUTO_QUEUE_COMMIT_GATE_ENABLED
+          ? { autoQueueCommitStatus: null }
+          : {}),
         reviewIterationCount: preserveAutoReview ? (task.reviewIterationCount ?? 0) : 0,
         autoReviewState: preserveAutoReview ? undefined : null,
       },

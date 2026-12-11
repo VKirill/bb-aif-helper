@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { COORDINATOR_ID, pollAndProcess } from "../agent/coordinator.js";
 import { flushAllActivityQueues } from "../agent/hooks.js";
 import { startPollScheduler, type PollScheduler } from "../agent/pollScheduler.js";
@@ -817,6 +817,80 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         holdTaskBarrier(call.taskId, call.stageAttemptId);
         summary.heldBarriers += 1;
       }
+    }
+
+    // 4. Reconcile orphaned or stale `autoQueueCommitStatus` (`pending`/`running`) on `done` tasks.
+    // A `done` task with no live local commit runner and no in-flight `commit` runtime call can be
+    // stuck either from a legacy/stale `pending` flag or from a BB server restart mid-commit.
+    const remainingInFlight = listInFlightCalls(sqlite);
+    const activeCommitTaskIds = new Set(
+      remainingInFlight
+        .filter((c) => c.workflowKind === "commit")
+        .map((c) => c.taskId),
+    );
+    const stuckCommitTasks = getDb()
+      .select({
+        id: tasks.id,
+        autoQueueCommitStatus: tasks.autoQueueCommitStatus,
+      })
+      .from(tasks)
+      .where(
+        and(
+          eq(tasks.status, "done"),
+          inArray(tasks.autoQueueCommitStatus, ["pending", "running"]),
+        ),
+      )
+      .all();
+
+    for (const stuckTask of stuckCommitTasks) {
+      if (
+        getActiveStageAbortController(stuckTask.id) !== null ||
+        activeCommitTaskIds.has(stuckTask.id)
+      ) {
+        continue;
+      }
+      const nowIso = new Date(nowFn()).toISOString();
+      const taskCtx = threadBridge.resolveTaskThreadContext(stuckTask.id);
+      if (stuckTask.autoQueueCommitStatus === "pending") {
+        getDb()
+          .update(tasks)
+          .set({
+            autoQueueCommitStatus: null,
+            autoQueueCommitError: null,
+            updatedAt: nowIso,
+          })
+          .where(eq(tasks.id, stuckTask.id))
+          .run();
+        writeHandoffLog(
+          "warn",
+          LOG_PREFIX,
+          "Cleared stale pending commit status on done task without active commit runner",
+          {
+            taskId: stuckTask.id,
+          },
+        );
+      } else {
+        getDb()
+          .update(tasks)
+          .set({
+            autoQueueCommitStatus: "failed",
+            autoQueueCommitError:
+              "Сервер BB перезапустился во время создания коммита. Проверьте состояние Git и повторите коммит или подтвердите без коммита.",
+            updatedAt: nowIso,
+          })
+          .where(eq(tasks.id, stuckTask.id))
+          .run();
+        writeHandoffLog(
+          "warn",
+          LOG_PREFIX,
+          "Marked orphaned running commit as failed after server restart",
+          {
+            taskId: stuckTask.id,
+          },
+        );
+      }
+      if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
+      summary.settledOrphaned += 1;
     }
 
     // Reconcile parent threads still in `stopping` or `grilling` state (e.g. missed events or restart)
