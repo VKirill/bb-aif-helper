@@ -1,10 +1,10 @@
 import { Fragment, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_InfoSection as InfoSection, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadContextSegmentInput, type ExperimentalThreadContextSegmentProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi, type PluginNewThreadPanelProps } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_InfoSection as InfoSection, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderIcon as ProviderIcon, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadContextSegmentInput, type ExperimentalThreadContextSegmentProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi, type PluginNewThreadPanelProps } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
 import type { AifProjectConfigPatch, AifProjectConfigView } from './aif-config.ts';
 import { CHECKER_ROLES, cleanRpcObject, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type HandoffBlockInfo, type HandoffRunView, type HandoffUiStatus, type HandoffWorkerChip, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
-import { GIT_SETTING_KEYS, HANDOFF_ROLE_KEYS, profileSchema, roleHelp, roleNames, type HandoffProfile, type HandoffRoleKey, type HandoffSelection, type HandoffSettings, type Research, type Scope } from './handoff-settings.ts';
+import { GIT_SETTING_KEYS, HANDOFF_ROLE_KEYS, describeModelSelection, profileSchema, roleHelp, roleNames, type HandoffProfile, type HandoffRoleKey, type HandoffSelection, type HandoffSettings, type ProviderDisplayCatalog, type Research, type Scope } from './handoff-settings.ts';
 import { groupWorkerChipsIntoColumns, handoffBlockGuidance, handoffGrillingGuidance, type HandoffRecoveryAction } from './handoff-recovery-view.ts';
 import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessHelp, type SkippableStepId } from './readiness.ts';
 import { parseReplyGate } from './gate.ts';
@@ -1133,13 +1133,62 @@ const toPlannerPicker = (p: NonNullable<HandoffSettings['planner']>): PickerValu
   ...(p.serviceTier ? { serviceTier: p.serviceTier as PickerValue['serviceTier'] } : {}),
 });
 
-function PlannerRow({ threadId, target, environmentId, hostId = null, busy, providerName, showHints = false }: {
+function ModelSelectionBadge({
+  selection,
+  catalog,
+  fallbackProviderName,
+  emptyLabel = 'Выбрать модель',
+  className,
+}: {
+  selection: {
+    providerId: string;
+    model: string;
+    reasoningLevel?: string | null;
+    serviceTier?: string | null;
+  } | null;
+  catalog?: ProviderDisplayCatalog | null;
+  fallbackProviderName?: string | null;
+  emptyLabel?: string;
+  className?: string;
+}) {
+  if (!selection) {
+    return (
+      <span className={cn('block truncate text-xs text-muted-foreground', className)} title={emptyLabel}>
+        {emptyLabel}
+      </span>
+    );
+  }
+  const display = describeModelSelection(selection, catalog, fallbackProviderName);
+  return (
+    <span
+      className={cn('inline-flex min-w-0 max-w-full items-center gap-1.5 text-xs', className)}
+      title={display.tooltip}
+    >
+      <ProviderIcon
+        providerKind="agent"
+        provider={display.providerIcon}
+        className="size-4 shrink-0"
+        aria-hidden
+      />
+      <span className="truncate font-medium text-foreground/85">{display.modelLabel}</span>
+      {display.reasoningLabel && (
+        <span className="shrink-0 text-muted-foreground">{' '}{display.reasoningLabel}</span>
+      )}
+      {display.tierLabel && (
+        <span className="shrink-0 text-muted-foreground">{' '}{display.tierLabel}</span>
+      )}
+    </span>
+  );
+}
+
+function PlannerRow({ threadId, target, environmentId, hostId = null, busy, providerName, providerDisplay, showHints = false }: {
   threadId?: string;
   target?: SettingsTarget;
   environmentId: string | null;
   hostId?: string | null;
   busy: boolean;
   providerName: (id: string | null) => string | null;
+  providerDisplay?: ProviderDisplayCatalog | null;
   showHints?: boolean;
 }) {
   const rpc = useRpc<typeof rpcContract>();
@@ -1169,13 +1218,14 @@ function PlannerRow({ threadId, target, environmentId, hostId = null, busy, prov
   const dirty = !!nextPlanner && JSON.stringify(nextPlanner) !== savedKey;
   const canEditRoles = query.data ? query.data.permissions.canEditRoles : true;
   const locked = lock.busy || !canEditRoles;
-  const subtitle = query.isLoading && !query.data
+  const mergedCatalog: ProviderDisplayCatalog | undefined = (providerDisplay || query.data?.providerDisplay)
+    ? { ...providerDisplay, ...query.data?.providerDisplay }
+    : undefined;
+  const statusText = query.isLoading && !query.data
     ? 'Загрузка…'
     : query.error
       ? 'Не удалось загрузить'
-      : saved
-        ? [providerName(saved.providerId), saved.model, saved.reasoningLevel, saved.serviceTier && saved.serviceTier !== 'default' ? saved.serviceTier : null].filter(Boolean).join(' · ')
-        : 'Выбрать модель';
+      : null;
 
   async function save(targetValue: HandoffSettings['planner']) {
     await lock.runLocked('save-planner', async () => {
@@ -1211,7 +1261,14 @@ function PlannerRow({ threadId, target, environmentId, hostId = null, busy, prov
         <RowHint hint={PLANNER_HINT} showHint={showHints}>
           <span className="w-fit text-sm font-medium leading-snug">Планировщик</span>
         </RowHint>
-        <span className="block truncate text-xs text-muted-foreground" title={subtitle}>{subtitle}</span>
+        {statusText
+          ? <span className="block truncate text-xs text-muted-foreground" title={statusText}>{statusText}</span>
+          : <ModelSelectionBadge
+              selection={saved}
+              catalog={mergedCatalog}
+              fallbackProviderName={saved ? providerName(saved.providerId) : null}
+              emptyLabel="Выбрать модель"
+            />}
         {showHints && <span className="text-[11px] leading-snug text-primary/80">{PLANNER_HINT}</span>}
       </span>
       <Icon name="ChevronRight" className={cn('size-4 shrink-0 text-muted-foreground transition-transform duration-200', editing && 'rotate-90')} />
@@ -1247,8 +1304,8 @@ function PlannerRow({ threadId, target, environmentId, hostId = null, busy, prov
 }
 
 /** One-line role row; the «Этот агент / Другая модель» editor opens on click and saves through setDelegation. */
-function ModelChoice({ role, saved, providerName, environmentId, hostId = null, busy, locked: lockedOuter, showHints = false, onSave }: {
-  role: DelegationRole; saved: DelegationChoice; providerName: (id: string | null) => string | null; environmentId: string | null; hostId?: string | null; busy: boolean; locked: boolean; showHints?: boolean;
+function ModelChoice({ role, saved, providerName, providerDisplay, environmentId, hostId = null, busy, locked: lockedOuter, showHints = false, onSave }: {
+  role: DelegationRole; saved: DelegationChoice; providerName: (id: string | null) => string | null; providerDisplay?: ProviderDisplayCatalog | null; environmentId: string | null; hostId?: string | null; busy: boolean; locked: boolean; showHints?: boolean;
   onSave: (choice: DelegationChoice) => Promise<void>;
 }) {
   const text: { title: string; group: string; saved: string; self: string; shortHint: string; note: string; selfLabel?: string; selfBadge?: string } = roleText[role];
@@ -1262,7 +1319,10 @@ function ModelChoice({ role, saved, providerName, environmentId, hostId = null, 
   const choice: DelegationChoice | null = picked?.mode === 'bb' && role === 'implement' && saved.mode === 'bb' && saved.parallel ? { ...picked, parallel: saved.parallel } : picked;
   const dirty = !!choice && JSON.stringify(choice) !== savedKey;
   const locked = saving || lockedOuter;
-  const savedLabel = saved.mode === 'bb' ? [providerName(saved.providerId), saved.model, saved.reasoning, saved.tier && saved.tier !== 'default' ? saved.tier : null].filter(Boolean).join(' · ') : text.selfBadge ?? 'агент этого чата';
+  const savedSelection = saved.mode === 'bb'
+    ? { providerId: saved.providerId, model: saved.model, reasoningLevel: saved.reasoning ?? null, serviceTier: saved.tier ?? null }
+    : null;
+  const selfEmptyLabel = text.selfBadge ?? 'агент этого чата';
   const parallel = saved.mode === 'bb' ? saved.parallel ?? null : null;
   async function save() {
     if (!choice) return;
@@ -1286,7 +1346,12 @@ function ModelChoice({ role, saved, providerName, environmentId, hostId = null, 
         <RowHint hint={text.shortHint} showHint={showHints}>
           <span className="w-fit text-sm font-medium leading-snug">{text.title}</span>
         </RowHint>
-        <span className="block truncate text-xs text-muted-foreground" title={savedLabel}>{savedLabel}</span>
+        <ModelSelectionBadge
+          selection={savedSelection}
+          catalog={providerDisplay}
+          fallbackProviderName={savedSelection ? providerName(savedSelection.providerId) : null}
+          emptyLabel={selfEmptyLabel}
+        />
         {showHints && text.shortHint && <span className="text-[11px] leading-snug text-primary/80">{text.shortHint}</span>}
       </span>
       <Icon name="ChevronRight" className={cn('size-4 shrink-0 text-muted-foreground transition-transform duration-200', editing && 'rotate-90')} />
@@ -1434,24 +1499,10 @@ const HANDOFF_SETTING_GUIDES: Record<string, SettingGuideContent> = {
   },
 };
 
-function formatModelSelection(current: HandoffSelection | null, emptyLabel = 'Выбрать модель'): string {
-  if (!current) return emptyLabel;
-  const providerLabel = current.providerId === 'codex'
-    ? 'Codex'
-    : current.providerId === 'claude-code'
-      ? 'Claude Code'
-      : current.providerId;
-  return [
-    providerLabel,
-    current.model,
-    current.reasoningLevel,
-    current.serviceTier && current.serviceTier !== 'default' ? current.serviceTier : null,
-  ].filter(Boolean).join(' · ');
-}
-
 function StageModelRow({
   label,
   value,
+  providerDisplay,
   emptyLabel,
   clearable = false,
   hint,
@@ -1465,6 +1516,7 @@ function StageModelRow({
 }: {
   label: string;
   value: HandoffSelection | null;
+  providerDisplay?: ProviderDisplayCatalog | null;
   emptyLabel?: string;
   clearable?: boolean;
   hint?: string;
@@ -1476,7 +1528,6 @@ function StageModelRow({
   onToggle: () => void;
   onChange: (next: HandoffSelection | null) => void;
 }) {
-  const formattedValue = formatModelSelection(value, emptyLabel);
   return (
     <div className="flex min-w-0 flex-col gap-2 py-2">
       <button
@@ -1491,7 +1542,11 @@ function StageModelRow({
           <RowHint hint={hint} showHint={showHints}>
             <span className="w-fit text-sm font-medium leading-snug">{label}</span>
           </RowHint>
-          <span className="block truncate text-xs text-muted-foreground" title={formattedValue}>{formattedValue}</span>
+          <ModelSelectionBadge
+            selection={value}
+            catalog={providerDisplay}
+            emptyLabel={emptyLabel}
+          />
           {showHints && hint && <span className="text-[11px] leading-snug text-primary/80">{hint}</span>}
         </span>
         <Icon name="ChevronRight" className={cn('size-4 shrink-0 text-muted-foreground transition-transform duration-200', open && 'rotate-90')} />
@@ -1764,6 +1819,7 @@ function HandoffSettingsForm({
     <StageModelRow
       label={customLabel ?? roleNames[role]}
       value={s[role]}
+      providerDisplay={data.providerDisplay}
       emptyLabel={opts?.emptyLabel}
       clearable={opts?.clearable ?? true}
       hint={roleHelp[role]}
@@ -2712,17 +2768,17 @@ function DelegationSection({ threadId, target, environmentId, hostId = null, bus
     {view.foreign && <Callout>phases.implement в .ai-factory.json настроен на агента «{view.foreign}». Панель его не меняет.</Callout>}
     {view.error && <Callout tone="error">{view.error}</Callout>}
     <div className="flex min-w-0 flex-col divide-y divide-border">
-      {showPlanner && <PlannerRow target={scopeInput} environmentId={environmentId} hostId={hostId} busy={busy} providerName={providerName} showHints={showHints} />}
-      <ModelChoice role="implement" saved={view.choice} providerName={providerName} environmentId={environmentId} hostId={hostId} busy={busy} locked={!!view.foreign} showHints={showHints} onSave={save('implement')} />
+      {showPlanner && <PlannerRow target={scopeInput} environmentId={environmentId} hostId={hostId} busy={busy} providerName={providerName} providerDisplay={view.providerDisplay} showHints={showHints} />}
+      <ModelChoice role="implement" saved={view.choice} providerName={providerName} providerDisplay={view.providerDisplay} environmentId={environmentId} hostId={hostId} busy={busy} locked={!!view.foreign} showHints={showHints} onSave={save('implement')} />
       <DisclosureRow title="Разведчики" summary={scoutSummary} hint="Модели для веб- и код-разведки (/aif-plan, /aif-scout)" showHint={showHints} open={scoutsOpen} onToggle={() => setScoutsOpen(v => !v)}>
         <div className="flex min-w-0 flex-col divide-y divide-border">
-          <ModelChoice role="research" saved={view.research} providerName={providerName} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('research')} />
-          <ModelChoice role="research2" saved={view.research2} providerName={providerName} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('research2')} />
-          <ModelChoice role="research3" saved={view.research3} providerName={providerName} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('research3')} />
+          <ModelChoice role="research" saved={view.research} providerName={providerName} providerDisplay={view.providerDisplay} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('research')} />
+          <ModelChoice role="research2" saved={view.research2} providerName={providerName} providerDisplay={view.providerDisplay} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('research2')} />
+          <ModelChoice role="research3" saved={view.research3} providerName={providerName} providerDisplay={view.providerDisplay} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('research3')} />
         </div>
       </DisclosureRow>
-      <ModelChoice role="verify" saved={view.verify} providerName={providerName} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('verify')} />
-      <ModelChoice role="review" saved={view.review} providerName={providerName} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('review')} />
+      <ModelChoice role="verify" saved={view.verify} providerName={providerName} providerDisplay={view.providerDisplay} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('verify')} />
+      <ModelChoice role="review" saved={view.review} providerName={providerName} providerDisplay={view.providerDisplay} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('review')} />
       <DefaultsSection view={view} busy={busy} showHints={showHints} onChange={changeDefaults} />
     </div>
     {error && <Callout tone="error" role="status">{error}</Callout>}
@@ -2795,17 +2851,8 @@ function DefaultsSection({ view, busy, showHints = false, onChange }: { view: De
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const providerName = (id: string | null) => view.providers.find(p => p.id === id)?.name ?? id;
-  const label = (role: DelegationRole) => {
-    const choice = view.defaults?.[role];
-    if (!choice) return '';
-    return choice.mode === 'bb' ? [providerName(choice.providerId), choice.model, choice.reasoning, choice.tier && choice.tier !== 'default' ? choice.tier : null].filter(Boolean).join(' · ') : (roleText[role] as { selfBadge?: string }).selfBadge ?? 'агент этого чата';
-  };
   const handoffDefaults = view.handoffDefaults && Object.keys(view.handoffDefaults).length > 0 ? view.handoffDefaults : null;
   const hasAnyDefaults = Boolean(view.defaults || handoffDefaults);
-  const handoffRoleLabel = (selection: HandoffSelection | null) =>
-    selection
-      ? [providerName(selection.providerId), selection.model, selection.reasoningLevel, selection.serviceTier && selection.serviceTier !== 'default' ? selection.serviceTier : null].filter(Boolean).join(' · ')
-      : 'агент этого чата';
   const visibleHandoffRoles = handoffDefaults
     ? HANDOFF_ROLE_KEYS.filter(role => {
         if (handoffDefaults[role] === undefined) return false;
@@ -2826,17 +2873,44 @@ function DefaultsSection({ view, busy, showHints = false, onChange }: { view: De
     hint="Модели и настройки Handoff для новых проектов" showHint={showHints} open={open} onToggle={() => setOpen(v => !v)}>
     <div className="flex flex-col gap-3">
       <p className="m-0 text-xs text-muted-foreground">Применяются один раз сразу после установки AI Factory в новой папке, где роли ещё не настроены. Сохраняют и роли AI Factory, и настройки Handoff. Дальше проект живёт своей настройкой.</p>
-      {view.defaults && <ul className="m-0 flex list-none flex-col gap-1 p-0 text-xs">
-        {(Object.keys(roleText) as DelegationRole[]).map(role => <li key={role}>{roleText[role].title} — {label(role)}</li>)}
+      {view.defaults && <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-xs">
+        {(Object.keys(roleText) as DelegationRole[]).map(role => {
+          const choice = view.defaults?.[role];
+          const sel = choice?.mode === 'bb'
+            ? { providerId: choice.providerId, model: choice.model, reasoningLevel: choice.reasoning ?? null, serviceTier: choice.tier ?? null }
+            : null;
+          return (
+            <li key={role} className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+              <span className="text-muted-foreground">{roleText[role].title} —</span>
+              <ModelSelectionBadge
+                selection={sel}
+                catalog={view.providerDisplay}
+                fallbackProviderName={sel ? providerName(sel.providerId) : null}
+                emptyLabel={(roleText[role] as { selfBadge?: string }).selfBadge ?? 'агент этого чата'}
+              />
+            </li>
+          );
+        })}
       </ul>}
       {handoffDefaults && (visibleHandoffRoles.length > 0 || handoffCycleItems.length > 0) && (
-        <div className={cn('flex flex-col gap-1 text-xs', view.defaults && 'border-t border-border pt-2')}>
+        <div className={cn('flex flex-col gap-1.5 text-xs', view.defaults && 'border-t border-border pt-2')}>
           <span className="font-medium text-muted-foreground">Handoff</span>
           {visibleHandoffRoles.length > 0 && (
-            <ul className="m-0 flex list-none flex-col gap-1 p-0 text-xs">
-              {visibleHandoffRoles.map(role => (
-                <li key={role}>{roleNames[role]} — {handoffRoleLabel(handoffDefaults[role] ?? null)}</li>
-              ))}
+            <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-xs">
+              {visibleHandoffRoles.map(role => {
+                const sel = handoffDefaults[role] ?? null;
+                return (
+                  <li key={role} className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                    <span className="text-muted-foreground">{roleNames[role]} —</span>
+                    <ModelSelectionBadge
+                      selection={sel}
+                      catalog={view.providerDisplay}
+                      fallbackProviderName={sel ? providerName(sel.providerId) : null}
+                      emptyLabel="агент этого чата"
+                    />
+                  </li>
+                );
+              })}
             </ul>
           )}
           {handoffCycleItems.length > 0 && (
@@ -3166,11 +3240,15 @@ function CheckerToggleSection({ threadId }: { threadId: string }) {
         const c = view[role];
         if (c.mode !== 'bb') return null;
         const on = view.checkersEnabled[role];
-        const modelLabel = [providerName(c.providerId), c.model, c.reasoning].filter(Boolean).join(' · ');
         return <div key={role} className="flex min-h-11 items-center gap-2 py-2 first:pt-0 last:pb-0">
-          <span className="flex min-w-0 flex-1 flex-col">
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="text-sm font-medium">{roleText[role].title}</span>
-            <span className={cn('block truncate text-xs text-muted-foreground', !on && 'opacity-60')}>{modelLabel}</span>
+            <ModelSelectionBadge
+              selection={{ providerId: c.providerId, model: c.model, reasoningLevel: c.reasoning ?? null, serviceTier: c.tier ?? null }}
+              catalog={view.providerDisplay}
+              fallbackProviderName={providerName(c.providerId)}
+              className={cn(!on && 'opacity-60')}
+            />
           </span>
           <button
             type="button"
@@ -5192,6 +5270,7 @@ function HandoffRunCard() {
                                 <StageModelRow
                                   label={`Модель роли: ${roleNames[failedRole]}`}
                                   value={effectiveRoleDraft}
+                                  providerDisplay={blockSettingsQuery.data?.providerDisplay}
                                   emptyLabel="По умолчанию"
                                   clearable
                                   hint={roleHelp[failedRole]}

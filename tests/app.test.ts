@@ -977,7 +977,9 @@ test('panel uses the BB provider/model picker and saves exactly its selection', 
     fireEvent.click(await slot.findByRole('button', { name: 'Сохранить' }));
     await waitFor(() => assert.equal(saved.length, 1));
     assert.deepEqual(saved, [{ threadId: 'thr_panel', role: 'implement', choice: { mode: 'bb', providerId: 'codex', model: 'gpt-6.2-sol', reasoning: 'high', tier: 'fast' } }]);
-    await slot.findByText('Codex · gpt-6.2-sol · high · fast');
+    const codeRow = await slot.findByRole('button', { name: 'Изменить: Код' });
+    await waitFor(() => assert.match(codeRow.textContent!, /GPT-6\.2 Sol Высокое Быстрый/));
+    assert.ok(codeRow.querySelector('[data-provider-kind="agent"][data-provider-id="codex"]'));
     group = await openEditor('Разведчик 1');
     assert.equal(group.getAttribute('aria-label'), 'Кто исследует код');
     fireEvent.click(within(group).getByRole('radio', { name: 'Другая модель' }));
@@ -989,7 +991,8 @@ test('panel uses the BB provider/model picker and saves exactly its selection', 
     fireEvent.click(await slot.findByRole('button', { name: 'Сохранить' }));
     await waitFor(() => assert.equal(saved.length, 2));
     assert.equal((saved[1] as any).role, 'research'); assert.equal((saved[1] as any).choice.model, 'gpt-6.2-luna');
-    await slot.findByText(/Codex · gpt-6\.2-luna/);
+    const researchRow = await slot.findByRole('button', { name: 'Изменить: Разведчик 1' });
+    await waitFor(() => assert.match(researchRow.textContent!, /GPT-6\.2 Luna/));
   } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
 });
 test('card renders real buttons, read-only progress and sends selected action once', async () => {
@@ -1720,7 +1723,8 @@ test('an executor row is a single button that toggles aria-expanded and reveals 
     const row = await slot.findByRole('button', { name: 'Изменить: Код' });
     assert.equal(row.getAttribute('aria-expanded'), 'false');
     assert.match(row.parentElement!.textContent!, /Код/);
-    assert.match(row.parentElement!.textContent!, /Codex · gpt-6\.2-sol · high/);
+    assert.match(row.parentElement!.textContent!, /GPT-6\.2 Sol Высокое/);
+    assert.ok(row.querySelector('[data-provider-kind="agent"][data-provider-id="codex"]'));
     fireEvent.click(row);
     assert.equal(row.getAttribute('aria-expanded'), 'true');
     await slot.findByRole('radiogroup', { name: 'Кто пишет код' });
@@ -1955,7 +1959,8 @@ test('«Проверка» and «Ревью» rows render in «Настройк�
     fireEvent.click(await slot.findByRole('button', { name: 'Сохранить' }));
     await waitFor(() => assert.equal(saved.length, 1));
     assert.deepEqual(saved[0], { threadId: 'thr_checkers_cfg', role: 'verify', choice: { mode: 'bb', providerId: 'codex', model: 'gpt-6.2-sol', reasoning: 'high' } });
-    await slot.findByText('Codex · gpt-6.2-sol · high');
+    const verifyRow = await slot.findByRole('button', { name: 'Изменить: Проверка' });
+    await waitFor(() => assert.match(verifyRow.textContent!, /GPT-6\.2 Sol Высокое/));
 
     fireEvent.click(slot.getByRole('button', { name: 'Изменить: Ревью' }));
     const reviewGroup = await slot.findByRole('radiogroup', { name: 'Кто делает code review' });
@@ -1967,7 +1972,8 @@ test('«Проверка» and «Ревью» rows render in «Настройк�
     fireEvent.click(await slot.findByRole('button', { name: 'Сохранить' }));
     await waitFor(() => assert.equal(saved.length, 2));
     assert.deepEqual(saved[1], { threadId: 'thr_checkers_cfg', role: 'review', choice: { mode: 'bb', providerId: 'codex', model: 'gpt-6.2-luna', reasoning: 'high' } });
-    await slot.findByText(/Codex · gpt-6\.2-luna/);
+    const reviewRow = await slot.findByRole('button', { name: 'Изменить: Ревью' });
+    await waitFor(() => assert.match(reviewRow.textContent!, /GPT-6\.2 Luna Высокое/));
   } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
 });
 
@@ -1992,7 +1998,7 @@ test('«Независимые проверки» hides when both checkers use s
   try {
     const section = within(await reviewSlot.findByRole('region', { name: 'Независимые проверки' }));
     section.getByText('Ревью');
-    section.getByText('Codex · gpt-6.2-luna');
+    section.getByText('GPT-6.2 Luna');
     assert.equal(section.queryByText('Проверка'), null);
     fireEvent.click(reviewSlot.getByRole('tab', { name: /Настройки/ }));
     await reviewSlot.findByRole('button', { name: 'Изменить: Код' });
@@ -2036,13 +2042,14 @@ test('quick checker toggle switches via setCheckerEnabled, updates aria-pressed,
     await waitFor(() => assert.deepEqual(calls[0], { threadId: 'thr_toggle', role: 'verify', enabled: false }));
     await waitFor(() => assert.equal(verifyBtn.getAttribute('aria-pressed'), 'false'));
     assert.equal(verifyBtn.textContent, 'Выкл');
-    section.getByText('Codex · gpt-6.2-sol · high');
+    section.getByText('GPT-6.2 Sol');
+    section.getByText('Высокое');
 
     fireEvent.click(reviewBtn);
     await waitFor(() => assert.deepEqual(calls[1], { threadId: 'thr_toggle', role: 'review', enabled: true }));
     await waitFor(() => assert.equal(reviewBtn.getAttribute('aria-pressed'), 'true'));
     assert.equal(reviewBtn.textContent, 'Вкл');
-    section.getByText('Codex · gpt-6.2-luna');
+    section.getByText('GPT-6.2 Luna');
 
     failNext = true;
     fireEvent.click(verifyBtn);
@@ -2173,8 +2180,10 @@ test('DefaultsSection displays saved Handoff defaults and enables Apply/Clear ev
     fireEvent.click(await slot.findByRole('tab', { name: /Настройки/ }));
     const defaultsRow = await slot.findByRole('button', { name: /По умолчанию.*Заданы/ });
     fireEvent.click(defaultsRow);
-    await slot.findByText(/Планировщик — Codex · gpt-6\.2-pro · high/);
-    slot.getByText(/Фиксер 1-го уровня \(L1\) — Devin · swe-2-1-medium · max/);
+    const items = await slot.findAllByRole('listitem');
+    const itemTexts = items.map(el => el.textContent ?? '');
+    assert.ok(itemTexts.some(t => /Планировщик —.*GPT-6\.2 Pro Высокое/.test(t)), `unexpected defaults list: ${itemTexts.join(' | ')}`);
+    assert.ok(itemTexts.some(t => /Фиксер 1-го уровня \(L1\) —.*SWE 2\.1 Medium Максимальное/.test(t)), `unexpected defaults list: ${itemTexts.join(' | ')}`);
     slot.getByText(/Исследование: вкл · Автодоработка: 5 мин/);
     const applyBtn = slot.getByRole('button', { name: 'Применить к этому проекту' }) as HTMLButtonElement;
     const clearBtn = slot.getByRole('button', { name: 'Очистить' }) as HTMLButtonElement;

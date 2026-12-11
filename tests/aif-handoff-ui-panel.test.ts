@@ -6,7 +6,9 @@ import { rpcContract, type HandoffModeView } from '../contract.ts';
 import {
   DEFAULT_HANDOFF_SETTINGS,
   DEFAULT_PROJECT_GIT,
+  describeModelSelection,
   handoffSettingsViewSchema,
+  humanizeModelId,
   type HandoffSettingsView,
 } from '../handoff-settings.ts';
 import {
@@ -1257,6 +1259,119 @@ test('Handoff settings Checks section edits reviewStrategy and runSecurityAudit 
       reviewStrategy: 'search_then_close',
       runSecurityAudit: false,
     });
+    assertAllRpcCallsClean(slot);
+  } finally {
+    slot.lifecycle.unmount();
+    window.sessionStorage.clear();
+  }
+});
+
+test('describeModelSelection and StageModelRow render native ProviderIcon, human-readable model names, and Russian reasoning labels', async () => {
+  assert.equal(humanizeModelId('gemini-4-neon'), 'Gemini 4 Neon');
+  assert.equal(humanizeModelId('openai-codex/gpt-6.2-sol'), 'GPT-6.2 Sol');
+  assert.equal(humanizeModelId('claude-opus-5-5'), 'Claude Opus 5.5');
+  assert.equal(humanizeModelId('swe-2-1-medium'), 'SWE 2.1 Medium');
+
+  const catalog = {
+    pi: {
+      id: 'pi',
+      name: 'Pi',
+      logoUrl: 'https://bb.test/pi.svg',
+      models: { 'openai-codex/gpt-6.2-sol': 'openai-codex/gpt-6.2-sol' },
+    },
+    'antigravity-pool': {
+      id: 'antigravity-pool',
+      name: 'Antigravity Pool',
+      iconGlyph: 'sparkles',
+      iconTint: { light: '#4f46e5', dark: '#818cf8' },
+      models: { 'gemini-4-neon': 'Gemini 4 Neon' },
+    },
+  };
+
+  const piDisplay = describeModelSelection(
+    { providerId: 'pi', model: 'openai-codex/gpt-6.2-sol', reasoningLevel: 'high', serviceTier: null },
+    catalog,
+  );
+  assert.equal(piDisplay.modelLabel, 'GPT-6.2 Sol');
+  assert.equal(piDisplay.reasoningLabel, 'Высокое');
+  assert.equal(piDisplay.tooltip, 'Pi · GPT-6.2 Sol · Высокое (openai-codex/gpt-6.2-sol)');
+
+  const s = snapshot();
+  s.actions = workflowActions(s);
+  const settingsView = makeSettingsView({
+    effective: {
+      ...DEFAULT_HANDOFF_SETTINGS,
+      reviewer: { providerId: 'pi', model: 'openai-codex/gpt-6.2-sol', reasoningLevel: 'high', serviceTier: null },
+      securityModel: { providerId: 'antigravity-pool', model: 'gemini-4-neon', reasoningLevel: 'high', serviceTier: null },
+    },
+    providerDisplay: catalog,
+  });
+
+  const slot = renderPanelSlot(workflowTab as any, { threadId: 'thr_model_display', environment: { id: 'env_display' } }, {
+    rpc: {
+      status: () => s,
+      delegation: () => ({
+        choice: { mode: 'self' },
+        research: { mode: 'self' },
+        research2: { mode: 'self' },
+        research3: { mode: 'self' },
+        verify: { mode: 'self' },
+        review: { mode: 'self' },
+        checkersEnabled: { verify: true, review: true },
+        configured: true,
+        foreign: null,
+        error: null,
+        providers: [],
+        children: [],
+        defaults: null,
+        handoffDefaults: null,
+        appliedDefaults: null,
+      }),
+      workflowMode: () => ({
+        projectId: 'proj_test',
+        mode: 'handoff',
+        scopeKey: 'project:proj_test',
+        scopeLevel: 'project',
+        scopeLabel: 'demo',
+        inherited: false,
+        projectMode: 'handoff',
+      }),
+      handoffSettings: () => settingsView,
+      chipScoring: () => ({
+        connection: null,
+        enabled: false,
+        suggestFromContext: false,
+        source: 'manual',
+        catalogName: null,
+        catalogAvailable: false,
+        catalogNames: [],
+        manualKeySet: false,
+        lastError: null,
+        lastScoredAt: null,
+        lastRequestAt: null,
+      }),
+    },
+  });
+
+  try {
+    fireEvent.click(await slot.findByRole('tab', { name: /Настройки/ }));
+    const cycle = within(await slot.findByRole('region', { name: 'Цикл Handoff' }));
+    fireEvent.click(await cycle.findByRole('button', { name: /^Параметры цикла/ }));
+    fireEvent.click(await cycle.findByRole('button', { name: /^Проверки/ }));
+
+    const reviewerBtn = cycle.getByRole('button', { name: 'Проверяющий (Review)' });
+    assert.match(reviewerBtn.textContent!, /GPT-6\.2 Sol Высокое/);
+    assert.doesNotMatch(reviewerBtn.textContent!, /openai-codex/);
+    const piIcon = reviewerBtn.querySelector('[data-provider-kind="agent"][data-provider-id="pi"]');
+    assert.ok(piIcon, 'expected ProviderIcon for pi');
+    assert.equal(piIcon.getAttribute('data-provider-logo'), 'https://bb.test/pi.svg');
+
+    const secBtn = cycle.getByRole('button', { name: 'Аудитор безопасности' });
+    assert.match(secBtn.textContent!, /Gemini 4 Neon Высокое/);
+    assert.doesNotMatch(secBtn.textContent!, /antigravity-pool/);
+    const agIcon = secBtn.querySelector('[data-provider-kind="agent"][data-provider-id="antigravity-pool"]');
+    assert.ok(agIcon, 'expected ProviderIcon for antigravity-pool');
+    assert.equal(agIcon.getAttribute('data-provider-glyph'), 'sparkles');
     assertAllRpcCallsClean(slot);
   } finally {
     slot.lifecycle.unmount();

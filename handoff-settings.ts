@@ -165,6 +165,19 @@ export const settingsPermissionsSchema = z.object({
 });
 export type SettingsPermissions = z.infer<typeof settingsPermissionsSchema>;
 
+export const providerDisplaySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  logoUrl: z.string().nullable().optional(),
+  iconGlyph: z.string().optional(),
+  iconTint: z.object({ light: z.string(), dark: z.string() }).optional(),
+  models: z.record(z.string(), z.string()).optional(),
+  reasoningLabels: z.record(z.string(), z.string()).optional(),
+  tierLabels: z.record(z.string(), z.string()).optional(),
+});
+export type ProviderDisplayInfo = z.infer<typeof providerDisplaySchema>;
+export type ProviderDisplayCatalog = Readonly<Record<string, ProviderDisplayInfo>>;
+
 export const handoffSettingsViewSchema = z.object({
   effective: settingsSchema,
   overrides: profileSchema,
@@ -173,6 +186,7 @@ export const handoffSettingsViewSchema = z.object({
   gitInherited: z.boolean(),
   issues: z.array(z.string()),
   permissions: settingsPermissionsSchema,
+  providerDisplay: z.record(z.string(), providerDisplaySchema).optional(),
 });
 export type HandoffSettingsView = z.infer<typeof handoffSettingsViewSchema>;
 
@@ -609,4 +623,183 @@ export function compactBrief(brief: unknown, maxChars = 3_000): string {
   }
   const encoded = JSON.stringify(slim);
   return encoded.length <= maxChars ? encoded : encoded.slice(0, maxChars) + '…';
+}
+
+const KNOWN_PROVIDER_NAMES: Record<string, string> = {
+  codex: 'Codex',
+  'codex-app': 'Codex',
+  'claude-code': 'Claude Code',
+  'antigravity-pool': 'Antigravity Pool',
+  antigravity: 'Antigravity',
+  pi: 'Pi',
+  devin: 'Devin',
+  opencode: 'OpenCode',
+  gemini: 'Gemini',
+};
+
+const REASONING_LEVEL_LABELS_RU: Record<string, string> = {
+  none: 'Без рассуждений',
+  off: 'Выкл',
+  minimal: 'Минимальное',
+  low: 'Низкое',
+  medium: 'Среднее',
+  high: 'Высокое',
+  xhigh: 'Очень высокое',
+  max: 'Максимальное',
+};
+
+const SERVICE_TIER_LABELS_RU: Record<string, string> = {
+  fast: 'Быстрый',
+  flex: 'Гибкий',
+  priority: 'Приоритетный',
+  standard: 'Стандартный',
+};
+
+const MODEL_TOKEN_NAMES: Record<string, string> = {
+  gpt: 'GPT',
+  swe: 'SWE',
+  ai: 'AI',
+  llm: 'LLM',
+  api: 'API',
+  glm: 'GLM',
+  deepseek: 'DeepSeek',
+  openai: 'OpenAI',
+  codex: 'Codex',
+  claude: 'Claude',
+  gemini: 'Gemini',
+  qwen: 'Qwen',
+  llama: 'Llama',
+  mistral: 'Mistral',
+  sonnet: 'Sonnet',
+  opus: 'Opus',
+  haiku: 'Haiku',
+  o1: 'o1',
+  o3: 'o3',
+  o4: 'o4',
+};
+
+function looksLikeRawModelSlug(value: string): boolean {
+  if (value.includes(' ')) return false;
+  return value.includes('/') || (value === value.toLowerCase() && /[-_]/.test(value));
+}
+
+export function humanizeModelId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes(' ')) return trimmed;
+  const slashIdx = trimmed.lastIndexOf('/');
+  const base = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed;
+  const parts = base.split(/[-_]+/).filter(Boolean);
+  if (parts.length === 0) return trimmed;
+
+  const merged: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const cur = parts[i];
+    const next = parts[i + 1];
+    if (merged.length > 0 && /^\d{1,2}$/.test(cur) && next && /^\d{1,2}$/.test(next)) {
+      merged.push(`${cur}.${next}`);
+      i += 1;
+    } else {
+      merged.push(cur);
+    }
+  }
+
+  const formatted = merged.map(token => {
+    const lower = token.toLowerCase();
+    if (Object.hasOwn(MODEL_TOKEN_NAMES, lower)) return MODEL_TOKEN_NAMES[lower];
+    if (/^\d+(?:\.\d+)?[a-z]?$/i.test(token)) return lower;
+    return token.charAt(0).toUpperCase() + token.slice(1);
+  });
+
+  const out: string[] = [];
+  for (let i = 0; i < formatted.length; i += 1) {
+    const cur = formatted[i];
+    const next = formatted[i + 1];
+    if (cur === 'GPT' && next && /^\d/.test(next)) {
+      out.push(`GPT-${next}`);
+      i += 1;
+    } else {
+      out.push(cur);
+    }
+  }
+  return out.join(' ');
+}
+
+export function formatReasoningLevelLabel(
+  level: string | null | undefined,
+  customLabels?: Record<string, string>,
+): string | null {
+  const trimmed = level?.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (Object.hasOwn(REASONING_LEVEL_LABELS_RU, lower)) return REASONING_LEVEL_LABELS_RU[lower];
+  return customLabels?.[trimmed] ?? trimmed;
+}
+
+export function formatServiceTierLabel(
+  tier: string | null | undefined,
+  customLabels?: Record<string, string>,
+): string | null {
+  const trimmed = tier?.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'default') return null;
+  if (Object.hasOwn(SERVICE_TIER_LABELS_RU, lower)) return SERVICE_TIER_LABELS_RU[lower];
+  return customLabels?.[trimmed] ?? trimmed;
+}
+
+export interface ModelSelectionDisplay {
+  providerId: string;
+  providerName: string;
+  modelLabel: string;
+  reasoningLabel: string | null;
+  tierLabel: string | null;
+  summaryText: string;
+  tooltip: string;
+  providerIcon: {
+    id: string;
+    logoUrl?: string | null;
+    icon?: { glyph: string };
+    strings?: { iconTint?: { light: string; dark: string } };
+  };
+}
+
+export function describeModelSelection(
+  selection: {
+    providerId: string;
+    model: string;
+    reasoningLevel?: string | null;
+    serviceTier?: string | null;
+  },
+  catalog?: ProviderDisplayCatalog | null,
+  fallbackProviderName?: string | null,
+): ModelSelectionDisplay {
+  const meta = catalog?.[selection.providerId];
+  const providerName = meta?.name || fallbackProviderName || KNOWN_PROVIDER_NAMES[selection.providerId] || selection.providerId;
+  const stripped = selection.model.includes('/') ? selection.model.slice(selection.model.lastIndexOf('/') + 1) : null;
+  const rawCatalogModel = meta?.models?.[selection.model] ?? (stripped ? meta?.models?.[stripped] : undefined);
+  const modelLabel = rawCatalogModel && !looksLikeRawModelSlug(rawCatalogModel)
+    ? rawCatalogModel.trim()
+    : humanizeModelId(rawCatalogModel ?? selection.model);
+  const reasoningLabel = formatReasoningLevelLabel(selection.reasoningLevel, meta?.reasoningLabels);
+  const tierLabel = formatServiceTierLabel(selection.serviceTier, meta?.tierLabels);
+  const summaryText = [modelLabel, reasoningLabel, tierLabel].filter(Boolean).join(' ');
+  const tooltipBase = [providerName, modelLabel, reasoningLabel, tierLabel].filter(Boolean).join(' · ');
+  const tooltip = modelLabel !== selection.model ? `${tooltipBase} (${selection.model})` : tooltipBase;
+  const providerIcon: ModelSelectionDisplay['providerIcon'] = {
+    id: selection.providerId,
+    ...(meta?.logoUrl !== undefined ? { logoUrl: meta.logoUrl } : {}),
+    ...(meta?.iconGlyph ? { icon: { glyph: meta.iconGlyph } } : {}),
+    ...(meta?.iconTint ? { strings: { iconTint: meta.iconTint } } : {}),
+  };
+  return {
+    providerId: selection.providerId,
+    providerName,
+    modelLabel,
+    reasoningLabel,
+    tierLabel,
+    summaryText,
+    tooltip,
+    providerIcon,
+  };
 }

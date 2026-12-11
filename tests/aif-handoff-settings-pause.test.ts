@@ -1099,3 +1099,28 @@ test('all 13 Handoff RPCs return strict JSON without undefined keys (cleanRpcObj
     await ws.cleanup();
   }
 });
+
+test('handoffSettings and delegation RPC enrich providerDisplay from BB provider and cached model catalog', async () => {
+  const ws = await createTempWorkspace();
+  const h = await createSettingsHarness({ root: ws.root });
+  try {
+    await h.rpc('setHandoffSettings', {
+      threadId: h.threadId,
+      scope: 'project',
+      patch: {
+        reviewer: { providerId: 'codex', model: 'gpt-reviewer-2', reasoningLevel: 'high', serviceTier: null },
+      },
+    });
+    const settings = await h.rpc('handoffSettings', { threadId: h.threadId, scope: 'project' });
+    assertStrictJsonNoUndefined(settings);
+    assert.equal(settings.providerDisplay?.codex?.name, 'Codex');
+    assert.equal(settings.providerDisplay?.codex?.models?.['gpt-reviewer-2'], 'gpt-reviewer-2');
+
+    const del = await h.rpc('delegation', { threadId: h.threadId });
+    assertStrictJsonNoUndefined(del);
+    assert.equal(del.providerDisplay?.codex?.name, 'Codex');
+  } finally {
+    await h.cleanup();
+    await ws.cleanup();
+  }
+});

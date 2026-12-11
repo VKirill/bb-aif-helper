@@ -8,6 +8,7 @@ import {
 import {
   handoffSettingsViewSchema,
   profileSchema,
+  providerDisplaySchema,
   researchSchema,
   scopeSchema,
   selectionSchema,
@@ -42,6 +43,7 @@ export const delegationViewSchema = delegationStateSchema.extend({
   handoffDefaults: profileSchema.nullable().optional(),
   appliedDefaults: z.string().nullable(),
   checkersEnabled: checkerToggleSchema,
+  providerDisplay: z.record(z.string(), providerDisplaySchema).optional(),
 });
 export const workspaceProbeSchema = z.object({
   exists: z.boolean(),

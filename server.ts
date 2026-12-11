@@ -42,6 +42,7 @@ import {
   type HandoffSettings,
   type HandoffSettingsView,
   type ProjectGit,
+  type ProviderDisplayInfo,
   type Scope,
 } from './handoff-settings.ts';
 import {
@@ -1050,6 +1051,131 @@ export default async function plugin(bb: BbPluginApi) {
     return [];
   }
 
+  async function buildProviderDisplayMap(
+    routing: { environmentId?: string | null; hostId?: string | null; projectId?: string | null },
+    referencedProviderIds: Iterable<string>,
+    preloadedProviders?: Awaited<ReturnType<typeof bb.sdk.providers.list>>,
+  ): Promise<Record<string, ProviderDisplayInfo>> {
+    const providerIds = [...new Set([...referencedProviderIds].filter((id): id is string => typeof id === 'string' && id.trim().length > 0))];
+    const providersList = preloadedProviders ?? await (async () => {
+      if (typeof bb.sdk.providers?.list !== 'function') return [];
+      try {
+        return await bb.sdk.providers.list(
+          routing.environmentId
+            ? { environmentId: routing.environmentId }
+            : routing.hostId
+              ? { hostId: routing.hostId }
+              : {},
+        );
+      } catch {
+        return [];
+      }
+    })();
+
+    type MutableEntry = {
+      id: string;
+      name: string;
+      logoUrl?: string | null;
+      iconGlyph?: string;
+      iconTint?: { light: string; dark: string };
+      models: Record<string, string>;
+      reasoningLabels: Record<string, string>;
+      tierLabels: Record<string, string>;
+    };
+    const entries = new Map<string, MutableEntry>();
+    const absorbProvider = (p: {
+      id: string;
+      displayName: string;
+      logoUrl?: string | null;
+      icon?: { glyph?: string } | null;
+      strings?: { iconTint?: { light: string; dark: string } } | null;
+      reasoningLevels?: Array<{ id: string; label: string }>;
+      serviceTiers?: Array<{ id: string; label: string }>;
+    }) => {
+      const existing = entries.get(p.id) ?? {
+        id: p.id,
+        name: p.displayName || p.id,
+        models: {},
+        reasoningLabels: {},
+        tierLabels: {},
+      };
+      if (p.displayName) existing.name = p.displayName;
+      if (p.logoUrl !== undefined) existing.logoUrl = p.logoUrl;
+      if (p.icon?.glyph) existing.iconGlyph = p.icon.glyph;
+      if (p.strings?.iconTint?.light && p.strings?.iconTint?.dark) {
+        existing.iconTint = { light: p.strings.iconTint.light, dark: p.strings.iconTint.dark };
+      }
+      for (const r of p.reasoningLevels ?? []) {
+        if (r.id && r.label) existing.reasoningLabels[r.id] = r.label;
+      }
+      for (const t of p.serviceTiers ?? []) {
+        if (t.id && t.label) existing.tierLabels[t.id] = t.label;
+      }
+      entries.set(p.id, existing);
+    };
+
+    for (const p of providersList) absorbProvider(p);
+
+    if (providerIds.length > 0 && typeof bb.sdk.providers?.models === 'function') {
+      const modelResults = await Promise.all(
+        providerIds.map(async providerId => {
+          const args = routing.environmentId
+            ? { environmentId: routing.environmentId, providerId, preferCached: true }
+            : routing.hostId
+              ? { hostId: routing.hostId, ...(routing.projectId ? { projectId: routing.projectId } : {}), providerId, preferCached: true }
+              : { ...(routing.projectId ? { projectId: routing.projectId } : {}), providerId, preferCached: true };
+          try {
+            const res = await bb.sdk.providers.models(args);
+            return { providerId, res };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (const item of modelResults) {
+        if (!item?.res) continue;
+        for (const p of item.res.providers ?? []) absorbProvider(p);
+        const entry = entries.get(item.providerId) ?? {
+          id: item.providerId,
+          name: item.providerId,
+          models: {},
+          reasoningLabels: {},
+          tierLabels: {},
+        };
+        for (const m of [...(item.res.models ?? []), ...(item.res.selectedOnlyModels ?? [])]) {
+          if (m.displayName) {
+            if (m.id) entry.models[m.id] = m.displayName;
+            if (m.model) entry.models[m.model] = m.displayName;
+          }
+          for (const e of m.supportedReasoningEfforts ?? []) {
+            if (e.reasoningEffort && e.label && !entry.reasoningLabels[e.reasoningEffort]) {
+              entry.reasoningLabels[e.reasoningEffort] = e.label;
+            }
+          }
+          for (const t of m.supportedServiceTiers ?? []) {
+            if (t.id && t.label && !entry.tierLabels[t.id]) {
+              entry.tierLabels[t.id] = t.label;
+            }
+          }
+        }
+        entries.set(item.providerId, entry);
+      }
+    }
+
+    const out: Record<string, ProviderDisplayInfo> = {};
+    for (const [id, entry] of entries) {
+      const info: ProviderDisplayInfo = { id: entry.id, name: entry.name };
+      if (entry.logoUrl !== undefined) info.logoUrl = entry.logoUrl;
+      if (entry.iconGlyph) info.iconGlyph = entry.iconGlyph;
+      if (entry.iconTint) info.iconTint = entry.iconTint;
+      if (Object.keys(entry.models).length > 0) info.models = entry.models;
+      if (Object.keys(entry.reasoningLabels).length > 0) info.reasoningLabels = entry.reasoningLabels;
+      if (Object.keys(entry.tierLabels).length > 0) info.tierLabels = entry.tierLabels;
+      out[id] = info;
+    }
+    return out;
+  }
+
   async function delegationView(targetInput: WorkflowScopeInput | string, readOnlyOverride?: boolean): Promise<DelegationView> {
     const target = await resolveTarget(targetInput);
     const { environment } = target;
@@ -1064,6 +1190,27 @@ export default async function plugin(bb: BbPluginApi) {
     const rawGlobalHandoff = readStoredProfile(db, 'global', ['']);
     const handoffDefaults = Object.keys(rawGlobalHandoff).length > 0 ? rawGlobalHandoff : null;
     const state = overlayDelegationPendingSync(rawState, readPendingDelegationSync(db, environment.hostId, environment.path));
+    const referencedProviders = new Set<string>();
+    for (const choice of [state.choice, state.verify, state.review, state.research, state.research2, state.research3]) {
+      if (choice.mode === 'bb') referencedProviders.add(choice.providerId);
+    }
+    if (defaults.success) {
+      for (const role of DELEGATION_ROLES) {
+        const choice = defaults.data[role];
+        if (choice?.mode === 'bb') referencedProviders.add(choice.providerId);
+      }
+    }
+    if (handoffDefaults) {
+      for (const role of HANDOFF_ROLE_KEYS) {
+        const sel = handoffDefaults[role];
+        if (sel?.providerId) referencedProviders.add(sel.providerId);
+      }
+    }
+    const providerDisplay = await buildProviderDisplayMap(
+      { environmentId: environment.id ?? null, hostId: environment.hostId, projectId: target.projectId },
+      referencedProviders,
+      providers,
+    );
     return { ...state,
       providers: providers.filter(p => p.available).map(p => ({ id: p.id, name: p.displayName })),
       children: await Promise.all(children.map(async c => ({ id: c.id, title: c.title ?? null, status: c.status, providerId: c.providerId ?? null, updatedAt: String(c.updatedAt), worktree: c.environmentIsWorktree === true,
@@ -1071,7 +1218,8 @@ export default async function plugin(bb: BbPluginApi) {
       defaults: defaults.success ? defaults.data : null,
       handoffDefaults,
       appliedDefaults: null,
-      checkersEnabled };
+      checkersEnabled,
+      ...(Object.keys(providerDisplay).length > 0 ? { providerDisplay } : {}) };
   }
   async function setDelegation(targetInput: WorkflowScopeInput | string, choice: DelegationChoice, role: DelegationRole = 'implement') {
     const target = await resolveTarget(targetInput);
@@ -1671,6 +1819,19 @@ export default async function plugin(bb: BbPluginApi) {
       bundle.stopping,
       bundle.manualReviewRequired,
     );
+    const referencedProviders = new Set<string>();
+    for (const role of HANDOFF_ROLE_KEYS) {
+      const sel = bundle.effective[role];
+      if (sel?.providerId) referencedProviders.add(sel.providerId);
+    }
+    const providerDisplay = await buildProviderDisplayMap(
+      {
+        environmentId: input.environmentId ?? null,
+        hostId: bundle.workspace?.hostId ?? input.hostId ?? null,
+        projectId: bundle.projectId ?? input.projectId ?? null,
+      },
+      referencedProviders,
+    );
     return cleanRpcObject({
       effective: bundle.effective,
       overrides: bundle.overrides,
@@ -1679,6 +1840,7 @@ export default async function plugin(bb: BbPluginApi) {
       gitInherited: isGitInherited(bundle.overrides),
       issues: bundle.issues,
       permissions,
+      ...(Object.keys(providerDisplay).length > 0 ? { providerDisplay } : {}),
     });
   }
 
