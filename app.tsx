@@ -4966,7 +4966,32 @@ function HandoffRunCard() {
       try {
         await rpc.call('enableHandoff', cleanRpcObject({
           threadId,
+          forceNew: true,
           previous: selected.model ? {
+            providerId: selected.providerId,
+            model: selected.model,
+            reasoningLevel: selected.reasoningLevel ?? null,
+            serviceTier: selected.serviceTier ?? null,
+          } : null,
+        }));
+        setDismissedRunKey(null);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        await Promise.all([modeQuery.refetch(), statusQuery.refetch()]);
+      }
+    });
+  }
+
+  async function reattachStoppedHandoffTask() {
+    await lock.runLocked('reattach-handoff-task', async () => {
+      const selected = composer.selection;
+      setError('');
+      try {
+        await rpc.call('enableHandoff', cleanRpcObject({
+          threadId,
+          forceNew: false,
+          previous: selected?.providerId && selected.model ? {
             providerId: selected.providerId,
             model: selected.model,
             reasoningLevel: selected.reasoningLevel ?? null,
@@ -5119,18 +5144,37 @@ function HandoffRunCard() {
           {mode?.mode === 'armed' && (
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs text-muted-foreground">
-                {mode.research?.explore === false ? 'Отправьте задачу для планирования.' : 'Отправьте задачу для исследования.'}
+                {mode.resumableTask
+                  ? 'В этом треде есть остановленная задача — можно вернуть её или отправить новую.'
+                  : mode.research?.explore === false
+                    ? 'Отправьте задачу для планирования.'
+                    : 'Отправьте задачу для исследования.'}
               </span>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className={wrapBtn}
-                disabled={lock.busy}
-                onClick={() => void triggerStopHandoff()}
-              >
-                Выключить Handoff
-              </Button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {mode.resumableTask && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    className={wrapBtn}
+                    disabled={lock.busy}
+                    onClick={() => void reattachStoppedHandoffTask()}
+                  >
+                    {lock.activeActionId === 'reattach-handoff-task'
+                      ? 'Возвращаю…'
+                      : `Вернуть задачу · ${handoffStageLabels[mode.resumableTask.status as HandoffUiStatus] ?? mode.resumableTask.status}`}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className={wrapBtn}
+                  disabled={lock.busy}
+                  onClick={() => void triggerStopHandoff()}
+                >
+                  Выключить Handoff
+                </Button>
+              </div>
             </div>
           )}
 
@@ -5194,6 +5238,16 @@ function HandoffRunCard() {
                     onClick={() => void submitTaskEvent('resume_paused', 'resume_paused', null)}
                   >
                     {lock.activeActionId === 'resume_paused' ? 'Возобновляю…' : 'Возобновить'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className={wrapBtn}
+                    disabled={lock.busy}
+                    onClick={() => void startFreshHandoffCycle()}
+                  >
+                    {lock.activeActionId === 'restart-handoff-cycle' ? 'Запускаю…' : 'Новый цикл Handoff'}
                   </Button>
                 </div>
               )}
@@ -5519,6 +5573,7 @@ function HandoffRunCard() {
                                 try {
                                   await rpc.call('enableHandoff', cleanRpcObject({
                                     threadId,
+                                    forceNew: true,
                                     previous: selected.model ? {
                                       providerId: selected.providerId,
                                       model: selected.model,
@@ -5598,6 +5653,17 @@ function HandoffRunCard() {
 
               {run.status === 'stopped' && (
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {mode?.resumableTask && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      className={wrapBtn}
+                      disabled={lock.busy}
+                      onClick={() => void reattachStoppedHandoffTask()}
+                    >
+                      {lock.activeActionId === 'reattach-handoff-task' ? 'Возвращаю…' : 'Продолжить задачу'}
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     size="sm"

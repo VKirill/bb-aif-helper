@@ -1671,3 +1671,64 @@ test('ComposerRunCard hides stopped Handoff card when user switched to AI Factor
     stoppedOnlySlot.lifecycle.unmount();
   }
 });
+
+test('HandoffRunCard offers Вернуть задачу on armed when resumableTask exists and Новый цикл Handoff on paused stage', async () => {
+  const enableCalls: any[] = [];
+  const armedSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: {
+      scope: threadScope('thr_armed_resumable'),
+      selection: { providerId: 'antigravity-pool', model: 'gemini-4-neon', reasoningLevel: 'high' },
+    },
+    rpc: baseComposerRpc(
+      () => null,
+      () => makeMode({
+        mode: 'armed',
+        resumableTask: { id: 'task_prev_1', status: 'implementing', title: 'Modernize project-folders' },
+      }),
+      {
+        enableHandoff: async (input: any) => {
+          enableCalls.push(input);
+          return makeMode({ mode: 'active', resumableTask: null });
+        },
+      },
+    ),
+  });
+  try {
+    const restoreBtn = await armedSlot.findByRole('button', { name: 'Вернуть задачу · Реализация' });
+    fireEvent.click(restoreBtn);
+    await waitFor(() => assert.equal(enableCalls.length, 1));
+    assert.equal(enableCalls[0].forceNew, false);
+    assertAllRpcCallsClean(armedSlot);
+  } finally {
+    armedSlot.lifecycle.unmount();
+  }
+
+  const pausedFreshCalls: any[] = [];
+  const pausedSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: {
+      scope: threadScope('thr_paused_fresh'),
+      selection: { providerId: 'antigravity-pool', model: 'gemini-4-neon', reasoningLevel: 'high' },
+    },
+    rpc: baseComposerRpc(
+      () => makeRun({ status: 'implementing', paused: true, permittedActions: ['resume_paused'] }),
+      () => makeMode({ mode: 'active' }),
+      {
+        enableHandoff: async (input: any) => {
+          pausedFreshCalls.push(input);
+          return makeMode({ mode: 'armed' });
+        },
+      },
+    ),
+  });
+  try {
+    await pausedSlot.findByRole('button', { name: 'Возобновить' });
+    fireEvent.click(pausedSlot.getByRole('button', { name: 'Новый цикл Handoff' }));
+    await waitFor(() => assert.equal(pausedFreshCalls.length, 1));
+    assert.equal(pausedFreshCalls[0].forceNew, true);
+    assertAllRpcCallsClean(pausedSlot);
+  } finally {
+    pausedSlot.lifecycle.unmount();
+  }
+});

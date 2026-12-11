@@ -186,6 +186,11 @@ export const handoffModeViewSchema = z.object({
   planner: selectionSchema.nullable(),
   previous: selectionSchema.nullable(),
   localAif: z.boolean().nullable(),
+  resumableTask: z.object({
+    id: z.string(),
+    status: z.string(),
+    title: z.string(),
+  }).nullable().optional(),
 });
 export const handoffModeView = handoffModeViewSchema;
 export type HandoffModeView = z.infer<typeof handoffModeViewSchema>;
@@ -280,6 +285,7 @@ export const handoffRpcContract = defineRpcContract({
     input: suggestionRequestSchema.extend({
       previous: selectionSchema.nullable(),
       remember: z.boolean().optional(),
+      forceNew: z.boolean().optional(),
     }).strict(),
     output: handoffModeViewSchema,
   },

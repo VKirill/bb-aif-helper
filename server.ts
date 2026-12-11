@@ -2382,7 +2382,7 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
-  async function armOpenThreadHandoff(threadId: string) {
+  async function armOpenThreadHandoff(threadId: string, options?: { forceNew?: boolean }) {
     const { thread, environment } = await context(threadId);
     if (
       environment.path &&
@@ -2407,6 +2407,7 @@ export default async function plugin(bb: BbPluginApi) {
       autoMode: effective.autoMode,
       plannerMode: effective.planMode,
       providerId: thread.providerId,
+      forceNew: options?.forceNew,
     });
     return { thread, environment };
   }
@@ -2443,6 +2444,10 @@ export default async function plugin(bb: BbPluginApi) {
       planner: effective.planner,
       previous,
       localAif: null,
+      resumableTask:
+        bridgeView.mode === 'armed' || bridgeView.mode === 'stopped'
+          ? handoffCore.threadBridge.findResumableTask(threadId)
+          : null,
     });
   }
 
@@ -3463,7 +3468,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (input.previous !== undefined) {
         await bb.storage.kv.set(`handoff-previous:${input.threadId}`, input.previous);
       }
-      const { thread } = await armOpenThreadHandoff(input.threadId);
+      const { thread } = await armOpenThreadHandoff(input.threadId, { forceNew: input.forceNew });
       if (input.remember !== false) {
         const { scope } = await resolveWorkflowScope({ threadId: input.threadId });
         saveWorkflowModeRecord(scope.scopeKey, scope.projectId, 'handoff', scope.scopeLevel === 'project');

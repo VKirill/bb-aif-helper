@@ -4571,3 +4571,93 @@ test("threadBridge grilling recognizes ask-user-question plugin interactions, to
   assert.equal(recoveredView.mode, "active");
   assert.ok(recoveredView.taskId, "stuck grilling thread must replay skipped tool-result-delivered turn and create task");
 });
+
+test("threadBridge.enable re-attaches stopped unfinished task in paused state unless forceNew is set", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  const tid = "thr_reattach_stopped";
+  let events: any[] = [];
+  const sdk: ThreadBridgeSdk = {
+    threads: {
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "proj_reattach",
+          environmentId: "env_reattach",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      list: async () => [],
+      stop: async () => stopOk(),
+      events: {
+        list: async ({ afterSeq }) => events.filter((e) => e.seq > Number(afterSeq ?? 0)),
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+  const bridge = createHandoffThreadBridge({ sqlite, sdk });
+  await bridge.enable({
+    threadId: tid,
+    projectId: "proj_reattach",
+    environmentId: "env_reattach",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: false,
+    grilling: false,
+  });
+
+  events = [
+    evRequested(tid, 1, {
+      requestId: "req_impl_1",
+      text: "Upgrade plugin to BB 0.52",
+      initiator: "user",
+      senderThreadId: null,
+    }),
+    evAccepted(tid, 2, "req_impl_1", "turn_1"),
+  ];
+  const activeView = await bridge.ensureIntake(tid);
+  assert.equal(activeView.mode, "active");
+  const originalTaskId = activeView.taskId!;
+  assert.ok(originalTaskId);
+
+  // Stop Handoff (e.g. user switches to AI Factory to ask a side question)
+  const stoppedView = await bridge.stop(tid);
+  assert.equal(stoppedView.mode, "stopped");
+  assert.equal(bridge.findResumableTask(tid)?.id, originalTaskId);
+
+  // Toggling back to Handoff without forceNew re-attaches the unfinished task safely in paused state
+  const reattached = await bridge.enable({
+    threadId: tid,
+    projectId: "proj_reattach",
+    environmentId: "env_reattach",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+  });
+  assert.equal(reattached.mode, "active");
+  assert.equal(reattached.taskId, originalTaskId);
+  assert.equal(findTaskById(originalTaskId)?.paused, true, "re-attached task stays paused until user clicks Возобновить");
+
+  // Explicitly requesting a fresh cycle (forceNew: true) detaches back to armed, while keeping resumableTask available
+  const fresh = await bridge.enable({
+    threadId: tid,
+    projectId: "proj_reattach",
+    environmentId: "env_reattach",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    forceNew: true,
+  });
+  assert.equal(fresh.mode, "armed");
+  assert.equal(fresh.taskId, null);
+  assert.equal(bridge.findResumableTask(tid)?.id, originalTaskId);
+
+  // Clicking «Вернуть задачу» from armed (forceNew: false) re-attaches the same task again
+  const reattachedFromArmed = await bridge.enable({
+    threadId: tid,
+    projectId: "proj_reattach",
+    environmentId: "env_reattach",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    forceNew: false,
+  });
+  assert.equal(reattachedFromArmed.mode, "active");
+  assert.equal(reattachedFromArmed.taskId, originalTaskId);
+});

@@ -125,6 +125,7 @@ export interface EnableHandoffInput {
   autoMode?: boolean;
   plannerMode?: "fast" | "full";
   providerId?: string | null;
+  forceNew?: boolean;
 }
 
 export interface StartDraftInput {
@@ -977,6 +978,7 @@ export interface HandoffThreadBridge {
   ): boolean;
   resolveTaskThreadContext(taskId: string): TaskThreadContext | null;
   getParentThreadId(taskId: string): string | null;
+  findResumableTask(threadId: string): { id: string; status: TaskStatus; title: string } | null;
   listActiveParentThreadIds(): string[];
 }
 
@@ -1311,17 +1313,121 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     return { projectId, environmentId, hostId, rootPath, providerId };
   };
 
+  const findResumableStoppedIntake = (
+    threadId: string,
+  ): { intake: ThreadIntakeRecord; task: NonNullable<ReturnType<typeof findTaskById>> } | null => {
+    const intakes = listThreadIntakesByParent(sqlite, threadId);
+    for (let i = intakes.length - 1; i >= 0; i -= 1) {
+      const intake = intakes[i]!;
+      if (!intake.taskId) continue;
+      const task = findTaskById(intake.taskId);
+      if (!task) continue;
+      if (task.status === "verified") return null;
+      return { intake, task };
+    }
+    return null;
+  };
+
+  const findResumableTask = (
+    threadId: string,
+  ): { id: string; status: TaskStatus; title: string } | null => {
+    const row = getBridgeStateRow(sqlite, threadId);
+    if (row && row.state === "active" && row.active_intake_id) return null;
+    const found = findResumableStoppedIntake(threadId);
+    if (!found) return null;
+    return {
+      id: found.task.id,
+      status: found.task.status,
+      title: found.task.title,
+    };
+  };
+
   const enable = async (input: EnableHandoffInput): Promise<HandoffThreadBridgeView> => {
     const existing = getBridgeStateRow(sqlite, input.threadId);
-    if (existing && ["armed", "grilling", "stopping"].includes(existing.state)) {
+    if (existing && ["grilling", "stopping"].includes(existing.state)) {
       return view(input.threadId);
     }
     if (existing && existing.state === "active") {
       const activeIntake = getActiveIntake(existing);
       const task = activeIntake?.taskId ? findTaskById(activeIntake.taskId) : undefined;
       if (task && !["done", "verified"].includes(task.status)) {
+        if (!input.forceNew || !task.paused) {
+          return view(input.threadId);
+        }
+        // User explicitly asked for a new cycle from a paused task -> detach previous intake cleanly
+        if (activeIntake) {
+          sqlite
+            .prepare(
+              "UPDATE aifh_thread_intake SET state = 'stopped', stop_requested = 1, updated_at = ? WHERE id = ?",
+            )
+            .run(new Date(nowFn()).toISOString(), activeIntake.id);
+        }
+      }
+    }
+
+    if (!input.forceNew) {
+      const resumable = findResumableStoppedIntake(input.threadId);
+      if (resumable && existing && (!existing.active_intake_id || existing.state === "stopped" || existing.state === "off")) {
+        const nowIso = new Date(nowFn()).toISOString();
+        const taskProject = findProjectById(resumable.task.projectId);
+        const keepPaused = !["done", "blocked_external"].includes(resumable.task.status);
+        setTaskFields(resumable.task.id, {
+          paused: keepPaused,
+          updatedAt: nowIso,
+        });
+        sqlite
+          .prepare(
+            `
+            UPDATE aifh_thread_intake
+            SET state = 'task_created', stop_requested = 0, updated_at = ?
+            WHERE id = ?
+            `,
+          )
+          .run(nowIso, resumable.intake.id);
+        const nextEnvId =
+          input.environmentId && !isSyntheticEnvironmentId(input.environmentId)
+            ? input.environmentId
+            : existing.bb_environment_id;
+        sqlite
+          .prepare(
+            `
+            UPDATE aifh_thread_bridge_state
+            SET project_id = ?,
+                bb_environment_id = ?,
+                root_path = ?,
+                provider_id = COALESCE(?, provider_id),
+                activation = ?,
+                stop_requested = 0,
+                state = 'active',
+                active_intake_id = ?,
+                error_text = NULL,
+                updated_at = ?
+            WHERE parent_thread_id = ?
+            `,
+          )
+          .run(
+            resumable.task.projectId,
+            nextEnvId,
+            taskProject?.rootPath ?? existing.root_path,
+            input.providerId ?? null,
+            resumable.intake.activation,
+            resumable.intake.id,
+            nowIso,
+            input.threadId,
+          );
+        deps.invalidateThread?.(input.threadId);
+        writeHandoffLog("info", LOG_PREFIX, "Re-attached stopped Handoff task", {
+          threadId: input.threadId,
+          taskId: resumable.task.id,
+          status: resumable.task.status,
+          paused: keepPaused,
+        });
         return view(input.threadId);
       }
+    }
+
+    if (existing && existing.state === "armed") {
+      return view(input.threadId);
     }
 
     const ctx = await resolveEnvironmentContext(input);
@@ -2967,6 +3073,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     syncEnvironmentId,
     resolveTaskThreadContext,
     getParentThreadId,
+    findResumableTask,
     listActiveParentThreadIds,
   };
 }
