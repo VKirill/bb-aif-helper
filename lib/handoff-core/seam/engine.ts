@@ -242,6 +242,9 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     sqlite,
     resolveStageSelection: deps.resolveStageSelection,
     resolveTaskThreadContext: (taskId) => threadBridge.resolveTaskThreadContext(taskId),
+    syncTaskEnvironmentId: (parentThreadId, environmentId) => {
+      threadBridge.syncEnvironmentId(parentThreadId, environmentId);
+    },
     resolveSkillFile: deps.resolveSkillFile,
     pollIntervalMs: deps.pollIntervalMs,
     stopConfirmTimeoutMs: deps.stopConfirmTimeoutMs,

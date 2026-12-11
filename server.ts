@@ -297,12 +297,16 @@ export default async function plugin(bb: BbPluginApi) {
         const draftId = handoffMarker.itemId.slice('handoff:draft/'.length);
         const draft = handoffCore.threadBridge.getDraft({ draftId });
         if (draft && !draft.threadId) {
+          const resolvedEnvironmentId =
+            ctx.environment?.id && !ctx.environment.id.startsWith('env:')
+              ? ctx.environment.id
+              : draft.environmentId;
           await handoffCore.threadBridge.startDraft({
             draftId: draft.id,
             projectId: draft.projectId,
-            environmentId: draft.environmentId,
-            hostId: draft.hostId,
-            rootPath: draft.rootPath,
+            environmentId: resolvedEnvironmentId,
+            hostId: ctx.environment?.hostId ?? draft.hostId,
+            rootPath: ctx.environment?.path ?? draft.rootPath,
             projectName: draft.projectName,
             threadId: ctx.thread.id,
             explore: draft.explore,

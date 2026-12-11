@@ -48,6 +48,13 @@ import { writeHandoffLog } from "./log-sink.js";
 
 const LOG_PREFIX = "[handoff:intake]";
 
+/** True when `environmentId` is missing or a synthetic pre-thread draft placeholder (`env:<host>:<path>`). */
+export function isSyntheticEnvironmentId(environmentId: string | null | undefined): boolean {
+  if (!environmentId) return true;
+  const trimmed = environmentId.trim();
+  return trimmed.length === 0 || trimmed.startsWith("env:");
+}
+
 const NON_NATIVE_QUESTION_HINT =
   "Когда задаёшь пользователю вопросы с вариантами выбора, вызывай MCP-тул `bb-bridge:AskUserQuestion` (если доступен), вместо встроенного `ask_question` или нумерованного текстового списка.";
 
@@ -962,6 +969,7 @@ export interface HandoffThreadBridge {
   finalizeStopForTask(taskId: string): Promise<boolean>;
   instructions(threadId: string, providerCapabilities?: BridgeProviderCapabilities): string;
   view(threadId: string): HandoffThreadBridgeView;
+  syncEnvironmentId(threadId: string, environmentId: string): boolean;
   resolveTaskThreadContext(taskId: string): TaskThreadContext | null;
   getParentThreadId(taskId: string): string | null;
   listActiveParentThreadIds(): string[];
@@ -1011,9 +1019,14 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         });
         return getProjectBinding(created.id)!;
       }
+      const nextBbEnvironmentId =
+        isSyntheticEnvironmentId(input.bbEnvironmentId) &&
+        !isSyntheticEnvironmentId(existing.bbEnvironmentId)
+          ? existing.bbEnvironmentId!
+          : input.bbEnvironmentId;
       if (
         existing.bbProjectId !== input.bbProjectId ||
-        existing.bbEnvironmentId !== input.bbEnvironmentId
+        existing.bbEnvironmentId !== nextBbEnvironmentId
       ) {
         bindProject({
           projectId: existing.projectId,
@@ -1021,7 +1034,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
           rootPath: existing.rootPath,
           pathFlavor: existing.pathFlavor,
           bbProjectId: input.bbProjectId,
-          bbEnvironmentId: input.bbEnvironmentId,
+          bbEnvironmentId: nextBbEnvironmentId,
         });
       }
       return getProjectBinding(existing.projectId)!;
@@ -1437,6 +1450,13 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
+          environment_id = CASE
+            WHEN excluded.environment_id LIKE 'env:%' AND aifh_thread_drafts.environment_id NOT LIKE 'env:%'
+              THEN aifh_thread_drafts.environment_id
+            ELSE excluded.environment_id
+          END,
+          host_id = excluded.host_id,
+          root_path = excluded.root_path,
           explore = excluded.explore,
           grilling = excluded.grilling,
           auto_mode = excluded.auto_mode,
@@ -2154,6 +2174,20 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       return view(threadId);
     }
 
+    // If the bridge still holds a synthetic draft environment ID (`env:...`), try to heal it from BB.
+    if (isSyntheticEnvironmentId(row.bb_environment_id)) {
+      try {
+        const liveThread = await sdk.threads.get({ threadId });
+        const realEnvId = liveThread?.environmentId?.trim();
+        if (realEnvId && !isSyntheticEnvironmentId(realEnvId)) {
+          syncEnvironmentId(threadId, realEnvId);
+          row = getBridgeStateRow(sqlite, threadId) ?? row;
+        }
+      } catch {
+        // Non-fatal: `BbRuntimeAdapter` also self-heals on stage execution.
+      }
+    }
+
     // If an intake already created a task, no further parent-thread intake parsing is needed
     const currentIntake = getActiveIntake(row);
     if (currentIntake?.taskId) {
@@ -2649,6 +2683,43 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     return "Координатор ведёт задачу в фоне. Ответ владельца передаётся при необходимости; не начинай своё планирование или реализацию.";
   };
 
+  const syncEnvironmentId = (threadId: string, environmentId: string): boolean => {
+    const trimmed = environmentId.trim();
+    if (!trimmed || isSyntheticEnvironmentId(trimmed)) return false;
+    const row = getBridgeStateRow(sqlite, threadId);
+    if (!row || row.bb_environment_id === trimmed) return false;
+    const prevEnvId = row.bb_environment_id;
+    const nowIso = new Date(nowFn()).toISOString();
+
+    updateBridgeState(threadId, { bbEnvironmentId: trimmed });
+    sqlite
+      .prepare("UPDATE aifh_thread_drafts SET environment_id = ?, updated_at = ? WHERE thread_id = ?")
+      .run(trimmed, nowIso, threadId);
+
+    const binding = getProjectBinding(row.project_id);
+    if (
+      binding &&
+      (isSyntheticEnvironmentId(binding.bbEnvironmentId) || binding.bbEnvironmentId === prevEnvId)
+    ) {
+      bindProject({
+        projectId: binding.projectId,
+        hostId: binding.hostId,
+        rootPath: binding.rootPath,
+        pathFlavor: binding.pathFlavor,
+        bbProjectId: binding.bbProjectId ?? row.bb_project_id,
+        bbEnvironmentId: trimmed,
+      });
+    }
+
+    writeHandoffLog("info", LOG_PREFIX, "Healed BB environmentId on thread bridge", {
+      threadId,
+      previousEnvironmentId: prevEnvId,
+      environmentId: trimmed,
+    });
+    deps.invalidateThread?.(threadId);
+    return true;
+  };
+
   const resolveTaskThreadContext = (taskId: string): TaskThreadContext | null => {
     const intakeRow = sqlite
       .prepare(
@@ -2730,6 +2801,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     finalizeStopForTask,
     instructions,
     view,
+    syncEnvironmentId,
     resolveTaskThreadContext,
     getParentThreadId,
     listActiveParentThreadIds,

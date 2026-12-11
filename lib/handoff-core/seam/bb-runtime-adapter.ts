@@ -110,6 +110,7 @@ export interface BbRuntimeAdapterDeps {
   resolveTaskThreadContext: (
     taskId: string,
   ) => Promise<TaskThreadContext | null> | TaskThreadContext | null;
+  syncTaskEnvironmentId?: (parentThreadId: string, environmentId: string) => void;
   resolveSkillFile?: (input: {
     hostId: string;
     root: string;
@@ -204,6 +205,11 @@ function readNonEmptyString(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function isSyntheticEnvironmentId(value: string | null | undefined): boolean {
+  const trimmed = readNonEmptyString(value);
+  return !trimmed || trimmed.startsWith("env:");
 }
 
 function readHttpErrorDetails(err: unknown): {
@@ -472,6 +478,13 @@ export function mapBbFailureToRuntimeError(
       (failure.op === "providers_models" || MODEL_NOT_FOUND_CODES.has(codeLower))
     ) {
       category = "model_not_found";
+    } else if (httpStatus === 404) {
+      category = "transport";
+      adapterCode =
+        failure.op === "providers_list" || failure.op === "spawn"
+          ? "bb_environment_not_found"
+          : `bb_${failure.op}_not_found`;
+      manualHold = true;
     } else {
       category = classifyByHttpStatus(httpStatus) ?? "unknown";
     }
@@ -1004,22 +1017,87 @@ export function createBbRuntimeAdapter(
     const explicitServiceTier =
       selection !== null ? readNonEmptyString(selection.serviceTier) : optionTier;
 
+    const tryHealEnvironmentFromParentThread = async (
+      currentEnvironmentId: string,
+    ): Promise<string | null> => {
+      if (!taskCtx.parentThreadId) return null;
+      try {
+        const parentThread = await deps.sdk.threads.get({ threadId: taskCtx.parentThreadId });
+        const realEnvId = readNonEmptyString(parentThread?.environmentId);
+        if (!realEnvId || isSyntheticEnvironmentId(realEnvId) || realEnvId === currentEnvironmentId) {
+          return null;
+        }
+        taskCtx.environmentId = realEnvId;
+        deps.syncTaskEnvironmentId?.(taskCtx.parentThreadId, realEnvId);
+        writeHandoffLog("info", LOG_PREFIX, "Healed BB environmentId from parent thread", {
+          taskId,
+          parentThreadId: taskCtx.parentThreadId,
+          previousEnvironmentId: currentEnvironmentId,
+          environmentId: realEnvId,
+        });
+        return realEnvId;
+      } catch {
+        return null;
+      }
+    };
+
+    if (isSyntheticEnvironmentId(taskCtx.environmentId)) {
+      await tryHealEnvironmentFromParentThread(taskCtx.environmentId);
+    }
+
     // 1. Validate provider availability via BB SDK
     let providers: ProviderInfo[];
     try {
       providers = await deps.sdk.providers.list({ environmentId: taskCtx.environmentId });
     } catch (err) {
       const details = readHttpErrorDetails(err);
-      const { error } = mapBbFailureToRuntimeError(
-        {
-          op: "providers_list",
-          httpStatus: details.httpStatus,
-          providerCode: details.code,
-          message: `Failed to list BB providers: ${details.message}`,
-        },
-        { cause: err, providerId: selectedProviderId, runtimeId: runInput.runtimeId, nowMs: (deps.now ?? Date.now)() },
-      );
-      throw error;
+      if (details.httpStatus === 404) {
+        const healedEnvId = await tryHealEnvironmentFromParentThread(taskCtx.environmentId);
+        if (healedEnvId) {
+          try {
+            providers = await deps.sdk.providers.list({ environmentId: healedEnvId });
+          } catch (retryErr) {
+            const retryDetails = readHttpErrorDetails(retryErr);
+            const { error } = mapBbFailureToRuntimeError(
+              {
+                op: "providers_list",
+                httpStatus: retryDetails.httpStatus,
+                providerCode: retryDetails.code,
+                message: `Failed to list BB providers: ${retryDetails.message}`,
+              },
+              {
+                cause: retryErr,
+                providerId: selectedProviderId,
+                runtimeId: runInput.runtimeId,
+                nowMs: (deps.now ?? Date.now)(),
+              },
+            );
+            throw error;
+          }
+        } else {
+          const { error } = mapBbFailureToRuntimeError(
+            {
+              op: "providers_list",
+              httpStatus: details.httpStatus,
+              providerCode: details.code,
+              message: `Failed to list BB providers: ${details.message}`,
+            },
+            { cause: err, providerId: selectedProviderId, runtimeId: runInput.runtimeId, nowMs: (deps.now ?? Date.now)() },
+          );
+          throw error;
+        }
+      } else {
+        const { error } = mapBbFailureToRuntimeError(
+          {
+            op: "providers_list",
+            httpStatus: details.httpStatus,
+            providerCode: details.code,
+            message: `Failed to list BB providers: ${details.message}`,
+          },
+          { cause: err, providerId: selectedProviderId, runtimeId: runInput.runtimeId, nowMs: (deps.now ?? Date.now)() },
+        );
+        throw error;
+      }
     }
 
     const providerInfo = providers.find((p) => p.id === selectedProviderId);

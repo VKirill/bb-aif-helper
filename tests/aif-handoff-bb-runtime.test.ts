@@ -4062,3 +4062,250 @@ test("Orphaned running child thread exceeding AGENT_STAGE_RUN_TIMEOUT_MS is stop
   assert.equal(releasedTask?.lockedBy, null);
   assert.equal(releasedTask?.stageAttemptId, null);
 });
+
+test("mapBbFailureToRuntimeError classifies HTTP 404 on providers_list and spawn as transport (never silent revert unknown)", () => {
+  const listErr = mapBbFailureToRuntimeError({
+    op: "providers_list",
+    httpStatus: 404,
+    message: "Failed to list BB providers: HTTP 404: Environment not found",
+  });
+  assert.equal(listErr.error.category, "transport");
+  assert.equal(listErr.error.adapterCode, "bb_environment_not_found");
+  assert.equal(listErr.blockInfo.manualHold, true);
+
+  const spawnErr = mapBbFailureToRuntimeError({
+    op: "spawn",
+    httpStatus: 404,
+    message: "BB threads.spawn failed: HTTP 404: Environment not found",
+  });
+  assert.equal(spawnErr.error.category, "transport");
+  assert.equal(spawnErr.error.adapterCode, "bb_environment_not_found");
+  assert.equal(spawnErr.blockInfo.manualHold, true);
+});
+
+test("BbRuntimeAdapter self-heals synthetic env: and stale 404 environment IDs via parent threads.get", async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aif-env-heal-"));
+  const sqlite = new Database(":memory:");
+  t.after(() => {
+    unbindDb();
+    sqlite.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    resetHandoffEnv();
+  });
+
+  initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  const listedEnvIds: string[] = [];
+  const spawnedEnvIds: string[] = [];
+  const synced: Array<{ parentThreadId: string; environmentId: string }> = [];
+  let childSeq = 0;
+  let childEvents: ThreadEventRow[] = [];
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async (args) => {
+        const environmentId = args && "environmentId" in args ? args.environmentId : "";
+        listedEnvIds.push(environmentId ?? "");
+        if (environmentId !== "env_real_123") {
+          throw new experimental_BbHttpError({
+            status: 404,
+            code: "not_found",
+            message: "Environment not found",
+            body: null,
+          });
+        }
+        return [makeProvider("codex")];
+      },
+      models: async (args) => {
+        const environmentId = args && "environmentId" in args ? args.environmentId : "";
+        assert.equal(environmentId, "env_real_123");
+        return makeModelsResponse("gpt-5.4");
+      },
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (args) => {
+        const envId =
+          args.environment && args.environment.type === "reuse"
+            ? args.environment.environmentId
+            : "";
+        spawnedEnvIds.push(envId);
+        const marker =
+          extractMarkerFromSpawnInput(
+            args.input as Array<{ type: string; text?: string; visibility?: string }>,
+          ) ?? "aifh_heal";
+        childSeq += 1;
+        const childThreadId = `thr_child_heal_${childSeq}`;
+        childEvents = [
+          evRequested(childThreadId, 1, { requestId: `req_h${childSeq}`, marker }),
+          evAccepted(childThreadId, 2, `req_h${childSeq}`, `turn_h${childSeq}`),
+          evAgentMessage(childThreadId, 3, `turn_h${childSeq}`, "healed ok"),
+          evTurnCompleted(childThreadId, 4, `turn_h${childSeq}`, "completed"),
+        ];
+        return makeThreadResponse({
+          id: childThreadId,
+          projectId: args.projectId,
+          parentThreadId: args.parentThreadId ?? "thr_parent_heal",
+          environmentId: envId || "env_real_123",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "proj_heal",
+          parentThreadId: threadId.startsWith("thr_child_heal_") ? "thr_parent_heal" : null,
+          environmentId: "env_real_123",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      stop: async () => stopOk(),
+      list: async () => [],
+      output: async () => ({ output: "healed ok" }),
+      events: {
+        list: async (args) => queryMockEvents(childEvents, args),
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  // Case 1: synthetic `env:host:/path` ID healed proactively before providers.list
+  let currentEnvId = `env:host_1:${tmpRoot}`;
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    resolveTaskThreadContext: () => ({
+      projectId: "proj_heal",
+      parentThreadId: "thr_parent_heal",
+      environmentId: currentEnvId,
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    syncTaskEnvironmentId: (parentThreadId, environmentId) => {
+      synced.push({ parentThreadId, environmentId });
+      currentEnvId = environmentId;
+    },
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+    pollIntervalMs: 10,
+  });
+
+  const res1 = await adapter.run({
+    runtimeId: "codex",
+    providerId: "codex",
+    transport: RuntimeTransport.SDK,
+    cwd: tmpRoot,
+    projectRoot: tmpRoot,
+    prompt: "plan it",
+    workflowKind: "planner",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_heal_1" },
+  });
+  assert.equal(res1.outputText, "healed ok");
+  assert.deepEqual(listedEnvIds, ["env_real_123"]);
+  assert.deepEqual(spawnedEnvIds, ["env_real_123"]);
+  assert.deepEqual(synced, [{ parentThreadId: "thr_parent_heal", environmentId: "env_real_123" }]);
+
+  // Case 2: stale non-synthetic `env_deleted_old` gets 404 on providers.list, heals on retry
+  listedEnvIds.length = 0;
+  spawnedEnvIds.length = 0;
+  synced.length = 0;
+  currentEnvId = "env_deleted_old";
+
+  const res2 = await adapter.run({
+    runtimeId: "codex",
+    providerId: "codex",
+    transport: RuntimeTransport.SDK,
+    cwd: tmpRoot,
+    projectRoot: tmpRoot,
+    prompt: "plan again",
+    workflowKind: "planner",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_heal_2" },
+  });
+  assert.equal(res2.outputText, "healed ok");
+  assert.deepEqual(listedEnvIds, ["env_deleted_old", "env_real_123"]);
+  assert.deepEqual(spawnedEnvIds, ["env_real_123"]);
+  assert.deepEqual(synced, [{ parentThreadId: "thr_parent_heal", environmentId: "env_real_123" }]);
+});
+
+test("threadBridge preserves real binding environmentId against synthetic drafts and heals synthetic env: on ensureIntake", async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aif-bridge-heal-"));
+  const sqlite = new Database(":memory:");
+  t.after(() => {
+    unbindDb();
+    sqlite.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    resetHandoffEnv();
+  });
+
+  initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  const sdk: ThreadBridgeSdk = {
+    threads: {
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "proj_bridge",
+          environmentId: "env_live_999",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      list: async () => [],
+      stop: async () => stopOk(),
+      events: { list: async () => [] },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const bridge = createHandoffThreadBridge({ sqlite, sdk });
+
+  // Bind a draft that initially had a synthetic environmentId
+  const draft = await bridge.startDraft({
+    draftId: "draft_heal_1",
+    projectId: "proj_bridge",
+    environmentId: `env:host_1:${tmpRoot}`,
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: true,
+    grilling: true,
+  });
+  await bridge.startDraft({
+    draftId: draft.id,
+    projectId: "proj_bridge",
+    environmentId: `env:host_1:${tmpRoot}`,
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    threadId: "thr_bridge_heal",
+    explore: true,
+    grilling: true,
+  });
+
+  assert.equal(bridge.view("thr_bridge_heal").environmentId, `env:host_1:${tmpRoot}`);
+
+  // ensureIntake must heal bridge state, draft row, and project binding via threads.get
+  await bridge.ensureIntake("thr_bridge_heal");
+  assert.equal(bridge.view("thr_bridge_heal").environmentId, "env_live_999");
+
+  const draftRow = sqlite
+    .prepare("SELECT environment_id FROM aifh_thread_drafts WHERE id = ?")
+    .get(draft.id) as { environment_id: string };
+  assert.equal(draftRow.environment_id, "env_live_999");
+
+  const bindingRow = sqlite
+    .prepare("SELECT bb_environment_id FROM aifh_project_bindings WHERE root_path = ?")
+    .get(tmpRoot) as { bb_environment_id: string };
+  assert.equal(bindingRow.bb_environment_id, "env_live_999");
+
+  // Starting another pre-thread draft with a synthetic env: must NOT clobber the real project binding
+  await bridge.startDraft({
+    draftId: "draft_heal_2",
+    projectId: "proj_bridge",
+    environmentId: `env:host_1:${tmpRoot}`,
+    hostId: "host_1",
+    rootPath: tmpRoot,
+  });
+  const bindingAfterSecondDraft = sqlite
+    .prepare("SELECT bb_environment_id FROM aifh_project_bindings WHERE root_path = ?")
+    .get(tmpRoot) as { bb_environment_id: string };
+  assert.equal(bindingAfterSecondDraft.bb_environment_id, "env_live_999");
+});

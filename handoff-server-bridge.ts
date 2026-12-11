@@ -956,7 +956,11 @@ function parseBranchIsolationKind(reason: string): HandoffErrorCategory | null {
 
 function mapCallBlockCategory(block: RuntimeCallBlockInfo): HandoffErrorCategory {
   const code = block.adapterCode ?? '';
-  if (code === 'bb_spawn_rejected' || code === 'bb_turn_rejected_environment_provider_rejected') {
+  if (
+    code === 'bb_spawn_rejected' ||
+    code === 'bb_environment_not_found' ||
+    code === 'bb_turn_rejected_environment_provider_rejected'
+  ) {
     return 'spawn_rejected';
   }
   if (code === 'bb_thread_deleted') return 'worker_deleted';
