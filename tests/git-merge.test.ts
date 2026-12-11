@@ -26,8 +26,11 @@ function makeRepoWithOrigin(t: test.TestContext): { repoDir: string; originDir: 
   const originDir = path.join(baseTmp, 'origin.git');
   const repoDir = path.join(baseTmp, 'repo');
 
-  execFileSync('git', ['init', '--bare', originDir], { stdio: 'ignore' });
+  // A plain clone must check out main regardless of the machine's default branch.
+  execFileSync('git', ['init', '--bare', '-b', 'main', originDir], { stdio: 'ignore' });
   execFileSync('git', ['init', '-b', 'main', repoDir], { stdio: 'ignore' });
+  // The conflict test checks the restored file's exact LF bytes.
+  git(repoDir, ['config', 'core.autocrlf', 'false']);
   git(repoDir, ['config', 'user.name', 'Test User']);
   git(repoDir, ['config', 'user.email', 'test@example.com']);
   git(repoDir, ['config', 'commit.gpgsign', 'false']);
