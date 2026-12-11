@@ -25,6 +25,7 @@ import {
   handoffLinkedRunViewSchema,
   handoffRecoveryFixKindSchema,
   handoffRunViewSchema,
+  mergeToBaseResultSchema,
   sidebarThreadStatusBadgeSchema,
   systemOneConnectionSchema,
 } from './model.ts';
@@ -154,6 +155,16 @@ export const hostContract = defineRpcContract({
   headCommit: { input: rootInput, output: z.object({ sha: z.string() }), experimental_retryable: true },
   bringBack: { input: z.object({ root: z.string().min(1).max(4096), copy: z.string().min(1).max(4096) }).strict(),
     output: z.object({ applied: z.boolean(), empty: z.boolean().optional(), partial: z.boolean().optional(), files: z.array(z.string()), error: z.string().optional() }), experimental_retryable: false },
+  mergeToBase: {
+    input: z.object({
+      root: z.string().min(1).max(4096),
+      sourceBranch: z.string().min(1).max(250).optional(),
+      baseBranch: z.string().min(1).max(250),
+      push: z.boolean().default(true),
+    }).strict(),
+    output: mergeToBaseResultSchema,
+    experimental_retryable: false,
+  },
   readBrief: { input: z.object({ path: z.string().min(1).max(4096), root: z.string().min(1).max(4096).optional() }).strict(), output: z.object({ text: z.string() }), experimental_retryable: true },
   ...hwaHostContract,
 });
@@ -400,5 +411,15 @@ export const rpcContract = defineRpcContract({
   aifProjectConfig: { input: workflowModeScopeInput, output: aifProjectConfigViewSchema, experimental_retryable: true,
     tags: input => ['aif-project-config', ...(input.threadId ? [threadTag(input.threadId)] : input.projectId ? [projectTag(input.projectId)] : [])] },
   setAifProjectConfig: { input: workflowModeScopeInput.extend({ patch: aifProjectConfigPatchSchema }).strict(), output: aifProjectConfigViewSchema },
+  mergeToBase: {
+    input: z.object({
+      threadId: z.string().min(1).max(200),
+      sourceBranch: z.string().min(1).max(250).optional(),
+      baseBranch: z.string().min(1).max(250).optional(),
+      push: z.boolean().default(true),
+    }).strict(),
+    output: mergeToBaseResultSchema,
+    experimental_retryable: false,
+  },
   ...handoffRpcContract,
 });

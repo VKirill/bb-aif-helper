@@ -570,6 +570,29 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
   const dirtyDiff = await git(root, ['diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', '--', '.'], signal);
   const status = await git(root, ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=all'], signal);
   s.worktree.hasUncommitted = status === null ? null : status.length > 0;
+  s.worktree.hasTrackedUncommitted = status === null
+    ? null
+    : status.split(/\r?\n/).some(line => line.length >= 2 && !line.startsWith('??') && !line.startsWith('!!'));
+  s.worktree.branch = branch || null;
+  let resolvedBaseBranch = str(obj(config.git).base_branch) ?? null;
+  if (!resolvedBaseBranch && branch !== null) {
+    const originHead = await git(root, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], signal);
+    if (originHead && originHead.startsWith('origin/')) {
+      resolvedBaseBranch = originHead.slice('origin/'.length) || null;
+    }
+    if (!resolvedBaseBranch) {
+      if (await git(root, ['rev-parse', '--verify', 'refs/heads/main'], signal)) resolvedBaseBranch = 'main';
+      else if (await git(root, ['rev-parse', '--verify', 'refs/heads/master'], signal)) resolvedBaseBranch = 'master';
+    }
+  }
+  s.worktree.baseBranch = resolvedBaseBranch;
+  if (branch && resolvedBaseBranch && branch !== resolvedBaseBranch) {
+    const aheadText = await git(root, ['rev-list', '--count', `refs/heads/${resolvedBaseBranch}..HEAD`], signal);
+    const parsedAhead = aheadText ? Number.parseInt(aheadText, 10) : Number.NaN;
+    s.worktree.aheadOfBase = Number.isFinite(parsedAhead) && parsedAhead >= 0 ? parsedAhead : null;
+  } else {
+    s.worktree.aheadOfBase = branch && resolvedBaseBranch && branch === resolvedBaseBranch ? 0 : null;
+  }
   try {
     const documents = new Map<string, string | null>();
     const readPlan = async (rel: string) => {

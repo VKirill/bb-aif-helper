@@ -1198,6 +1198,7 @@ export interface SubWorkerThreadInfo {
   createdAt: number;
   updatedAt: number;
   archivedAt: number | null;
+  worktree?: boolean;
 }
 
 function parseIsoMs(iso: string | null | undefined): number | null {
@@ -1279,6 +1280,8 @@ function mapCallsToWorkerChips(
       parentThreadId: null,
       state,
       modelLabel: call.model ? `${call.providerId} · ${call.model}` : call.providerId,
+      providerId: call.providerId ?? null,
+      modelId: call.model ?? null,
       taskLabel: call.logicalSlot || null,
       round: call.iteration ?? null,
       reason,
@@ -1317,6 +1320,9 @@ function mapCallsToWorkerChips(
           parentThreadId: call.bbThreadId,
           state: childState,
           modelLabel: child.providerId ?? null,
+          providerId: child.providerId ?? null,
+          modelId: null,
+          ...(child.worktree ? { worktree: true } : {}),
           taskLabel: meta.taskLabel,
           round: null,
           reason: null,
@@ -1425,9 +1431,10 @@ export async function buildHandoffRunView(input: {
   effective: HandoffSettings;
   questionText: string | null;
   livePlanText?: string | null;
+  aheadOfBase?: number | null;
   listChildThreads?: (parentThreadId: string) => Promise<SubWorkerThreadInfo[]>;
 }): Promise<HandoffRunView | null> {
-  const { db, threadId, bridgeView, effective, questionText, livePlanText, listChildThreads } = input;
+  const { db, threadId, bridgeView, effective, questionText, livePlanText, aheadOfBase, listChildThreads } = input;
 
   if (bridgeView.mode === 'off') return null;
 
@@ -1644,6 +1651,17 @@ export async function buildHandoffRunView(input: {
     defaultOnApprove: effective.git && effective.commitMode !== 'none',
   };
 
+  const taskCreatedAtMs = parseIsoMs(task.createdAt);
+  const firstCallMs = calls.reduce<number | null>((min, c) => {
+    const ms = parseIsoMs(c.createdAt);
+    if (ms === null) return min;
+    return min === null ? ms : Math.min(min, ms);
+  }, null);
+  const startedAt =
+    taskCreatedAtMs !== null && firstCallMs !== null
+      ? Math.min(taskCreatedAtMs, firstCallMs)
+      : (taskCreatedAtMs ?? firstCallMs);
+
   return cleanRpcObject({
     id: task.id,
     threadId,
@@ -1658,6 +1676,9 @@ export async function buildHandoffRunView(input: {
     plannerMode: task.plannerMode === 'full' ? 'full' : 'fast',
     planPath: task.planPath,
     branchName: task.branchName ?? null,
+    baseBranch: effective.baseBranch ?? null,
+    ...(aheadOfBase !== undefined ? { aheadOfBase } : {}),
+    ...(startedAt !== null ? { startedAt } : {}),
     reworkRequested: Boolean(task.reworkRequested),
     runPlanImprove: Boolean(task.runPlanImprove),
     runPostVerify: Boolean(task.runPostVerify),

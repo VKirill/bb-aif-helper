@@ -27,7 +27,13 @@ export const snapshotSchema = z.object({
   versionsCheckedAt: z.string().optional(),
   cache: z.object({ source: z.enum(['live', 'memory', 'saved']), refreshing: z.boolean(), refreshError: z.boolean() }).optional(),
   root: z.string(), runtime: z.string(), configured: z.boolean(),
-  worktree: z.object({ hasUncommitted: z.boolean().nullable() }).default({ hasUncommitted: null }),
+  worktree: z.object({
+    hasUncommitted: z.boolean().nullable(),
+    hasTrackedUncommitted: z.boolean().nullable().optional(),
+    branch: z.string().nullable().optional(),
+    baseBranch: z.string().nullable().optional(),
+    aheadOfBase: z.number().int().nonnegative().nullable().optional(),
+  }).default({ hasUncommitted: null }),
   profile: z.enum(['none', 'upstream', 'aifhub-classic', 'aifhub-openspec', 'aifhub-ultra', 'invalid']),
   selectionReset: z.boolean().optional(),
   threadState: z.string(),
@@ -283,6 +289,20 @@ export const handoffBlockInfoSchema = z.object({
 });
 export type HandoffBlockInfo = z.infer<typeof handoffBlockInfoSchema>;
 
+export const mergeToBaseResultSchema = z.object({
+  ok: z.boolean(),
+  merged: z.boolean(),
+  pushed: z.boolean(),
+  alreadyUpToDate: z.boolean().optional(),
+  checkedOutBaseBranch: z.boolean().optional(),
+  sourceBranch: z.string(),
+  baseBranch: z.string(),
+  mergeCommitSha: z.string().nullable(),
+  pushError: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+export type MergeToBaseResult = z.infer<typeof mergeToBaseResultSchema>;
+
 export const handoffWorkerChipSchema = z.object({
   attemptId: z.string(),
   stage: z.string(),
@@ -291,6 +311,9 @@ export const handoffWorkerChipSchema = z.object({
   parentThreadId: z.string().nullable().optional(),
   state: z.enum(['reserved', 'sent', 'completed', 'failed', 'cancelled']),
   modelLabel: z.string().nullable(),
+  providerId: z.string().nullable().optional(),
+  modelId: z.string().nullable().optional(),
+  worktree: z.boolean().optional(),
   taskLabel: z.string().nullable(),
   round: z.number().int().nullable(),
   reason: z.string().nullable(),
@@ -385,6 +408,9 @@ export const handoffRunViewSchema = z.object({
   plannerMode: z.enum(['fast', 'full']),
   planPath: z.string(),
   branchName: z.string().nullable(),
+  baseBranch: z.string().nullable().optional(),
+  aheadOfBase: z.number().int().nonnegative().nullable().optional(),
+  startedAt: z.number().int().nullable().optional(),
   reworkRequested: z.boolean(),
   runPlanImprove: z.boolean(),
   runPostVerify: z.boolean(),

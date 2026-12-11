@@ -10,6 +10,7 @@ import { savePlanDocument, markPlanVerified } from './plan-document.ts';
 import { WATCH_IGNORED, relevantChange } from './live-updates.ts';
 import { createWorktree, removeWorktree } from './worktree.ts';
 import { bringBack, headCommit, readBrief } from './parallel-git.ts';
+import { mergeBranchToBase } from './git-merge.ts';
 import { hwaHandlers } from './lib/handoff-core/seam/host-handlers.ts';
 
 type Subscription = { dispose(): Promise<void> };
@@ -93,6 +94,7 @@ export default experimental_defineHostEntry({
     removeWorktree: input => removeWorktree(input),
     headCommit: input => headCommit(input),
     bringBack: input => bringBack(input),
+    mergeToBase: input => mergeBranchToBase(input),
     readBrief: input => readBrief(input),
     watch: async (input, context) => {
       const root = input.root;

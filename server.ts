@@ -2515,6 +2515,31 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const taskForPlan = bridgeView.taskId ? findTaskById(bridgeView.taskId) : undefined;
     const livePlanText = await readLivePlanTextForTask(taskForPlan, bridgeView.rootPath, bridgeView.hostId);
+    let aheadOfBase: number | null = null;
+    if (
+      taskForPlan &&
+      (taskForPlan.status === 'done' || taskForPlan.status === 'verified') &&
+      taskForPlan.branchName &&
+      bundle.effective.baseBranch &&
+      taskForPlan.branchName !== bundle.effective.baseBranch &&
+      bridgeView.hostId
+    ) {
+      const gitRoot = taskForPlan.worktreePath ?? bridgeView.rootPath;
+      if (gitRoot) {
+        const countRes = await host.call(
+          'hwaCountCommitsBetween',
+          {
+            projectRoot: gitRoot,
+            baseSha: `refs/heads/${bundle.effective.baseBranch}`,
+            headSha: `refs/heads/${taskForPlan.branchName}`,
+          },
+          { hostId: bridgeView.hostId },
+        ).catch(() => null);
+        if (countRes?.ok && typeof countRes.value === 'number' && Number.isFinite(countRes.value)) {
+          aheadOfBase = Math.max(0, countRes.value);
+        }
+      }
+    }
     return buildHandoffRunView({
       db,
       threadId,
@@ -2522,6 +2547,7 @@ export default async function plugin(bb: BbPluginApi) {
       effective: bundle.effective,
       questionText,
       livePlanText,
+      aheadOfBase,
       listChildThreads: async (parentThreadId) => {
         const [open, archived] = await Promise.all([
           listAllThreads({ parentThreadId, archived: false, includeHidden: true }, { label: 'handoff-open' }).catch(() => []),
@@ -2541,6 +2567,7 @@ export default async function plugin(bb: BbPluginApi) {
             createdAt: row.createdAt,
             updatedAt: row.updatedAt,
             archivedAt: row.archivedAt ?? null,
+            worktree: Boolean(row.environmentId && bridgeView.environmentId && row.environmentId !== bridgeView.environmentId),
           });
         }
         return merged;
@@ -2996,6 +3023,42 @@ export default async function plugin(bb: BbPluginApi) {
           ...(target.threadId ? [threadTag(target.threadId)] : []),
         ]);
         return cleanRpcObject({ ...result, activeHandoffLock: false });
+      });
+    },
+    mergeToBase: async input => {
+      const bridgeView = handoffCore.threadBridge.view(input.threadId);
+      const handoffTask = bridgeView.taskId ? findTaskById(bridgeView.taskId) : undefined;
+      const target = await resolveTarget({ threadId: input.threadId });
+      const { environment } = target;
+      const gitRoot = handoffTask?.worktreePath ?? bridgeView.rootPath ?? environment.path;
+      const hostId = bridgeView.hostId ?? environment.hostId;
+      const sourceBranch = input.sourceBranch ?? handoffTask?.branchName ?? undefined;
+      let baseBranch = input.baseBranch?.trim();
+      if (!baseBranch) {
+        const bundle = await readHandoffSettingsBundle({ threadId: input.threadId, scope: 'task' }).catch(() => null);
+        baseBranch = bundle?.effective.baseBranch || 'main';
+      }
+      const lockKey = `git-merge:${hostId}:${normalizeWorkspaceDir(gitRoot)}`;
+      return serial(lockKey, async () => {
+        const result = await host.call(
+          'mergeToBase',
+          cleanRpcObject({
+            root: gitRoot,
+            ...(sourceBranch ? { sourceBranch } : {}),
+            baseBranch,
+            push: input.push,
+          }),
+          { hostId },
+        );
+        if (result.ok) {
+          cache.invalidate(key => key.includes(environment.path) || key.includes(gitRoot));
+          bb.rpc.experimental_invalidate([
+            threadTag(input.threadId),
+            ...(target.projectId ? [projectTag(target.projectId)] : []),
+            'handoff-sidebar',
+          ]);
+        }
+        return cleanRpcObject(result);
       });
     },
     handoffStatus: async ({ threadId }) => cleanRpcObject(await getHandoffStatusView(threadId)),
