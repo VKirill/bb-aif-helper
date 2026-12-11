@@ -4925,11 +4925,11 @@ function HandoffRunCard() {
                       : 'Требуется решение по замечаниям ревью.'}
                   </p>
                   {run.manualReview.blockingFindings.length > 0 && (
-                    <ul className="m-0 flex list-none flex-col gap-1 p-0 text-xs">
+                    <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-xs">
                       {run.manualReview.blockingFindings.map(finding => (
-                        <li key={finding.id} className="rounded border border-border/60 bg-background px-2 py-1">
-                          <span className="font-medium">[{finding.id}] {reviewFindingSourceLabels[finding.source]}</span>
-                          <span className="text-muted-foreground"> · {finding.text}</span>
+                        <li key={finding.id} className="flex flex-col gap-1 rounded border border-border/60 bg-background px-2.5 py-1.5">
+                          <span className="font-medium text-foreground">[{finding.id}] {reviewFindingSourceLabels[finding.source]}</span>
+                          <Markdown content={finding.text} className="aif-handoff-markdown text-muted-foreground" />
                         </li>
                       ))}
                     </ul>
@@ -4999,7 +4999,11 @@ function HandoffRunCard() {
 
               {run.status === 'done' && (
                 <div className="flex flex-col gap-2">
-                  {run.summary && <p className="m-0 break-words text-xs text-muted-foreground">{run.summary}</p>}
+                  {run.summary && (
+                    <div className="max-h-72 overflow-y-auto rounded-lg border border-border/60 bg-background/70 px-3 py-2">
+                      <Markdown content={run.summary} className="aif-handoff-markdown" />
+                    </div>
+                  )}
                   <Input
                     aria-label="Комментарий к результату"
                     placeholder="Опишите, что нужно доработать (для возврата кодеру)"
@@ -5087,7 +5091,9 @@ function HandoffRunCard() {
               )}
 
               {run.status === 'verified' && run.summary && (
-                <p className="m-0 break-words text-xs text-muted-foreground">{run.summary}</p>
+                <div className="max-h-72 overflow-y-auto rounded-lg border border-border/60 bg-background/70 px-3 py-2">
+                  <Markdown content={run.summary} className="aif-handoff-markdown" />
+                </div>
               )}
 
               {run.status === 'blocked_external' && (
@@ -5255,12 +5261,14 @@ function HandoffRunCard() {
                               </div>
                             )}
                             {blockGuidance.gateBlockers.length > 0 && (
-                              <ul className="m-0 flex list-none flex-col gap-1 p-0 text-xs">
+                              <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-xs">
                                 {blockGuidance.gateBlockers.map(blocker => (
-                                  <li key={blocker.id} className="rounded border border-border/70 bg-background px-2 py-1">
-                                    <strong>[{blocker.id}]</strong> <span className="text-muted-foreground">({blocker.severity})</span>
-                                    {blocker.file && <> <code className="text-[11px]">{blocker.file}</code></>}
-                                    <span>: {blocker.summary}</span>
+                                  <li key={blocker.id} className="flex flex-col gap-0.5 rounded border border-border/70 bg-background px-2.5 py-1.5">
+                                    <div>
+                                      <strong>[{blocker.id}]</strong> <span className="text-muted-foreground">({blocker.severity})</span>
+                                      {blocker.file && <> <code className="text-[11px]">{blocker.file}</code></>}
+                                    </div>
+                                    <Markdown content={blocker.summary} className="aif-handoff-markdown" />
                                   </li>
                                 ))}
                               </ul>

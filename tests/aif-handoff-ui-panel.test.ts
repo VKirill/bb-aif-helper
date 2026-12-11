@@ -791,7 +791,8 @@ test('Typed Recovery renders branch_drift, worker_stalled hungCommand, and verif
   try {
     await gateSlot.findByText('[B1]');
     await gateSlot.findByText('server.ts');
-    await gateSlot.findByText(/: Missing input validation/);
+    await gateSlot.findByText(/Missing input validation/);
+    assert.ok(gateSlot.container.querySelector('.aif-handoff-markdown'), 'expected gate blocker summary to render via BB Markdown');
     fireEvent.change(gateSlot.getByLabelText('Комментарий к восстановлению'), { target: { value: 'Исправь валидацию' } });
     fireEvent.click(gateSlot.getByRole('button', { name: 'Отправить в доработку кодеру' }));
     await waitFor(() => assert.equal(gateEvents.length, 1));
@@ -858,7 +859,7 @@ test('plan_ready, done, review manual gate, and grilling stall quick actions dis
   const doneRun = makeRun({
     status: 'done',
     permittedActions: ['approve_done', 'request_changes'],
-    summary: 'Готово к проверке.',
+    summary: '**Готово** к проверке.\n\n| Пункт | Статус |\n|---|---|\n| Тесты | OK |',
   });
   const doneSlot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
@@ -879,6 +880,9 @@ test('plan_ready, done, review manual gate, and grilling stall quick actions dis
   });
   try {
     const commitCheckbox = await doneSlot.findByRole('checkbox', { name: 'Создать коммит при подтверждении' });
+    const doneMd = doneSlot.container.querySelector('.aif-handoff-markdown');
+    assert.ok(doneMd, 'expected done summary to render via BB Markdown');
+    assert.match(doneMd.textContent ?? '', /\*\*Готово\*\* к проверке\./);
     fireEvent.click(commitCheckbox);
     fireEvent.click(doneSlot.getByRole('button', { name: 'Подтвердить результат' }));
     await waitFor(() => assert.equal(events.length, 1));
@@ -927,6 +931,7 @@ test('plan_ready, done, review manual gate, and grilling stall quick actions dis
     await reviewSlot.findByText('Достигнут лимит итераций автоматического ревью.');
     await reviewSlot.findByText('[R1] Ревью кода');
     await reviewSlot.findByText(/Null deref in handler/);
+    assert.ok(reviewSlot.container.querySelector('.aif-handoff-markdown'), 'expected review finding to render via BB Markdown');
     fireEvent.click(reviewSlot.getByRole('button', { name: 'Отправить на доработку' }));
     await waitFor(() => assert.equal(events.length, 1));
     assert.equal(events[0].event, 'request_review_changes');

@@ -64,6 +64,23 @@
 /* Plan document typography (upstream) */
 .aif-plan-markdown{font-size:14px;line-height:1.65}.aif-plan-markdown h1{font-size:22px;line-height:1.3}.aif-plan-markdown h2{font-size:17px;border-top:1px solid var(--border);padding-top:16px;margin-top:24px}.aif-plan-markdown pre{overflow:auto;max-width:100%}
 @media(max-width:600px){.aif-plan-document{padding:14px}.aif-plan-markdown{font-size:13px}.aif-plan-markdown h1{font-size:19px}}
+
+/* Compact structured Markdown inside Handoff run cards (done/verified summaries, review findings, blockers) */
+.aif-handoff-markdown{font-size:12px;line-height:1.5;color:var(--foreground);word-break:break-word}
+.aif-handoff-markdown>:first-child{margin-top:0}
+.aif-handoff-markdown>:last-child{margin-bottom:0}
+.aif-handoff-markdown p,.aif-handoff-markdown ul,.aif-handoff-markdown ol,.aif-handoff-markdown pre,.aif-handoff-markdown blockquote,.aif-handoff-markdown table{margin:0.45em 0}
+.aif-handoff-markdown h1,.aif-handoff-markdown h2,.aif-handoff-markdown h3,.aif-handoff-markdown h4{font-weight:600;line-height:1.35;margin:0.65em 0 0.3em}
+.aif-handoff-markdown h1{font-size:14px}
+.aif-handoff-markdown h2{font-size:13px}
+.aif-handoff-markdown h3,.aif-handoff-markdown h4{font-size:12px}
+.aif-handoff-markdown ul,.aif-handoff-markdown ol{padding-left:1.25em}
+.aif-handoff-markdown li+li{margin-top:0.2em}
+.aif-handoff-markdown table{display:block;width:100%;max-width:100%;overflow-x:auto;border-collapse:collapse;font-size:11.5px}
+.aif-handoff-markdown th,.aif-handoff-markdown td{border:1px solid var(--border);padding:4px 8px;text-align:left;vertical-align:top}
+.aif-handoff-markdown th{font-weight:600;background:color-mix(in srgb,var(--muted) 65%,transparent)}
+.aif-handoff-markdown pre{overflow-x:auto;max-width:100%;padding:6px 8px;border-radius:6px;font-size:11px}
+.aif-handoff-markdown code{font-size:11px}
 .aif-suggestion-entry{max-width:100%}
 .aif-suggestion-reason{font-size:11px;line-height:15px;margin:4px 0 0;color:var(--muted-foreground);max-width:36rem}
 .aif-suggestion-run svg{flex-shrink:0;width:14px;height:14px}
