@@ -2810,6 +2810,9 @@ export default async function plugin(bb: BbPluginApi) {
       if (candidate?.disabledReason === 'context-blocked') throw new Error(candidate.reason);
       const action = candidate?.available ? candidate : undefined;
       if (!action) throw new Error('Действие недоступно для текущего плана/runtime.');
+      if (action.id === 'archive-plan' || action.id === 'roadmap-next' || action.id === 'evolve-skills') {
+        bb.log.debug(`aif-chat: run dispatch action=${action.id} command=${action.command} thread=${input.threadId}`);
+      }
       if (current.pendingConfirmation === null) throw new Error('Не удалось проверить ожидание подтверждения. Обновите карточку.');
       if (current.pendingConfirmation) throw new Error('Сначала ответьте на запрос подтверждения в чате.');
       const skill = action.id === 'basic-commit' ? 'aif-commit' : action.id === 'basic-implement' ? 'aif-implement'
@@ -2961,6 +2964,9 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     workflowMode: async input => {
       const { scope } = await resolveWorkflowScope(input);
+      if (!input.threadId) {
+        bb.log.debug(`aif-chat: workflow-mode resolve new-thread project=${scope.projectId} scope=${scope.scopeKey} level=${scope.scopeLevel}`);
+      }
       return workflowModeView(scope);
     },
     setWorkflowMode: input => serial(`aif-mode:${input.projectId ?? input.threadId}`, async () => {

@@ -21,9 +21,9 @@ import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessH
 import { parseReplyGate } from './gate.ts';
 import { checkHelp, rowActions, toolHelp } from './check-actions.ts';
 import { updateInVersionDetails, VERSION_TTL } from './versions.ts';
-import { contextSetupInDetails } from './workflow.ts';
+import { contextSetupInDetails, EVOLVE_PATCH_THRESHOLD } from './workflow.ts';
 import { STANDALONE_CHIP_COMMANDS, chipDraft, compactSuggestionLabel, isCommandDraft, suggestionTooltip } from './suggestions.ts';
-import { AIF_MENTION, type WorkflowMode } from './aif-mode.ts';
+import { AIF_MENTION, nextWorkflowModeCycle, type WorkflowMode } from './aif-mode.ts';
 import { isBasicPlanPath, usesBasicWorkflow, isCompletedPlan, preThreadInstallPrompt, preThreadBootstrapPlanPrompt } from './basic-workflow.ts';
 import { mountPlanPresentation } from './plan-presentation.ts';
 import { sessionBriefBlocked } from './session-brief.ts';
@@ -57,6 +57,7 @@ const actionIcons: Record<string, string> = {
   'check-worktree': 'FolderGit', 'check-coupling': 'Workflow', 'qa-prepare': 'ListView', qa: 'ListView',
   'qa-run': 'ListTodo', 'qa-check': 'ListTodo', quality: 'CircleCheck', 'quality-setup': 'Settings',
   ci: 'Workflow', 'ci-setup': 'Settings',
+  'archive-plan': 'Archive', 'roadmap-next': 'Map', 'evolve-skills': 'Sparkles',
 };
 function ActionIcon({ id, command = '' }: { id: string; command?: string }) {
   const skill = command.match(/(?:^|[\s$/])aif-([a-z][a-z0-9-]*)\b/)?.[1];
@@ -539,8 +540,8 @@ export function PlanDocument({
   return WideBlock ? <WideBlock fit="content">{section}</WideBlock> : section;
 }
 
-function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFile, compact = false, onOpenDetails, delegation = false, environmentId = null, inline = false, listenBannerForm = false }: {
-  threadId: string; initialTarget?: string; phase?: Phase; openFile?: ((path: string) => boolean) | null; compact?: boolean; onOpenDetails?: () => void; delegation?: boolean; environmentId?: string | null; inline?: boolean; listenBannerForm?: boolean;
+function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFile, compact = false, onOpenDetails, delegation = false, environmentId = null, inline = false, listenBannerForm = false, headerBanner = null }: {
+  threadId: string; initialTarget?: string; phase?: Phase; openFile?: ((path: string) => boolean) | null; compact?: boolean; onOpenDetails?: () => void; delegation?: boolean; environmentId?: string | null; inline?: boolean; listenBannerForm?: boolean; headerBanner?: ReactNode;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [target, setTarget] = useState(initialTarget);
@@ -984,6 +985,16 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   };
   const nextActions = snapshot ? [...snapshot.actions.filter(a => a.group === 'next' && !(newResearch && a.id === 'basic-explore')).slice(0, 3), ...(scoutAction ? [scoutAction] : [])] : [];
   const maintenanceItems = snapshot ? snapshot.actions.filter(a => a.group === 'maintenance' && !updates.includes(a) && !contextSetupInDetails(snapshot, a.id) && !(hasPreparation && (a.id === 'setup-context' || a.id === 'basic-install')) && !(delegation && a.id === 'setup-context')) : [];
+  const unprocessedPatches = snapshot?.maintenance?.unprocessedPatches ?? 0;
+  const evolveAction = snapshot?.actions.find(a => a.id === 'evolve-skills' && a.available) ?? null;
+  const showEvolveBanner = !!snapshot && !!evolveAction && unprocessedPatches >= EVOLVE_PATCH_THRESHOLD;
+  const evolveBanner = showEvolveBanner && evolveAction ? (
+    <Hint key="aif-evolve-banner" text={evolveAction.reason}>
+      <Button type="button" size="sm" variant="outline" data-aif-evolve-banner="true" disabled={busy || sending} onClick={() => void run(evolveAction)} className="h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left">
+        <ActionIcon id="evolve-skills" command={evolveAction.command} />{`Обучить навыки \u00b7 ${unprocessedPatches} ${pluralRu(unprocessedPatches, 'патч', 'патча', 'патчей')}`}
+      </Button>
+    </Hint>
+  ) : null;
   const toolsSummary = snapshot
     ? showUpdateIndicator
       ? 'Есть обновление'
@@ -1157,6 +1168,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         </div>
       </header>
     )}
+    {headerBanner ?? null}
     {loading && (delegation
       ? <div role="status" aria-label="Читаю локальный статус…" className="h-24 animate-pulse rounded-lg bg-muted motion-reduce:animate-none" />
       : <div className="px-3 py-2.5 @md/aif:px-3.5"><div role="status" aria-label="Читаю локальный статус…" className="h-20 animate-pulse rounded-lg bg-muted motion-reduce:animate-none" /></div>)}
@@ -1256,6 +1268,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
             <p className="m-0 text-xs text-muted-foreground">{snapshot.chatPlan.accepted ? 'Выполнение плана запрошено' : 'План предложен · ожидает запуска'} · сообщение #{snapshot.chatPlan.seq}. Прогресс задач и результаты проверок не подтверждены.</p>
           </div>}
           {renderActions(nextActions, <>{mergeToBaseButton}{handoffLaunchButton}</>)}
+          {evolveBanner && <div role="group" aria-label="Обучение навыков">{evolveBanner}</div>}
           {newResearch && <div role="group" aria-label="Новая задача">{renderActions([researchAction!])}</div>}
           {researchForm}
           {scoutForm}
@@ -1268,9 +1281,14 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         const inlinePrimaryAction = mergeIsPrimary
           ? null
           : (nextActions.find(a => a.id === primaryId) ?? nextActions.find(a => a.available) ?? nextActions[0] ?? null);
+        const archiveInlineAction = !showExpandedActions
+          ? (nextActions.find(a => a.id === 'archive-plan' && a.available) ?? null)
+          : null;
         const inlineVisibleNext = showExpandedActions
           ? nextActions
-          : (inlinePrimaryAction ? [inlinePrimaryAction] : []);
+          : (inlinePrimaryAction
+            ? [inlinePrimaryAction, ...(archiveInlineAction && inlinePrimaryAction.id !== 'archive-plan' ? [archiveInlineAction] : [])]
+            : (archiveInlineAction ? [archiveInlineAction] : []));
         const inlineOverflowActions = [
           ...nextActions.filter(a => !inlineVisibleNext.includes(a)),
           ...(showExpandedActions ? [] : maintenanceItems),
@@ -1373,6 +1391,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
                 )}
               </div>
             )}
+            {evolveBanner && <div role="group" aria-label="Обучение навыков" className="flex flex-wrap items-center gap-2">{evolveBanner}</div>}
             {showExpandedActions && maintenanceItems.length > 0 && (
               <div className="aif-maintenance" role="group" aria-label="Обновление и настройка AI Factory">
                 {renderActions(maintenanceItems)}
@@ -4441,15 +4460,6 @@ function EnvironmentStatusBanner({ environmentId }: { environmentId: string }) {
       </div>
     );
   }
-  if (workspaceTag) {
-    return (
-      <div className="mb-1.5 flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">
-        <span data-aif-env-tag="true" className="truncate font-mono">
-          {workspaceTag}
-        </span>
-      </div>
-    );
-  }
   return null;
 }
 
@@ -4459,8 +4469,7 @@ function WorkflowPanel({ threadId, environment }: ExperimentalThreadTabProps) {
   return (
     <SurfaceProvider value="panel">
       <div className="aif-panel h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain bg-muted/40 @container/aif px-1.5 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-3 sm:pt-3">
-        {envId && hasUseEnvironment && <EnvironmentStatusBanner environmentId={envId} />}
-        <WorkflowCard key={threadId} threadId={threadId} environmentId={environment?.id ?? null} compact delegation />
+        <WorkflowCard key={threadId} threadId={threadId} environmentId={environment?.id ?? null} compact delegation headerBanner={envId && hasUseEnvironment ? <EnvironmentStatusBanner environmentId={envId} /> : null} />
       </div>
     </SurfaceProvider>
   );
@@ -7513,7 +7522,7 @@ function NewThreadSetupCard() {
   const [dismissed, setDismissed] = useState(false);
   const [error, setError] = useState('');
 
-  const handoffOn = fresh.on || workflowQuery.data?.mode === 'handoff';
+  const handoffOn = fresh.on;
   const aifOn = !!aifQuery.data?.on && !handoffOn;
   const active = aifOn || handoffOn;
   const workspace = aifQuery.data?.workspace ?? null;
@@ -7702,16 +7711,27 @@ function AifModeAction() {
   const mode = handoff.data;
   const [confirm, setConfirm] = useState(false);
   const hasProvider = !!composer.selection?.providerId;
+  const hasConcreteEnvHint = Boolean(envHint.environmentId || envHint.folderId || envHint.path);
+  const canAutoArmHandoff = hasConcreteEnvHint && !query.isFetching && view?.configured === true;
 
   useEffect(() => {
     if (!projectId || threadId || !workflowView || workflowQuery.isFetching || workflowView.projectId !== projectId) return;
     if (composer.isSubmitting || fresh.busy) return;
     const key = composer.key;
     const changes = newHandoffChanges.get(key) ?? {};
-    const autoKey = `${workflowView.scopeKey}:${workflowView.mode}`;
+    const autoKey = `${workflowView.scopeKey}:${workflowView.mode}:${envHintKey}:${canAutoArmHandoff ? '1' : '0'}`;
     if (changes.autoScope === autoKey) return;
     if (workflowView.mode === 'handoff') {
-      if (!hasProvider || localFactory) return;
+      if (query.isFetching) return;
+      if (!hasConcreteEnvHint || view?.configured === false) {
+        const hadAuto = !!changes.autoArmedScope;
+        changes.autoScope = autoKey;
+        delete changes.autoArmedScope;
+        newHandoffChanges.set(key, changes);
+        if (hadAuto && fresh.on) void fresh.change(false);
+        return;
+      }
+      if (!hasProvider || localFactory || !canAutoArmHandoff) return;
       changes.autoScope = autoKey;
       newHandoffChanges.set(key, changes);
       if (fresh.on && fresh.draft?.projectId === projectId) return;
@@ -7729,7 +7749,7 @@ function AifModeAction() {
     delete changes.autoArmedScope;
     newHandoffChanges.set(key, changes);
     if (hadAuto && fresh.on) void fresh.change(false);
-  }, [composer.isSubmitting, composer.key, fresh, hasProvider, localFactory, projectId, threadId, workflowQuery.isFetching, workflowView]);
+  }, [canAutoArmHandoff, composer.isSubmitting, composer.key, envHintKey, fresh, hasConcreteEnvHint, hasProvider, localFactory, projectId, query.isFetching, threadId, view?.configured, workflowQuery.isFetching, workflowView]);
 
   const rememberMode = (nextMode: WorkflowMode) =>
     rpc.call('setWorkflowMode', cleanRpcObject({ ...modeInput, mode: nextMode })).catch(() => {});
@@ -7750,7 +7770,12 @@ function AifModeAction() {
     if (!threadId) {
       markManualDraftScope();
       const ok = await fresh.change(true);
-      if (ok) void rememberMode('handoff');
+      if (ok) {
+        setView(null);
+        await rememberMode('handoff');
+        await query.refetch();
+        await workflowQuery.refetch();
+      }
       return;
     }
     const selected = composer.selection;
@@ -7766,7 +7791,9 @@ function AifModeAction() {
           serviceTier: selected.serviceTier ?? null,
         } : null,
       }));
+      setView(null);
       await handoff.refetch();
+      await query.refetch();
       await workflowQuery.refetch();
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
   }
@@ -7776,7 +7803,9 @@ function AifModeAction() {
       markManualDraftScope();
       if (fresh.on && await fresh.change(false, undefined, toAif)) {
         setConfirm(false);
+        setView(null);
         await rememberMode(toAif ? 'aif' : 'off');
+        await query.refetch();
         await workflowQuery.refetch();
       }
       return;
@@ -7791,6 +7820,7 @@ function AifModeAction() {
       }));
       if (toAif) await rememberMode('aif');
       setConfirm(false);
+      setView(null);
       await handoff.refetch();
       await query.refetch();
       await workflowQuery.refetch();
@@ -7834,18 +7864,21 @@ function AifModeAction() {
   const factoryOn = (localFactory || !!view?.on) && !handoffOn;
   const currentMode: WorkflowMode = handoffOn ? 'handoff' : factoryOn ? 'aif' : 'off';
   const isOn = currentMode !== 'off';
-  const preferredActiveMode: 'aif' | 'handoff' =
-    workflowView?.mode === 'handoff'
-      ? 'handoff'
-      : workflowView?.mode === 'aif'
-        ? 'aif'
-        : workflowView?.lastActiveMode === 'handoff'
-          ? 'handoff'
-          : 'aif';
+  const canCycleToHandoff = threadId ? hasProvider : true;
 
   async function toggleMode() {
     await lock.runLocked('aif-mode-toggle', async () => {
-      if (handoffOn) {
+      const nextMode = nextWorkflowModeCycle(currentMode, { canHandoff: canCycleToHandoff });
+      if (nextMode === 'aif') {
+        await setAifEnabledInner(true);
+        return;
+      }
+      if (nextMode === 'handoff') {
+        if (localFactory) removeModePills(composer, isLocalFactoryPill);
+        await enableHandoffInner();
+        return;
+      }
+      if (currentMode === 'handoff') {
         if (threadId && !handoffTaskVerified && (mode?.mode === 'active' || mode?.mode === 'grilling')) {
           setConfirm(true);
           return;
@@ -7853,15 +7886,9 @@ function AifModeAction() {
         await stopHandoffInner(false);
         return;
       }
-      if (factoryOn) {
+      if (currentMode === 'aif') {
         await setAifEnabledInner(false);
-        return;
       }
-      if (preferredActiveMode === 'handoff') {
-        await enableHandoffInner();
-        return;
-      }
-      await setAifEnabledInner(true);
     });
   }
 
@@ -7870,27 +7897,25 @@ function AifModeAction() {
     if (event.pointerType === 'touch') event.preventDefault();
   };
   const scopeNoun = workflowView?.scopeLevel === 'section' ? 'этого раздела' : 'проекта';
-  const needsAifView = !handoffOn && preferredActiveMode === 'aif';
+  const needsAifView = currentMode === 'off';
   const triggerDisabled = lock.busy || fresh.busy || (!threadId && !projectId)
-    || (needsAifView && !view)
+    || (needsAifView && !!(threadId || projectId) && !view)
     || (!!threadId && mode?.mode === 'stopping');
   const buttonStyle = currentMode === 'aif'
     ? { background: '#EA580C', color: '#fff' }
     : currentMode === 'handoff'
       ? { background: '#8B2D8B', color: '#fff' }
       : undefined;
-  const showHandoffIcon = currentMode === 'handoff' || (currentMode === 'off' && preferredActiveMode === 'handoff');
+  const showHandoffIcon = currentMode === 'handoff';
   const triggerTitle = error
     || mode?.reason
     || (!threadId && !projectId ? 'Сначала выберите проект' : '')
-    || (threadId && view?.configured === false && preferredActiveMode === 'aif' ? 'В проекте нет AI Factory — откройте вкладку, чтобы установить' : '')
+    || (currentMode === 'off' && threadId && view?.configured === false ? 'В проекте нет AI Factory — откройте вкладку, чтобы установить' : '')
     || (currentMode === 'aif'
-      ? `AI Factory включён (${scopeNoun}) — нажмите, чтобы выключить`
+      ? `AI Factory включён (${scopeNoun}) — нажмите, чтобы ${canCycleToHandoff ? 'переключить на Handoff' : 'выключить'}`
       : currentMode === 'handoff'
         ? `Handoff включён (${scopeNoun}) — нажмите, чтобы выключить`
-        : preferredActiveMode === 'handoff'
-          ? `Включить Handoff (${scopeNoun}) · сейчас 0 токенов инструкции`
-          : `Включить AI Factory (${scopeNoun}) · сейчас 0 токенов инструкции`);
+        : `Режим выключен (${scopeNoun}) — нажмите, чтобы включить AI Factory (далее Handoff)`);
 
   return <>
     <button
@@ -7901,6 +7926,7 @@ function AifModeAction() {
       title={triggerTitle}
       disabled={triggerDisabled}
       onPointerDown={keepComposerFocus}
+      onContextMenu={event => event.preventDefault()}
       onClick={() => void toggleMode()}
       style={buttonStyle}
       className={cn(
