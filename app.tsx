@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import * as sdkAppNamespace from '@get-bb/plugin-sdk/app';
 import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_useEnvironment, experimental_InfoSection as InfoSection, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderIcon as ProviderIcon, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadContextSegmentInput, type ExperimentalThreadContextSegmentProps, type ExperimentalThreadRowMetadataProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi, type PluginNewThreadPanelProps } from '@get-bb/plugin-sdk/app';
@@ -6,11 +6,20 @@ import { rpcContract, type ChipScoringInput, type ChipScoringView, type Delegati
 import type { AifProjectConfigData, AifProjectConfigPatch, AifProjectConfigView } from './aif-config.ts';
 import { CHECKER_ROLES, cleanRpcObject, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type HandoffBlockInfo, type HandoffLinkedRunView, type HandoffRunView, type HandoffUiStatus, type HandoffWorkerChip, type SidebarThreadStatusBadge, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
 import { canRegisterThreadRowMetadata, extractEnvironmentStatusMeta, hasThreadRowMetadataRuntime, resolveWideBlockComponent, selectSidebarThreadIds, type WideBlockComponent } from './lib/bb-sdk-compat.ts';
+import {
+  buildCompactCompletedPreview,
+  buildHandoffTimelineRows,
+  buildReviewGatePills,
+  formatElapsedDuration,
+  parseFindingPresentation,
+  pluralRu,
+  resolveWorkerModelDisplay,
+} from './lib/handoff-timeline.ts';
 import { GIT_SETTING_KEYS, HANDOFF_ROLE_KEYS, describeModelSelection, profileSchema, roleHelp, roleNames, type HandoffProfile, type HandoffRoleKey, type HandoffSelection, type HandoffSettings, type ProviderDisplayCatalog, type Research, type Scope } from './handoff-settings.ts';
-import { groupWorkerChipsIntoColumns, handoffBlockGuidance, handoffGrillingGuidance, type HandoffRecoveryAction } from './handoff-recovery-view.ts';
+import { handoffBlockGuidance, handoffGrillingGuidance, type HandoffRecoveryAction } from './handoff-recovery-view.ts';
 import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessHelp, type SkippableStepId } from './readiness.ts';
 import { parseReplyGate } from './gate.ts';
-import { checkHelp, rowActions, supplementaryChecks, toolHelp } from './check-actions.ts';
+import { checkHelp, rowActions, toolHelp } from './check-actions.ts';
 import { updateInVersionDetails, VERSION_TTL } from './versions.ts';
 import { contextSetupInDetails } from './workflow.ts';
 import { STANDALONE_CHIP_COMMANDS, chipDraft, compactSuggestionLabel, isCommandDraft, suggestionTooltip } from './suggestions.ts';
@@ -35,7 +44,6 @@ import './aif-chat.css';
 const phaseNames: Record<Phase, string> = { unknown: 'Контекст задачи', explore: 'Исследование', plan: 'Планирование', improve: 'Уточнение плана', implement: 'Выполнение плана', verify: 'Проверка', fix: 'Исправление замечаний', done: 'Финализация' };
 const profileNames: Record<Snapshot['profile'], string> = { none: 'Нет установки', upstream: 'AI Factory', 'aifhub-classic': 'AIFHub · classic', 'aifhub-openspec': 'AIFHub · OpenSpec', 'aifhub-ultra': 'AIFHub · legacy ultra', invalid: 'Проверьте конфигурацию' };
 const checkLabels = { notrun: 'Нет отчёта', 'reported-pass': 'PASS в отчёте', warn: 'С замечаниями', fail: 'Ошибка', unknown: 'Не подтверждено' };
-const checkIcons = { notrun: 'Minus', 'reported-pass': 'CircleCheck', warn: 'AlertTriangle', fail: 'CircleX', unknown: 'CircleQuestion' };
 
 const actionIcons: Record<string, string> = {
   commit: 'GitBranch', fix: 'ToolCase', 'fix-new': 'ToolCase', 'fix-findings': 'ToolCase', 'execute-fix': 'ToolCase',
@@ -71,80 +79,401 @@ function ExplainedLabel({ label, help, prefix, detail }: { label: string; help?:
   </div>;
 }
 
-function CheckPanel({ checks, actions, renderAction, openReport }: {
-  checks: Snapshot['checks']; actions: Action[]; renderAction: (action: Action) => ReactNode; openReport?: (path: string) => void;
+const checkCategoryIcons: Record<string, string> = {
+  verify: 'CircleCheck',
+  rules: 'FileText',
+  security: 'SecurityCheck',
+  review: 'GitPullRequest',
+  'qa-prepare': 'ListView',
+  'qa-run': 'ListTodo',
+  quality: 'CircleCheck',
+  ci: 'Workflow',
+  mode: 'Settings',
+};
+
+function formatCheckTime(iso?: string): string | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
+}
+
+function CheckPanel({
+  checks,
+  actions,
+  renderAction,
+  openReport,
+  completedSummary,
+  completedExpandedContent,
+  embedded = false,
+}: {
+  checks: Snapshot['checks'];
+  actions: Action[];
+  renderAction: (action: Action) => ReactNode;
+  openReport?: (path: string) => void;
+  completedSummary?: ReactNode;
+  completedExpandedContent?: ReactNode;
+  embedded?: boolean;
 }) {
-  const blocking = checks.filter(check => check.chat?.result.blocking).length;
-  const fromChat = checks.filter(check => check.chat).length;
-  const filePasses = checks.filter(check => check.state === 'reported-pass').length;
+  const [optionalOpen, setOptionalOpen] = useState(false);
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [openDetailsIds, setOpenDetailsIds] = useState<Record<string, boolean>>({});
   const setup = actions.filter(action => action.group === 'setup' && !action.id.startsWith('prep-'));
-  const orderedChecks = [...checks].sort((a, b) => Number(!!b.chat?.result.blocking) - Number(!!a.chat?.result.blocking) || Number(b.required) - Number(a.required));
 
-  return <details className="aif-checks aif-disclosure" open={blocking > 0 || undefined}>
-    <summary>
-      <span className="aif-check-summary">
-        <Icon name="ChevronRight" className="aif-check-chevron size-3.5 shrink-0 text-muted-foreground transition-transform duration-200" aria-hidden="true" />
-        <span>Что проверить</span>
-        {blocking > 0 && <span className="aif-check-state" data-state="fail">Блокирующие · {blocking}</span>}
-        {fromChat > 0 && <span className="aif-check-summary-count">Из чата · {fromChat}</span>}
-        {filePasses > 0 && <span className="aif-check-summary-count">PASS в отчётах · {filePasses}</span>}
-      </span>
-    </summary>
-    <div className="aif-disclosure-body">
-      <ul className="aif-check-list">
-        {orderedChecks.map(check => {
-          const { chat } = check;
-          const state = chat ? chat.result.status === 'pass' ? 'reported-pass' : chat.result.status : check.state;
-          const label = chat ? `${chat.result.status.toUpperCase()} · из чата` : checkLabels[state];
-          const action = actions.find(item => item.id === rowActions[check.id]);
-          const reportPath = check.path;
-          const hasDetails = chat || reportPath || (check.state !== 'notrun' && check.detail);
+  const isBlockingCheck = (check: Snapshot['checks'][number]) =>
+    Boolean(check.chat?.result.blocking || check.state === 'fail' || check.chat?.result.status === 'fail');
 
-          return <li key={check.id} className="aif-check-row" data-blocking={chat?.result.blocking || undefined}>
-            <div className="aif-check-head">
-              <div className="aif-check-info">
-                <ExplainedLabel label={check.label} help={checkHelp[check.id]} />
-                <div className="aif-check-meta">
-                  <span className="aif-check-state" data-state={state}>
-                    <Icon name={checkIcons[state]} aria-hidden="true" />{label}
-                  </span>
-                  {check.required ? <small className="aif-check-required" title="Нужно для завершения">Обязательно</small>
-                    : supplementaryChecks.has(check.id) && <small className="aif-check-optional">по выбору</small>}
-                </div>
+  const blockingChecks = checks.filter(isBlockingCheck);
+  const otherChecks = checks.filter(check => !isBlockingCheck(check));
+  const ciCheck = otherChecks.find(check => check.id === 'ci') ?? null;
+  const gridChecks = otherChecks.filter(check => check.id !== 'ci');
+  const optionalCount = otherChecks.length;
+  const optionalPassed = otherChecks.filter(c => (c.chat ? c.chat.result.status === 'pass' : c.state === 'reported-pass')).length;
+  const optionalWarned = otherChecks.filter(c => (c.chat ? c.chat.result.status === 'warn' : c.state === 'warn' || c.state === 'unknown')).length;
+
+  const toggleDetails = (id: string) =>
+    setOpenDetailsIds(prev => ({ ...prev, [id]: !prev[id] }));
+
+  const renderCompactCheckTrigger = (action: Action, compactLabel = 'Запустить') => {
+    const rendered = renderAction({ ...action, label: compactLabel });
+    return rendered;
+  };
+
+  return (
+    <div className={cn('min-w-0', !embedded && 'aif-checks-wrapper')}>
+      {blockingChecks.map(check => {
+        const { chat } = check;
+        const reportPath = check.path;
+        const detailsOpen = Boolean(openDetailsIds[check.id]);
+        const timeStr = formatCheckTime(chat?.at);
+        const blockers = chat?.result.blockers ?? [];
+        const hasDetails = Boolean(chat || reportPath || check.detail);
+        const rowAction = actions.find(item => item.id === rowActions[check.id]);
+
+        return (
+          <section
+            key={check.id}
+            aria-label={`Блокер: ${check.label}`}
+            data-blocking="true"
+            className={cn(
+              'flex min-w-0 flex-col gap-2',
+              embedded
+                ? 'border-t border-border px-3 py-2.5 @md/aif:px-3.5'
+                : 'rounded-xl border border-border bg-card p-3',
+            )}
+          >
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <strong className="text-[13px] font-semibold text-foreground">{check.label}</strong>
+                <span className="inline-flex items-center gap-1 rounded-full border border-destructive/35 bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-destructive">
+                  <Icon name="CircleX" className="size-3 shrink-0" aria-hidden="true" />
+                  <span>{chat?.result.blocking ? 'FAIL · блокирует' : 'FAIL'}</span>
+                </span>
               </div>
-              {(action || (reportPath && openReport)) && <div className="aif-check-controls">
-                {action && renderAction(action)}
-                {reportPath && openReport && <button type="button" className="aif-action aif-secondary" onClick={() => openReport(reportPath)}>
-                  <Icon name="FileText" className="aif-button-icon" aria-hidden="true" />Отчёт
-                </button>}
-              </div>}
+              <div className="flex shrink-0 items-center gap-2">
+                {reportPath && openReport && (
+                  <button
+                    type="button"
+                    onClick={() => openReport(reportPath)}
+                    className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+                  >
+                    <Icon name="FileText" className="size-3" aria-hidden="true" />
+                    <span>Отчёт</span>
+                  </button>
+                )}
+                {hasDetails && (
+                  <button
+                    type="button"
+                    aria-expanded={detailsOpen}
+                    aria-label={`Детали проверки «${check.label}»`}
+                    onClick={() => toggleDetails(check.id)}
+                    className="inline-flex cursor-pointer items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                  >
+                    <Icon
+                      name="ChevronRight"
+                      className={cn('size-3 shrink-0 transition-transform duration-200', detailsOpen && 'rotate-90')}
+                      aria-hidden="true"
+                    />
+                    <span>Детали{timeStr ? ` · ${timeStr}` : ''}</span>
+                  </button>
+                )}
+              </div>
             </div>
-            {chat && (chat.result.blocking || chat.result.blockers.length > 0) && <div className="aif-check-findings">
-              {chat.result.blocking && <strong>Блокирует следующий этап</strong>}
-              {chat.result.blockers.length > 0 && <ul>{chat.result.blockers.map(item =>
-                <li key={item.id}><strong>{item.id}</strong> {item.summary}{item.file && <> <code>{item.file}</code></>}</li>,
-              )}</ul>}
-            </div>}
-            {hasDetails && <details className="aif-check-report">
-              <summary aria-label={`Детали проверки «${check.label}»`}>Детали</summary>
-              {chat && <>
-                <p><time dateTime={chat.at}>{new Date(chat.at).toLocaleString('ru')}</time> · сообщение #{chat.seq}</p>
-                <p>{chat.freshness === 'unchanged' ? 'Файлы не изменились. Повторная проверка заблокирована.'
-                  : chat.freshness === 'changed' ? 'Файлы изменились после фиксации результата. Можно проверить повторно.'
-                  : 'Актуальность для текущих файлов не подтверждена.'}</p>
-                {chat.result.suggested_next?.reason && <p>{chat.result.suggested_next.reason}</p>}
-              </>}
-              <p>{chat ? `Файловый отчёт: ${reportPath ? checkLabels[check.state] + '. ' + check.detail : 'не найден.'}` : check.detail}</p>
-            </details>}
-          </li>;
-        })}
-      </ul>
-      {setup.length > 0 && <details className="aif-setup">
-        <summary>Настройка инструментов</summary>
-        <div className="aif-actions">{setup.map(renderAction)}</div>
-      </details>}
+
+            <div className="flex flex-col gap-2 rounded-lg border border-destructive/25 border-l-[3px] border-l-destructive bg-destructive/5 px-3 py-2.5 text-xs">
+              {blockers.length > 0 ? (
+                <ul className="m-0 flex list-none flex-col gap-2 p-0">
+                  {blockers.map(item => {
+                    const parsed = parseFindingPresentation(item.summary, item.file);
+                    return (
+                      <li key={item.id} className="flex min-w-0 flex-col gap-0.5">
+                        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                          <span className="flex min-w-0 items-center gap-1.5 font-semibold text-foreground">
+                            <span className="inline-block size-1.5 shrink-0 rounded-full bg-destructive" aria-hidden="true" />
+                            <span className="min-w-0 break-words">{parsed.title}</span>
+                          </span>
+                          {parsed.fileChip && (
+                            <code className="shrink-0 rounded border border-border/80 bg-background/90 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                              {parsed.fileChip}
+                            </code>
+                          )}
+                        </div>
+                        {parsed.body && (
+                          <p className="m-0 pl-3 text-xs leading-relaxed text-muted-foreground">
+                            {parsed.body}
+                          </p>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className="m-0 text-xs leading-relaxed text-foreground/90">
+                  {check.detail || 'Проверка завершилась с ошибкой.'}
+                </p>
+              )}
+            </div>
+
+            {detailsOpen && (
+              <div className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                {chat && (
+                  <>
+                    <p className="m-0">
+                      <time dateTime={chat.at}>{new Date(chat.at).toLocaleString('ru')}</time> · сообщение #{chat.seq}
+                    </p>
+                    <p className="m-0">
+                      {chat.freshness === 'unchanged'
+                        ? 'Файлы не изменились. Повторная проверка заблокирована.'
+                        : chat.freshness === 'changed'
+                          ? 'Файлы изменились после фиксации результата. Можно проверить повторно.'
+                          : 'Актуальность для текущих файлов не подтверждена.'}
+                    </p>
+                    {chat.result.suggested_next?.reason && <p className="m-0 text-foreground/85">{chat.result.suggested_next.reason}</p>}
+                  </>
+                )}
+                <p className="m-0">
+                  {chat
+                    ? `Файловый отчёт: ${reportPath ? `${checkLabels[check.state]}. ${check.detail}` : 'не найден.'}`
+                    : check.detail}
+                </p>
+                {rowAction && <div className="pt-1">{renderAction(rowAction)}</div>}
+              </div>
+            )}
+          </section>
+        );
+      })}
+
+      {(otherChecks.length > 0 || completedSummary) && (
+        <div
+          className={cn(
+            'min-w-0',
+            embedded
+              ? 'border-t border-border bg-muted/15 px-3 py-2 @md/aif:px-3.5'
+              : 'mt-2 rounded-xl border border-border bg-card px-3 py-2',
+          )}
+        >
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+            {otherChecks.length > 0 ? (
+              <button
+                type="button"
+                aria-expanded={optionalOpen}
+                onClick={() => setOptionalOpen(v => !v)}
+                className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <Icon
+                  name="ChevronRight"
+                  className={cn('size-3.5 shrink-0 transition-transform duration-200', optionalOpen && 'rotate-90')}
+                  aria-hidden="true"
+                />
+                <span className={cn(optionalOpen && 'font-semibold text-foreground')}>
+                  Дополнительные проверки
+                </span>
+                <span className="rounded-full border border-border/80 bg-background/80 px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground">
+                  {optionalCount} по выбору
+                </span>
+                {optionalPassed > 0 && (
+                  <span className="rounded-full bg-emerald-500/12 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                    PASS · {optionalPassed}
+                  </span>
+                )}
+                {optionalWarned > 0 && !optionalOpen && (
+                  <span className="rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                    {optionalWarned}
+                  </span>
+                )}
+              </button>
+            ) : <span />}
+            {completedSummary && <div className="ml-auto shrink-0">{completedSummary}</div>}
+          </div>
+
+          {completedExpandedContent}
+
+          {optionalOpen && otherChecks.length > 0 && (
+            <div className="mt-2.5 flex flex-col gap-2.5">
+              {gridChecks.length > 0 && (
+                <div
+                  role="list"
+                  aria-label="Дополнительные проверки"
+                  className="grid grid-cols-1 gap-2 @md/aif:grid-cols-2"
+                >
+                  {gridChecks.map(check => {
+                    const { chat } = check;
+                    const state = chat ? (chat.result.status === 'pass' ? 'reported-pass' : chat.result.status) : check.state;
+                    const statusLabel = chat ? `${chat.result.status.toUpperCase()} · из чата` : checkLabels[state];
+                    const action = actions.find(item => item.id === rowActions[check.id]);
+                    const reportPath = check.path;
+                    const iconName = state === 'unknown' || state === 'warn'
+                      ? 'AlertTriangle'
+                      : state === 'reported-pass'
+                        ? 'CircleCheck'
+                        : (checkCategoryIcons[check.id] ?? 'FileText');
+                    const iconColor = state === 'reported-pass'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : state === 'warn' || state === 'unknown'
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-muted-foreground';
+                    const statusColor = state === 'reported-pass'
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : state === 'warn' || state === 'unknown'
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-muted-foreground';
+
+                    const hasCardDetails = Boolean(chat || reportPath || (check.state !== 'notrun' && check.detail));
+                    const cardDetailsOpen = Boolean(openDetailsIds[check.id]);
+
+                    return (
+                      <div
+                        key={check.id}
+                        role="listitem"
+                        className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-border/80 bg-card px-2.5 py-2"
+                      >
+                        <div className="flex min-w-0 items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <Icon name={iconName} className={cn('size-4 shrink-0', iconColor)} aria-hidden="true" />
+                            <div className="flex min-w-0 flex-col">
+                              <span className="flex min-w-0 items-center gap-1">
+                                <span className="truncate text-xs font-medium text-foreground" title={checkHelp[check.id] ?? check.label}>
+                                  {check.label}
+                                </span>
+                                {check.required && (
+                                  <span className="shrink-0 rounded bg-muted px-1 py-0 text-[10px] text-muted-foreground" title="Нужно для завершения">
+                                    Обязательно
+                                  </span>
+                                )}
+                              </span>
+                              <span className={cn('truncate text-[11px]', statusColor)} title={check.detail || statusLabel}>
+                                {statusLabel}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {hasCardDetails && (
+                              <button
+                                type="button"
+                                aria-expanded={cardDetailsOpen}
+                                aria-label={`Детали проверки «${check.label}»`}
+                                onClick={() => toggleDetails(check.id)}
+                                className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                              >
+                                <Icon
+                                  name="ChevronRight"
+                                  className={cn('size-3 transition-transform duration-200', cardDetailsOpen && 'rotate-90')}
+                                  aria-hidden="true"
+                                />
+                              </button>
+                            )}
+                            {reportPath && openReport && (
+                              <Hint text="Открыть отчёт">
+                                <Button
+                                  type="button"
+                                  size="icon"
+                                  variant="ghost"
+                                  className="size-7 text-muted-foreground"
+                                  aria-label={`Отчёт: ${check.label}`}
+                                  onClick={() => openReport(reportPath)}
+                                >
+                                  <Icon name="FileText" className="size-3.5" aria-hidden="true" />
+                                </Button>
+                              </Hint>
+                            )}
+                            {action && renderCompactCheckTrigger(action, 'Запустить')}
+                          </div>
+                        </div>
+                        {cardDetailsOpen && hasCardDetails && (
+                          <div className="flex flex-col gap-1 border-t border-border/60 pt-1.5 text-[11px] text-muted-foreground">
+                            {chat && (
+                              <>
+                                <p className="m-0">
+                                  <time dateTime={chat.at}>{new Date(chat.at).toLocaleString('ru')}</time> · сообщение #{chat.seq}
+                                </p>
+                                <p className="m-0">
+                                  {chat.freshness === 'unchanged'
+                                    ? 'Файлы не изменились. Повторная проверка заблокирована.'
+                                    : chat.freshness === 'changed'
+                                      ? 'Файлы изменились после фиксации результата. Можно проверить повторно.'
+                                      : 'Актуальность для текущих файлов не подтверждена.'}
+                                </p>
+                              </>
+                            )}
+                            <p className="m-0">
+                              {chat
+                                ? `Файловый отчёт: ${reportPath ? `${checkLabels[check.state]}. ${check.detail}` : 'не найден.'}`
+                                : check.detail}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(ciCheck || setup.length > 0) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-xs text-muted-foreground">
+                  {ciCheck ? (() => {
+                    const ciAction = actions.find(item => item.id === rowActions[ciCheck.id]);
+                    const ciState = ciCheck.chat
+                      ? (ciCheck.chat.result.status === 'pass' ? 'reported-pass' : ciCheck.chat.result.status)
+                      : ciCheck.state;
+                    const ciLabel = ciCheck.chat
+                      ? `${ciCheck.chat.result.status.toUpperCase()} · из чата`
+                      : checkLabels[ciState];
+                    return (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Icon name="Workflow" className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                          <span>CI · {ciLabel}</span>
+                        </span>
+                        {ciAction && renderCompactCheckTrigger(ciAction, 'Запустить')}
+                      </div>
+                    );
+                  })() : <span />}
+
+                  {setup.length > 0 && (
+                    <button
+                      type="button"
+                      aria-expanded={setupOpen}
+                      onClick={() => setSetupOpen(v => !v)}
+                      className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                    >
+                      <Icon name="Settings" className="size-3.5" aria-hidden="true" />
+                      <span>Настройка инструментов</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {setupOpen && setup.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 rounded-lg border border-border/70 bg-background/70 p-2">
+                  {setup.map(renderAction)}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </div>
-  </details>;
+  );
 }
 
 const unavailableSuffix = (a: Action) => a.disabledReason === 'unchanged' ? ' · без изменений' : a.disabledReason === 'requires-cli222' ? ' · нужен CLI 2.22+'
@@ -227,6 +556,8 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const [notice, setNotice] = useState('');
   const [sending, setSending] = useState(false);
   const [launchingHandoff, setLaunchingHandoff] = useState(false);
+  const [mergingToBase, setMergingToBase] = useState(false);
+  const [inlineOverflowOpen, setInlineOverflowOpen] = useState(false);
   const navigate = useBbNavigate();
   const [resettingSelection, setResettingSelection] = useState(false);
   const [savingPreparation, setSavingPreparation] = useState(false);
@@ -251,7 +582,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const mounted = useRef(true);
   const sendingRef = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  useEffect(() => { setTarget(initialTarget); setNewTask(false); setShowCompleted(false); setInlineTasksOpen(false); setResearchOpen(false); setResearchTask(''); setResearchError(''); setScoutOpen(false); setScoutTask(''); setScoutError(''); setLocalPreparationVisible(null); }, [initialTarget, threadId]);
+  useEffect(() => { setTarget(initialTarget); setNewTask(false); setShowCompleted(false); setInlineTasksOpen(false); setInlineOverflowOpen(false); setResearchOpen(false); setResearchTask(''); setResearchError(''); setScoutOpen(false); setScoutTask(''); setScoutError(''); setLocalPreparationVisible(null); }, [initialTarget, threadId]);
   useEffect(() => {
     if (!listenBannerForm) return;
     return subscribeBannerForm(threadId, kind => {
@@ -373,6 +704,63 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     && !sessionBriefBlocked(snapshot),
   );
   const allPlanTasksDone = Boolean(tasks.length > 0 && completed >= tasks.length);
+  const hasBlockingCheck = Boolean(snapshot?.checks.some(c => c.chat?.result.blocking || c.state === 'fail' || c.chat?.result.status === 'fail'));
+  const mergeBranch = snapshot?.worktree.branch ?? null;
+  const mergeBaseBranch = snapshot?.worktree.baseBranch ?? null;
+  const mergeAheadCount = snapshot?.worktree.aheadOfBase ?? null;
+  const canMergeToBase = Boolean(
+    snapshot &&
+    !hasBlockingCheck &&
+    mergeBranch &&
+    mergeBaseBranch &&
+    mergeBranch !== mergeBaseBranch &&
+    (mergeAheadCount ?? 0) > 0 &&
+    (allPlanTasksDone || snapshot.phase === 'done'),
+  );
+  const mergeIsPrimary = Boolean(
+    canMergeToBase &&
+    snapshot?.worktree.hasTrackedUncommitted !== true,
+  );
+  async function mergeCurrentBranchToBase() {
+    if (!canMergeToBase || !mergeBranch || !mergeBaseBranch || mergingToBase || sending || busy) return;
+    setMergingToBase(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await rpc.call('mergeToBase', cleanRpcObject({
+        threadId,
+        sourceBranch: mergeBranch,
+        baseBranch: mergeBaseBranch,
+        push: true,
+      }));
+      if (!mounted.current) return;
+      if (!res.ok) {
+        setError(res.error || `Не удалось слить ${mergeBranch} в ${mergeBaseBranch}.`);
+      } else if (res.alreadyUpToDate) {
+        const msg = res.pushed
+          ? `Ветка ${mergeBaseBranch} уже актуальна и отправлена на origin.`
+          : `Ветка ${mergeBranch} уже слита в ${mergeBaseBranch}.`;
+        setNotice(msg);
+        toast.success(msg);
+      } else if (res.pushed) {
+        const shaPart = res.mergeCommitSha ? ` (${res.mergeCommitSha.slice(0, 7)})` : '';
+        const checkoutPart = res.checkedOutBaseBranch ? ` · текущая ветка теперь ${mergeBaseBranch}` : '';
+        const msg = `Ветка ${mergeBranch} слита в ${mergeBaseBranch}${shaPart} и отправлена на origin${checkoutPart}.`;
+        setNotice(msg);
+        toast.success(msg);
+      } else {
+        const checkoutPart = res.checkedOutBaseBranch ? ` (текущая ветка теперь ${mergeBaseBranch})` : '';
+        const msg = `Слито локально в ${mergeBaseBranch}${checkoutPart}, но push не удался: ${res.pushError || 'проверьте доступ к origin'}`;
+        setError(msg);
+        toast.error(msg);
+      }
+      await refresh(false, true);
+    } catch (e) {
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (mounted.current) setMergingToBase(false);
+    }
+  }
   async function launchPlanInHandoff() {
     if (!snapshot?.target || !canLaunchPlanInHandoff || launchingHandoff) return;
     const targetPlan = snapshot.target;
@@ -409,8 +797,10 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   // One primary action per card: the first "next" step. Everything else is outline.
   // In the tab the readiness block owns its steps' actions, so they never take primary styling there.
   const readinessActionIds = new Set(snapshot?.readiness.map(s => s.actionId) ?? []);
-  const primaryId = snapshot && (snapshot.actions.find(a => a.group === 'next' && a.available)
-    ?? snapshot.actions.find(a => a.group === 'maintenance' && a.available && a.id !== 'update-factory' && a.id !== 'update-extensions' && !contextSetupInDetails(snapshot, a.id) && !(delegation && readinessActionIds.has(a.id))))?.id;
+  const primaryId = mergeIsPrimary
+    ? null
+    : snapshot && (snapshot.actions.find(a => a.group === 'next' && a.available)
+      ?? snapshot.actions.find(a => a.group === 'maintenance' && a.available && a.id !== 'update-factory' && a.id !== 'update-extensions' && !contextSetupInDetails(snapshot, a.id) && !(delegation && readinessActionIds.has(a.id))))?.id;
   const stateText = snapshot ? snapshot.pendingQuestions ? `ожидаю ответы: ${snapshot.pendingQuestions}` : snapshot.pendingConfirmation ? 'ожидается подтверждение пользователя' : snapshot.pendingConfirmation === null ? 'ожидание подтверждения не проверено' : busy ? 'агент занят' : snapshot.threadState === 'error' ? 'ошибка выполнения BB' : 'агент свободен' : '';
   const handoffLaunchLabel = allPlanTasksDone ? 'Проверить в Handoff' : 'Запустить в Handoff';
   const handoffLaunchDisabled = launchingHandoff || sending || busy;
@@ -420,6 +810,24 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       : 'Открыть новую сессию Handoff и выполнить выбранный план без повторного планирования',
     busy && stateText ? `Сейчас: ${stateText}` : '',
   ].filter(Boolean).join('\n');
+  const mergeToBaseButton = canMergeToBase && mergeBaseBranch ? (
+    <Hint
+      key="merge-to-base"
+      text={`Слить ветку ${mergeBranch} в ${mergeBaseBranch} (${mergeAheadCount} ${pluralRu(mergeAheadCount ?? 1, 'коммит', 'коммита', 'коммитов')}), переключиться на ${mergeBaseBranch} (если не открыта в другом worktree) и выполнить git push`}
+    >
+      <Button
+        type="button"
+        size="sm"
+        variant={mergeIsPrimary ? 'default' : 'outline'}
+        disabled={mergingToBase || sending || busy}
+        onClick={() => void mergeCurrentBranchToBase()}
+        className="h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left"
+      >
+        <Icon name="GitBranch" className="size-3.5 shrink-0" aria-hidden="true" />
+        {mergingToBase ? `Сливаю в ${mergeBaseBranch}…` : `Слить в ${mergeBaseBranch}`}
+      </Button>
+    </Hint>
+  ) : null;
   const handoffLaunchButton = canLaunchPlanInHandoff ? (
     <Hint key="handoff-launch-plan" text={handoffLaunchHint}>
       <Button
@@ -428,7 +836,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         variant="outline"
         disabled={handoffLaunchDisabled}
         onClick={() => void launchPlanInHandoff()}
-        className="h-auto min-h-8 max-w-full whitespace-normal border-[#8B2D8B]/35 py-1.5 text-left hover:border-[#8B2D8B]/60 hover:bg-[#8B2D8B]/8"
+        className="h-auto min-h-8 max-w-full whitespace-normal border-[#8B2D8B]/35 py-1.5 text-left text-[#8B2D8B] hover:border-[#8B2D8B]/60 hover:bg-[#8B2D8B]/8"
       >
         <HandoffIcon className="size-3.5 shrink-0 text-[#8B2D8B]" />
         {launchingHandoff ? 'Запускаю Handoff…' : handoffLaunchLabel}
@@ -567,10 +975,12 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
               : 'Свободен'
     : '';
   const toggleUpdatesDetails = () => {
-    const details = updatesDetails.current;
-    if (!details) return;
-    details.open = !details.open;
-    if (details.open) details.querySelector('summary')?.focus();
+    setUpdatesOpen(prev => {
+      const next = !prev;
+      const details = updatesDetails.current;
+      if (details) details.open = next;
+      return next;
+    });
   };
   const nextActions = snapshot ? [...snapshot.actions.filter(a => a.group === 'next' && !(newResearch && a.id === 'basic-explore')).slice(0, 3), ...(scoutAction ? [scoutAction] : [])] : [];
   const maintenanceItems = snapshot ? snapshot.actions.filter(a => a.group === 'maintenance' && !updates.includes(a) && !contextSetupInDetails(snapshot, a.id) && !(hasPreparation && (a.id === 'setup-context' || a.id === 'basic-install')) && !(delegation && a.id === 'setup-context')) : [];
@@ -699,10 +1109,10 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
                 aria-controls={updatesId}
                 onClick={toggleUpdatesDetails}
                 className={cn(
-                  'cursor-pointer rounded border px-1.5 py-0.5 text-[11px] font-medium tabular-nums whitespace-nowrap transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                  'cursor-pointer rounded-md border px-1.5 py-0.5 text-[11px] font-medium tabular-nums whitespace-nowrap transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring',
                   showUpdateIndicator
                     ? 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/15'
-                    : 'border-border bg-muted/60 text-muted-foreground hover:text-foreground',
+                    : 'border-border bg-muted/50 text-muted-foreground hover:text-foreground',
                 )}
               >
                 {versionLabel}
@@ -715,31 +1125,33 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
             </Badge>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1.5">
           {snapshot && (
             <span
               title={stateText}
               className={cn(
-                'inline-flex max-w-[14rem] items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap',
+                'inline-flex max-w-[14rem] items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap',
                 busy
-                  ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'
                   : snapshot.threadState === 'error'
                     ? 'bg-destructive/10 text-destructive'
                     : 'bg-muted text-muted-foreground',
               )}
             >
-              <StatusDot tone={busy ? 'live' : snapshot.threadState === 'error' ? 'error' : 'idle'} />
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'inline-block size-1.5 shrink-0 rounded-full',
+                  busy
+                    ? 'animate-pulse bg-emerald-500 motion-reduce:animate-none'
+                    : snapshot.threadState === 'error'
+                      ? 'bg-destructive'
+                      : 'bg-muted-foreground/60',
+                )}
+              />
               <span className="min-w-0 truncate">{inlineStateText}</span>
             </span>
           )}
-          {hasPreparation && <Hint text={preparationVisible ? 'Скрыть шаги подготовки проекта' : 'Показать шаги подготовки проекта'}><Button type="button" variant="ghost" size="icon" className="size-7 text-muted-foreground"
-            disabled={savingPreparation} aria-label={preparationVisible ? 'Скрыть подготовку проекта' : 'Показать подготовку проекта'}
-            aria-expanded={preparationVisible} aria-controls={preparationId} onClick={() => void togglePreparation(!preparationVisible)}>
-            <Icon name="ListTodo" className="size-3.5" aria-hidden="true" />
-          </Button></Hint>}
-          {snapshot && <Hint text={showUpdateIndicator ? 'Версии и расширения · доступно обновление' : 'Показать версии AI Factory и установленные расширения'}><Button type="button" variant="ghost" size="icon" className="size-7 text-muted-foreground data-[update=true]:text-primary"
-            aria-label="Версии и обновления" aria-expanded={updatesOpen} aria-controls={updatesId} data-update={showUpdateIndicator || undefined}
-            onClick={toggleUpdatesDetails}><Icon name="PackageReceive" className="size-3.5" aria-hidden="true" /></Button></Hint>}
           <Hint text="Перечитать задачи и проверки; версии CLI/Git и GitHub кэшируются на сутки"><Button type="button" variant="ghost" size="icon" className="size-7 text-muted-foreground" onClick={() => void refresh(false, true)}
             aria-label="Обновить статус AI Factory"><Icon name="RotateCcw" className="size-3.5" /></Button></Hint>
         </div>
@@ -843,7 +1255,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
             <strong className="font-medium">{snapshot.chatPlan.title}</strong>
             <p className="m-0 text-xs text-muted-foreground">{snapshot.chatPlan.accepted ? 'Выполнение плана запрошено' : 'План предложен · ожидает запуска'} · сообщение #{snapshot.chatPlan.seq}. Прогресс задач и результаты проверок не подтверждены.</p>
           </div>}
-          {renderActions(nextActions, handoffLaunchButton)}
+          {renderActions(nextActions, <>{mergeToBaseButton}{handoffLaunchButton}</>)}
           {newResearch && <div role="group" aria-label="Новая задача">{renderActions([researchAction!])}</div>}
           {researchForm}
           {scoutForm}
@@ -851,116 +1263,201 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         </Section>
       </>}
 
-      {!delegation && (
-        <div className="flex min-w-0 flex-col gap-2.5 px-3 py-2.5 @md/aif:px-3.5 @md/aif:py-3">
-          {invalidCallout}
-          {preparationSection}
-          <div className="flex flex-col gap-2 @md/aif:flex-row @md/aif:items-center @md/aif:justify-between @md/aif:gap-3">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <span className="text-[13px] font-semibold leading-snug text-foreground" title={snapshot.phaseSource}>
-                {phaseNames[snapshot.phase]}
-              </span>
-              {snapshot.fixDefaults && (
-                <Hint text={`Fix: ${snapshot.fixDefaults.mode} · learning patch: ${snapshot.fixDefaults.patch ? 'включён' : 'выключен'} · настройки применяет aif-fix`}>
-                  <span
-                    aria-label={`Fix: ${snapshot.fixDefaults.mode}, learning patch: ${snapshot.fixDefaults.patch ? 'включён' : 'выключен'}`}
-                    className="inline-flex items-center gap-1 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground whitespace-nowrap"
-                  >
-                    Fix · {snapshot.fixDefaults.mode}{snapshot.fixDefaults.patch ? ' · patch' : ''}
-                    <span className="sr-only"> · learning patch: {snapshot.fixDefaults.patch ? 'включён' : 'выключен'}</span>
-                  </span>
-                </Hint>
-              )}
-            </div>
-            {snapshot.candidates.length > 0 && (
-              <div className="flex min-w-0 items-center gap-1.5">
-                <select
-                  aria-label="Выбранный план или change"
-                  value={snapshot.target?.path ?? target}
-                  onChange={e => { setTarget(e.target.value); setNewTask(false); setNotice(''); }}
-                  className="h-8 w-full @md/aif:w-auto @md/aif:max-w-[260px] cursor-pointer rounded-md border border-input bg-muted/30 px-2.5 text-xs font-medium text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  {!snapshot.target && <option value="">Выберите задачу</option>}
-                  {!showCompleted && snapshot.target && hiddenPlans.some(t => t.path === snapshot.target!.path) && (
-                    <option value={snapshot.target.path} hidden>{snapshot.target.title} · завершён</option>
-                  )}
-                  {visiblePlans.map(t => (
-                    <option key={t.path} value={t.path} title={t.path}>
-                      {t.title}{t.progress ? ` · ${t.progress.completed}/${t.progress.total}` : ''}{t.closed ? ' · закрыт' : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-          </div>
-          {hiddenPlans.length > 0 && (
-            <label htmlFor={`aif-show-completed-${threadId}`} className="flex w-fit cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-              <Checkbox id={`aif-show-completed-${threadId}`} checked={showCompleted} onCheckedChange={v => setShowCompleted(v === true)} />
-              Показать завершённые ({hiddenPlans.length})
-            </label>
-          )}
-          {usesBasicWorkflow(snapshot) && <p aria-label="Базовый workflow" className="m-0 text-xs text-muted-foreground">Без AI Factory доступен встроенный flow: исследование → Plan BB → выполнение → проверка → коммит. «Составить план» включает штатный режим Plan. Установка — отдельная кнопка.</p>}
-          {sessionBriefBlocked(snapshot) && <div aria-label="Блокировка SessionBrief"><Callout tone="error" role="status">SessionBrief: {snapshot.sessionBrief!.status.toUpperCase()} · из чата. Выполнение остановлено. Синхронизируйте выбранный change, затем пересоберите SessionBrief. Актуальность контекста проверяет владелец workflow.</Callout></div>}
-          {snapshot.chatPlan && !snapshot.target && <div aria-label="План из чата" className="flex flex-col gap-1">
-            <strong className="text-xs font-medium">{snapshot.chatPlan.title}</strong>
-            <p className="m-0 text-xs text-muted-foreground">{snapshot.chatPlan.accepted ? 'Выполнение плана запрошено' : 'План предложен · ожидает запуска'} · сообщение #{snapshot.chatPlan.seq}. Прогресс задач и результаты проверок не подтверждены.</p>
-          </div>}
-          {snapshot.target && (
-            <div className="flex flex-col gap-1.5">
-              {snapshot.candidates.length === 0 && <strong className="text-xs font-medium text-foreground">{snapshot.target.title}</strong>}
-              <Progress aria-label="Выполнение задач плана" value={tasks.length ? completed / tasks.length * 100 : 0} className="h-1 bg-muted" />
-              {(snapshot.target.verification?.verified || (snapshot.target.settings && Object.values(snapshot.target.settings).some(Boolean))) && (
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
-                  {snapshot.target.verification?.verified && <span title="Отметка владельца проверки в файле плана">План отмечен проверенным</span>}
-                  {snapshot.target.settings && Object.values(snapshot.target.settings).some(Boolean) && (
-                    <span aria-label="Настройки плана">
-                      Коммиты: <code>{snapshot.target.settings.commitStrategy ?? 'не указано'}</code> · Метод: <code>{snapshot.target.settings.methodology ?? 'не указан'}</code>
-                      {snapshot.target.settings.tddGranularity && <> · TDD: <code>{snapshot.target.settings.tddGranularity}</code></>}
+      {!delegation && (() => {
+        const showExpandedActions = !snapshot.configured || snapshot.profile === 'invalid' || sessionBriefBlocked(snapshot) || !snapshot.target;
+        const inlinePrimaryAction = mergeIsPrimary
+          ? null
+          : (nextActions.find(a => a.id === primaryId) ?? nextActions.find(a => a.available) ?? nextActions[0] ?? null);
+        const inlineVisibleNext = showExpandedActions
+          ? nextActions
+          : (inlinePrimaryAction ? [inlinePrimaryAction] : []);
+        const inlineOverflowActions = [
+          ...nextActions.filter(a => !inlineVisibleNext.includes(a)),
+          ...(showExpandedActions ? [] : maintenanceItems),
+        ];
+        const hasOverflowItems = inlineOverflowActions.length > 0 || hasPreparation || updates.length > 0 || Boolean(versionLabel);
+        return (
+          <div className="flex min-w-0 flex-col gap-2.5 px-3 py-2.5 @md/aif:px-3.5 @md/aif:py-3">
+            {invalidCallout}
+            {preparationSection}
+            <div className="flex flex-col gap-2 @md/aif:flex-row @md/aif:items-center @md/aif:justify-between @md/aif:gap-3">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <span className="text-[15px] font-semibold leading-snug text-foreground" title={snapshot.phaseSource}>
+                  {phaseNames[snapshot.phase]}
+                </span>
+                {snapshot.fixDefaults && (
+                  <Hint text={`Fix: ${snapshot.fixDefaults.mode} · learning patch: ${snapshot.fixDefaults.patch ? 'включён' : 'выключен'} · настройки применяет aif-fix`}>
+                    <span
+                      aria-label={`Fix: ${snapshot.fixDefaults.mode}, learning patch: ${snapshot.fixDefaults.patch ? 'включён' : 'выключен'}`}
+                      className="inline-flex items-center gap-1 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground whitespace-nowrap"
+                    >
+                      Fix · {snapshot.fixDefaults.mode}{snapshot.fixDefaults.patch ? ' · patch' : ''}
+                      <span className="sr-only"> · learning patch: {snapshot.fixDefaults.patch ? 'включён' : 'выключен'}</span>
                     </span>
-                  )}
+                  </Hint>
+                )}
+              </div>
+              {snapshot.candidates.length > 0 && (
+                <div className="flex min-w-0 items-center gap-1.5 rounded-lg border border-input bg-muted/25 pl-2 pr-1">
+                  <Icon name="FileText" className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <select
+                    aria-label="Выбранный план или change"
+                    value={snapshot.target?.path ?? target}
+                    onChange={e => { setTarget(e.target.value); setNewTask(false); setNotice(''); }}
+                    className="h-7 w-full @md/aif:w-auto @md/aif:max-w-[240px] cursor-pointer bg-transparent pr-1 text-xs font-medium text-foreground outline-none"
+                  >
+                    {!snapshot.target && <option value="">Выберите задачу</option>}
+                    {!showCompleted && snapshot.target && hiddenPlans.some(t => t.path === snapshot.target!.path) && (
+                      <option value={snapshot.target.path} hidden>{snapshot.target.title} · завершён</option>
+                    )}
+                    {visiblePlans.map(t => (
+                      <option key={t.path} value={t.path} title={t.path}>
+                        {t.title}{t.progress ? ` · ${t.progress.completed}/${t.progress.total}` : ''}{t.closed ? ' · закрыт' : ''}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               )}
             </div>
-          )}
-          {(snapshot.target || nextActions.length > 0 || handoffLaunchButton) && (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              {snapshot.target ? (
-                <button
+            {hiddenPlans.length > 0 && (
+              <label htmlFor={`aif-show-completed-${threadId}`} className="flex w-fit cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                <Checkbox id={`aif-show-completed-${threadId}`} checked={showCompleted} onCheckedChange={v => setShowCompleted(v === true)} />
+                Показать завершённые ({hiddenPlans.length})
+              </label>
+            )}
+            {usesBasicWorkflow(snapshot) && <p aria-label="Базовый workflow" className="m-0 text-xs text-muted-foreground">Без AI Factory доступен встроенный flow: исследование → Plan BB → выполнение → проверка → коммит. «Составить план» включает штатный режим Plan. Установка — отдельная кнопка.</p>}
+            {sessionBriefBlocked(snapshot) && <div aria-label="Блокировка SessionBrief"><Callout tone="error" role="status">SessionBrief: {snapshot.sessionBrief!.status.toUpperCase()} · из чата. Выполнение остановлено. Синхронизируйте выбранный change, затем пересоберите SessionBrief. Актуальность контекста проверяет владелец workflow.</Callout></div>}
+            {snapshot.chatPlan && !snapshot.target && <div aria-label="План из чата" className="flex flex-col gap-1">
+              <strong className="text-xs font-medium">{snapshot.chatPlan.title}</strong>
+              <p className="m-0 text-xs text-muted-foreground">{snapshot.chatPlan.accepted ? 'Выполнение плана запрошено' : 'План предложен · ожидает запуска'} · сообщение #{snapshot.chatPlan.seq}. Прогресс задач и результаты проверок не подтверждены.</p>
+            </div>}
+            {snapshot.target && (
+              <div className="flex flex-col gap-1">
+                {snapshot.candidates.length === 0 && <strong className="text-xs font-medium text-foreground">{snapshot.target.title}</strong>}
+                <Progress aria-label="Выполнение задач плана" value={tasks.length ? completed / tasks.length * 100 : 0} className="h-1 bg-muted" />
+              </div>
+            )}
+            {(snapshot.target || inlineVisibleNext.length > 0 || mergeToBaseButton || handoffLaunchButton || hasOverflowItems) && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {mergeIsPrimary && mergeToBaseButton}
+                  {inlineVisibleNext.map(renderAction)}
+                  {handoffLaunchButton}
+                  {!mergeIsPrimary && mergeToBaseButton}
+                  {hasOverflowItems && (
+                    <Hint text="Другие действия и настройки">
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant={inlineOverflowOpen ? 'secondary' : 'ghost'}
+                        aria-label="Другие действия AI Factory"
+                        aria-expanded={inlineOverflowOpen}
+                        onClick={() => setInlineOverflowOpen(v => !v)}
+                        className="size-8 text-muted-foreground hover:text-foreground"
+                      >
+                        <span aria-hidden="true" className="text-base leading-none tracking-widest">···</span>
+                      </Button>
+                    </Hint>
+                  )}
+                </div>
+                {snapshot.target && (
+                  <button
+                    type="button"
+                    aria-expanded={inlineTasksOpen}
+                    onClick={() => setInlineTasksOpen(v => !v)}
+                    className="ml-auto inline-flex cursor-pointer items-center gap-1 rounded text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <Icon name="ChevronRight" className={cn('size-3.5 shrink-0 transition-transform duration-200', inlineTasksOpen && 'rotate-90')} aria-hidden="true" />
+                    <span>Задачи плана · <span className="tabular-nums">{completed}/{tasks.length}</span></span>
+                  </button>
+                )}
+              </div>
+            )}
+            {showExpandedActions && maintenanceItems.length > 0 && (
+              <div className="aif-maintenance" role="group" aria-label="Обновление и настройка AI Factory">
+                {renderActions(maintenanceItems)}
+              </div>
+            )}
+            {inlineOverflowOpen && hasOverflowItems && (
+              <div role="group" aria-label="Дополнительные действия" className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border/70 bg-muted/30 p-2">
+                {inlineOverflowActions.map(renderAction)}
+                {hasPreparation && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={savingPreparation}
+                    aria-expanded={preparationVisible}
+                    aria-controls={preparationId}
+                    onClick={() => void togglePreparation(!preparationVisible)}
+                  >
+                    <Icon name="ListTodo" className="size-3.5" aria-hidden="true" />
+                    {preparationVisible ? 'Скрыть подготовку проекта' : 'Подготовка проекта'}
+                  </Button>
+                )}
+                <Button
                   type="button"
-                  aria-expanded={inlineTasksOpen}
-                  onClick={() => setInlineTasksOpen(v => !v)}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded text-xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+                  size="sm"
+                  variant="outline"
+                  aria-expanded={updatesOpen}
+                  aria-controls={updatesId}
+                  onClick={toggleUpdatesDetails}
                 >
-                  <Icon name="ChevronRight" className={cn('size-3.5 shrink-0 transition-transform duration-200', inlineTasksOpen && 'rotate-90')} aria-hidden="true" />
-                  <span>Задачи плана · <span className="tabular-nums">{completed}/{tasks.length}</span></span>
-                </button>
-              ) : <span />}
-              {(nextActions.length > 0 || handoffLaunchButton) && <div className="ml-auto">{renderActions(nextActions, handoffLaunchButton)}</div>}
-            </div>
-          )}
-          {snapshot.target && inlineTasksOpen && (
-            <div className="-mx-3 mt-0.5 border-t border-border bg-muted/30 px-3 py-2.5 @md/aif:-mx-3.5 @md/aif:px-3.5">
-              {taskChecklist}
-            </div>
-          )}
-          {newResearch && <div role="group" aria-label="Новая задача">{renderActions([researchAction!])}</div>}
-          {researchForm}
-          {scoutForm}
-          {maintenanceItems.length > 0 && <div className="aif-maintenance" role="group" aria-label="Обновление и настройка AI Factory">{renderActions(maintenanceItems)}</div>}
-          {!hasPreparation && snapshot.actions.some(a => contextSetupInDetails(snapshot, a.id)) && <Disclosure className="aif-context-setup" summary="Настройка контекста проекта">
-            <p className="m-0 text-xs text-muted-foreground">Выполнение плана уже начато. Настройка контекста запускается отдельно и не продолжает выбранный план.</p>
-            {renderActions(snapshot.actions.filter(a => contextSetupInDetails(snapshot, a.id)))}
-          </Disclosure>}
-        </div>
-      )}
+                  <Icon name="PackageReceive" className="size-3.5" aria-hidden="true" />
+                  Версии и обновления
+                </Button>
+              </div>
+            )}
+            {snapshot.target && inlineTasksOpen && (
+              <div className="-mx-3 mt-0.5 flex flex-col gap-2 border-t border-border bg-muted/30 px-3 py-2.5 @md/aif:-mx-3.5 @md/aif:px-3.5">
+                {(snapshot.target.verification?.verified || (snapshot.target.settings && Object.values(snapshot.target.settings).some(Boolean))) && (
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+                    {snapshot.target.verification?.verified && <span title="Отметка владельца проверки в файле плана">План отмечен проверенным</span>}
+                    {snapshot.target.settings && Object.values(snapshot.target.settings).some(Boolean) && (
+                      <span aria-label="Настройки плана">
+                        Коммиты: <code>{snapshot.target.settings.commitStrategy ?? 'не указано'}</code> · Метод: <code>{snapshot.target.settings.methodology ?? 'не указан'}</code>
+                        {snapshot.target.settings.tddGranularity && <> · TDD: <code>{snapshot.target.settings.tddGranularity}</code></>}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {taskChecklist}
+              </div>
+            )}
+            {newResearch && <div role="group" aria-label="Новая задача">{renderActions([researchAction!])}</div>}
+            {researchForm}
+            {scoutForm}
+            {!hasPreparation && snapshot.actions.some(a => contextSetupInDetails(snapshot, a.id)) && <Disclosure className="aif-context-setup" summary="Настройка контекста проекта">
+              <p className="m-0 text-xs text-muted-foreground">Выполнение плана уже начато. Настройка контекста запускается отдельно и не продолжает выбранный план.</p>
+              {renderActions(snapshot.actions.filter(a => contextSetupInDetails(snapshot, a.id)))}
+            </Disclosure>}
+          </div>
+        );
+      })()}
 
       {(!delegation || view === 'nav') && snapshot.configured && <WorkingSection threadId={threadId} compactInline={!delegation} />}
 
       {delegation && view === 'nav' && snapshot.configured && <CheckerToggleSection threadId={threadId} />}
 
-      {(!delegation || view === 'nav') && snapshot.checks.length > 0 &&
-        <CheckPanel checks={snapshot.checks} actions={snapshot.actions} renderAction={renderAction}
-          openReport={openFile ? path => { if (!openFile(path)) setError('Просмотр файла недоступен в этой поверхности.'); } : undefined} />}
+      {(!delegation || view === 'nav') && (
+        !delegation && snapshot.configured ? (
+          <InlineChecksWithCompleted
+            threadId={threadId}
+            checks={snapshot.checks}
+            actions={snapshot.actions}
+            renderAction={renderAction}
+            openReport={openFile ? path => { if (!openFile(path)) setError('Просмотр файла недоступен в этой поверхности.'); } : undefined}
+          />
+        ) : snapshot.checks.length > 0 ? (
+          <CheckPanel
+            checks={snapshot.checks}
+            actions={snapshot.actions}
+            renderAction={renderAction}
+            embedded={!delegation}
+            openReport={openFile ? path => { if (!openFile(path)) setError('Просмотр файла недоступен в этой поверхности.'); } : undefined}
+          />
+        ) : null
+      )}
 
       {(() => {
         const versionsDetailsBody = <>
@@ -1038,15 +1535,26 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
             </Section>
           </>}
 
-          {!delegation && <details id={updatesId} ref={updatesDetails} className="aif-details group border-t border-border px-3 py-1.5 text-xs @md/aif:px-3.5" onToggle={event => setUpdatesOpen(event.currentTarget.open)}>
-            <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-              <Icon name="ChevronRight" className="size-3.5 shrink-0 transition-transform duration-200 group-open:rotate-90" aria-hidden="true" />
-              <span>Версии и расширения{snapshot.extensions.length ? ` · ${snapshot.extensions.length}` : ''}</span>
-            </summary>
-            <div className="mt-2.5 flex flex-col gap-3 pb-1">
-              {versionsDetailsBody}
-            </div>
-          </details>}
+          {!delegation && updatesOpen && (
+            <section id={updatesId} aria-label="Версии и расширения" className="border-t border-border bg-muted/20 px-3 py-2.5 text-xs @md/aif:px-3.5">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <strong className="text-xs font-semibold text-foreground">
+                  Версии и расширения{snapshot.extensions.length ? ` · ${snapshot.extensions.length}` : ''}
+                </strong>
+                <button
+                  type="button"
+                  aria-label="Скрыть версии и расширения"
+                  onClick={() => setUpdatesOpen(false)}
+                  className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <Icon name="X" className="size-3.5" aria-hidden="true" />
+                </button>
+              </div>
+              <div className="flex flex-col gap-3">
+                {versionsDetailsBody}
+              </div>
+            </section>
+          )}
         </>;
       })()}
       {snapshot.diagnostics.length > 0 && (delegation
@@ -1056,16 +1564,18 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         : <Disclosure className="border-t border-border px-3 py-1.5 text-xs @md/aif:px-3.5" summary={<span className="text-xs font-medium text-muted-foreground">{`Примечания · ${snapshot.diagnostics.length}`}</span>}>
             <ul className="m-0 flex list-none flex-col gap-2 p-0 text-xs text-muted-foreground">{snapshot.diagnostics.map((d, i) => <li key={i}>{d}</li>)}</ul>
           </Disclosure>)}
-      <footer className="aif-footer">
-        <span className="aif-footer-source">
-          <Icon name="Clock" className="aif-button-icon" aria-hidden="true" />
-          <span>{snapshot.cache?.source === 'saved' ? 'Сохранённые данные' : snapshot.cache?.source === 'memory' ? 'Данные из кэша' : 'Локальный статус'}</span>
-          <time dateTime={snapshot.collectedAt}>{new Date(snapshot.collectedAt).toLocaleTimeString()}</time>
-        </span>
-        {snapshot.cache?.refreshing && <span>Обновляются в фоне…</span>}
-        {snapshot.cache?.refreshError && <span>Обновление не удалось. Нажмите ↻ для повторного чтения.</span>}
-        {busy && <span>{snapshot.pendingConfirmation || snapshot.pendingQuestions ? 'Действия доступны после ответа пользователя' : 'Действия доступны после завершения работы'}</span>}
-      </footer>
+      {(delegation || snapshot.cache?.refreshing || snapshot.cache?.refreshError || busy) && (
+        <footer className="aif-footer">
+          <span className="aif-footer-source">
+            <Icon name="Clock" className="aif-button-icon" aria-hidden="true" />
+            <span>{snapshot.cache?.source === 'saved' ? 'Сохранённые данные' : snapshot.cache?.source === 'memory' ? 'Данные из кэша' : 'Локальный статус'}</span>
+            <time dateTime={snapshot.collectedAt}>{new Date(snapshot.collectedAt).toLocaleTimeString()}</time>
+          </span>
+          {snapshot.cache?.refreshing && <span>Обновляются в фоне…</span>}
+          {snapshot.cache?.refreshError && <span>Обновление не удалось. Нажмите ↻ для повторного чтения.</span>}
+          {busy && <span>{snapshot.pendingConfirmation || snapshot.pendingQuestions ? 'Действия доступны после ответа пользователя' : 'Действия доступны после завершения работы'}</span>}
+        </footer>
+      )}
     </>}
   </section>;
 }
@@ -3332,15 +3842,123 @@ function WorkingSection({ threadId, compactInline = false }: { threadId: string;
       : <span className="text-[11px] text-muted-foreground">активных нет</span>;
 
   if (compactInline) {
+    if (activeChildren.length === 0) return null;
     return <section aria-label="В работе" className="border-t border-border px-3 py-2.5 @md/aif:px-3.5">
       <div className="mb-1.5 flex items-center justify-between gap-2">
         <h3 className="m-0 text-xs font-medium text-muted-foreground">В работе</h3>
         {aside}
       </div>
-      {content}
+      <ul className="m-0 flex list-none flex-col divide-y divide-border p-0">
+        {activeChildren.map(c => renderRow(c, false))}
+      </ul>
     </section>;
   }
   return <Section label="В работе" title="В работе" aside={aside}>{content}</Section>;
+}
+
+/** Inline card bottom bar uniting CheckPanel (blockers + 2x3 optional checks) with completed sub-worker tasks. */
+function InlineChecksWithCompleted({
+  threadId,
+  checks,
+  actions,
+  renderAction,
+  openReport,
+}: {
+  threadId: string;
+  checks: Snapshot['checks'];
+  actions: Action[];
+  renderAction: (action: Action) => ReactNode;
+  openReport?: (path: string) => void;
+}) {
+  const navigate = useBbNavigate();
+  const { view } = useDelegationView(threadId);
+  const [doneOpen, setDoneOpen] = useState(false);
+  const [showAllDone, setShowAllDone] = useState(false);
+
+  const doneChildren = (view?.children ?? [])
+    .filter(c => c.status === 'idle')
+    .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+
+  if (checks.length === 0 && doneChildren.length === 0) return null;
+
+  const providerName = (id: string | null) => view?.providers.find(p => p.id === id)?.name ?? id;
+  const visibleDone = showAllDone ? doneChildren : doneChildren.slice(0, RECENT_DONE_WORKERS);
+  const remainingDone = doneChildren.length - visibleDone.length;
+
+  const completedSummary = doneChildren.length > 0 ? (
+    <button
+      type="button"
+      aria-expanded={doneOpen}
+      onClick={() => setDoneOpen(v => !v)}
+      className="inline-flex cursor-pointer items-center gap-1 rounded text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+    >
+      <Icon name="Clock" className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+      <span>Завершённые задачи · <span className="tabular-nums">{doneChildren.length}</span></span>
+      <Icon
+        name="ChevronRight"
+        className={cn('size-3 shrink-0 transition-transform duration-200', doneOpen && 'rotate-90')}
+        aria-hidden="true"
+      />
+    </button>
+  ) : undefined;
+
+  const completedExpandedContent = doneOpen && doneChildren.length > 0 ? (
+    <div className="mt-2 rounded-lg border border-border/70 bg-card px-2.5 py-1">
+      <ul className="m-0 flex list-none flex-col divide-y divide-border p-0">
+        {visibleDone.map(c => {
+          const st = childStatus[c.status] ?? { label: c.status, tone: 'idle' as const };
+          const meta = [providerName(c.providerId), c.execution?.model, st.label].filter(Boolean).join(' · ');
+          return (
+            <li key={c.id} className="grid min-h-9 grid-cols-[8px_minmax(0,1fr)_auto] items-center gap-2 py-1.5">
+              <StatusDot tone={st.tone} />
+              <span className="min-w-0">
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate text-xs text-foreground/85">{c.title || 'Без названия'}</span>
+                  {c.worktree && <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px] font-normal">ветка</Badge>}
+                </span>
+                <span className="block truncate text-[11px] text-muted-foreground">{meta}</span>
+              </span>
+              <Hint text="Открыть тред" direct>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label={`Открыть: ${c.title || 'Без названия'}`}
+                  className="size-7 shrink-0 p-0 text-muted-foreground hover:text-foreground"
+                  onClick={() => navigate.toThread(c.id, { split: true })}
+                >
+                  <Icon name="ExternalLink" className="size-3.5" aria-hidden="true" />
+                </Button>
+              </Hint>
+            </li>
+          );
+        })}
+      </ul>
+      {doneChildren.length > RECENT_DONE_WORKERS && (
+        <div className="mt-1 border-t border-border pt-1.5 pb-0.5 text-center">
+          <button
+            type="button"
+            onClick={() => setShowAllDone(v => !v)}
+            className="cursor-pointer text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            {remainingDone > 0 ? `Показать ещё ${remainingDone}` : `Свернуть до последних ${RECENT_DONE_WORKERS}`}
+          </button>
+        </div>
+      )}
+    </div>
+  ) : undefined;
+
+  return (
+    <CheckPanel
+      checks={checks}
+      actions={actions}
+      renderAction={renderAction}
+      openReport={openReport}
+      completedSummary={completedSummary}
+      completedExpandedContent={completedExpandedContent}
+      embedded
+    />
+  );
 }
 
 /** Quick toggle on Navigation for configured independent checker roles (/aif-verify, /aif-review); flips only the server flag without clearing the saved model. */
@@ -4573,12 +5191,6 @@ const manualReviewReasonLabels: Record<'new_blockers_after_rework' | 'malformed_
   max_iterations: 'Достигнут лимит итераций автоматического ревью.',
 };
 
-const reviewFindingSourceLabels: Record<'code_review' | 'security_audit' | 'review_gate', string> = {
-  code_review: 'Ревью кода',
-  security_audit: 'Аудит безопасности',
-  review_gate: 'Review Gate',
-};
-
 function formatWorkerChipPresentation(
   chip: HandoffWorkerChip,
   index: number,
@@ -4723,7 +5335,14 @@ function HandoffOriginBeaconCard({
     : commitInProgress
       ? 'Handoff создаёт коммит…'
       : link.needsAttention
-        ? `Handoff ждёт решения · ${link.attentionReason ?? stageLabel}`
+        ? (() => {
+            const baseReason = link.attentionReason ?? stageLabel;
+            const countSuffix =
+              link.blockingCount > 0 && !/\(\d+/.test(baseReason) && !/\d+\s+замечан/i.test(baseReason)
+                ? ` (${link.blockingCount} ${pluralRu(link.blockingCount, 'замечание', 'замечания', 'замечаний')})`
+                : '';
+            return `Handoff ждёт решения · ${baseReason}${countSuffix}`;
+          })()
         : isFinished
           ? (link.verifyOnly ? `Handoff проверил план · ${stageLabel}` : `Handoff завершил план · ${stageLabel}`)
           : isStopped
@@ -4738,13 +5357,13 @@ function HandoffOriginBeaconCard({
       ? 'Открыть отчёт'
       : 'Открыть рядом';
 
-  const borderClass = link.needsAttention
-    ? 'border-amber-500/45'
+  const cardSurfaceClass = link.needsAttention
+    ? 'border-amber-500/45 bg-amber-500/5'
     : isFinished
-      ? 'border-emerald-500/40'
+      ? 'border-emerald-500/40 bg-card'
       : isStopped || link.stopping
-        ? 'border-border'
-        : 'border-primary/25';
+        ? 'border-border bg-card'
+        : 'border-primary/25 bg-card';
 
   const iconBg = link.needsAttention
     ? '#D97706'
@@ -4757,6 +5376,11 @@ function HandoffOriginBeaconCard({
   const showImport = link.canImportSummary && (!link.needsAttention || Boolean(link.summary?.trim()));
   const importIsPrimary = showImport && !link.needsAttention && !link.importedAt;
   const wrapBtn = 'h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left';
+  const metaSummary = [
+    link.planTitle,
+    link.checklistProgress ? `${link.checklistProgress.completed}/${link.checklistProgress.total}` : null,
+    link.branchName ? `ветка ${link.branchName}` : null,
+  ].filter(Boolean).join(' · ');
 
   async function importSummary() {
     await lock.runLocked('handoff-import-summary', async () => {
@@ -4778,27 +5402,27 @@ function HandoffOriginBeaconCard({
     <section
       aria-label="Связанный запуск Handoff"
       aria-live="polite"
-      className={cn('flex min-w-0 flex-col gap-1.5 rounded-xl border bg-card px-3 py-2 text-sm shadow-xs', borderClass)}
+      className={cn('flex min-w-0 flex-col gap-1.5 rounded-xl border px-3.5 py-2.5 text-sm shadow-xs', cardSurfaceClass)}
     >
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
           <span
-            className="grid size-5 shrink-0 place-items-center rounded-md text-white"
+            className="grid size-8 shrink-0 place-items-center rounded-lg text-white"
             style={{ background: iconBg }}
           >
-            <HandoffIcon className="size-3" />
+            <HandoffIcon className="size-4" />
           </span>
-          <div className="flex min-w-0 flex-1 flex-col">
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="flex min-w-0 items-center gap-1.5">
               {(isRunning || commitInProgress) && (
                 <span className="inline-block size-1.5 shrink-0 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" aria-hidden="true" />
               )}
-              <strong className="truncate text-xs font-semibold leading-snug text-foreground" title={headline}>
+              <strong className="truncate text-[13px] font-semibold leading-snug text-foreground" title={headline}>
                 {headline}
               </strong>
             </span>
             <span className="truncate text-[11px] text-muted-foreground" title={link.planPath}>
-              {link.planTitle}{link.branchName ? ` · ${link.branchName}` : ''}
+              {metaSummary}
             </span>
           </div>
         </div>
@@ -4828,7 +5452,11 @@ function HandoffOriginBeaconCard({
             onClick={() => navigate.toThread(link.handoffThreadId, { split: true })}
           >
             {openLabel}
-            <Icon name="ExternalLink" className="ml-1 size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+            <Icon
+              name="ExternalLink"
+              className={cn('ml-1 size-3 shrink-0', link.needsAttention ? 'opacity-85' : 'text-muted-foreground')}
+              aria-hidden="true"
+            />
           </Button>
           {canDismiss && (
             <button
@@ -4866,6 +5494,10 @@ function HandoffRunCard() {
   const [pendingRoleSelection, setPendingRoleSelection] = useState<HandoffSelection | null | undefined>(undefined);
   const [retryNowMs, setRetryNowMs] = useState(() => Date.now());
   const [dismissedRunKey, setDismissedRunKey] = useState<string | null>(null);
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  const [runMetaOpen, setRunMetaOpen] = useState(false);
+  const [expandedCoderGroups, setExpandedCoderGroups] = useState<Record<string, boolean>>({});
+  const [mergeNotice, setMergeNotice] = useState('');
   const [error, setError] = useState('');
   const prevNeedsDecisionRef = useRef(false);
   const countdownRefetchedRef = useRef<string | null>(null);
@@ -4907,6 +5539,10 @@ function HandoffRunCard() {
     setRolePickerOpen(false);
     setPendingRoleSelection(undefined);
     setDismissedRunKey(null);
+    setTimelineOpen(false);
+    setRunMetaOpen(false);
+    setExpandedCoderGroups({});
+    setMergeNotice('');
     setError('');
     prevNeedsDecisionRef.current = false;
     countdownRefetchedRef.current = null;
@@ -5079,7 +5715,7 @@ function HandoffRunCard() {
           : { label: 'План готов · ждёт решения', tone: 'accent', pulse: false };
       case 'review':
         return run.manualReview?.required
-          ? { label: 'Нужно ревью', tone: 'accent', pulse: false }
+          ? { label: 'Ждёт решения', tone: 'warning', pulse: false }
           : { label: `Работает в фоне · Review ${run.reviewIterationCount}/${run.maxReviewIterations}`, tone: 'live', pulse: true };
       case 'verify':
         return run.verifyFixAttempt > 0
@@ -5215,6 +5851,12 @@ function HandoffRunCard() {
     });
   }
 
+  const isReviewAttention = Boolean(
+    run && run.status === 'review' && run.manualReview?.required && !run.stopping && !isPausedStage,
+  );
+  const isAmberCard = Boolean(
+    isReviewAttention || (run && (run.status === 'blocked_external' || isPausedStage || commitFailed)),
+  );
   const canStopRun = Boolean(
     run &&
     !run.stopping &&
@@ -5222,18 +5864,106 @@ function HandoffRunCard() {
     run.status !== 'stopped' &&
     (run.status !== 'done' || commitInProgress),
   );
-  const showFooterStop = canStopRun && (run?.status !== 'blocked_external' || recoveryFixRunning || !blockGuidance);
+  const showHeaderStop = canStopRun && isRunningInBg;
+  const showFooterStop = canStopRun && !showHeaderStop && !isReviewAttention && (run?.status !== 'blocked_external' || recoveryFixRunning || !blockGuidance);
+
+  const canHandoffMerge = Boolean(
+    run &&
+    !run.stopping &&
+    (run.status === 'verified' || (run.status === 'done' && !commitInProgress)) &&
+    run.branchName &&
+    run.baseBranch &&
+    run.branchName !== run.baseBranch &&
+    (run.aheadOfBase ?? 0) > 0,
+  );
+
+  async function triggerHandoffMerge() {
+    if (!run || !run.branchName || !run.baseBranch) return;
+    await lock.runLocked('handoff_merge_to_base', async () => {
+      setError('');
+      setMergeNotice('');
+      try {
+        const res = await rpc.call('mergeToBase', cleanRpcObject({
+          threadId,
+          sourceBranch: run.branchName!,
+          baseBranch: run.baseBranch!,
+          push: true,
+        }));
+        if (!res.ok) {
+          setError(res.error || `Не удалось слить ${run.branchName} в ${run.baseBranch}.`);
+        } else if (res.alreadyUpToDate) {
+          const msg = res.pushed
+            ? `Ветка ${run.baseBranch} уже актуальна и отправлена на origin.`
+            : `Ветка ${run.branchName} уже слита в ${run.baseBranch}.`;
+          setMergeNotice(msg);
+          toast.success(msg);
+        } else if (res.pushed) {
+          const shaPart = res.mergeCommitSha ? ` (${res.mergeCommitSha.slice(0, 7)})` : '';
+          const checkoutPart = res.checkedOutBaseBranch ? ` · текущая ветка теперь ${run.baseBranch}` : '';
+          const msg = `Ветка ${run.branchName} слита в ${run.baseBranch}${shaPart} и отправлена на origin${checkoutPart}.`;
+          setMergeNotice(msg);
+          toast.success(msg);
+        } else {
+          const checkoutPart = res.checkedOutBaseBranch ? ` (текущая ветка теперь ${run.baseBranch})` : '';
+          const msg = `Слито локально в ${run.baseBranch}${checkoutPart}, но push не удался: ${res.pushError || 'проверьте доступ к origin'}`;
+          setError(msg);
+          toast.error(msg);
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        await Promise.all([statusQuery.refetch(), modeQuery.refetch()]);
+      }
+    });
+  }
+
+  const totalStepsCount = run ? run.completedSources.length + run.activeWorkers.length : 0;
+  const elapsedLabel = (() => {
+    if (!run) return null;
+    const earliest = run.startedAt
+      ?? [...run.completedSources, ...run.activeWorkers].reduce<number | null>((min, w) => {
+        if (w.startedAt == null) return min;
+        return min === null ? w.startedAt : Math.min(min, w.startedAt);
+      }, null);
+    if (earliest == null) return null;
+    const isTerminal = run.status === 'verified' || run.status === 'stopped';
+    const endMs = isTerminal
+      ? [...run.completedSources].reduce<number | null>((max, w) => {
+          if (w.endedAt == null) return max;
+          return max === null ? w.endedAt : Math.max(max, w.endedAt);
+        }, null) ?? retryNowMs
+      : retryNowMs;
+    return formatElapsedDuration(earliest, endMs);
+  })();
+
+  const progressPct = (() => {
+    if (!run) return null;
+    if (run.checklistProgress && run.checklistProgress.total > 0 && run.status === 'implementing') {
+      return Math.min(100, Math.max(0, (run.checklistProgress.completed / run.checklistProgress.total) * 100));
+    }
+    if (isRunningInBg && pipeline && pipeline.steps.length > 1) {
+      return Math.min(100, Math.max(8, ((pipeline.activeIndex + 0.5) / pipeline.steps.length) * 100));
+    }
+    return null;
+  })();
 
   return (
     <section
       aria-label="Run Handoff"
-      className={cn('flex min-w-0 flex-col rounded-xl border border-primary/25 bg-card text-sm shadow-xs', compact ? 'gap-1.5 px-2.5 py-1.5' : 'gap-1.5 px-3 py-2.5')}
+      className={cn(
+        'flex min-w-0 flex-col rounded-xl border bg-card text-sm shadow-xs',
+        isAmberCard ? 'border-amber-500/45' : 'border-primary/25',
+        compact ? 'gap-1.5 px-2.5 py-2' : 'gap-2 px-3.5 py-2.5',
+      )}
       aria-live="polite"
     >
       <div className="flex min-w-0 items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="grid size-5 shrink-0 place-items-center rounded-md text-white" style={{ background: '#8B2D8B' }}>
-            <HandoffIcon className="size-3" />
+          <span
+            className="grid size-6 shrink-0 place-items-center rounded-md text-white"
+            style={{ background: isAmberCard ? '#D97706' : '#8B2D8B' }}
+          >
+            <HandoffIcon className="size-3.5" />
           </span>
           <strong
             className="truncate text-[13px] font-semibold leading-snug text-foreground"
@@ -5241,30 +5971,49 @@ function HandoffRunCard() {
           >
             {stageLabel ? 'Handoff · ' + stageLabel : 'Handoff'}
           </strong>
+          {!compact && run && (
+            run.status === 'review' ? (
+              <span className="shrink-0 rounded-full border border-border/80 bg-muted/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
+                Раунд {Math.max(1, run.reviewIterationCount)}/{run.maxReviewIterations}
+              </span>
+            ) : (
+              <span className="shrink-0 rounded-full border border-border/80 bg-muted/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                {run.plannerMode === 'fast' ? 'Lite' : 'Full'} · {run.autoMode ? 'Авто' : 'По шагам'}
+              </span>
+            )
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
-          {!compact && run && ['verify', 'review'].includes(run.status) && (
-            <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
-              Verify {run.verifyFixAttempt}/{run.verifyMaxFixAttempts} · Review {run.reviewIterationCount}/{run.maxReviewIterations}
-            </span>
-          )}
           {statusPill && (
             <span
               title={statusPill.label}
               className={cn(
-                'inline-flex min-w-0 max-w-[55vw] items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums sm:max-w-none',
+                'inline-flex min-w-0 max-w-[55vw] items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium tabular-nums sm:max-w-none',
                 statusPill.tone === 'live'
                   ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'
                   : statusPill.tone === 'warning'
-                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
+                    ? 'border border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-400'
                     : statusPill.tone === 'accent'
                       ? 'bg-primary/15 text-primary'
                       : 'bg-muted text-muted-foreground',
               )}
             >
               {statusPill.pulse && <span className="inline-block size-1.5 shrink-0 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" aria-hidden="true" />}
+              {isReviewAttention && <Icon name="AlertTriangle" className="size-3 shrink-0" aria-hidden="true" />}
               <span className="truncate">{statusPill.label}</span>
             </span>
+          )}
+          {showHeaderStop && (
+            <button
+              type="button"
+              aria-label="Остановить Handoff"
+              disabled={lock.busy || run?.stopping}
+              onClick={() => void triggerStopHandoff()}
+              className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+            >
+              <span aria-hidden="true" className="inline-block size-2 rounded-[2px] border border-current" />
+              <span>Стоп</span>
+            </button>
           )}
           <button
             type="button"
@@ -5377,35 +6126,49 @@ function HandoffRunCard() {
                   {pipeline.steps.map((step, i) => {
                     const done = pipeline.allDone || i < pipeline.activeIndex;
                     const activeStep = !pipeline.allDone && i === pipeline.activeIndex;
+                    const stepSuffix =
+                      step.id === 'implement' && run.checklistProgress && run.checklistProgress.total > 0 && (activeStep || done)
+                        ? ` · ${run.checklistProgress.completed}/${run.checklistProgress.total}`
+                        : step.id === 'review' && activeStep && isReviewAttention && (run.manualReview?.blockingFindings.length ?? 0) > 0
+                          ? ` · ${run.manualReview!.blockingFindings.length}`
+                          : '';
+                    const isAmberStep = activeStep && (isReviewAttention || run.status === 'blocked_external' || isPausedStage || commitFailed);
                     return (
                       <li
                         key={step.id}
                         aria-current={activeStep ? 'step' : undefined}
                         className="inline-flex shrink-0 items-center gap-1"
                       >
-                        {i > 0 && <span className="text-muted-foreground/40 select-none" aria-hidden="true">→</span>}
+                        {i > 0 && <span className="text-muted-foreground/45 select-none" aria-hidden="true">›</span>}
                         <span
                           className={cn(
-                            'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 leading-tight',
+                            'inline-flex items-center gap-1 rounded-full px-2 py-0.5 leading-tight tabular-nums',
                             activeStep
-                              ? run.status === 'blocked_external' || isPausedStage || commitFailed
-                                ? 'bg-amber-500/15 font-medium text-amber-700 dark:text-amber-400'
+                              ? isAmberStep
+                                ? 'border border-amber-500/40 bg-amber-500/12 font-semibold text-amber-700 dark:text-amber-400'
                                 : run.status === 'stopped'
                                   ? 'bg-muted font-medium text-muted-foreground'
-                                  : 'bg-primary/15 font-medium text-primary'
+                                  : 'border border-primary/25 bg-primary/12 font-semibold text-primary'
                               : done
                                 ? 'text-muted-foreground'
                                 : 'text-muted-foreground/50',
                           )}
                         >
-                          {done && <span aria-hidden="true">✓</span>}
-                          {activeStep && isRunningInBg && <span className="inline-block size-1.5 animate-pulse rounded-full bg-primary motion-reduce:animate-none" aria-hidden="true" />}
-                          <span>{step.label}</span>
+                          {done && <span className="text-emerald-600 dark:text-emerald-400" aria-hidden="true">✓</span>}
+                          {activeStep && isAmberStep && <Icon name="AlertTriangle" className="size-3 shrink-0" aria-hidden="true" />}
+                          {activeStep && !isAmberStep && isRunningInBg && (
+                            <span className="inline-block size-1.5 animate-pulse rounded-full bg-primary motion-reduce:animate-none" aria-hidden="true" />
+                          )}
+                          <span>{step.label}{stepSuffix}</span>
                         </span>
                       </li>
                     );
                   })}
                 </ol>
+              )}
+
+              {progressPct !== null && (
+                <Progress aria-label="Прогресс Handoff" value={progressPct} className="h-1 bg-muted" />
               )}
 
               {run.stopping && (
@@ -5473,53 +6236,71 @@ function HandoffRunCard() {
                 </div>
               )}
 
-              {run.activeWorkers.length > 0 && (() => {
-                const activeColumns = groupWorkerChipsIntoColumns(run.activeWorkers);
-                return (
-                  <ol aria-label="Активные исполнители" className="m-0 flex list-none flex-wrap items-center gap-1.5 p-0">
-                    {activeColumns.map((col, colIdx) => (
-                      <Fragment key={`active-col:${col[0]?.attemptId ?? colIdx}`}>
-                        {colIdx > 0 && <span className="text-[11px] text-muted-foreground/45 select-none" aria-hidden="true">→</span>}
-                        <li className="flex min-w-0 max-w-full flex-col gap-1">
-                          {col.map((w) => {
-                            const flatIndex = run.activeWorkers.indexOf(w);
-                            const { label, title } = formatWorkerChipPresentation(w, flatIndex, run.activeWorkers);
-                            const dotClass = w.reason
-                              ? 'bg-amber-500'
-                              : 'animate-pulse bg-emerald-500 motion-reduce:animate-none';
-                            return w.threadId ? (
-                              <button
-                                key={w.attemptId}
-                                type="button"
-                                title={title}
-                                onClick={() => navigate.toThread(w.threadId!, { split: true })}
-                                className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border/80 bg-muted/50 px-2 py-1 text-left text-xs text-foreground transition-colors hover:bg-muted"
-                              >
-                                <span className={cn('inline-block size-1.5 shrink-0 rounded-full', dotClass)} aria-hidden="true" />
-                                <span className="truncate font-medium" title={label}>{label}</span>
-                                {w.reason && (
-                                  <span className="truncate text-muted-foreground" title={w.reason}>· {w.reason}</span>
-                                )}
-                                <Icon name="ExternalLink" className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                              </button>
-                            ) : (
-                              <span
-                                key={w.attemptId}
-                                title={title}
-                                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/60 bg-muted/40 px-2 py-1 text-xs text-muted-foreground"
-                              >
-                                <span className={cn('inline-block size-1.5 shrink-0 rounded-full', dotClass)} aria-hidden="true" />
-                                <span className="truncate" title={label}>{label}</span>
-                                {w.reason && <span className="truncate" title={w.reason}>· {w.reason}</span>}
+              {run.activeWorkers.length > 0 && (
+                <ol
+                  aria-label="Активные исполнители"
+                  className="m-0 flex list-none flex-col divide-y divide-border/70 overflow-hidden rounded-lg border border-border/80 bg-background/60 p-0"
+                >
+                  {run.activeWorkers.map((w, flatIndex) => {
+                    const { label, title } = formatWorkerChipPresentation(w, flatIndex, run.activeWorkers);
+                    const modelDisplay = resolveWorkerModelDisplay(w);
+                    const hasBranch = Boolean(w.worktree || w.stage === 'coder-worker');
+                    const dotClass = w.reason
+                      ? 'bg-amber-500'
+                      : 'animate-pulse bg-emerald-500 motion-reduce:animate-none';
+                    const rowInner = (
+                      <>
+                        <span className={cn('mt-1.5 inline-block size-2 shrink-0 self-start rounded-full', dotClass)} aria-hidden="true" />
+                        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span className="truncate text-xs font-semibold text-foreground" title={label}>{label}</span>
+                            {hasBranch && (
+                              <span className="shrink-0 rounded border border-border/80 bg-muted/50 px-1.5 py-0 text-[10px] font-normal text-muted-foreground">
+                                ветка
                               </span>
-                            );
-                          })}
-                        </li>
-                      </Fragment>
-                    ))}
-                  </ol>
-                );
-              })()}
+                            )}
+                            {w.reason && (
+                              <span className="truncate text-[11px] font-normal text-muted-foreground" title={w.reason}>· {w.reason}</span>
+                            )}
+                          </span>
+                          {modelDisplay && (
+                            <span className="inline-flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+                              <ProviderIcon
+                                providerKind="agent"
+                                provider={modelDisplay.providerIcon}
+                                className="size-3.5 shrink-0"
+                                aria-hidden
+                              />
+                              <span className="truncate font-medium text-foreground/80">{modelDisplay.modelLabel}</span>
+                            </span>
+                          )}
+                        </span>
+                        {w.threadId && (
+                          <Icon name="ExternalLink" className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                        )}
+                      </>
+                    );
+                    return (
+                      <li key={w.attemptId} className="min-w-0">
+                        {w.threadId ? (
+                          <button
+                            type="button"
+                            title={title}
+                            onClick={() => navigate.toThread(w.threadId!, { split: true })}
+                            className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-muted/50 outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                          >
+                            {rowInner}
+                          </button>
+                        ) : (
+                          <div title={title} className="flex w-full items-center gap-2.5 px-3 py-2">
+                            {rowInner}
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ol>
+              )}
 
               {run.status === 'plan_ready' && !run.autoMode && !run.planChecking && !run.stopping && !isPausedStage && (
                 <div className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted/25 p-2">
@@ -5570,91 +6351,168 @@ function HandoffRunCard() {
                 </div>
               )}
 
-              {run.status === 'review' && run.manualReview?.required && !run.stopping && !isPausedStage && (
-                <div className="flex flex-col gap-2 rounded-lg border border-border/70 bg-muted/30 p-2">
-                  <p className="m-0 text-xs font-medium text-foreground">
-                    {run.manualReview.handoffReason
-                      ? manualReviewReasonLabels[run.manualReview.handoffReason]
-                      : 'Требуется решение по замечаниям ревью.'}
-                  </p>
-                  {run.manualReview.blockingFindings.length > 0 && (
-                    <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-xs">
-                      {run.manualReview.blockingFindings.map(finding => (
-                        <li key={finding.id} className="flex flex-col gap-1 rounded border border-border/60 bg-background px-2.5 py-1.5">
-                          <span className="font-medium text-foreground">[{finding.id}] {reviewFindingSourceLabels[finding.source]}</span>
-                          <Markdown content={finding.text} className="aif-handoff-markdown text-muted-foreground" />
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  {run.manualReview.autoReworkAt && (() => {
-                    const targetMs = Date.parse(run.manualReview.autoReworkAt);
-                    const remainingSec = Number.isFinite(targetMs) ? Math.max(0, Math.ceil((targetMs - retryNowMs) / 1000)) : 0;
-                    const mm = String(Math.floor(remainingSec / 60)).padStart(2, '0');
-                    const ss = String(remainingSec % 60).padStart(2, '0');
-                    const nextRound = (run.manualReview.autoReworkRoundsUsed ?? 0) + 1;
-                    const maxRounds = run.manualReview.autoReworkMaxRounds ?? 1;
-                    return (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs text-foreground">
-                        <span>
-                          Автоотправка на доработку через <strong className="tabular-nums">{mm}:{ss}</strong> · раунд {nextRound}/{maxRounds}
-                        </span>
+              {isReviewAttention && run.manualReview && (() => {
+                const gatePills = buildReviewGatePills(run);
+                return (
+                  <div className="flex flex-col gap-2">
+                    {gatePills.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Результаты проверок">
+                        {gatePills.map(pill => {
+                          const pillIcon = pill.id === 'verify'
+                            ? 'CircleCheck'
+                            : pill.id === 'security'
+                              ? 'SecurityCheck'
+                              : 'GitPullRequest';
+                          const pillClass = cn(
+                            'inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors',
+                            pill.tone === 'pass'
+                              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                              : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+                            pill.threadId && 'cursor-pointer hover:opacity-85',
+                          );
+                          return pill.threadId ? (
+                            <button
+                              key={pill.id}
+                              type="button"
+                              onClick={() => navigate.toThread(pill.threadId!, { split: true })}
+                              className={pillClass}
+                            >
+                              <Icon name={pillIcon} className="size-3 shrink-0" aria-hidden="true" />
+                              <span>{pill.label}</span>
+                              <Icon name="ExternalLink" className="size-2.5 shrink-0 opacity-75" aria-hidden="true" />
+                            </button>
+                          ) : (
+                            <span key={pill.id} className={pillClass}>
+                              <Icon name={pillIcon} className="size-3 shrink-0" aria-hidden="true" />
+                              <span>{pill.label}</span>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {run.manualReview.blockingFindings.length > 0 ? (
+                      <div className="flex flex-col gap-2 rounded-lg border border-amber-500/35 border-l-[3px] border-l-amber-500 bg-amber-500/6 px-3 py-2.5 text-xs">
+                        <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
+                          {run.manualReview.blockingFindings.map(finding => {
+                            const parsed = parseFindingPresentation(finding.text);
+                            return (
+                              <li key={finding.id} className="flex min-w-0 flex-col gap-0.5">
+                                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                                  <span className="flex min-w-0 items-center gap-1.5">
+                                    <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/12 px-1.5 py-0 font-mono text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                                      {finding.id}
+                                    </span>
+                                    <strong className="min-w-0 break-words font-semibold text-foreground">{parsed.title}</strong>
+                                  </span>
+                                  {parsed.fileChip && (
+                                    <code className="shrink-0 rounded border border-border/80 bg-background/90 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                                      {parsed.fileChip}
+                                    </code>
+                                  )}
+                                </div>
+                                {parsed.body && (
+                                  <Markdown content={parsed.body} className="aif-handoff-markdown text-muted-foreground" />
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    ) : (
+                      <p className="m-0 text-xs font-medium text-foreground">
+                        {run.manualReview.handoffReason
+                          ? manualReviewReasonLabels[run.manualReview.handoffReason]
+                          : 'Требуется решение по замечаниям ревью.'}
+                      </p>
+                    )}
+
+                    {run.manualReview.autoReworkAt && (() => {
+                      const targetMs = Date.parse(run.manualReview.autoReworkAt);
+                      const remainingSec = Number.isFinite(targetMs) ? Math.max(0, Math.ceil((targetMs - retryNowMs) / 1000)) : 0;
+                      const mm = String(Math.floor(remainingSec / 60)).padStart(2, '0');
+                      const ss = String(remainingSec % 60).padStart(2, '0');
+                      const nextRound = (run.manualReview.autoReworkRoundsUsed ?? 0) + 1;
+                      const maxRounds = run.manualReview.autoReworkMaxRounds ?? 1;
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-3 py-1.5 text-xs text-foreground">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Icon name="Clock" className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                            <span>
+                              Автоотправка на доработку через <strong className="tabular-nums">{mm}:{ss}</strong> · раунд {nextRound}/{maxRounds}
+                            </span>
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2.5 text-xs"
+                            disabled={lock.busy}
+                            onClick={() => void lock.runLocked('cancel-auto-rework', async () => {
+                              setError('');
+                              try {
+                                await rpc.call('handoffCancelAutoRework', { threadId });
+                              } catch (e) {
+                                setError(e instanceof Error ? e.message : String(e));
+                              } finally {
+                                await statusQuery.refetch();
+                              }
+                            })}
+                          >
+                            Отменить
+                          </Button>
+                        </div>
+                      );
+                    })()}
+                    {!run.manualReview.autoReworkAt && run.manualReview.autoReworkCancelled && (
+                      <p className="m-0 text-xs text-muted-foreground">Автодоработка отменена — ожидается ваше решение.</p>
+                    )}
+
+                    <Input
+                      aria-label="Комментарий к ревью"
+                      placeholder="Комментарий кодеру для доработки (необязательно)…"
+                      disabled={lock.busy}
+                      value={reviewComment}
+                      onChange={e => setReviewComment(e.target.value)}
+                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      {run.permittedActions.includes('request_review_changes') && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={lock.busy}
+                          onClick={() => void submitTaskEvent('request_review_changes', 'request_review_changes', reviewComment.trim() || null, false, () => setReviewComment(''))}
+                        >
+                          <Icon name="ToolCase" className="size-3.5 shrink-0" aria-hidden="true" />
+                          Отправить на доработку
+                        </Button>
+                      )}
+                      {run.permittedActions.includes('complete_review') && (
                         <Button
                           type="button"
                           size="sm"
                           variant="outline"
                           disabled={lock.busy}
-                          onClick={() => void lock.runLocked('cancel-auto-rework', async () => {
-                            setError('');
-                            try {
-                              await rpc.call('handoffCancelAutoRework', { threadId });
-                            } catch (e) {
-                              setError(e instanceof Error ? e.message : String(e));
-                            } finally {
-                              await statusQuery.refetch();
-                            }
-                          })}
+                          onClick={() => void submitTaskEvent('complete_review', 'complete_review', reviewComment.trim() || null, false, () => setReviewComment(''))}
                         >
-                          Отменить автодоработку
+                          <Icon name="Check" className="size-3.5 shrink-0" aria-hidden="true" />
+                          Принять без доработки
                         </Button>
-                      </div>
-                    );
-                  })()}
-                  {!run.manualReview.autoReworkAt && run.manualReview.autoReworkCancelled && (
-                    <p className="m-0 text-xs text-muted-foreground">Автодоработка отменена — ожидается ваше решение.</p>
-                  )}
-                  <Input
-                    aria-label="Комментарий к ревью"
-                    placeholder="Комментарий для доработки кодеру (необязательно)"
-                    disabled={lock.busy}
-                    value={reviewComment}
-                    onChange={e => setReviewComment(e.target.value)}
-                  />
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {run.permittedActions.includes('request_review_changes') && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={lock.busy}
-                        onClick={() => void submitTaskEvent('request_review_changes', 'request_review_changes', reviewComment.trim() || null, false, () => setReviewComment(''))}
-                      >
-                        Отправить на доработку
-                      </Button>
-                    )}
-                    {run.permittedActions.includes('complete_review') && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={lock.busy}
-                        onClick={() => void submitTaskEvent('complete_review', 'complete_review', reviewComment.trim() || null, false, () => setReviewComment(''))}
-                      >
-                        Принять без доработки
-                      </Button>
-                    )}
+                      )}
+                      {canStopRun && (
+                        <button
+                          type="button"
+                          disabled={lock.busy || run.stopping}
+                          onClick={() => void triggerStopHandoff()}
+                          className="ml-auto cursor-pointer px-1.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+                        >
+                          Остановить
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {run.status === 'done' && !run.stopping && (
                 <div className="flex flex-col gap-2">
@@ -5720,6 +6578,23 @@ function HandoffRunCard() {
                                 ? 'Подтвердить без коммита'
                                 : 'Подтвердить результат'}
                           </Button>
+                        )}
+                        {canHandoffMerge && run.baseBranch && (
+                          <Hint text={`Слить ветку ${run.branchName} в ${run.baseBranch} и выполнить git push`}>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className={wrapBtn}
+                              disabled={lock.busy}
+                              onClick={() => void triggerHandoffMerge()}
+                            >
+                              <Icon name="GitBranch" className="size-3.5 shrink-0" aria-hidden="true" />
+                              {lock.activeActionId === 'handoff_merge_to_base'
+                                ? `Сливаю в ${run.baseBranch}…`
+                                : `Слить в ${run.baseBranch}`}
+                            </Button>
+                          </Hint>
                         )}
                         {run.permittedActions.includes('request_changes') && (
                           <Button
@@ -5801,6 +6676,23 @@ function HandoffRunCard() {
                     </div>
                   )}
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {canHandoffMerge && run.baseBranch && (
+                      <Hint text={`Слить ветку ${run.branchName} в ${run.baseBranch} и выполнить git push`}>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="default"
+                          className={wrapBtn}
+                          disabled={lock.busy}
+                          onClick={() => void triggerHandoffMerge()}
+                        >
+                          <Icon name="GitBranch" className="size-3.5 shrink-0" aria-hidden="true" />
+                          {lock.activeActionId === 'handoff_merge_to_base'
+                            ? `Сливаю в ${run.baseBranch}…`
+                            : `Слить в ${run.baseBranch}`}
+                        </Button>
+                      </Hint>
+                    )}
                     <Button
                       type="button"
                       size="sm"
@@ -6199,70 +7091,263 @@ function HandoffRunCard() {
                 </div>
               )}
 
-              <div className="flex flex-col gap-1 border-t border-border/60 pt-1.5 text-xs text-muted-foreground">
-                {run.completedSources.length > 0 && (
-                  <details className="group min-w-0">
-                    <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-md py-0.5 text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-                      <Icon name="ChevronRight" className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-open:rotate-90" aria-hidden="true" />
-                      <span>Отчёты исполнителей · {run.completedSources.length}</span>
-                    </summary>
-                    {(() => {
-                      const historyColumns = groupWorkerChipsIntoColumns(run.completedSources);
-                      return (
-                        <ol aria-label="Хронология исполнителей" className="m-0 flex list-none flex-wrap items-center gap-1.5 pt-1.5 pl-5">
-                          {historyColumns.map((col, colIdx) => (
-                            <Fragment key={`hist-col:${col[0]?.attemptId ?? colIdx}`}>
-                              {colIdx > 0 && <span className="text-[11px] text-muted-foreground/45 select-none" aria-hidden="true">→</span>}
-                              <li className="flex min-w-0 max-w-full flex-col gap-1">
-                                {col.map((s) => {
-                                  const flatIndex = run.completedSources.indexOf(s);
-                                  const { label, title } = formatWorkerChipPresentation(s, flatIndex, run.completedSources);
-                                  const dotClass = s.state === 'failed'
-                                    ? 'bg-destructive/80'
-                                    : s.state === 'cancelled'
-                                      ? 'bg-muted-foreground/45'
-                                      : 'bg-emerald-500/75';
-                                  return s.threadId ? (
-                                    <button
-                                      key={s.attemptId}
-                                      type="button"
-                                      title={title}
-                                      onClick={() => navigate.toThread(s.threadId!, { split: true })}
-                                      className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-left text-[11px] font-medium text-foreground transition-colors hover:border-border hover:bg-muted"
-                                    >
-                                      <span className={cn('inline-block size-1.5 shrink-0 rounded-full', dotClass)} aria-hidden="true" />
-                                      <span className="truncate" title={label}>{label}</span>
-                                      <Icon name="ExternalLink" className="size-2.5 shrink-0 text-muted-foreground/70" aria-hidden="true" />
-                                    </button>
-                                  ) : (
-                                    <span
-                                      key={s.attemptId}
-                                      title={title}
-                                      className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/60 bg-muted/30 px-2 py-0.5 text-[11px] text-muted-foreground"
-                                    >
-                                      <span className={cn('inline-block size-1.5 shrink-0 rounded-full', dotClass)} aria-hidden="true" />
-                                      <span className="truncate" title={label}>{label}</span>
-                                    </span>
-                                  );
-                                })}
+              {mergeNotice && <Callout role="status">{mergeNotice}</Callout>}
+
+              <div className="flex flex-col gap-1.5 border-t border-border/60 pt-1.5 text-xs text-muted-foreground">
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-3">
+                    {totalStepsCount > 0 && (
+                      <button
+                        type="button"
+                        aria-expanded={timelineOpen}
+                        onClick={() => setTimelineOpen(v => !v)}
+                        className="inline-flex min-w-0 cursor-pointer items-center gap-1 rounded py-0.5 text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        <Icon
+                          name="ChevronRight"
+                          className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform duration-200', timelineOpen && 'rotate-90')}
+                          aria-hidden="true"
+                        />
+                        <span className="shrink-0">
+                          {isReviewAttention || run.status === 'done' || run.status === 'verified'
+                            ? `Все шаги · ${totalStepsCount}`
+                            : `Пройденные шаги · ${run.completedSources.length}`}
+                        </span>
+                        {!timelineOpen && !isReviewAttention && run.completedSources.length > 0 && (() => {
+                          const preview = buildCompactCompletedPreview(run.completedSources);
+                          return preview ? (
+                            <span className="truncate font-normal text-muted-foreground/75">· {preview}</span>
+                          ) : null;
+                        })()}
+                      </button>
+                    )}
+                    {run.originThreadId && (
+                      <button
+                        type="button"
+                        aria-expanded={runMetaOpen}
+                        onClick={() => setRunMetaOpen(v => !v)}
+                        className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded py-0.5 text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        <Icon
+                          name="ChevronRight"
+                          className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform duration-200', runMetaOpen && 'rotate-90')}
+                          aria-hidden="true"
+                        />
+                        <span>Данные запуска</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="ml-auto flex shrink-0 items-center gap-2">
+                    {run.originThreadId ? (
+                      <button
+                        type="button"
+                        onClick={() => navigate.toThread(run.originThreadId!, { split: true })}
+                        className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-primary hover:underline"
+                      >
+                        <span>Исходный чат</span>
+                        <Icon name="ExternalLink" className="size-3 shrink-0" aria-hidden="true" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        aria-expanded={runMetaOpen}
+                        onClick={() => setRunMetaOpen(v => !v)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded py-0.5 text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        <span>Данные запуска</span>
+                        <Icon
+                          name="ChevronRight"
+                          className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform duration-200', runMetaOpen && 'rotate-90')}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {timelineOpen && totalStepsCount > 0 && (() => {
+                  const timelineRows = buildHandoffTimelineRows(run);
+                  return (
+                    <div className="overflow-hidden rounded-lg border border-border/80 bg-background/70">
+                      <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-muted/25 px-3 py-1.5">
+                        <strong className="text-xs font-semibold text-foreground">Хронология шагов Handoff</strong>
+                        {elapsedLabel && (
+                          <span className="text-[11px] font-medium text-muted-foreground tabular-nums">
+                            Общее время · {elapsedLabel}
+                          </span>
+                        )}
+                      </div>
+                      <ol aria-label="Хронология исполнителей" className="m-0 flex list-none flex-col divide-y divide-border/70 p-0">
+                        {timelineRows.map(row => {
+                          if (row.kind === 'upcoming') {
+                            return (
+                              <li key={row.key} className="flex items-center justify-between gap-2 px-3 py-2 text-muted-foreground/70">
+                                <span className="flex min-w-0 items-center gap-2.5">
+                                  <Icon name="Circle" className="size-3.5 shrink-0 opacity-50" aria-hidden="true" />
+                                  <span className="flex min-w-0 flex-col">
+                                    <span className="truncate text-xs font-medium">{row.title}</span>
+                                    <span className="truncate text-[11px]">{row.subtitle}</span>
+                                  </span>
+                                </span>
+                                <span className="shrink-0 text-[11px]">{row.aside}</span>
                               </li>
-                            </Fragment>
-                          ))}
-                        </ol>
-                      );
-                    })()}
-                  </details>
-                )}
-                <details className="group min-w-0">
-                  <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-md py-0.5 text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-                    <Icon name="ChevronRight" className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-open:rotate-90" aria-hidden="true" />
-                    <span>Данные запуска</span>
-                  </summary>
-                  <div className="grid gap-1 break-all pt-1 pl-5 text-[11px] text-muted-foreground">
+                            );
+                          }
+                          if (row.kind === 'active-group') {
+                            const targetThread = row.workers.find(w => w.threadId)?.threadId ?? null;
+                            return (
+                              <li key={row.key} className="flex items-center justify-between gap-2 bg-primary/5 px-3 py-2">
+                                <span className="flex min-w-0 items-center gap-2.5">
+                                  <span className="inline-block size-2 shrink-0 animate-pulse rounded-full bg-primary motion-reduce:animate-none" aria-hidden="true" />
+                                  <span className="flex min-w-0 flex-col">
+                                    <span className="truncate text-xs font-semibold text-foreground">{row.title}</span>
+                                    <span className="truncate text-[11px] text-primary">{row.subtitle}</span>
+                                  </span>
+                                </span>
+                                <span className="flex shrink-0 items-center gap-2">
+                                  {row.models.map(m => (
+                                    <span key={`${m.providerId}:${m.modelLabel}`} className="inline-flex items-center gap-1 text-[11px] font-medium text-foreground/85">
+                                      <ProviderIcon providerKind="agent" provider={m.providerIcon} className="size-3.5 shrink-0" aria-hidden />
+                                      <span>{m.modelLabel}</span>
+                                    </span>
+                                  ))}
+                                  {targetThread && (
+                                    <button
+                                      type="button"
+                                      aria-label={`Открыть: ${row.title}`}
+                                      onClick={() => navigate.toThread(targetThread, { split: true })}
+                                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                                    >
+                                      <Icon name="ExternalLink" className="size-3.5" aria-hidden="true" />
+                                    </button>
+                                  )}
+                                </span>
+                              </li>
+                            );
+                          }
+                          if (row.kind === 'coder-group') {
+                            const groupOpen = Boolean(expandedCoderGroups[row.key]);
+                            const branchCount = row.branches.length;
+                            return (
+                              <li key={row.key} className="flex flex-col">
+                                <div className="flex items-center justify-between gap-2 px-3 py-2">
+                                  <span className="flex min-w-0 items-center gap-2.5">
+                                    <Icon
+                                      name={row.status === 'failed' ? 'CircleX' : 'CircleCheck'}
+                                      className={cn('size-4 shrink-0', row.status === 'failed' ? 'text-destructive' : 'text-emerald-600 dark:text-emerald-400')}
+                                      aria-hidden="true"
+                                    />
+                                    <span className="flex min-w-0 flex-col">
+                                      <span className="truncate text-xs font-semibold text-foreground">{row.title}</span>
+                                      <span className="truncate text-[11px] text-muted-foreground">{row.subtitle}</span>
+                                    </span>
+                                  </span>
+                                  <span className="flex shrink-0 items-center gap-2">
+                                    {row.models.slice(0, 2).map(m => (
+                                      <span key={`${m.providerId}:${m.modelLabel}`} className="inline-flex items-center gap-1 text-[11px] font-medium text-foreground/85">
+                                        <ProviderIcon providerKind="agent" provider={m.providerIcon} className="size-3.5 shrink-0" aria-hidden />
+                                        <span>{m.modelLabel}</span>
+                                      </span>
+                                    ))}
+                                    <button
+                                      type="button"
+                                      aria-expanded={groupOpen}
+                                      onClick={() => setExpandedCoderGroups(prev => ({ ...prev, [row.key]: !prev[row.key] }))}
+                                      className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                                    >
+                                      <span>{branchCount} {pluralRu(branchCount, 'ветка', 'ветки', 'веток')}</span>
+                                      <Icon
+                                        name="ChevronRight"
+                                        className={cn('size-3 shrink-0 transition-transform duration-200', groupOpen && 'rotate-90')}
+                                        aria-hidden="true"
+                                      />
+                                    </button>
+                                  </span>
+                                </div>
+                                {groupOpen && (
+                                  <div className="flex flex-wrap gap-1.5 border-t border-border/50 bg-muted/20 px-3 py-2 pl-9">
+                                    {row.branches.map(branch => {
+                                      const idx = run.completedSources.indexOf(branch);
+                                      const { label, title } = formatWorkerChipPresentation(branch, idx, run.completedSources);
+                                      return branch.threadId ? (
+                                        <button
+                                          key={branch.attemptId}
+                                          type="button"
+                                          title={title}
+                                          onClick={() => navigate.toThread(branch.threadId!, { split: true })}
+                                          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-background px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-muted"
+                                        >
+                                          <span className="truncate">{label}</span>
+                                          <Icon name="ExternalLink" className="size-2.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                                        </button>
+                                      ) : (
+                                        <span key={branch.attemptId} title={title} className="rounded-md border border-border/60 bg-background/60 px-2 py-0.5 text-[11px] text-muted-foreground">
+                                          {label}
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </li>
+                            );
+                          }
+                          const statusIcon = row.status === 'failed'
+                            ? 'CircleX'
+                            : row.status === 'cancelled'
+                              ? 'Minus'
+                              : 'CircleCheck';
+                          const statusColor = row.status === 'failed'
+                            ? 'text-destructive'
+                            : row.status === 'cancelled'
+                              ? 'text-muted-foreground/60'
+                              : 'text-emerald-600 dark:text-emerald-400';
+                          return (
+                            <li key={row.key} className="flex items-center justify-between gap-2 px-3 py-2">
+                              <span className="flex min-w-0 items-center gap-2.5">
+                                <Icon name={statusIcon} className={cn('size-4 shrink-0', statusColor)} aria-hidden="true" />
+                                <span className="flex min-w-0 flex-col">
+                                  <span className="truncate text-xs font-semibold text-foreground">{row.title}</span>
+                                  {row.subtitle && <span className="truncate text-[11px] text-muted-foreground">{row.subtitle}</span>}
+                                </span>
+                              </span>
+                              <span className="flex shrink-0 items-center gap-2">
+                                {row.models.slice(0, 2).map(m => (
+                                  <span key={`${m.providerId}:${m.modelLabel}`} className="inline-flex items-center gap-1 text-[11px] font-medium text-foreground/85">
+                                    <ProviderIcon providerKind="agent" provider={m.providerIcon} className="size-3.5 shrink-0" aria-hidden />
+                                    <span>{m.modelLabel}</span>
+                                  </span>
+                                ))}
+                                {row.threadId && (
+                                  <button
+                                    type="button"
+                                    aria-label={row.title}
+                                    title={row.chips[0] ? formatWorkerChipPresentation(row.chips[0], 0, run.completedSources).title : row.title}
+                                    onClick={() => navigate.toThread(row.threadId!, { split: true })}
+                                    className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                                  >
+                                    <Icon name="ExternalLink" className="size-3.5" aria-hidden="true" />
+                                  </button>
+                                )}
+                              </span>
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    </div>
+                  );
+                })()}
+
+                {runMetaOpen && (
+                  <div className="grid gap-1 break-all rounded-lg border border-border/70 bg-muted/25 px-3 py-2 text-[11px] text-muted-foreground">
                     <span>ID запуска · <code className="text-foreground/80">{run.id}</code></span>
                     <span>Режим · <code className="text-foreground/80">{run.plannerMode === 'fast' ? 'Lite' : 'Full'} · {run.autoMode ? 'Авто' : 'По шагам'}</code></span>
                     <span className="flex items-center gap-1 min-w-0">План · <code className="truncate text-foreground/80" title={run.planPath}>{run.planPath}</code></span>
-                    {run.branchName && <span>Ветка · <code className="text-foreground/80">{run.branchName}</code></span>}
+                    {run.branchName && (
+                      <span>
+                        Ветка · <code className="text-foreground/80">{run.branchName}</code>
+                        {run.baseBranch && run.baseBranch !== run.branchName && <> → <code className="text-foreground/80">{run.baseBranch}</code></>}
+                      </span>
+                    )}
                     {run.originThreadId && (
                       <span className="flex items-center gap-1.5">
                         <span>Запущено из чата ·</span>
@@ -6277,7 +7362,7 @@ function HandoffRunCard() {
                       </span>
                     )}
                   </div>
-                </details>
+                )}
               </div>
             </>
           )}
