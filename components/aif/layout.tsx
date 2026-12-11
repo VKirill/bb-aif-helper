@@ -34,13 +34,18 @@ export function Section({ id, title, aside, label, className, highlight = false,
 }
 
 /** Native <details> with BB's chevron; keeps keyboard and find-in-page behavior. */
-export function Disclosure({ summary, className, open, children }: { summary: ReactNode; className?: string; open?: boolean; children: ReactNode }) {
+export function Disclosure({ summary, className, open, compact = false, children }: { summary: ReactNode; className?: string; open?: boolean; compact?: boolean; children: ReactNode }) {
   return <details className={cn('group min-w-0', className)} open={open}>
-    <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1.5 rounded-md text-sm font-medium text-foreground outline-none hover:text-foreground/80 focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-      <Icon name="ChevronRight" className="size-4 shrink-0 text-muted-foreground transition-transform duration-200 group-open:rotate-90" />
+    <summary className={cn(
+      'flex cursor-pointer list-none items-center gap-1.5 rounded-md font-medium outline-none focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden',
+      compact
+        ? 'min-h-6 text-xs text-muted-foreground hover:text-foreground'
+        : 'min-h-8 text-sm text-foreground hover:text-foreground/80',
+    )}>
+      <Icon name="ChevronRight" className={cn(compact ? 'size-3.5' : 'size-4', 'shrink-0 text-muted-foreground transition-transform duration-200 group-open:rotate-90')} />
       {summary}
     </summary>
-    <div className="flex flex-col gap-3 pt-2 pl-[22px]">{children}</div>
+    <div className={cn('flex flex-col', compact ? 'gap-1.5 pt-1 pb-0.5 pl-5' : 'gap-3 pt-2 pl-[22px]')}>{children}</div>
   </details>;
 }
 

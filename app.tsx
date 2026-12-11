@@ -1561,19 +1561,35 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         ? <Disclosure className="aif-disclosure" summary={`Примечания · ${snapshot.diagnostics.length}`}>
             <ul className="m-0 flex list-none flex-col gap-2 p-0 text-xs text-muted-foreground">{snapshot.diagnostics.map((d, i) => <li key={i}>{d}</li>)}</ul>
           </Disclosure>
-        : <Disclosure className="border-t border-border px-3 py-1.5 text-xs @md/aif:px-3.5" summary={<span className="text-xs font-medium text-muted-foreground">{`Примечания · ${snapshot.diagnostics.length}`}</span>}>
-            <ul className="m-0 flex list-none flex-col gap-2 p-0 text-xs text-muted-foreground">{snapshot.diagnostics.map((d, i) => <li key={i}>{d}</li>)}</ul>
+        : <Disclosure compact className="border-t border-border px-3 py-2 text-xs @md/aif:px-3.5" summary={`Примечания · ${snapshot.diagnostics.length}`}>
+            <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-xs leading-relaxed text-muted-foreground">{snapshot.diagnostics.map((d, i) => <li key={i}>{d}</li>)}</ul>
           </Disclosure>)}
       {(delegation || snapshot.cache?.refreshing || snapshot.cache?.refreshError || busy) && (
         <footer className="aif-footer">
-          <span className="aif-footer-source">
-            <Icon name="Clock" className="aif-button-icon" aria-hidden="true" />
-            <span>{snapshot.cache?.source === 'saved' ? 'Сохранённые данные' : snapshot.cache?.source === 'memory' ? 'Данные из кэша' : 'Локальный статус'}</span>
-            <time dateTime={snapshot.collectedAt}>{new Date(snapshot.collectedAt).toLocaleTimeString()}</time>
-          </span>
-          {snapshot.cache?.refreshing && <span>Обновляются в фоне…</span>}
-          {snapshot.cache?.refreshError && <span>Обновление не удалось. Нажмите ↻ для повторного чтения.</span>}
-          {busy && <span>{snapshot.pendingConfirmation || snapshot.pendingQuestions ? 'Действия доступны после ответа пользователя' : 'Действия доступны после завершения работы'}</span>}
+          <div className="aif-footer-meta">
+            <span className="aif-footer-source">
+              <Icon name="Clock" className="aif-button-icon" aria-hidden="true" />
+              <span>{snapshot.cache?.source === 'saved' ? 'Сохранённые данные' : snapshot.cache?.source === 'memory' ? 'Данные из кэша' : 'Локальный статус'}</span>
+              <time dateTime={snapshot.collectedAt}>{new Date(snapshot.collectedAt).toLocaleTimeString()}</time>
+            </span>
+            {snapshot.cache?.refreshing && (
+              <>
+                <span className="aif-footer-sep" aria-hidden="true">·</span>
+                <span className="aif-footer-status">Обновляются в фоне…</span>
+              </>
+            )}
+            {snapshot.cache?.refreshError && (
+              <>
+                <span className="aif-footer-sep" aria-hidden="true">·</span>
+                <span className="aif-footer-status">Обновление не удалось. Нажмите ↻ для повторного чтения.</span>
+              </>
+            )}
+          </div>
+          {busy && (
+            <span className="aif-footer-hint">
+              {snapshot.pendingConfirmation || snapshot.pendingQuestions ? 'Действия доступны после ответа пользователя' : 'Действия доступны после завершения работы'}
+            </span>
+          )}
         </footer>
       )}
     </>}

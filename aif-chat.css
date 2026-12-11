@@ -85,18 +85,16 @@
 .aif-suggestion-reason{font-size:11px;line-height:15px;margin:4px 0 0;color:var(--muted-foreground);max-width:36rem}
 .aif-suggestion-run svg{flex-shrink:0;width:14px;height:14px}
 
-.aif-versions, .aif-footer {
+.aif-versions {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
+  margin: 0;
+  gap: 8px 20px;
   padding: 10px 14px;
   border-radius: 9px;
   background: var(--muted, var(--background));
   color: var(--muted-foreground);
-}
-.aif-versions {
-  margin: 0;
-  gap: 8px 20px;
 }
 .aif-versions dt { font-size: 11px; }
 .aif-versions dd {
@@ -133,14 +131,43 @@
 }
 .aif-disclosure-body > .aif-actions:first-child { margin-top: 0; }
 .aif-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
   margin-top: 12px;
-  gap: 4px 16px;
+  padding: 8px 14px;
+  border-radius: 9px;
+  background: var(--muted, var(--background));
+  color: var(--muted-foreground);
+  gap: 4px 12px;
   font-size: 11px;
+  line-height: 16px;
+}
+.aif-footer-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
 }
 .aif-footer-source {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
+}
+.aif-footer-sep {
+  opacity: 0.45;
+  user-select: none;
+}
+.aif-footer-status {
+  display: inline-flex;
+  align-items: center;
+}
+.aif-footer-hint {
+  display: inline-flex;
+  align-items: center;
 }
 .aif-footer time { font-variant-numeric: tabular-nums; }
 .aif-preparation {
@@ -345,7 +372,7 @@
 
 .aif-card-inline .aif-footer {
   margin-top: 0;
-  padding: 6px 12px;
+  padding: 8px 12px;
   border-top: 1px solid var(--border);
   border-radius: 0;
   background: transparent;
