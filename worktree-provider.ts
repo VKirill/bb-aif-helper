@@ -15,7 +15,18 @@ export type WorktreeEnvironmentDescriptor = {
   providerId?: string | null;
   isWorktree?: boolean | null;
   environmentIsWorktree?: boolean | null;
+  managed?: boolean | null;
 };
+
+/**
+ * Returns true when an environment or thread descriptor uses a known BB worktree provider ID
+ * (`git-worktree` or `aif-chat-worktree`).
+ */
+export function hasWorktreeProviderId(env: WorktreeEnvironmentDescriptor | null | undefined): boolean {
+  if (!env) return false;
+  const providerId = env.environmentProviderId ?? env.providerId ?? null;
+  return typeof providerId === 'string' && WORKTREE_PROVIDER_IDS.has(providerId);
+}
 
 /**
  * Classifies an environment or thread descriptor as an isolated git worktree using BB 0.51
@@ -25,8 +36,22 @@ export type WorktreeEnvironmentDescriptor = {
 export function isWorktreeEnvironment(env: WorktreeEnvironmentDescriptor | null | undefined): boolean {
   if (!env) return false;
   if (env.isWorktree === true || env.environmentIsWorktree === true) return true;
-  const providerId = env.environmentProviderId ?? env.providerId ?? null;
-  return typeof providerId === 'string' && WORKTREE_PROVIDER_IDS.has(providerId);
+  return hasWorktreeProviderId(env);
+}
+
+/**
+ * Distinguishes BB-managed worktree environments from unmanaged user worktrees (fail-closed).
+ *
+ * BB retires managed worktree environments 5 minutes after their last thread is archived,
+ * whereas an unmanaged user worktree (`managed: false` with a non-worktree provider, such as
+ * an environment switched via `update_environment_directory` into `.worktrees/...`) is NOT
+ * owned or removed by BB on thread archival.
+ */
+export function isManagedWorktreeEnvironment(env: WorktreeEnvironmentDescriptor | null | undefined): boolean {
+  if (!env) return false;
+  if (hasWorktreeProviderId(env)) return true;
+  if (!isWorktreeEnvironment(env)) return false;
+  return env.managed !== false;
 }
 
 /**

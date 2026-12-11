@@ -7,7 +7,7 @@ import {
   type RuntimeCallRecord,
 } from "./call-journal.js";
 import { writeHandoffLog } from "./log-sink.js";
-import { isWorktreeEnvironment } from "../../../worktree-provider.js";
+import { isManagedWorktreeEnvironment, isWorktreeEnvironment } from "../../../worktree-provider.js";
 
 const LOG_PREFIX = "[handoff:archiver]";
 
@@ -242,12 +242,16 @@ export async function archiveFinishedHandoffChildren(
       ? await getTaskEnvironmentId(call.taskId, call)
       : null;
 
-    if (
-      child.parentThreadId !== expectedParentThreadId ||
-      !child.projectId ||
-      child.environmentId !== call.environmentId ||
-      (expectedTaskEnvId && child.environmentId !== expectedTaskEnvId)
-    ) {
+    const hasVerifiedEnvSwitch =
+      Boolean(call.switchedEnvironmentId) &&
+      child.environmentId === call.switchedEnvironmentId;
+
+    const hasEnvMismatch = hasVerifiedEnvSwitch
+      ? Boolean(expectedTaskEnvId && call.environmentId !== expectedTaskEnvId)
+      : child.environmentId !== call.environmentId ||
+        Boolean(expectedTaskEnvId && child.environmentId !== expectedTaskEnvId);
+
+    if (child.parentThreadId !== expectedParentThreadId || !child.projectId || hasEnvMismatch) {
       writeHandoffLog("warn", LOG_PREFIX, "Skipped archive due to thread identity or environment mismatch", {
         callId: call.callId,
         taskId: call.taskId,
@@ -257,6 +261,7 @@ export async function archiveFinishedHandoffChildren(
         expectedEnvironmentId: call.environmentId,
         actualEnvironmentId: child.environmentId,
         expectedTaskEnvId: expectedTaskEnvId ?? null,
+        switchedEnvironmentId: call.switchedEnvironmentId ?? null,
         projectId: child.projectId,
       });
       processedThreads.set(threadId, "skip");
@@ -265,10 +270,51 @@ export async function archiveFinishedHandoffChildren(
     }
 
     // Never auto-archive a worktree environment without explicit transfer/release proof
+    if (hasVerifiedEnvSwitch && (!sdk.environments?.get || !child.environmentId)) {
+      writeHandoffLog("warn", LOG_PREFIX, "Skipped archive on switched environment: environments.get unavailable", {
+        callId: call.callId,
+        taskId: call.taskId,
+        bbThreadId: threadId,
+        environmentId: child.environmentId,
+        originalEnvironmentId: call.environmentId,
+        switchedEnvironmentId: call.switchedEnvironmentId,
+      });
+      processedThreads.set(threadId, "skip");
+      summary.skipped += 1;
+      continue;
+    }
+
     if (sdk.environments?.get && child.environmentId) {
       try {
         const envInfo = await sdk.environments.get({ environmentId: child.environmentId });
-        if (isWorktreeEnvironment(envInfo)) {
+        if (hasVerifiedEnvSwitch) {
+          if (isManagedWorktreeEnvironment(envInfo)) {
+            writeHandoffLog("warn", LOG_PREFIX, "Skipped archive on worktree environment", {
+              callId: call.callId,
+              taskId: call.taskId,
+              bbThreadId: threadId,
+              environmentId: child.environmentId,
+              originalEnvironmentId: call.environmentId,
+              switchedEnvironmentId: call.switchedEnvironmentId,
+              managed: envInfo.managed ?? null,
+              environmentProviderId: envInfo.environmentProviderId ?? null,
+              isWorktree: envInfo.isWorktree ?? null,
+            });
+            processedThreads.set(threadId, "skip");
+            summary.skipped += 1;
+            continue;
+          }
+          writeHandoffLog("debug", LOG_PREFIX, "Accepted verified switched unmanaged environment for archive", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId: threadId,
+            originalEnvironmentId: call.environmentId,
+            switchedEnvironmentId: call.switchedEnvironmentId,
+            managed: envInfo.managed ?? null,
+            isWorktree: envInfo.isWorktree ?? null,
+            environmentProviderId: envInfo.environmentProviderId ?? null,
+          });
+        } else if (isWorktreeEnvironment(envInfo)) {
           writeHandoffLog("warn", LOG_PREFIX, "Skipped archive on worktree environment", {
             callId: call.callId,
             taskId: call.taskId,
