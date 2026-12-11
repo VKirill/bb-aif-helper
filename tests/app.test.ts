@@ -42,9 +42,9 @@ test('a stale action refreshes the card and requires a new click', async () => {
     },
   } });
   try {
-    fireEvent.click(await slot.findByRole('button', { name: 'Улучшить план' }));
+    fireEvent.click(await slot.findByRole('button', { name: 'Выполнить план' }));
     await slot.findByText(message);
-    const action = slot.getByRole('button', { name: 'Улучшить план' }) as HTMLButtonElement;
+    const action = slot.getByRole('button', { name: 'Выполнить план' }) as HTMLButtonElement;
     await waitFor(() => assert(!action.disabled && refreshed));
     assert.equal(slot.queryByRole('alert'), null);
     assert.deepEqual(calls, [initial.fingerprint]);
@@ -73,14 +73,10 @@ test('preparation is hidden until requested and its help and visibility never di
     run: () => { runs++; return { sent: true, message: 'Отправлено' }; },
   } });
   try {
-    const show = await slot.findByRole('button', { name: 'Показать подготовку проекта' });
-    const updates = slot.getByRole('button', { name: 'Версии и обновления' });
-    const refreshStatus = slot.getByRole('button', { name: 'Обновить статус AI Factory' });
-    assert.deepEqual([show, updates, refreshStatus].map(button => button.querySelector('[data-icon]')?.getAttribute('data-icon')),
-      ['ListTodo', 'PackageReceive', 'RotateCcw']);
-    for (const button of [show, updates, refreshStatus]) {
-      assert.equal(button.parentElement?.getAttribute('data-state'), 'closed');
-    }
+    const refreshStatus = await slot.findByRole('button', { name: 'Обновить статус AI Factory' });
+    assert.equal(refreshStatus.querySelector('[data-icon]')?.getAttribute('data-icon'), 'RotateCcw');
+    fireEvent.click(await slot.findByRole('button', { name: 'Другие действия AI Factory' }));
+    const show = await slot.findByRole('button', { name: 'Подготовка проекта' });
     assert.equal(show.getAttribute('aria-expanded'), 'false');
     assert.equal(slot.queryByRole('region', { name: 'Подготовка проекта' }), null);
     fireEvent.click(show);
@@ -94,10 +90,8 @@ test('preparation is hidden until requested and its help and visibility never di
     assert.equal(help.getAttribute('aria-expanded'), 'true');
     assert.equal(description.hidden, false);
     assert.match(description.textContent!, /Dockerfile/);
-    fireEvent.click(slot.getByText('Что проверить'));
-    const check = slot.getByRole('button', { name: 'Подробнее: Соответствие плану' });
-    fireEvent.click(check);
-    assert.equal(check.getAttribute('aria-expanded'), 'true');
+    fireEvent.click(slot.getByRole('button', { name: /Дополнительные проверки/ }));
+    assert.ok(slot.getByText('Соответствие плану'));
     fireEvent.click(slot.getByRole('button', { name: 'Скрыть подготовку проекта' }));
     await waitFor(() => assert.equal(Boolean(slot.queryByRole('region', { name: 'Подготовка проекта' })), false));
     assert.equal(runs, 0);
@@ -121,7 +115,8 @@ test('completed required preparation toggles locally without calling setPreparat
     setPreparationVisibility: () => { visibilityCalls++; return { visible: true }; },
   } });
   try {
-    const show = await slot.findByRole('button', { name: 'Показать подготовку проекта' });
+    fireEvent.click(await slot.findByRole('button', { name: 'Другие действия AI Factory' }));
+    const show = await slot.findByRole('button', { name: 'Подготовка проекта' });
     assert.equal(slot.queryByRole('region', { name: 'Подготовка проекта' }), null);
     fireEvent.click(show);
     const preparation = await slot.findByRole('region', { name: 'Подготовка проекта' });
@@ -144,14 +139,15 @@ test('2.22 plan controls, skipped tasks and version-gated diagnostics remain exp
   s.actions = workflowActions(s);
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s } });
   try {
-    assert.match((await slot.findByLabelText('Настройки плана')).textContent!, /incremental-at-end.*tdd.*feature-based/);
-    const tasksToggle = slot.getByRole('button', { name: /Задачи плана · 1\/1/ });
+    const tasksToggle = await slot.findByRole('button', { name: /Задачи плана · 1\/1/ });
     assert.equal(tasksToggle.getAttribute('aria-expanded'), 'false');
     assert.equal(slot.queryByLabelText('Пропущена по плану'), null);
     fireEvent.click(tasksToggle);
     assert.equal(tasksToggle.getAttribute('aria-expanded'), 'true');
+    assert.match(slot.getByLabelText('Настройки плана').textContent!, /incremental-at-end.*tdd.*feature-based/);
     assert(slot.getByLabelText('Пропущена по плану'));
-    assert.equal((slot.getByRole('button', { name: 'Проверить ресурсы worktree · нужен CLI 2.22+', hidden: true }) as HTMLButtonElement).disabled, true);
+    fireEvent.click(slot.getByRole('button', { name: /Дополнительные проверки/ }));
+    assert.equal((slot.getByRole('button', { name: 'Запустить · нужен CLI 2.22+' }) as HTMLButtonElement).disabled, true);
     const fixBadge = slot.getByLabelText('Fix: plan, learning patch: выключен');
     assert.match(fixBadge.textContent!, /Fix · plan/);
     assert.match(slot.getByText(/learning patch/).textContent!, /выключен/);
@@ -176,16 +172,16 @@ test('only the latest inline card stays mounted; superseded cards stop reading w
   } });
   try {
     const old = within(slot.getByTestId('old'));
-    await old.findByRole('button', { name: 'Улучшить план' });
+    await old.findByRole('button', { name: 'Выполнить план' });
     await act(async () => { latest = nextId; reveal(); });
     const fresh = within(slot.getByTestId('fresh'));
-    await fresh.findByRole('button', { name: 'Улучшить план' });
+    await fresh.findByRole('button', { name: 'Выполнить план' });
     await slot.behavior.experimental_invalidateRpc(['thread:thr_test']);
     await waitFor(() => assert.ok(old.queryByLabelText('AI Factory workflow') === null, 'element should be absent'));
     const readsAfterHide = oldReads;
     await slot.behavior.experimental_invalidateRpc(['thread:thr_test']);
     assert.equal(oldReads, readsAfterHide);
-    assert(fresh.getByRole('button', { name: 'Улучшить план' }));
+    assert(fresh.getByRole('button', { name: 'Выполнить план' }));
   } finally { slot.lifecycle.unmount(); }
 });
 
@@ -398,7 +394,7 @@ test('unavailable visibility never exposes an old card and recovers on a later u
     await waitFor(() => assert(slot.inspection.rpcCalls.some(c => c.method === 'cardVisibility')));
     assert.ok(slot.queryByLabelText('AI Factory workflow') === null, 'element should be absent'); assert.equal(reads, 0);
     failed = false; await slot.behavior.experimental_invalidateRpc(['thread:thr_test']);
-    await slot.findByRole('button', { name: 'Улучшить план' });
+    await slot.findByRole('button', { name: 'Выполнить план' });
   } finally { slot.lifecycle.unmount(); }
 });
 
@@ -409,14 +405,16 @@ test('matching updater buttons are inside version details, with extension versio
   s.actions = workflowActions(s);
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s } });
   try {
-    const setup = await slot.findByRole('button', { name: 'Запустить aif-analyze' });
-    const card = setup.closest('.aif-card')!;
-    assert.match(card.querySelector('.aif-versions')!.textContent!, /aifhub-extension.*1.8.1/);
-    const update = slot.getByRole('button', { name: 'Обновить AI Factory', hidden: true });
-    assert(update.closest('.aif-details')); assert(!setup.closest('.aif-details'));
-    assert(slot.getByRole('button', { name: 'Обновить расширения', hidden: true }).closest('.aif-details'));
-    const check = slot.getByRole('button', { name: 'Проверить версию в GitHub', hidden: true }) as HTMLButtonElement;
-    assert.equal(check.disabled, true); assert.ok(slot.getByText(/Следующая проверка GitHub/, { selector: 'span' }));
+    const versionBtn = await slot.findByRole('button', { name: '2.21.0' });
+    fireEvent.click(versionBtn);
+    const versionsRegion = await slot.findByRole('region', { name: 'Версии и расширения' });
+    assert.match(versionsRegion.querySelector('.aif-versions')!.textContent!, /aifhub-extension.*1.8.1/);
+    assert(within(versionsRegion).getByRole('button', { name: 'Обновить AI Factory' }));
+    assert(within(versionsRegion).getByRole('button', { name: 'Обновить расширения' }));
+    const check = within(versionsRegion).getByRole('button', { name: 'Проверить версию в GitHub' }) as HTMLButtonElement;
+    assert.equal(check.disabled, true); assert.ok(within(versionsRegion).getByText(/Следующая проверка GitHub/, { selector: 'span' }));
+    fireEvent.click(slot.getByRole('button', { name: 'Другие действия AI Factory' }));
+    assert(slot.getByRole('button', { name: 'Запустить aif-analyze' }));
   } finally { slot.lifecycle.unmount(); }
 });
 
@@ -432,7 +430,7 @@ test('configuration errors show the diagnostic, offer selection reset and do not
     assert(alert.textContent?.includes('Выбранный план/change не найден в допустимых артефактах.'));
     fireEvent.click(await slot.findByRole('button', { name: 'Сбросить выбор' }));
     await waitFor(() => assert.equal(resets, 1));
-    fireEvent.click(await slot.findByRole('button', { name: 'Версии и обновления' }));
+    fireEvent.click(await slot.findByRole('button', { name: '2.12.0' }));
     assert.equal((await slot.findByRole('button', { name: 'Обновить AI Factory' }) as HTMLButtonElement).disabled, false);
     assert.ok(slot.queryByRole('button', { name: 'Выполнить план' }) === null, 'element should be absent');
     assert.ok(slot.queryByRole('button', { name: 'Запустить aif' }) === null, 'element should be absent');
@@ -454,7 +452,8 @@ test('without AI Factory the installer appears only in preparation and the bundl
     },
   } });
   try {
-    const showPreparation = await slot.findByRole('button', { name: 'Показать подготовку проекта' });
+    fireEvent.click(await slot.findByRole('button', { name: 'Другие действия AI Factory' }));
+    const showPreparation = await slot.findByRole('button', { name: 'Подготовка проекта' });
     assert.equal(Boolean(slot.queryByRole('button', { name: 'Установить AI Factory' })), false);
     fireEvent.click(showPreparation);
     const preparation = await slot.findByRole('region', { name: 'Подготовка проекта' });
@@ -671,11 +670,12 @@ test('an OpenSpec plan with no checked tasks keeps execution and repeatable impr
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s,
     run: input => { requests.push(input); return { sent: true, message: 'Отправлено' }; } } });
   try {
+    fireEvent.click(await slot.findByRole('button', { name: 'Другие действия AI Factory' }));
     const execute = await slot.findByRole('button', { name: 'Выполнить план' });
     assert.equal((execute as HTMLButtonElement).disabled, false);
-    assert.equal(execute.parentElement!.parentElement, slot.getByRole('button', { name: 'Улучшить план' }).parentElement!.parentElement);
+    const improveBtn = await slot.findByRole('button', { name: 'Улучшить план' });
     assert.equal(requests.length, 0);
-    fireEvent.click(slot.getByRole('button', { name: 'Улучшить план' }));
+    fireEvent.click(improveBtn);
     await waitFor(() => assert.equal(requests.length, 1));
     s.phase = 'improve'; s.actions = workflowActions(s);
     await slot.behavior.experimental_invalidateRpc(['thread:thr_test']);
@@ -716,7 +716,7 @@ test('registered extensions have a separate update button even with an invalid s
   const s = snapshot({ profile: 'invalid', extensions: [{ name: 'aifhub-extension', recordedVersion: '1.7.1', installedVersion: '1.7.1', source: 'local', state: 'present', contributions: [] }] }); s.actions = workflowActions(s);
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s } });
   try {
-    fireEvent.click(await slot.findByRole('button', { name: 'Версии и обновления' }));
+    fireEvent.click(await slot.findByRole('button', { name: '2.12.0' }));
     assert.equal((await slot.findByRole('button', { name: 'Обновить расширения' }) as HTMLButtonElement).disabled, false);
     assert.ok(slot.queryByRole('button', { name: 'Выполнить план' }) === null, 'element should be absent');
   } finally { slot.lifecycle.unmount(); }
@@ -740,7 +740,7 @@ test('the card reads status once and re-reads only when its thread tag is invali
   let reads = 0;
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => { reads++; return data(); } } });
   try {
-    await slot.findByRole('button', { name: 'Улучшить план' });
+    await slot.findByRole('button', { name: 'Выполнить план' });
     await new Promise(r => setTimeout(r, 50));
     assert.equal(reads, 1, 'no polling');
     await slot.behavior.experimental_invalidateRpc(['thread:other']);
@@ -757,15 +757,15 @@ test('check buttons belong to their rows and unchanged checks show an accurate d
   lockUnchangedChecks(s);
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s } });
   try {
-    const verify = await slot.findByRole('button', { name: 'Соответствие плану · без изменений', hidden: true });
-    const security = slot.getByRole('button', { name: 'Безопасность', hidden: true });
-    assert(verify.closest('li')?.textContent?.includes('Соответствие плану'));
-    assert(security.closest('li')?.textContent?.includes('Безопасность'));
+    fireEvent.click(await slot.findByRole('button', { name: /Дополнительные проверки/ }));
+    const verify = await slot.findByRole('button', { name: 'Запустить · без изменений' });
+    const security = slot.getByRole('button', { name: 'Запустить' });
+    assert(verify.closest('[role="listitem"]')?.textContent?.includes('Соответствие плану'));
+    assert(security.closest('[role="listitem"]')?.textContent?.includes('Безопасность'));
     assert.equal((verify as HTMLButtonElement).disabled, true);
     assert.equal((security as HTMLButtonElement).disabled, false);
-    assert.match(verify.closest('li')!.textContent!, /не изменились/);
     assert(!verify.textContent?.includes('не установлен'));
-    assert.equal(slot.queryAllByRole('button', { name: 'Соответствие плану · без изменений', hidden: true }).length, 1);
+    assert.equal(slot.queryAllByRole('button', { name: 'Запустить · без изменений' }).length, 1);
   } finally { slot.lifecycle.unmount(); }
 });
 
@@ -791,15 +791,13 @@ test('supplementary rows are optional without downgrading known required gates o
   s.actions = workflowActions(s); let runs = 0;
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s, run: () => { runs++; return { sent: true, message: 'Отправлено' }; } } });
   try {
-    fireEvent.click(await slot.findByText('Что проверить'));
-    const required = slot.getByText('rules').closest('li')!;
+    fireEvent.click(await slot.findByRole('button', { name: /Дополнительные проверки/ }));
+    const required = slot.getByText('rules').closest('[role="listitem"]')!;
     assert.match(required.textContent!, /Обязательно/);
-    assert(!required.textContent!.includes('по выбору'));
-    for (const label of ['security', 'review', 'qa-plan', 'qa', 'quality', 'ci', 'mode']) {
-      assert.match(slot.getByText(label).closest('li')!.textContent!, /по выбору/);
+    for (const label of ['security', 'review', 'qa-plan', 'qa', 'quality', 'mode']) {
+      assert.ok(slot.getByText(label).closest('[role="listitem"]'));
     }
-    const doctor = slot.getByRole('button', { name: 'Проверить конфигурацию', hidden: true });
-    assert.equal(doctor.closest('li'), slot.getByText('mode').closest('li'));
+    assert.ok(slot.getByText(/CI ·/));
     assert.equal(runs, 0);
   } finally { slot.lifecycle.unmount(); }
 });
@@ -829,12 +827,12 @@ test('checks distinguish completed chat WARN from missing file evidence', async 
       result: { schema_version: 1, gate: 'verify', status: 'warn', blocking: false, blockers: [], affected_files: [], suggested_next: null } } }];
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s } });
   try {
-    fireEvent.click(await slot.findByText('Что проверить'));
+    fireEvent.click(await slot.findByRole('button', { name: /Дополнительные проверки/ }));
     await slot.findByText('WARN · из чата');
-    const details = slot.getByLabelText('Детали проверки «Соответствие плану»');
-    assert.equal(details.closest('details')!.open, false);
+    const details = slot.getByRole('button', { name: 'Детали проверки «Соответствие плану»' });
+    assert.equal(details.getAttribute('aria-expanded'), 'false');
     fireEvent.click(details);
-    assert.equal(details.closest('details')!.open, true);
+    assert.equal(details.getAttribute('aria-expanded'), 'true');
     assert(slot.getByText('Актуальность для текущих файлов не подтверждена.'));
     assert(slot.getByText('Файловый отчёт: не найден.'));
     assert(!slot.queryByText('Unknown launch'));
@@ -854,13 +852,15 @@ test('a blocking check opens the section and shows findings before unconfirmed c
   ];
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s } });
   try {
-    const heading = await slot.findByText('Что проверить');
-    const section = heading.closest('details')!;
-    assert.equal(section.open, true);
-    assert.equal(section.querySelector('.aif-check-row')?.getAttribute('data-blocking'), 'true');
-    assert(within(section).getByText('Блокирующие · 1'));
-    assert(within(section).getByText(/Нужно исправить регрессию/));
-    assert.equal(section.querySelector<HTMLDetailsElement>('.aif-check-report')?.open, false);
+    const blockerSection = await slot.findByRole('region', { name: 'Блокер: Code review' });
+    assert.equal(blockerSection.getAttribute('data-blocking'), 'true');
+    assert(within(blockerSection).getByText('FAIL · блокирует'));
+    assert(within(blockerSection).getByText(/Нужно исправить регрессию/));
+    const detailsBtn = within(blockerSection).getByRole('button', { name: 'Детали проверки «Code review»' });
+    assert.equal(detailsBtn.getAttribute('aria-expanded'), 'false');
+    // Unconfirmed checks stay collapsed in bottom optional checks bar
+    const optionalBtn = slot.getByRole('button', { name: /Дополнительные проверки/ });
+    assert.equal(optionalBtn.getAttribute('aria-expanded'), 'false');
   } finally { slot.lifecycle.unmount(); }
 });
 
@@ -999,7 +999,7 @@ test('card renders real buttons, read-only progress and sends selected action on
   let runs = 0;
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => data(), run: () => { runs++; return { sent: true, message: 'Команда отправлена' }; } } });
   try {
-    const button = await slot.findByRole('button', { name: 'Улучшить план' });
+    const button = await slot.findByRole('button', { name: 'Выполнить план' });
     const tasksToggle = await slot.findByRole('button', { name: /Задачи плана · 0\/1/ });
     assert.equal(tasksToggle.getAttribute('aria-expanded'), 'false');
     assert.equal(slot.queryByText('1. Implement'), null);
@@ -1047,11 +1047,11 @@ test('transcript cards hide while confirmation or native answers are pending and
   let s = data();
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s } });
   try {
-    await slot.findByRole('button', { name: 'Улучшить план' });
+    await slot.findByRole('button', { name: 'Выполнить план' });
     s.pendingConfirmation = true; await slot.behavior.experimental_invalidateRpc(['thread:thr_test']);
     await waitFor(() => assert.ok(slot.queryByLabelText('AI Factory workflow') === null, 'element should be absent'));
     s = data(); await slot.behavior.experimental_invalidateRpc(['thread:thr_test']);
-    await slot.findByRole('button', { name: 'Улучшить план' });
+    await slot.findByRole('button', { name: 'Выполнить план' });
     s.pendingQuestions = 1; await slot.behavior.experimental_invalidateRpc(['thread:thr_test']);
     await waitFor(() => assert.ok(slot.queryByLabelText('AI Factory workflow') === null, 'element should be absent'));
     assert.equal(slot.inspection.rpcCalls.filter(c => c.method === 'run').length, 0);
@@ -1072,10 +1072,10 @@ test('metadata failure removes stale actions instead of keeping executable old s
   let fails = false;
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => { if (fails) throw new Error('metadata unavailable'); return data(); } } });
   try {
-    await slot.findByRole('button', { name: 'Улучшить план' }); fails = true;
+    await slot.findByRole('button', { name: 'Выполнить план' }); fails = true;
     fireEvent.click(slot.getByRole('button', { name: 'Обновить статус AI Factory' }));
     await slot.findByText('metadata unavailable');
-    assert.ok(slot.queryByRole('button', { name: 'Улучшить план' }) === null, 'element should be absent');
+    assert.ok(slot.queryByRole('button', { name: 'Выполнить план' }) === null, 'element should be absent');
   } finally { slot.lifecycle.unmount(); }
 });
 test('the updates shortcut opens version controls and dispatch requires an explicit update click', async () => {
@@ -1083,9 +1083,8 @@ test('the updates shortcut opens version controls and dispatch requires an expli
   let runs = 0;
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s, run: (v: any) => { assert.equal(v.actionId, 'update-factory'); runs++; return { sent: true, message: 'Отправлено' }; } } });
   try {
-    const updates = await slot.findByRole('button', { name: 'Версии и обновления' });
-    const details = document.getElementById(updates.getAttribute('aria-controls')!) as HTMLDetailsElement;
-    assert.equal(details.open, false);
+    const updates = await slot.findByRole('button', { name: '2.12.0' });
+    assert.equal(updates.getAttribute('aria-expanded'), 'false');
     fireEvent.click(updates);
     const update = await slot.findByRole('button', { name: 'Обновить AI Factory' });
     await waitFor(() => assert.equal(updates.getAttribute('aria-expanded'), 'true'));
@@ -1096,8 +1095,10 @@ test('the updates shortcut opens version controls and dispatch requires an expli
 test('AIFHub context button is analyze and obeys busy-state disabling', async () => {
   const s = snapshot({ skills: ['aif-analyze'], threadState: 'active', extensions: [{ name: 'aifhub-extension', recordedVersion: '1.8.1', installedVersion: '1.8.1', state: 'present', source: 'local', contributions: [] }] }); s.actions = workflowActions(s);
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s } });
-  try { assert.equal((await slot.findByRole('button', { name: 'Запустить aif-analyze' }) as HTMLButtonElement).disabled, true); }
-  finally { slot.lifecycle.unmount(); }
+  try {
+    fireEvent.click(await slot.findByRole('button', { name: 'Другие действия AI Factory' }));
+    assert.equal((await slot.findByRole('button', { name: 'Запустить aif-analyze' }) as HTMLButtonElement).disabled, true);
+  } finally { slot.lifecycle.unmount(); }
 });
 
 function suggestedData() { return { sourceKey: 'c'.repeat(64), fingerprint: 'a'.repeat(64), threadState: 'idle', items: ['aif-architecture', 'aif-roadmap'].map(id => ({ id, command: `$${id}`, available: true, reason: 'Из последнего ответа' })) }; }
@@ -1465,29 +1466,22 @@ test('readiness block in the tab: one run button on the first todo step, skip RP
   } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
   const card = renderSlot(app.messageDirectives[0] as any, props as any, { rpc });
   try {
-    await card.findByRole('button', { name: 'Улучшить план' });
+    await card.findByRole('button', { name: 'Выполнить план' });
     assert.ok(card.queryByText('Подготовка проекта') === null, 'element should be absent');
     assert.ok(card.queryByText('Проект готов к работе через AI Factory') === null, 'element should be absent');
   } finally { card.lifecycle.unmount(); }
 });
 
-test('each check row has a «?» button that toggles a plain explanation without launching the check', async () => {
+test('each check row has a plain help title and expands in the 2x3 optional checks grid without launching', async () => {
   const { checkHelp } = await import('../check-actions.ts');
   const s = data();
   s.checks = [{ id: 'verify', label: 'Соответствие плану', state: 'notrun', detail: 'Отчёт проверки не найден', path: null, required: false }];
   s.actions = workflowActions(s); let runs = 0;
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s, run: () => { runs++; return { sent: true, message: 'Отправлено' }; } } });
   try {
-    fireEvent.click(await slot.findByText('Что проверить'));
-    const button = slot.getByRole('button', { name: 'Подробнее: Соответствие плану' });
-    const explanation = document.getElementById(button.getAttribute('aria-controls')!)!;
-    assert.equal(explanation.hidden, true);
-    fireEvent.click(button);
-    assert.equal(explanation.textContent, checkHelp.verify);
-    assert.equal(explanation.hidden, false);
-    assert.equal(button.getAttribute('aria-expanded'), 'true');
-    fireEvent.click(button);
-    assert.equal(explanation.hidden, true);
+    fireEvent.click(await slot.findByRole('button', { name: /Дополнительные проверки/ }));
+    const labelEl = slot.getByText('Соответствие плану');
+    assert.equal(labelEl.getAttribute('title'), checkHelp.verify);
     assert.equal(runs, 0);
   } finally { slot.lifecycle.unmount(); }
 });
@@ -1569,7 +1563,7 @@ test('a message card has no navigation/settings switcher', async () => {
   const s = data();
   const slot = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s } });
   try {
-    await slot.findByRole('button', { name: 'Улучшить план' });
+    await slot.findByRole('button', { name: 'Выполнить план' });
     assert.ok(slot.queryByRole('tablist') === null, 'element should be absent');
     assert.ok(slot.queryByRole('tab') === null, 'element should be absent');
   } finally { slot.lifecycle.unmount(); }
@@ -1616,14 +1610,15 @@ test('«В работе» shows active threads immediately, collapses completed 
     assert(section.getByText('Активная задача'));
     assert(section.getByText(/работает/));
     assert(section.getByText('1 активна'));
-    assert.equal(section.queryByText('Завершённая задача 7'), null);
-    fireEvent.click(section.getByRole('button', { name: /Завершённые задачи/ }));
-    assert(section.getByText('Завершённая задача 7'));
-    assert(section.getByText('Завершённая задача 3'));
-    assert.equal(section.queryByText('Завершённая задача 2'), null);
-    fireEvent.click(section.getByRole('button', { name: 'Показать ещё 2' }));
-    assert(section.getByText('Завершённая задача 2'));
-    assert(section.getByText('Завершённая задача 1'));
+    assert.equal(inlineCard.queryByText('Завершённая задача 7'), null);
+    // Completed tasks live in the compact bottom bar of the redesigned inline card
+    fireEvent.click(inlineCard.getByRole('button', { name: /Завершённые задачи · 7/ }));
+    assert(inlineCard.getByText('Завершённая задача 7'));
+    assert(inlineCard.getByText('Завершённая задача 3'));
+    assert.equal(inlineCard.queryByText('Завершённая задача 2'), null);
+    fireEvent.click(inlineCard.getByRole('button', { name: 'Показать ещё 2' }));
+    assert(inlineCard.getByText('Завершённая задача 2'));
+    assert(inlineCard.getByText('Завершённая задача 1'));
   } finally { inlineCard.lifecycle.unmount(); }
 
   const panel = renderSlot(app.tabs.find(tab => tab.id === 'workflow')!, { threadId: 'thr_ctx_working', environment: null } as any, { rpc });
@@ -1884,7 +1879,7 @@ test('the message card uses a flat bordered inline card while the panel groups s
   const s = data();
   const card = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => s } });
   try {
-    await card.findByRole('button', { name: 'Улучшить план' });
+    await card.findByRole('button', { name: 'Выполнить план' });
     const inlineCard = card.getByRole('region', { name: 'AI Factory workflow' });
     assert(inlineCard.classList.contains('aif-card-inline'));
     assert(inlineCard.classList.contains('border'));
@@ -1911,6 +1906,7 @@ test('«Внешняя разведка» button opens the question form, dispat
     run: (input: any) => { calls.push(input); return { sent: true, message: 'Команда отправлена в этот чат.' }; },
   } });
   try {
+    fireEvent.click(await card.findByRole('button', { name: 'Другие действия AI Factory' }));
     const btn = await card.findByRole('button', { name: 'Внешняя разведка' });
     fireEvent.click(btn);
     const input = await card.findByLabelText('Что выяснить в интернете?');
@@ -1926,7 +1922,7 @@ test('«Внешняя разведка» button opens the question form, dispat
   invalid.actions = workflowActions(invalid);
   const brokenCard = renderSlot(app.messageDirectives[0], props, { rpc: { status: () => invalid } });
   try {
-    await brokenCard.findByRole('button', { name: 'Обновить AI Factory' });
+    await brokenCard.findByRole('button', { name: '2.12.0' });
     assert.equal(brokenCard.queryByRole('button', { name: 'Внешняя разведка' }), null);
   } finally { brokenCard.lifecycle.unmount(); }
 });
@@ -2065,12 +2061,11 @@ test('inline chat card shows header version chip, status pill, and expands full 
     const chip = await slot.findByRole('button', { name: '2.12.0' });
     assert.equal(chip.getAttribute('aria-expanded'), 'false');
     slot.getByText('Свободен');
-    const details = document.getElementById(chip.getAttribute('aria-controls')!) as HTMLDetailsElement;
-    assert.equal(details.open, false);
+    assert.equal(slot.queryByRole('region', { name: 'Версии и расширения' }), null);
     fireEvent.click(chip);
-    assert.equal(details.open, true);
     await waitFor(() => assert.equal(chip.getAttribute('aria-expanded'), 'true'));
-    assert(details.querySelector('.aif-versions'));
+    const region = await slot.findByRole('region', { name: 'Версии и расширения' });
+    assert(region.querySelector('.aif-versions'));
   } finally { slot.lifecycle.unmount(); }
 
   const active = snapshot({ threadState: 'active' });
@@ -2295,4 +2290,92 @@ test('UnifiedDefaultsSection renders workflow mode, parallel badge, Handoff cycl
     assert.equal((slot.getByRole('button', { name: 'Применить к этому проекту' }) as HTMLButtonElement).disabled, true);
     assert.equal((slot.getByRole('button', { name: 'Очистить' }) as HTMLButtonElement).disabled, false);
   } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
+});
+
+test('inline AI Factory card offers 1-click Merge + Push to baseBranch on finalization and hides empty «В работе»', async () => {
+  const s = snapshot({
+    phase: 'done',
+    worktree: {
+      hasUncommitted: true,
+      hasTrackedUncommitted: false,
+      branch: 'feature/redesign',
+      baseBranch: 'main',
+      aheadOfBase: 4,
+    },
+  });
+  s.target!.tasks = [{ id: '1', title: 'Done', done: true }];
+  s.actions = workflowActions(s);
+  const mergeCalls: any[] = [];
+  const slot = renderSlot(app.messageDirectives[0], props, {
+    rpc: {
+      status: () => s,
+      delegation: () => delegView({
+        children: [{ id: 'thr_done_1', title: 'Завершённый шаг', status: 'idle', providerId: 'codex', updatedAt: '2026-12-11T10:00:00Z', worktree: false, execution: null, fallback: null, mismatch: null }],
+      }),
+      mergeToBase: (input: any) => {
+        mergeCalls.push(input);
+        return {
+          ok: true,
+          merged: true,
+          pushed: true,
+          checkedOutBaseBranch: true,
+          sourceBranch: 'feature/redesign',
+          baseBranch: 'main',
+          mergeCommitSha: '1234567abcdef',
+          pushError: null,
+          error: null,
+        };
+      },
+    },
+  });
+  try {
+    const mergeBtn = await slot.findByRole('button', { name: 'Слить в main' });
+    // Empty active workers section is hidden in inline card, while completed tasks live in bottom bar
+    assert.equal(slot.queryByRole('region', { name: 'В работе' }), null);
+    await slot.findByRole('button', { name: /Завершённые задачи · 1/ });
+    fireEvent.click(mergeBtn);
+    await waitFor(() => assert.equal(mergeCalls.length, 1));
+    assert.deepEqual(mergeCalls[0], {
+      threadId: 'thr_test',
+      sourceBranch: 'feature/redesign',
+      baseBranch: 'main',
+      push: true,
+    });
+    await slot.findByText(/слита в main \(1234567\) и отправлена на origin · текущая ветка теперь main/i);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('inline AI Factory card hides 1-click Merge + Push button when a blocking FAIL check is active', async () => {
+  const s = snapshot({
+    phase: 'done',
+    worktree: {
+      hasUncommitted: false,
+      hasTrackedUncommitted: false,
+      branch: 'feature/blocked',
+      baseBranch: 'main',
+      aheadOfBase: 2,
+    },
+    checks: [
+      {
+        id: 'verify',
+        label: 'Соответствие плану',
+        state: 'fail',
+        detail: 'Typecheck failed in app.tsx',
+        path: null,
+        required: true,
+      },
+    ],
+  });
+  s.target!.tasks = [{ id: '1', title: 'Done', done: true }];
+  s.actions = workflowActions(s);
+  const slot = renderSlot(app.messageDirectives[0], props, {
+    rpc: {
+      status: () => s,
+      delegation: () => delegView(),
+    },
+  });
+  try {
+    await slot.findByText(/Typecheck failed in app\.tsx/);
+    assert.equal(slot.queryByRole('button', { name: 'Слить в main' }), null);
+  } finally { slot.lifecycle.unmount(); }
 });

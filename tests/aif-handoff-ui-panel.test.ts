@@ -370,16 +370,17 @@ test('worker chips hide raw threadId in label, keep full title on button and tru
   try {
     const activeBtn = await slot.findByRole('button', { name: /Код · Task 2/ });
     assert.equal(activeBtn.textContent?.includes('thr_'), false, 'visible chip label must not show raw thr_');
-    assert.equal(activeBtn.textContent?.includes('gpt-5.4'), false, 'visible chip label must stay compact without model');
+    assert.equal(activeBtn.textContent?.includes('GPT-5.4'), true, 'visible worker row renders clean humanized model name');
     assert.match(activeBtn.title, /thr_worker_impl_999/);
     assert.match(activeBtn.title, /Код · Task 2/);
     assert.match(activeBtn.title, /gpt-5\.4/);
     assert.match(activeBtn.title, /выполняет правку/);
 
     const truncates = [...activeBtn.querySelectorAll('span.truncate')] as HTMLElement[];
-    assert.equal(truncates.length, 2);
+    assert.equal(truncates.length, 3);
     assert.equal(truncates[0].title, 'Код · Task 2');
     assert.equal(truncates[1].title, 'выполняет правку');
+    assert.equal(truncates[2].textContent, 'GPT-5.4');
 
     fireEvent.click(activeBtn);
     assert.deepEqual(slot.inspection.navigateCalls[0], {
@@ -388,17 +389,14 @@ test('worker chips hide raw threadId in label, keep full title on button and tru
       options: { split: true },
     });
 
-    fireEvent.click(slot.getByText('Отчёты исполнителей · 1'));
+    fireEvent.click(slot.getByText('Пройденные шаги · 1'));
     const historyList = await slot.findByRole('list', { name: 'Хронология исполнителей' });
     const doneBtn = within(historyList).getByRole('button', { name: /^Планировщик$/ });
-    assert.equal(doneBtn.textContent?.includes('thr_'), false, 'history chip must not show raw thr_');
-    assert.equal(doneBtn.textContent?.includes('claude-opus-4-6'), false, 'history chip label must stay compact');
+    assert.equal(doneBtn.textContent?.includes('thr_'), false, 'history row must not show raw thr_');
     assert.match(doneBtn.title, /thr_worker_plan_888/);
     assert.match(doneBtn.title, /Планировщик/);
     assert.match(doneBtn.title, /claude-opus-4-6/);
-    const doneTruncate = doneBtn.querySelector('span.truncate') as HTMLElement;
-    assert.ok(doneTruncate);
-    assert.equal(doneTruncate.title, 'Планировщик');
+    assert.equal(historyList.textContent?.includes('Claude Opus 4.6'), true);
 
     fireEvent.click(doneBtn);
     assert.deepEqual(slot.inspection.navigateCalls[1], {
@@ -522,20 +520,15 @@ test('coding sub-workers render compact labels and stack parallel layers vertica
     rpc: baseComposerRpc(() => run),
   });
   try {
-    fireEvent.click(await slot.findByText('Отчёты исполнителей · 7'));
+    fireEvent.click(await slot.findByText('Пройденные шаги · 7'));
+    await slot.findByText('Хронология шагов Handoff');
     const historyList = await slot.findByRole('list', { name: 'Хронология исполнителей' });
-    const cols = [...historyList.querySelectorAll('li')];
-    assert.equal(cols.length, 6, 'parallel layer (tasks 2+3) must share one vertical column');
-    assert.equal(cols[0].textContent?.trim(), 'Планировщик #1');
-    assert.equal(cols[1].textContent?.trim(), 'Планировщик #2');
-    assert.equal(cols[2].textContent?.trim(), 'Код');
-    assert.equal(cols[3].textContent?.trim(), 'Кодер #1');
-    const parallelButtons = [...cols[4].querySelectorAll('button')];
-    assert.deepEqual(
-      parallelButtons.map(b => b.textContent?.trim()),
-      ['Кодер #2', 'Кодер #3'],
-    );
-    assert.equal(cols[5].textContent?.trim(), 'Кодер #4');
+    assert.ok(within(historyList).getByText('Кодер · задачи #1–4'));
+    const branchesBtn = within(historyList).getByRole('button', { name: '4 ветки' });
+    fireEvent.click(branchesBtn);
+    for (const label of ['Кодер #1', 'Кодер #2', 'Кодер #3', 'Кодер #4']) {
+      assert.ok(within(historyList).getByRole('button', { name: label }));
+    }
     assertAllRpcCallsClean(slot);
   } finally {
     slot.lifecycle.unmount();
@@ -920,7 +913,7 @@ test('plan_ready, done, review manual gate, and grilling stall quick actions dis
       handoffReason: 'max_iterations',
       iteration: 3,
       maxIterations: 3,
-      blockingFindings: [{ id: 'R1', source: 'code_review', text: 'Null deref in handler' }],
+      blockingFindings: [{ id: 'R1', source: 'code_review', text: '**Null deref in handler**\nCheck guard in `api/leads/route.ts`' }],
     },
   });
   const reviewSlot = renderPanelSlot(runBanner, {}, {
@@ -934,10 +927,11 @@ test('plan_ready, done, review manual gate, and grilling stall quick actions dis
     }),
   });
   try {
-    await reviewSlot.findByText('Достигнут лимит итераций автоматического ревью.');
-    await reviewSlot.findByText('[R1] Ревью кода');
-    await reviewSlot.findByText(/Null deref in handler/);
-    assert.ok(reviewSlot.container.querySelector('.aif-handoff-markdown'), 'expected review finding to render via BB Markdown');
+    await reviewSlot.findByText('Ждёт решения');
+    await reviewSlot.findByText('R1');
+    await reviewSlot.findByText('Null deref in handler');
+    await reviewSlot.findByText('api/leads/route.ts');
+    assert.ok(reviewSlot.container.querySelector('.aif-handoff-markdown'), 'expected review finding body to render via BB Markdown');
     fireEvent.click(reviewSlot.getByRole('button', { name: 'Отправить на доработку' }));
     await waitFor(() => assert.equal(events.length, 1));
     assert.equal(events[0].event, 'request_review_changes');
@@ -1474,7 +1468,7 @@ test('HandoffOriginBeaconCard replaces stale stopped Handoff card, imports summa
     doneSlot.lifecycle.unmount();
   }
 
-  // 3) Handoff thread itself exposes «Открыть исходный чат» back-link inside «Данные запуска»
+  // 3) Handoff thread itself exposes «Исходный чат» back-link in footer
   const hoffSlot = renderPanelSlot(runBanner, {}, {
     pluginId: 'aif-chat',
     composer: { scope: threadScope('thr_hoff_live') },
@@ -1484,7 +1478,7 @@ test('HandoffOriginBeaconCard replaces stale stopped Handoff card, imports summa
     ),
   });
   try {
-    const backBtn = await hoffSlot.findByRole('button', { name: 'Открыть исходный чат' });
+    const backBtn = await hoffSlot.findByRole('button', { name: 'Исходный чат' });
     fireEvent.click(backBtn);
     assert.deepEqual(hoffSlot.inspection.navigateCalls, [
       { method: 'toThread', threadId: 'thr_origin', options: { split: true } },
@@ -2095,5 +2089,74 @@ test('SidebarThreadStatusBadgeView renders pure non-interactive span badges and 
     await waitFor(() => assert.equal(refreshBtn.disabled, false));
   } finally {
     spinSlot.lifecycle.unmount();
+  }
+});
+
+test('HandoffRunCard offers 1-click Merge + Push to baseBranch on done and verified runs', async () => {
+  const mergeCalls: any[] = [];
+  const run = makeRun({
+    status: 'verified',
+    branchName: 'feature/redesign',
+    baseBranch: 'main',
+    aheadOfBase: 3,
+    summary: 'Готово к слиянию.',
+  });
+  const slot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_merge_hoff') },
+    rpc: baseComposerRpc(() => run, () => makeMode({ mode: 'active' }), {
+      mergeToBase: (input: any) => {
+        mergeCalls.push(input);
+        return {
+          ok: true,
+          merged: true,
+          pushed: true,
+          checkedOutBaseBranch: true,
+          sourceBranch: 'feature/redesign',
+          baseBranch: 'main',
+          mergeCommitSha: 'abcdef1234567890',
+          pushError: null,
+          error: null,
+        };
+      },
+    }),
+  });
+  try {
+    const mergeBtn = await slot.findByRole('button', { name: 'Слить в main' });
+    fireEvent.click(mergeBtn);
+    await waitFor(() => assert.equal(mergeCalls.length, 1));
+    assert.deepEqual(mergeCalls[0], {
+      threadId: 'thr_merge_hoff',
+      sourceBranch: 'feature/redesign',
+      baseBranch: 'main',
+      push: true,
+    });
+    await slot.findByText(/слита в main \(abcdef1\) и отправлена на origin · текущая ветка теперь main/i);
+    assertAllRpcCallsClean(slot);
+  } finally {
+    slot.lifecycle.unmount();
+  }
+
+  // When aheadOfBase is unknown (null) or 0, HandoffRunCard does not render the merge button
+  for (const aheadOfBase of [0, null]) {
+    const noAheadRun = makeRun({
+      status: 'verified',
+      branchName: 'feature/redesign',
+      baseBranch: 'main',
+      aheadOfBase,
+      summary: 'Нет новых коммитов.',
+    });
+    const noAheadSlot = renderPanelSlot(runBanner, {}, {
+      pluginId: 'aif-chat',
+      composer: { scope: threadScope('thr_merge_hoff_none') },
+      rpc: baseComposerRpc(() => noAheadRun, () => makeMode({ mode: 'active' })),
+    });
+    try {
+      await noAheadSlot.findByText(/Нет новых коммитов/);
+      assert.equal(noAheadSlot.queryByRole('button', { name: 'Слить в main' }), null);
+      assertAllRpcCallsClean(noAheadSlot);
+    } finally {
+      noAheadSlot.lifecycle.unmount();
+    }
   }
 });
