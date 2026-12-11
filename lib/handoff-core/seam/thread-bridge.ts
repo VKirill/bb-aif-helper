@@ -2213,7 +2213,49 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       return view(threadId);
     }
 
-    const events = await getParentThreadTurnEvents(threadId, row.cursor_seq);
+    const GRILLING_CONTINUATION_SYSTEM_KINDS = new Set([
+      "tool-result-delivered",
+      "environment-directory-updated",
+      "child-completed",
+      "child-outcome-batch",
+    ]);
+
+    let events = await getParentThreadTurnEvents(threadId, row.cursor_seq);
+    let processedSeq = row.cursor_seq;
+    if (
+      events.length === 0 &&
+      row.state === "grilling" &&
+      currentIntake &&
+      !currentIntake.taskId &&
+      row.cursor_seq > currentIntake.cursorSeq &&
+      row.grilling_stall_kind === "missing_brief_or_question"
+    ) {
+      const candidateEvents = await getParentThreadTurnEvents(threadId, currentIntake.cursorSeq);
+      const existingTurns = new Set(parseTurnIdList(row.grilling_turn_ids_json));
+      const missedReqIds = new Set<string>();
+      for (const ev of candidateEvents) {
+        if (
+          ev.type === "client/turn/requested" &&
+          ev.seq > row.activation_since_seq &&
+          !ev.data.senderThreadId &&
+          ev.data.systemMessageKind &&
+          GRILLING_CONTINUATION_SYSTEM_KINDS.has(ev.data.systemMessageKind)
+        ) {
+          missedReqIds.add(ev.data.requestId);
+        }
+      }
+      const hasMissedGrillingTurn = candidateEvents.some(
+        (ev) =>
+          ev.type === "turn/input/accepted" &&
+          ev.scope.kind === "turn" &&
+          !existingTurns.has(ev.scope.turnId) &&
+          missedReqIds.has(ev.data.clientRequestId),
+      );
+      if (hasMissedGrillingTurn) {
+        events = candidateEvents;
+        processedSeq = currentIntake.cursorSeq;
+      }
+    }
     if (events.length === 0) {
       return view(threadId);
     }
@@ -2282,16 +2324,61 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       return null;
     };
 
+    const resolveGrillingContinuationRequest = (
+      requestId: string,
+    ): Extract<ThreadEventRow, { type: "client/turn/requested" }> | null => {
+      const visited = new Set<string>();
+      let currentId: string | undefined = requestId;
+      while (currentId) {
+        if (visited.has(currentId)) return null;
+        visited.add(currentId);
+        const req = requestsById.get(currentId);
+        if (!req) return null;
+        if (!req.data.retryOfRequestId) {
+          const isContinuation =
+            !req.data.senderThreadId &&
+            req.seq > row!.activation_since_seq &&
+            Boolean(
+              req.data.systemMessageKind &&
+                GRILLING_CONTINUATION_SYSTEM_KINDS.has(req.data.systemMessageKind),
+            );
+          return isContinuation ? req : null;
+        }
+        currentId = req.data.retryOfRequestId;
+      }
+      return null;
+    };
+
     const grillingTurns = new Set<string>(parseTurnIdList(row.grilling_turn_ids_json));
     let turnHasQuestion = row.grilling_turn_has_question === 1;
     let turnHadInvalidBrief = false;
 
     for (const ev of events) {
-      if (ev.seq <= row.cursor_seq) continue;
+      if (ev.seq <= processedSeq) continue;
+      processedSeq = ev.seq;
 
       if (ev.type === "turn/input/accepted") {
         const rootReq = resolveUserRootRequest(ev.data.clientRequestId);
         if (!rootReq) {
+          if (
+            row.state === "grilling" &&
+            ev.scope.kind === "turn" &&
+            resolveGrillingContinuationRequest(ev.data.clientRequestId)
+          ) {
+            grillingTurns.add(ev.scope.turnId);
+            turnHasQuestion = false;
+            turnHadInvalidBrief = false;
+            updateBridgeState(threadId, {
+              cursorSeq: ev.seq,
+              grillingTurnIds: [...grillingTurns],
+              grillingTurnHasQuestion: false,
+              grillingStallKind: null,
+              errorText: null,
+            });
+            deps.invalidateThread?.(threadId);
+            row = getBridgeStateRow(sqlite, threadId)!;
+            continue;
+          }
           updateBridgeState(threadId, { cursorSeq: ev.seq });
           row = getBridgeStateRow(sqlite, threadId)!;
           continue;
@@ -2605,12 +2692,31 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         ) {
           const payload =
             ev.type === "system/userQuestion/lifecycle" ? ev.data : ev.data.interaction;
-          if (payload.payload.kind === "user_question") {
+          const origin =
+            "origin" in payload && payload.origin && typeof payload.origin === "object"
+              ? (payload.origin as { kind?: unknown; pluginId?: unknown; rendererId?: unknown })
+              : null;
+          const isQuestionInteraction =
+            payload.payload.kind === "user_question" ||
+            (origin?.kind === "plugin" &&
+              (origin.pluginId === "ask-user-question" || origin.rendererId === "ask-user-question"));
+          if (isQuestionInteraction) {
             if (payload.status === "pending" || payload.status === "resolving") {
               turnHasQuestion = true;
               updateBridgeState(threadId, {
                 cursorSeq: ev.seq,
                 grillingTurnHasQuestion: true,
+                grillingStallKind: null,
+                errorText: null,
+              });
+              row = getBridgeStateRow(sqlite, threadId)!;
+              deps.invalidateThread?.(threadId);
+              continue;
+            }
+            if (payload.status === "resolved") {
+              turnHasQuestion = true;
+              updateBridgeState(threadId, {
+                cursorSeq: ev.seq,
                 grillingStallKind: null,
                 errorText: null,
               });

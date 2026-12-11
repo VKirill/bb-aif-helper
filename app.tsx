@@ -4704,6 +4704,12 @@ function HandoffRunCard() {
     enabled: !!threadId && (!run || run.status === 'stopped') && mode?.mode !== 'armed',
   });
   const originLink = originLinkQuery.data ?? null;
+  const aifModeQuery = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: 'aifMode',
+    input: modeInput,
+    enabled: !!threadId && (mode?.mode === 'stopped' || run?.status === 'stopped' || run?.status === 'verified'),
+  });
 
   const blockSettingsQuery = experimental_useRpcQuery({
     contract: rpcContract,
@@ -4852,6 +4858,9 @@ function HandoffRunCard() {
     ) : null;
   }
   if (run && mode?.mode === 'off' && (run.status === 'verified' || run.status === 'stopped')) {
+    return null;
+  }
+  if (aifModeQuery.data?.on && (!run || run.status === 'stopped' || run.status === 'verified')) {
     return null;
   }
   const terminalDismissKey = run && (run.status === 'verified' || run.status === 'stopped') ? `${run.id}:${run.status}:${run.revision}` : null;
@@ -5062,7 +5071,7 @@ function HandoffRunCard() {
             onClick={() => void Promise.all([statusQuery.refetch(), modeQuery.refetch()])}
             className="aif-icon-touch inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
           >
-            <Icon name="RefreshCw" className={cn('size-3', (statusQuery.isFetching || modeQuery.isFetching) && 'animate-spin')} aria-hidden="true" />
+            <Icon name="RotateCcw" className={cn('size-3', (statusQuery.isFetching || modeQuery.isFetching) && 'animate-spin')} aria-hidden="true" />
           </button>
           <button
             type="button"

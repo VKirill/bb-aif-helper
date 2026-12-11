@@ -688,11 +688,13 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
       }
     }
 
-    // Reconcile any parent threads still in `stopping` state (e.g. grilling-only stop)
+    // Reconcile parent threads still in `stopping` or `grilling` state (e.g. missed events or restart)
     for (const parentThreadId of threadBridge.listActiveParentThreadIds()) {
       const v = threadBridge.view(parentThreadId);
       if (v.mode === "stopping") {
         await threadBridge.finalizeStopForThread(parentThreadId);
+      } else if (v.mode === "grilling") {
+        await threadBridge.ensureIntake(parentThreadId).catch(() => undefined);
       }
     }
 

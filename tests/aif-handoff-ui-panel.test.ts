@@ -1627,3 +1627,47 @@ test('HandoffRunCard renders commit running/failed states, paused resume button,
     verifyReworkSlot.lifecycle.unmount();
   }
 });
+
+test('ComposerRunCard hides stopped Handoff card when user switched to AI Factory mode (no duplicate banners) and uses RotateCcw icon', async () => {
+  // 1) Stopped Handoff + AI Factory ON with needsActivation -> only orange AI Factory banner renders
+  const switchedSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_switched_to_aif') },
+    rpc: baseComposerRpc(
+      () => makeRun({ status: 'stopped', permittedActions: [] }),
+      () => makeMode({ mode: 'stopped' }),
+      {
+        aifMode: () => ({ projectId: 'proj_test', on: true, configured: true, needsActivation: true }),
+      },
+    ),
+  });
+  try {
+    await switchedSlot.findByText('AI Factory подключён к треду');
+    assert.equal(switchedSlot.queryByText('Handoff · Остановлен'), null);
+    assertAllRpcCallsClean(switchedSlot);
+  } finally {
+    switchedSlot.lifecycle.unmount();
+  }
+
+  // 2) Stopped Handoff with AI Factory OFF -> stopped card remains visible and refresh button uses RotateCcw
+  const stoppedOnlySlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_stopped_only') },
+    rpc: baseComposerRpc(
+      () => makeRun({ status: 'stopped', permittedActions: [] }),
+      () => makeMode({ mode: 'stopped' }),
+      {
+        aifMode: () => ({ projectId: 'proj_test', on: false, configured: true, needsActivation: false }),
+      },
+    ),
+  });
+  try {
+    await stoppedOnlySlot.findByText('Handoff · Остановлен');
+    const refreshBtn = stoppedOnlySlot.getByRole('button', { name: 'Обновить статус Handoff' });
+    assert.ok(refreshBtn);
+    assert.equal(refreshBtn.querySelector('[data-icon="RefreshCw"]'), null);
+    assertAllRpcCallsClean(stoppedOnlySlot);
+  } finally {
+    stoppedOnlySlot.lifecycle.unmount();
+  }
+});

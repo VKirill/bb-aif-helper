@@ -4394,3 +4394,180 @@ test("resolveSkillFile cascades from root to fallbackRoot (section checkout) wit
   assert.equal(resolved.path, ".claude/skills/aif-custom-test/SKILL.md");
   assert.match(resolved.content ?? "", /Custom Test Skill/);
 });
+
+test("threadBridge grilling recognizes ask-user-question plugin interactions, tool-result-delivered follow-up turns, and recovers skipped briefs", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  const validBriefText = [
+    "Все решения согласованы.",
+    "```handoff-brief",
+    JSON.stringify(
+      {
+        slug: "merge-feature-to-main",
+        goal: "Merge feature branch into main and clean up worktrees.",
+        constraints: ["Do not force-push main."],
+        outOfScope: ["No version bump."],
+        criteria: ["main matches feature branch tip and CI passes."],
+        decisions: [{ seq: 10, quote: "Direct merge", decision: "Merge directly to main" }],
+        references: [{ seq: 10, quote: "Direct merge" }],
+        facts: ["All tests passed."],
+        proposals: [],
+        unknowns: [],
+        research: null,
+        reconciliation: false,
+      },
+      null,
+      2,
+    ),
+    "```",
+  ].join("\n");
+
+  const makeGrillingEvents = (tid: string): any[] => [
+    evRequested(tid, 1, {
+      requestId: "req_user_1",
+      text: "Вливай в мейн",
+      initiator: "user",
+      senderThreadId: null,
+    }),
+    evAccepted(tid, 2, "req_user_1", "turn_1"),
+    {
+      seq: 3,
+      type: "system/interaction/lifecycle",
+      scope: { kind: "thread" },
+      data: {
+        interaction: {
+          id: "pint_1",
+          status: "pending",
+          statusReason: null,
+          origin: { kind: "plugin", pluginId: "ask-user-question", rendererId: "ask-user-question" },
+          payload: { kind: "plugin", title: "3 questions" },
+          resolution: null,
+        },
+      },
+    },
+    evAgentMessage(tid, 4, "turn_1", "Я отправил три коротких вопроса."),
+    evTurnCompleted(tid, 5, "turn_1", "completed"),
+    {
+      seq: 6,
+      type: "system/interaction/lifecycle",
+      scope: { kind: "thread" },
+      data: {
+        interaction: {
+          id: "pint_1",
+          status: "resolved",
+          statusReason: null,
+          origin: { kind: "plugin", pluginId: "ask-user-question", rendererId: "ask-user-question" },
+          payload: { kind: "plugin", title: "3 questions" },
+          resolution: { kind: "plugin_submitted" },
+        },
+      },
+    },
+    {
+      seq: 7,
+      type: "client/turn/requested",
+      scope: { kind: "thread" },
+      data: {
+        requestId: "req_sys_answer",
+        initiator: "system",
+        senderThreadId: null,
+        systemMessageKind: "tool-result-delivered",
+        systemMessageSubject: { kind: "tool-call", toolName: "AskUserQuestion" },
+        input: [{ type: "text", text: "Your earlier AskUserQuestion tool call has finished." }],
+      },
+    },
+    evAccepted(tid, 8, "req_sys_answer", "turn_2"),
+    evAgentMessage(tid, 9, "turn_2", validBriefText),
+    evTurnCompleted(tid, 10, "turn_2", "completed"),
+  ];
+
+  // 1) Live forward pass: pending plugin AskUserQuestion does not stall on turn_1, and turn_2 creates task
+  const liveTid = "thr_grilling_ask_live";
+  const allLiveEvents = makeGrillingEvents(liveTid);
+  let visibleUpTo = 0;
+  const liveSdk: ThreadBridgeSdk = {
+    threads: {
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "proj_grill",
+          environmentId: "env_grill",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      list: async () => [],
+      stop: async () => stopOk(),
+      events: {
+        list: async ({ afterSeq }) => allLiveEvents.filter((e) => e.seq <= visibleUpTo && e.seq > Number(afterSeq ?? 0)),
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+  const bridge = createHandoffThreadBridge({ sqlite, sdk: liveSdk });
+  await bridge.enable({
+    threadId: liveTid,
+    projectId: "proj_grill",
+    environmentId: "env_grill",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: true,
+    grilling: true,
+  });
+
+  visibleUpTo = 5;
+  const midView = await bridge.ensureIntake(liveTid);
+  assert.equal(midView.mode, "grilling");
+  assert.equal(midView.grillingStallKind, null, "plugin AskUserQuestion must not trigger missing_brief_or_question");
+  assert.equal(midView.grillingTurnHasQuestion, true);
+
+  visibleUpTo = 10;
+  const finalView = await bridge.ensureIntake(liveTid);
+  assert.equal(finalView.mode, "active");
+  assert.ok(finalView.taskId, "tool-result-delivered follow-up turn must parse handoff-brief and create task");
+
+  // 2) Recovery replay: already-stuck thread whose cursor_seq jumped past turn_2 recovers automatically
+  const stuckTid = "thr_grilling_ask_stuck";
+  const stuckEvents = makeGrillingEvents(stuckTid);
+  let stuckVisible = false;
+  const stuckSdk: ThreadBridgeSdk = {
+    threads: {
+      ...liveSdk.threads,
+      events: {
+        list: async ({ afterSeq }) =>
+          stuckVisible ? stuckEvents.filter((e) => e.seq > Number(afterSeq ?? 0)) : [],
+      },
+    },
+  };
+  const recoveryBridge = createHandoffThreadBridge({ sqlite, sdk: stuckSdk });
+  await recoveryBridge.enable({
+    threadId: stuckTid,
+    projectId: "proj_grill",
+    environmentId: "env_grill",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: true,
+    grilling: true,
+  });
+  stuckVisible = true;
+  // Seed pre-fix stuck state (intake cursor_seq=2, bridge cursor_seq=10, missing_brief_or_question, only turn_1 tracked)
+  const beforeStuck = recoveryBridge.view(stuckTid);
+  sqlite
+    .prepare(
+      `INSERT INTO aifh_thread_intake
+        (id, parent_thread_id, activation, root_request_id, task_id, route, state, cursor_seq, brief_json, error_text, created_at, updated_at, stop_requested)
+       VALUES (?, ?, ?, ?, NULL, 'grilling', 'grilling', 2, NULL, NULL, ?, ?, 0)`,
+    )
+    .run("intake_stuck_1", stuckTid, beforeStuck.activation, "req_user_1", "2026-12-11T08:00:00Z", "2026-12-11T08:00:00Z");
+  sqlite
+    .prepare(
+      `UPDATE aifh_thread_bridge_state
+       SET state = 'grilling', cursor_seq = 10, active_intake_id = 'intake_stuck_1',
+           grilling_request_id = 'req_user_1', grilling_turn_ids_json = '["turn_1"]',
+           grilling_turn_has_question = 0, grilling_stall_kind = 'missing_brief_or_question',
+           root_request_text = 'Вливай в мейн', error_text = 'Интервью завершилось без вопроса владельцу и без итогового блока handoff-brief.'
+       WHERE parent_thread_id = ?`,
+    )
+    .run(stuckTid);
+
+  const recoveredView = await recoveryBridge.ensureIntake(stuckTid);
+  assert.equal(recoveredView.mode, "active");
+  assert.ok(recoveredView.taskId, "stuck grilling thread must replay skipped tool-result-delivered turn and create task");
+});
