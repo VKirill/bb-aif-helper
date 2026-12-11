@@ -52,6 +52,7 @@ import {
   buildHandoffRunView,
   buildImportedSummaryMessage,
   buildSafeRecoveryFixPrompt,
+  buildSidebarThreadStatuses,
   cancelManualReviewAutoReworkTimer,
   canonicalCheckoutKey,
   claimManualReviewAutoRework,
@@ -2188,7 +2189,7 @@ export default async function plugin(bb: BbPluginApi) {
     extraProjectId?: string | null,
     extraTags: string[] = [],
   ): void {
-    const tags = new Set<string>(extraTags);
+    const tags = new Set<string>(['handoff-sidebar', ...extraTags]);
     if (threadId) {
       tags.add(threadTag(threadId));
       const originThreadId = getOriginThreadIdForHandoff(db, threadId);
@@ -3008,6 +3009,21 @@ export default async function plugin(bb: BbPluginApi) {
       const view = buildHandoffLinkedRunView(db, row, handoffBridgeView, livePlanText);
       return view ? cleanRpcObject(view) : null;
     },
+    sidebarThreadStatuses: async input => {
+      const result = buildSidebarThreadStatuses(db, handoffCore.threadBridge, input.threadIds);
+      const uniqueCount = Object.keys(result).length;
+      let matchedCount = 0;
+      for (const badge of Object.values(result)) {
+        if (badge !== null) matchedCount += 1;
+      }
+      if (matchedCount > 0) {
+        writeHandoffLog('debug', '[handoff:rpc]', 'Resolved sidebar thread statuses', {
+          requested: uniqueCount,
+          matched: matchedCount,
+        });
+      }
+      return cleanRpcObject(result);
+    },
     handoffImportSummary: input => serial(`handoff-import:${input.threadId}`, async () => {
       const row = getHandoffThreadLink(db, input.handoffThreadId);
       if (!row || row.origin_thread_id !== input.threadId) {
@@ -3642,6 +3658,7 @@ export default async function plugin(bb: BbPluginApi) {
           verifyOnly,
         });
         bb.rpc.experimental_invalidate([
+          'handoff-sidebar',
           threadTag(spawnedThreadId),
           threadTag(input.threadId),
           projectTag(thread.projectId),
@@ -3670,6 +3687,7 @@ export default async function plugin(bb: BbPluginApi) {
       const stoppedBridge = await handoffCore.threadBridge.stop(input.threadId);
       const originThreadId = getOriginThreadIdForHandoff(db, input.threadId);
       const invalidationTags = [
+        'handoff-sidebar',
         threadTag(input.threadId),
         ...(originThreadId && originThreadId !== input.threadId ? [threadTag(originThreadId)] : []),
       ];

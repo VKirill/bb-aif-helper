@@ -1,9 +1,11 @@
-import { Fragment, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_InfoSection as InfoSection, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderIcon as ProviderIcon, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadContextSegmentInput, type ExperimentalThreadContextSegmentProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi, type PluginNewThreadPanelProps } from '@get-bb/plugin-sdk/app';
+import * as sdkAppNamespace from '@get-bb/plugin-sdk/app';
+import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_useEnvironment, experimental_InfoSection as InfoSection, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderIcon as ProviderIcon, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadContextSegmentInput, type ExperimentalThreadContextSegmentProps, type ExperimentalThreadRowMetadataProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi, type PluginNewThreadPanelProps } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
 import type { AifProjectConfigData, AifProjectConfigPatch, AifProjectConfigView } from './aif-config.ts';
-import { CHECKER_ROLES, cleanRpcObject, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type HandoffBlockInfo, type HandoffLinkedRunView, type HandoffRunView, type HandoffUiStatus, type HandoffWorkerChip, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
+import { CHECKER_ROLES, cleanRpcObject, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type HandoffBlockInfo, type HandoffLinkedRunView, type HandoffRunView, type HandoffUiStatus, type HandoffWorkerChip, type SidebarThreadStatusBadge, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
+import { canRegisterThreadRowMetadata, extractEnvironmentStatusMeta, hasThreadRowMetadataRuntime, resolveWideBlockComponent, selectSidebarThreadIds, type WideBlockComponent } from './lib/bb-sdk-compat.ts';
 import { GIT_SETTING_KEYS, HANDOFF_ROLE_KEYS, describeModelSelection, profileSchema, roleHelp, roleNames, type HandoffProfile, type HandoffRoleKey, type HandoffSelection, type HandoffSettings, type ProviderDisplayCatalog, type Research, type Scope } from './handoff-settings.ts';
 import { groupWorkerChipsIntoColumns, handoffBlockGuidance, handoffGrillingGuidance, type HandoffRecoveryAction } from './handoff-recovery-view.ts';
 import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessHelp, type SkippableStepId } from './readiness.ts';
@@ -171,7 +173,12 @@ function GateData({ code, status, Original }: ExperimentalCodeFenceRendererProps
   </div>;
 }
 
-function PlanDocument({ code, status, message }: ExperimentalCodeFenceRendererProps) {
+export function PlanDocument({
+  code,
+  status,
+  message,
+  wideBlockComponent,
+}: ExperimentalCodeFenceRendererProps & { wideBlockComponent?: WideBlockComponent | null }) {
   const rpc = useRpc<typeof rpcContract>();
   const [saved, setSaved] = useState<{ path: string; seq: number; hash: string; environmentId: string } | null>(null);
   const [error, setError] = useState('');
@@ -187,16 +194,20 @@ function PlanDocument({ code, status, message }: ExperimentalCodeFenceRendererPr
   }, [rpc, message.threadId, code, status]);
   useEffect(() => { void save(); return () => { generation.current++; }; }, [save]);
   const state = status === 'streaming' ? 'Генерируется' : status === 'unclosed' ? 'Не завершён' : saved ? 'Сохранён' : 'Ожидает сохранения';
-  return <section aria-label="Документ плана" data-aif-plan-document="true" className="aif-plan-document my-3 flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4 text-sm text-foreground [overflow-wrap:anywhere]">
-    <header className="flex flex-wrap items-center gap-2"><strong className="text-base font-semibold tracking-tight">План реализации</strong>
-      <Badge variant={saved ? 'default' : 'secondary'} className="ml-auto">{state}</Badge></header>
-    <Markdown content={code} className="aif-plan-markdown" />
-    {saved && <p className="m-0 flex flex-wrap items-baseline gap-2 text-xs"><FileLink target={{ kind: 'workspace', environmentId: saved.environmentId, path: saved.path }}>Открыть файл плана</FileLink>
-      <span className="text-muted-foreground">{saved.path}</span></p>}
-    {status === 'unclosed' && <Callout tone="error">Генерация прервана. Неполный план не сохранён и не запускается.</Callout>}
-    {error && <div className="flex flex-col gap-2"><Callout tone="error" role="alert">Не удалось сохранить план: {error}</Callout>
-      <Button type="button" size="sm" variant="outline" className="w-fit" onClick={() => void save()}><ActionIcon id="verify" />Повторить сохранение</Button></div>}
-  </section>;
+  const WideBlock = wideBlockComponent !== undefined ? wideBlockComponent : resolveWideBlockComponent();
+  const section = (
+    <section aria-label="Документ плана" data-aif-plan-document="true" className="aif-plan-document my-3 flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4 text-sm text-foreground [overflow-wrap:anywhere]">
+      <header className="flex flex-wrap items-center gap-2"><strong className="text-base font-semibold tracking-tight">План реализации</strong>
+        <Badge variant={saved ? 'default' : 'secondary'} className="ml-auto">{state}</Badge></header>
+      <Markdown content={code} className="aif-plan-markdown" />
+      {saved && <p className="m-0 flex flex-wrap items-baseline gap-2 text-xs"><FileLink target={{ kind: 'workspace', environmentId: saved.environmentId, path: saved.path }}>Открыть файл плана</FileLink>
+        <span className="text-muted-foreground">{saved.path}</span></p>}
+      {status === 'unclosed' && <Callout tone="error">Генерация прервана. Неполный план не сохранён и не запускается.</Callout>}
+      {error && <div className="flex flex-col gap-2"><Callout tone="error" role="alert">Не удалось сохранить план: {error}</Callout>
+        <Button type="button" size="sm" variant="outline" className="w-fit" onClick={() => void save()}><ActionIcon id="verify" />Повторить сохранение</Button></div>}
+    </section>
+  );
+  return WideBlock ? <WideBlock fit="content">{section}</WideBlock> : section;
 }
 
 function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFile, compact = false, onOpenDetails, delegation = false, environmentId = null, inline = false, listenBannerForm = false }: {
@@ -3774,7 +3785,52 @@ function ContextCard({ threadId }: ExperimentalThreadContextCardProps) {
     </InfoSection>
   );
 }
-function WorkflowPanel({ threadId, environment }: ExperimentalThreadTabProps) { return <SurfaceProvider value="panel"><div className="aif-panel h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain bg-muted/40 @container/aif px-1.5 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-3 sm:pt-3"><WorkflowCard key={threadId} threadId={threadId} environmentId={environment?.id ?? null} compact delegation /></div></SurfaceProvider>; }
+function EnvironmentStatusBanner({ environmentId }: { environmentId: string }) {
+  const envState = experimental_useEnvironment(environmentId);
+  const { workspaceTag, unavailableLabel } = extractEnvironmentStatusMeta(
+    envState.status === 'ready' ? envState.environment : null,
+  );
+  if (unavailableLabel) {
+    return (
+      <div
+        role="status"
+        data-aif-env-status="unavailable"
+        className="mb-2 flex flex-wrap items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-800 dark:text-amber-300"
+      >
+        <Icon name="AlertTriangle" className="size-3.5 shrink-0" aria-hidden="true" />
+        {workspaceTag && (
+          <span data-aif-env-tag="true" className="font-mono text-[11px] font-medium">
+            {workspaceTag}
+          </span>
+        )}
+        <span>{unavailableLabel}</span>
+      </div>
+    );
+  }
+  if (workspaceTag) {
+    return (
+      <div className="mb-1.5 flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">
+        <span data-aif-env-tag="true" className="truncate font-mono">
+          {workspaceTag}
+        </span>
+      </div>
+    );
+  }
+  return null;
+}
+
+function WorkflowPanel({ threadId, environment }: ExperimentalThreadTabProps) {
+  const envId = typeof environment?.id === 'string' && environment.id.trim().length > 0 ? environment.id.trim() : null;
+  const hasUseEnvironment = typeof Reflect.get(sdkAppNamespace, 'experimental_useEnvironment') === 'function';
+  return (
+    <SurfaceProvider value="panel">
+      <div className="aif-panel h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain bg-muted/40 @container/aif px-1.5 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-3 sm:pt-3">
+        {envId && hasUseEnvironment && <EnvironmentStatusBanner environmentId={envId} />}
+        <WorkflowCard key={threadId} threadId={threadId} environmentId={environment?.id ?? null} compact delegation />
+      </div>
+    </SurfaceProvider>
+  );
+}
 function SuggestedCommands() {
   const composer = useComposer();
   return composer.scope.kind === 'thread' ? <SuggestionBar key={composer.scope.threadId} threadId={composer.scope.threadId} composer={composer} composerBusy={composer.isRunning || composer.isSubmitting} /> : null;
@@ -5218,7 +5274,15 @@ function HandoffRunCard() {
             onClick={() => void Promise.all([statusQuery.refetch(), modeQuery.refetch()])}
             className="aif-icon-touch inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
           >
-            <Icon name="RotateCcw" className={cn('size-3', (statusQuery.isFetching || modeQuery.isFetching) && 'animate-spin')} aria-hidden="true" />
+            <span
+              className={cn(
+                'inline-flex',
+                (statusQuery.isFetching || modeQuery.isFetching) && 'animate-spin motion-reduce:animate-none',
+              )}
+              aria-hidden="true"
+            >
+              <Icon name="RotateCcw" className="size-3" />
+            </span>
           </button>
           <button
             type="button"
@@ -6897,7 +6961,65 @@ function SystemInstructionsSection() {
   </div>;
 }
 
+function SidebarThreadStatusBadgeView({
+  thread,
+  data,
+}: ExperimentalThreadRowMetadataProps<Record<string, SidebarThreadStatusBadge | null> | null>) {
+  const badge = data?.[thread.id] ?? null;
+  if (!badge) return null;
+  const toneClass =
+    badge.tone === 'live'
+      ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'
+      : badge.tone === 'warning'
+        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
+        : badge.tone === 'accent'
+          ? 'bg-primary/15 text-primary'
+          : 'bg-muted text-muted-foreground';
+  return (
+    <span
+      data-aif-sidebar-badge={badge.kind}
+      data-tone={badge.tone}
+      title={badge.label}
+      className={cn(
+        'pointer-events-none inline-flex max-w-full min-w-0 items-center gap-1 rounded-full px-1.5 py-px text-[10px] leading-tight font-medium tabular-nums select-none',
+        toneClass,
+      )}
+    >
+      {badge.tone === 'live' && (
+        <span
+          aria-hidden="true"
+          className="inline-block size-1.5 shrink-0 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none"
+        />
+      )}
+      {badge.tone === 'warning' && badge.needsAttention && (
+        <span
+          aria-hidden="true"
+          className="inline-block size-1.5 shrink-0 rounded-full bg-amber-500"
+        />
+      )}
+      <span className="truncate">{badge.label}</span>
+    </span>
+  );
+}
+
 export default definePluginApp(app => {
+  if (canRegisterThreadRowMetadata(app.slots) && hasThreadRowMetadataRuntime()) {
+    app.slots.experimental_threadRowMetadata({
+      id: 'handoff-status',
+      order: 40,
+      useData: ({ threads }) => {
+        const threadIds = useMemo(() => selectSidebarThreadIds(threads, 200), [threads]);
+        const query = experimental_useRpcQuery({
+          contract: rpcContract,
+          method: 'sidebarThreadStatuses',
+          input: { threadIds },
+          enabled: threadIds.length > 0,
+        });
+        return query.data ?? null;
+      },
+      component: SidebarThreadStatusBadgeView,
+    });
+  }
   app.slots.experimental_codeFenceRenderer({ id: 'gate-data', languages: ['aif-gate-result'], component: GateData });
   app.slots.experimental_codeFenceRenderer({ id: 'plan-document', languages: ['aif-plan'], component: PlanDocument });
   app.contentScripts.register({ id: 'plan-presentation', mount: mountPlanPresentation });

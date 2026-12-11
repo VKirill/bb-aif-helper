@@ -25,6 +25,7 @@ import {
   handoffLinkedRunViewSchema,
   handoffRecoveryFixKindSchema,
   handoffRunViewSchema,
+  sidebarThreadStatusBadgeSchema,
   systemOneConnectionSchema,
 } from './model.ts';
 import { requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
@@ -220,6 +221,11 @@ export const handoffRpcContract = defineRpcContract({
     input: suggestionRequestSchema,
     output: handoffLinkedRunViewSchema.nullable(),
     tags: input => [threadTag(input.threadId)],
+  },
+  sidebarThreadStatuses: {
+    input: z.object({ threadIds: z.array(z.string().min(1)).max(200) }),
+    output: z.record(z.string(), sidebarThreadStatusBadgeSchema.nullable()),
+    tags: () => ['handoff-sidebar'],
   },
   handoffImportSummary: {
     input: z.object({

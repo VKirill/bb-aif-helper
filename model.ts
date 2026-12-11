@@ -446,6 +446,14 @@ export const handoffLinkedRunViewSchema = z.object({
 });
 export type HandoffLinkedRunView = z.infer<typeof handoffLinkedRunViewSchema>;
 
+export const sidebarThreadStatusBadgeSchema = z.object({
+  kind: z.enum(['handoff', 'linked']),
+  tone: z.enum(['live', 'warning', 'accent', 'muted']),
+  label: z.string().min(1),
+  needsAttention: z.boolean(),
+});
+export type SidebarThreadStatusBadge = z.infer<typeof sidebarThreadStatusBadgeSchema>;
+
 /** Recursively strips keys whose value is `undefined` from plain objects so RPC outputs pass `normalizeRpcJsonResult`. */
 export function cleanRpcObject<T>(value: T): T {
   if (value === null || typeof value !== 'object') return value;

@@ -25,6 +25,7 @@ import {
   type HandoffRunView,
   type HandoffUiStatus,
   type HandoffWorkerChip,
+  type SidebarThreadStatusBadge,
 } from './model.ts';
 import { executeSubagentQuery } from './lib/handoff-core/agent/subagentQuery.ts';
 import { normalizeMarkdownFence } from './lib/handoff-core/agent/subagents/planChecker.ts';
@@ -1861,4 +1862,191 @@ export async function runNativeFastFix(input: {
     planPath: task.planPath ?? undefined,
     updatedAt: new Date().toISOString(),
   });
+}
+
+interface SidebarTaskMetaRow {
+  id: string;
+  status: HandoffUiStatus;
+  auto_mode: number;
+  paused: number;
+  manual_review_required: number;
+  auto_queue_commit_status: string | null;
+}
+
+function querySidebarTaskMeta(
+  db: Database.Database,
+  taskIds: readonly string[],
+): Map<string, SidebarTaskMetaRow> {
+  const result = new Map<string, SidebarTaskMetaRow>();
+  if (taskIds.length === 0) return result;
+  try {
+    const placeholders = taskIds.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT id, status, auto_mode, paused, manual_review_required, auto_queue_commit_status
+         FROM tasks
+         WHERE id IN (${placeholders})`,
+      )
+      .all(...taskIds) as SidebarTaskMetaRow[];
+    for (const row of rows) {
+      result.set(row.id, row);
+    }
+  } catch {
+    // tasks table may not be initialized yet
+  }
+  return result;
+}
+
+function queryLatestThreadLinksByOrigin(
+  db: Database.Database,
+  originThreadIds: readonly string[],
+): Map<string, HandoffThreadLinkRow> {
+  const result = new Map<string, HandoffThreadLinkRow>();
+  if (originThreadIds.length === 0) return result;
+  try {
+    const placeholders = originThreadIds.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT * FROM aifh_thread_links
+         WHERE origin_thread_id IN (${placeholders})
+         ORDER BY origin_thread_id ASC, updated_at DESC`,
+      )
+      .all(...originThreadIds) as HandoffThreadLinkRow[];
+    for (const row of rows) {
+      if (!result.has(row.origin_thread_id)) {
+        result.set(row.origin_thread_id, row);
+      }
+    }
+  } catch {
+    // aifh_thread_links may not be initialized yet
+  }
+  return result;
+}
+
+function resolveOwnHandoffSidebarBadge(
+  bridgeView: HandoffThreadBridgeView,
+  taskRow: SidebarTaskMetaRow | undefined,
+): SidebarThreadStatusBadge | null {
+  if (bridgeView.mode === 'off' || bridgeView.mode === 'stopped') return null;
+  if (bridgeView.mode === 'armed' && !bridgeView.taskId) return null;
+
+  const uiStatus: HandoffUiStatus =
+    taskRow?.status ??
+    bridgeView.taskStatus ??
+    (bridgeView.mode === 'error' ? 'blocked_external' : 'grilling');
+  if (uiStatus === 'verified' || uiStatus === 'stopped') return null;
+
+  if (bridgeView.mode === 'stopping') {
+    return { kind: 'handoff', tone: 'muted', label: 'Handoff · Стоп…', needsAttention: false };
+  }
+
+  const commitStatus = taskRow?.auto_queue_commit_status ?? null;
+  if (uiStatus === 'done' && (commitStatus === 'pending' || commitStatus === 'running')) {
+    return { kind: 'handoff', tone: 'live', label: 'Handoff · Коммит…', needsAttention: false };
+  }
+  if (uiStatus === 'done' && commitStatus === 'failed') {
+    return { kind: 'handoff', tone: 'warning', label: 'Handoff · Ошибка коммита', needsAttention: true };
+  }
+
+  const paused = Boolean(taskRow?.paused);
+  if (uiStatus === 'blocked_external' || paused) {
+    return {
+      kind: 'handoff',
+      tone: 'warning',
+      label: paused ? 'Handoff · Пауза' : 'Handoff · Блок',
+      needsAttention: true,
+    };
+  }
+
+  const autoMode = taskRow ? Boolean(taskRow.auto_mode) : bridgeView.autoMode;
+  const manualReviewRequired = uiStatus === 'review' && Boolean(taskRow?.manual_review_required);
+  const grillingAwaitingReply =
+    uiStatus === 'grilling' &&
+    (Boolean(bridgeView.grillingTurnHasQuestion) || bridgeView.grillingStallKind !== null);
+  const needsAttention =
+    (uiStatus === 'plan_ready' && !autoMode) ||
+    grillingAwaitingReply ||
+    manualReviewRequired ||
+    uiStatus === 'done' ||
+    bridgeView.mode === 'error';
+  if (needsAttention) {
+    return { kind: 'handoff', tone: 'accent', label: 'Handoff · Решение', needsAttention: true };
+  }
+
+  return { kind: 'handoff', tone: 'live', label: 'Handoff', needsAttention: false };
+}
+
+function resolveLinkedOriginSidebarBadge(
+  db: Database.Database,
+  linkRow: HandoffThreadLinkRow,
+  handoffBridgeView: HandoffThreadBridgeView,
+): SidebarThreadStatusBadge | null {
+  const linked = buildHandoffLinkedRunView(db, linkRow, handoffBridgeView);
+  if (!linked || linked.status === 'verified' || linked.status === 'stopped') {
+    return null;
+  }
+  const commitFailed = linked.status === 'done' && linked.commitStatus === 'failed';
+  if (linked.needsAttention || linked.status === 'blocked_external' || commitFailed) {
+    return { kind: 'linked', tone: 'warning', label: 'Handoff · Решение', needsAttention: true };
+  }
+  return { kind: 'linked', tone: 'live', label: 'Handoff', needsAttention: false };
+}
+
+/** Resolve lightweight Handoff sidebar badges for up to 200 unique thread IDs without SDK or host RPC calls. */
+export function buildSidebarThreadStatuses(
+  db: Database.Database,
+  threadBridge: { view(threadId: string): HandoffThreadBridgeView },
+  threadIds: readonly string[],
+): Record<string, SidebarThreadStatusBadge | null> {
+  const uniqueIds: string[] = [];
+  const seen = new Set<string>();
+  for (const id of threadIds) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    uniqueIds.push(id);
+    if (uniqueIds.length >= 200) break;
+  }
+  if (uniqueIds.length === 0) return {};
+
+  const bridgeViews = new Map<string, HandoffThreadBridgeView>();
+  const ownTaskIds: string[] = [];
+  const originCandidateIds: string[] = [];
+
+  for (const id of uniqueIds) {
+    const view = threadBridge.view(id);
+    bridgeViews.set(id, view);
+    const isOwnCandidate = view.mode !== 'off' && !(view.mode === 'armed' && !view.taskId);
+    if (isOwnCandidate) {
+      if (view.taskId) ownTaskIds.push(view.taskId);
+    } else {
+      originCandidateIds.push(id);
+    }
+  }
+
+  const taskMetaById = querySidebarTaskMeta(db, [...new Set(ownTaskIds)]);
+  const linksByOrigin = queryLatestThreadLinksByOrigin(db, originCandidateIds);
+
+  const statuses: Record<string, SidebarThreadStatusBadge | null> = {};
+  for (const id of uniqueIds) {
+    const bridgeView = bridgeViews.get(id)!;
+    const isOwnCandidate = bridgeView.mode !== 'off' && !(bridgeView.mode === 'armed' && !bridgeView.taskId);
+    if (isOwnCandidate) {
+      const taskRow = bridgeView.taskId ? taskMetaById.get(bridgeView.taskId) : undefined;
+      statuses[id] = resolveOwnHandoffSidebarBadge(bridgeView, taskRow);
+      continue;
+    }
+
+    const linkRow = linksByOrigin.get(id);
+    if (linkRow) {
+      statuses[id] = resolveLinkedOriginSidebarBadge(
+        db,
+        linkRow,
+        threadBridge.view(linkRow.handoff_thread_id),
+      );
+      continue;
+    }
+
+    statuses[id] = null;
+  }
+  return statuses;
 }
