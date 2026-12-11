@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
+import type { PluginSidebarThread } from '@get-bb/plugin-sdk/app';
+import type { WideBlockComponent } from '../lib/bb-sdk-compat.ts';
 import { rpcContract, type HandoffModeView } from '../contract.ts';
 import {
   DEFAULT_HANDOFF_SETTINGS,
@@ -47,10 +49,13 @@ registerHooks({
 
 const { loadPluginApp, renderSlot: baseRenderSlot } = await import('@get-bb/plugin-sdk/testing/app');
 const { fireEvent, waitFor, within } = await import('@testing-library/react');
+const { createElement } = await import('react');
 const app = await loadPluginApp(() => import('../app.tsx'));
+const { PlanDocument } = await import('../app.tsx');
 
 const runBanner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
 const workflowTab = app.tabs.find(t => t.id === 'workflow')!;
+const threadRowMeta = app.threadRowMetadata.find(r => r.id === 'handoff-status')!;
 
 function assertNoUndefinedDeep(value: unknown, pathLabel = 'input'): void {
   assert.notEqual(value, undefined, `${pathLabel} must not be undefined`);
@@ -1730,5 +1735,365 @@ test('HandoffRunCard offers Вернуть задачу on armed when resumableT
     assertAllRpcCallsClean(pausedSlot);
   } finally {
     pausedSlot.lifecycle.unmount();
+  }
+});
+
+test('PlanDocument wraps in wideBlockComponent when available and falls back to plain section when null (BB 0.51)', async () => {
+  const MockWideBlock: WideBlockComponent = ({ fit, children }) =>
+    createElement('div', { 'data-mock-wide-block': fit }, children);
+
+  const baseProps = {
+    code: '# Demo Plan\n\n- [ ] Step 1',
+    language: 'aif-plan',
+    status: 'closed' as const,
+    index: 0,
+    message: { id: 'msg_pd_1', threadId: 'thr_pd_1', turnId: 'turn_pd_1', projectId: 'proj_test' },
+    Original: () => '# Demo Plan\n\n- [ ] Step 1',
+  };
+
+  // BB 0.52 path: rendered inside WideBlock with fit="content", retry works after failure
+  let wideAttempts = 0;
+  const wideSlot = renderPanelSlot(
+    { component: PlanDocument },
+    { ...baseProps, wideBlockComponent: MockWideBlock },
+    {
+      rpc: {
+        planDocument: () => {
+          wideAttempts += 1;
+          if (wideAttempts === 1) throw new Error('disk full');
+          return { path: '.ai-factory/plans/demo.md', seq: 10, hash: 'a'.repeat(64), environmentId: 'env_test' };
+        },
+      },
+    },
+  );
+  try {
+    const retryBtn = await wideSlot.findByRole('button', { name: 'Повторить сохранение' });
+    assert.ok(wideSlot.getByRole('alert').textContent!.includes('disk full'));
+    const wrapper = wideSlot.container.querySelector('[data-mock-wide-block="content"]');
+    assert.ok(wrapper, 'PlanDocument must wrap section inside wideBlockComponent(fit="content")');
+    const section = wrapper.querySelector('section[data-aif-plan-document="true"]');
+    assert.ok(section, 'section[data-aif-plan-document="true"] must sit inside wideBlockComponent');
+
+    fireEvent.click(retryBtn);
+    await wideSlot.findByText('Открыть файл плана');
+    assert.equal(wideAttempts, 2);
+    assertAllRpcCallsClean(wideSlot);
+  } finally {
+    wideSlot.lifecycle.unmount();
+  }
+
+  // BB 0.51 fallback path: wideBlockComponent={null} renders plain <section> with identical save/retry markup
+  let plainAttempts = 0;
+  const plainSlot = renderPanelSlot(
+    { component: PlanDocument },
+    { ...baseProps, wideBlockComponent: null },
+    {
+      rpc: {
+        planDocument: () => {
+          plainAttempts += 1;
+          if (plainAttempts === 1) throw new Error('disk full');
+          return { path: '.ai-factory/plans/demo.md', seq: 10, hash: 'a'.repeat(64), environmentId: 'env_test' };
+        },
+      },
+    },
+  );
+  try {
+    const retryBtn = await plainSlot.findByRole('button', { name: 'Повторить сохранение' });
+    assert.ok(plainSlot.getByRole('alert').textContent!.includes('disk full'));
+    assert.equal(plainSlot.container.querySelector('[data-mock-wide-block]'), null);
+    assert.equal(plainSlot.container.querySelector('[data-wide-block]'), null);
+    assert.equal(plainSlot.container.firstElementChild?.tagName, 'SECTION');
+    assert.equal(plainSlot.container.firstElementChild?.getAttribute('data-aif-plan-document'), 'true');
+
+    fireEvent.click(retryBtn);
+    await plainSlot.findByText('Открыть файл плана');
+    assert.equal(plainAttempts, 2);
+    assertAllRpcCallsClean(plainSlot);
+  } finally {
+    plainSlot.lifecycle.unmount();
+  }
+});
+
+test('WorkflowPanel renders EnvironmentStatusBanner for BB 0.52 metadata while keeping WorkflowCard visible and omits banner on BB 0.51', async () => {
+  const s = snapshot();
+  s.actions = workflowActions(s);
+  const settingsView = makeSettingsView();
+  const baseRpc = {
+    status: () => s,
+    delegation: () => ({
+      choice: { mode: 'self' },
+      research: { mode: 'self' },
+      research2: { mode: 'self' },
+      research3: { mode: 'self' },
+      verify: { mode: 'self' },
+      review: { mode: 'self' },
+      checkersEnabled: { verify: true, review: true },
+      configured: true,
+      foreign: null,
+      error: null,
+      providers: [],
+      children: [],
+      defaults: null,
+      handoffDefaults: null,
+      appliedDefaults: null,
+    }),
+    workflowMode: () => ({
+      projectId: 'proj_test',
+      mode: 'aif',
+      scopeKey: 'project:proj_test',
+      scopeLevel: 'project',
+      scopeLabel: 'demo',
+      inherited: false,
+      projectMode: 'aif',
+    }),
+    handoffSettings: () => settingsView,
+    chipScoring: () => ({
+      connection: null,
+      enabled: false,
+      suggestFromContext: false,
+      source: 'manual',
+      catalogName: null,
+      catalogAvailable: false,
+      catalogNames: [],
+      manualKeySet: false,
+      lastError: null,
+      lastScoredAt: null,
+      lastRequestAt: null,
+    }),
+  };
+
+  const makeEnvState = (workspaceTag: string | undefined, unavailableLabel: string | null | undefined) => ({
+    status: 'ready' as const,
+    environment: {
+      id: 'env_banner_1',
+      projectId: 'proj_test',
+      hostId: 'host_1',
+      kind: 'local' as const,
+      lifecycle: { phase: 'active' as const, retireAt: null, teardown: null },
+      managed: false,
+      mergeBaseBranch: null,
+      name: 'demo',
+      path: '/tmp/demo',
+      status: 'ready' as const,
+      statusMessage: null,
+      updatedAt: 1,
+      workspaceProvisionType: null,
+      label: 'Working locally',
+      host: null,
+      ...(workspaceTag !== undefined ? { workspaceTag } : {}),
+      ...(unavailableLabel !== undefined ? { unavailableLabel } : {}),
+    } as any,
+  });
+
+  // 1) BB 0.52 with unavailableLabel + workspaceTag: renders banner and preserves cached WorkflowCard
+  const unavailableSlot = renderPanelSlot(
+    workflowTab as any,
+    { threadId: 'thr_env_unavailable', environment: { id: 'env_banner_1' } },
+    {
+      environments: { env_banner_1: makeEnvState('repo/feature-x', 'Offline') },
+      rpc: baseRpc,
+    },
+  );
+  try {
+    const banner = await unavailableSlot.findByRole('status');
+    assert.equal(banner.getAttribute('data-aif-env-status'), 'unavailable');
+    assert.ok(banner.textContent!.includes('Offline'));
+    assert.ok(banner.textContent!.includes('repo/feature-x'));
+    assert.ok(unavailableSlot.container.querySelector('[data-aif-env-tag="true"]'));
+    // WorkflowCard remains visible alongside the banner
+    await unavailableSlot.findByRole('region', { name: 'AI Factory workflow' });
+    await unavailableSlot.findByRole('tab', { name: /Навигация/ });
+    await unavailableSlot.findByRole('tab', { name: /Настройки/ });
+    assertAllRpcCallsClean(unavailableSlot);
+  } finally {
+    unavailableSlot.lifecycle.unmount();
+    window.sessionStorage.clear();
+  }
+
+  // 2) BB 0.51 fallback: workspaceTag & unavailableLabel omitted -> zero extra banner, WorkflowCard visible
+  const legacySlot = renderPanelSlot(
+    workflowTab as any,
+    { threadId: 'thr_env_legacy', environment: { id: 'env_banner_1' } },
+    {
+      environments: { env_banner_1: makeEnvState(undefined, undefined) },
+      rpc: baseRpc,
+    },
+  );
+  try {
+    await legacySlot.findByRole('region', { name: 'AI Factory workflow' });
+    await legacySlot.findByRole('tab', { name: /Навигация/ });
+    assert.equal(legacySlot.container.querySelector('[data-aif-env-status]'), null);
+    assert.equal(legacySlot.container.querySelector('[data-aif-env-tag]'), null);
+    assertAllRpcCallsClean(legacySlot);
+  } finally {
+    legacySlot.lifecycle.unmount();
+    window.sessionStorage.clear();
+  }
+});
+
+test('SidebarThreadStatusBadgeView renders pure non-interactive span badges and HandoffRunCard puts animate-spin on span wrapper', async () => {
+  assert.ok(threadRowMeta, 'handoff-status threadRowMetadata registration must exist');
+  assert.equal(typeof threadRowMeta.useData, 'function');
+
+  const makeSidebarThread = (id: string): PluginSidebarThread => ({
+    id,
+    projectId: 'proj_test',
+    title: id,
+    titleFallback: null,
+    displayTitle: id,
+    parentThreadId: null,
+    lifecycleOwnerThreadId: null,
+    parentNotifications: 'auto',
+    sourceThreadId: null,
+    sectionId: null,
+    originKind: null,
+    originPluginId: null,
+    providerId: 'codex',
+    status: 'idle',
+    runtimeStatus: 'idle',
+    queuedWork: 'none',
+    hasPendingInteraction: false,
+    activity: { workflows: 0, backgroundAgents: 0, backgroundCommands: 0, planMode: 0 },
+    indicator: 'none',
+    indicatorLabel: null,
+    isUnread: false,
+    isPinned: false,
+    pinnedAt: null,
+    pinSortKey: null,
+    isArchived: false,
+    archivedAt: null,
+    href: `/projects/proj_test/threads/${id}`,
+    isHidden: false,
+    environment: null,
+    experimental_workEnvironmentIds: [],
+    host: null,
+    createdAt: 1,
+    updatedAt: 1,
+    lastReadAt: null,
+    latestAttentionAt: 1,
+    experimental_statusChangedAt: 1,
+  });
+
+  const badgeData = {
+    thr_live: { kind: 'handoff' as const, tone: 'live' as const, label: 'Handoff', needsAttention: false },
+    thr_attn: { kind: 'handoff' as const, tone: 'warning' as const, label: 'Handoff · Блок', needsAttention: true },
+    thr_ordinary: null,
+  };
+
+  // Active live Handoff badge
+  const liveSlot = renderPanelSlot(threadRowMeta as any, {
+    thread: makeSidebarThread('thr_live'),
+    data: badgeData,
+  });
+  try {
+    const badge = liveSlot.container.querySelector('[data-aif-sidebar-badge="handoff"]');
+    assert.ok(badge, 'expected live sidebar badge');
+    assert.equal(badge.tagName, 'SPAN');
+    assert.equal(badge.getAttribute('data-tone'), 'live');
+    assert.ok(badge.className.includes('pointer-events-none'));
+    assert.equal(liveSlot.container.querySelector('button, a'), null);
+    assert.equal(badge.textContent, 'Handoff');
+  } finally {
+    liveSlot.lifecycle.unmount();
+  }
+
+  // Attention warning Handoff badge
+  const attnSlot = renderPanelSlot(threadRowMeta as any, {
+    thread: makeSidebarThread('thr_attn'),
+    data: badgeData,
+  });
+  try {
+    const badge = attnSlot.container.querySelector('[data-aif-sidebar-badge="handoff"]');
+    assert.ok(badge, 'expected warning sidebar badge');
+    assert.equal(badge.tagName, 'SPAN');
+    assert.equal(badge.getAttribute('data-tone'), 'warning');
+    assert.ok(badge.className.includes('pointer-events-none'));
+    assert.equal(attnSlot.container.querySelector('button, a'), null);
+    assert.equal(badge.textContent, 'Handoff · Блок');
+  } finally {
+    attnSlot.lifecycle.unmount();
+  }
+
+  // Ordinary thread renders null
+  const ordinarySlot = renderPanelSlot(threadRowMeta as any, {
+    thread: makeSidebarThread('thr_ordinary'),
+    data: badgeData,
+  });
+  try {
+    assert.equal(ordinarySlot.container.innerHTML, '');
+  } finally {
+    ordinarySlot.lifecycle.unmount();
+  }
+
+  // Batched useData query deduplicates and sorts thread IDs into a single sidebarThreadStatuses call
+  const batchedCalls: unknown[] = [];
+  function MetadataDataProbe() {
+    const data = threadRowMeta.useData!({
+      threads: [makeSidebarThread('thr_b'), makeSidebarThread('thr_a'), makeSidebarThread('thr_b')],
+    });
+    return createElement('div', { 'data-probe-ready': data ? 'yes' : 'no' });
+  }
+  const batchSlot = renderPanelSlot(
+    { component: MetadataDataProbe },
+    {},
+    {
+      rpc: {
+        sidebarThreadStatuses: (input: unknown) => {
+          batchedCalls.push(input);
+          return { thr_a: badgeData.thr_live, thr_b: null };
+        },
+      },
+    },
+  );
+  try {
+    await waitFor(() => {
+      assert.equal(batchSlot.container.querySelector('[data-probe-ready="yes"]') !== null, true);
+    });
+    assert.deepEqual(batchedCalls, [{ threadIds: ['thr_a', 'thr_b'] }]);
+  } finally {
+    batchSlot.lifecycle.unmount();
+  }
+
+  // HandoffRunCard refresh button places animate-spin + motion-reduce:animate-none on <span> wrapper, not on icon/<svg>
+  let statusFetchCount = 0;
+  let resolveSecondFetch!: (value: HandoffRunView) => void;
+  const secondFetchPromise = new Promise<HandoffRunView>((resolve) => {
+    resolveSecondFetch = resolve;
+  });
+
+  const spinSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: {
+      scope: threadScope('thr_spin_check'),
+      selection: { providerId: 'antigravity-pool', model: 'gemini-4-neon', reasoningLevel: 'high' },
+    },
+    rpc: baseComposerRpc(
+      () => {
+        statusFetchCount += 1;
+        return statusFetchCount === 1 ? makeRun() : (secondFetchPromise as any);
+      },
+      () => makeMode({ mode: 'active' }),
+    ),
+  });
+  try {
+    const refreshBtn = (await spinSlot.findByRole('button', { name: 'Обновить статус Handoff' })) as HTMLButtonElement;
+    await waitFor(() => assert.equal(refreshBtn.disabled, false));
+    assert.equal(refreshBtn.querySelector('.animate-spin'), null);
+
+    fireEvent.click(refreshBtn);
+    await waitFor(() => assert.equal(refreshBtn.disabled, true));
+
+    const spinnerWrapper = refreshBtn.querySelector('span.animate-spin');
+    assert.ok(spinnerWrapper, 'expected animate-spin on <span> wrapper inside refresh button');
+    assert.equal(spinnerWrapper.tagName, 'SPAN');
+    assert.ok(spinnerWrapper.classList.contains('motion-reduce:animate-none'));
+    const iconEl = spinnerWrapper.querySelector('[data-icon="RotateCcw"], svg');
+    assert.ok(iconEl, 'expected RotateCcw icon inside spinning <span> wrapper');
+    assert.equal(iconEl.classList.contains('animate-spin'), false);
+
+    resolveSecondFetch(makeRun());
+    await waitFor(() => assert.equal(refreshBtn.disabled, false));
+  } finally {
+    spinSlot.lifecycle.unmount();
   }
 });

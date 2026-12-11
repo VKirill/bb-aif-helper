@@ -4,8 +4,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
-import plugin from '../server.ts';
+import { createFakePluginHost, makePluginAgentConfigurationContext, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import plugin, { resolveThreadEnvironmentId } from '../server.ts';
+import { recordHandoffThreadLink } from '../handoff-server-bridge.ts';
 import { readDelegation, writeDelegation } from '../delegation.ts';
 import { cleanRpcObject } from '../model.ts';
 import { threadRuntime } from './fixtures.ts';
@@ -112,6 +113,7 @@ interface HarnessOptions {
   dirtyFiles?: DirtyFileEntry[];
   actualBranch?: string;
   useRealDelegation?: boolean;
+  extraThreads?: string[];
 }
 
 async function createSettingsHarness(opts: HarnessOptions) {
@@ -338,10 +340,12 @@ async function createSettingsHarness(opts: HarnessOptions) {
   h.harness.sdk.stub('projects.commands', async () => ({ commands: [] }));
   h.harness.sdk.stub('projects.defaultExecutionOptions', async () => parentModel);
   h.harness.sdk.stub('threads.defaultExecutionOptions', async () => parentModel);
+  const extraThreadSet = new Set(opts.extraThreads ?? []);
+  const extraEvents = new Map<string, any[]>();
   h.harness.sdk.stub('threads.get', async ({ threadId: id }: { threadId: string }) => {
-    if (id === threadId) {
+    if (id === threadId || extraThreadSet.has(id)) {
       return makeThreadResponse({
-        id: threadId,
+        id,
         projectId,
         environmentId,
         providerId: 'codex',
@@ -357,7 +361,12 @@ async function createSettingsHarness(opts: HarnessOptions) {
   h.harness.sdk.stub('threads.interactions.list', async () => []);
   h.harness.sdk.stub('threads.queuedMessages.list', async () => []);
   h.harness.sdk.stub('threads.events.list', async (args: { threadId: string; order?: string; limit?: string | number; afterSeq?: string | number }) => {
-    const source = args.threadId === threadId ? parentEvents : (childEvents.get(args.threadId) ?? []);
+    const source =
+      args.threadId === threadId
+        ? parentEvents
+        : extraThreadSet.has(args.threadId)
+          ? (extraEvents.get(args.threadId) ?? [])
+          : (childEvents.get(args.threadId) ?? []);
     const afterSeq = args.afterSeq !== undefined ? Number(args.afterSeq) : -Infinity;
     const filtered = Number.isFinite(afterSeq) ? source.filter(ev => ev.seq > afterSeq) : [...source];
     const ordered = args.order === 'desc' ? [...filtered].reverse() : filtered;
@@ -445,6 +454,13 @@ async function createSettingsHarness(opts: HarnessOptions) {
     },
     setParentEvents(events: any[]) {
       parentEvents = events;
+    },
+    setThreadEvents(targetThreadId: string, events: any[]) {
+      if (targetThreadId === threadId) {
+        parentEvents = events;
+      } else {
+        extraEvents.set(targetThreadId, events);
+      }
     },
     setDirtyFiles(files: DirtyFileEntry[]) {
       dirtyFiles = files;
@@ -1280,5 +1296,228 @@ test('handoffTaskEvent approve_done with commitOnApprove clears running state on
       await h.cleanup();
       await ws.cleanup();
     }
+  }
+});
+
+test('resolveThreadEnvironmentId prefers environment.id, falls back to environmentId and workEnvironmentIds[0], or returns null', () => {
+  assert.equal(
+    resolveThreadEnvironmentId({
+      environment: { id: 'env_nested' },
+      environmentId: 'env_flat',
+      workEnvironmentIds: ['env_work_0'],
+    }),
+    'env_nested',
+  );
+  assert.equal(
+    resolveThreadEnvironmentId({
+      environment: null,
+      environmentId: 'env_flat',
+      workEnvironmentIds: ['env_work_0'],
+    }),
+    'env_flat',
+  );
+  assert.equal(
+    resolveThreadEnvironmentId({
+      environment: null,
+      environmentId: null,
+      workEnvironmentIds: ['env_harness_0', 'env_harness_1'],
+    }),
+    'env_harness_0',
+  );
+  assert.equal(
+    resolveThreadEnvironmentId({
+      environment: null,
+      environmentId: null,
+      workEnvironmentIds: [],
+    }),
+    null,
+  );
+  assert.equal(resolveThreadEnvironmentId({}), null);
+});
+
+test('bb.agents.configure resolves project-level AIF mode on BB 0.52 hostless threads and registers alwaysListed tools', async () => {
+  const ws = await createTempWorkspace();
+  const h = await createSettingsHarness({ root: ws.root });
+  try {
+    // Both tools must declare experimental_alwaysListed: true
+    const statusTool = h.harness.registrations.agentTools.find((t) => t.name === 'aif_chat_status');
+    const handoffTool = h.harness.registrations.agentTools.find((t) => t.name === 'handoff_start');
+    assert.ok(statusTool, 'aif_chat_status tool must be registered');
+    assert.ok(handoffTool, 'handoff_start tool must be registered');
+    assert.equal((statusTool as { alwaysListed?: boolean }).alwaysListed, true);
+    assert.equal((handoffTool as { alwaysListed?: boolean }).alwaysListed, true);
+
+    // Enable project-level AI Factory mode
+    await h.rpc('setWorkflowMode', { projectId: h.projectId, mode: 'aif' });
+
+    const hostlessCtx = {
+      ...makePluginAgentConfigurationContext({
+        thread: { id: 'thr_hostless_on', parentThreadId: null },
+        project: { id: h.projectId, kind: 'standard', name: 'Hostless Project', gitRemoteUrl: null },
+        provider: { id: 'codex', model: 'parent-default', capabilities: { supportsNativeUserQuestion: false } },
+      }),
+      environment: null,
+      host: null,
+    };
+    const configuredOn = await h.harness.behavior.resolveAgentConfiguration(hostlessCtx);
+    assert.equal(
+      configuredOn.tools.some((t) => t.name === 'aif_chat_status' && (t as { alwaysListed?: boolean }).alwaysListed === true),
+      true,
+    );
+    assert.equal(configuredOn.skills.includes('aif-chat'), true);
+    assert.ok(configuredOn.instructions && configuredOn.instructions.length > 0);
+
+    // When project-level mode is off, hostless configure returns empty tools without throwing
+    await h.rpc('setWorkflowMode', { projectId: h.projectId, mode: 'off' });
+    const configuredOff = await h.harness.behavior.resolveAgentConfiguration({
+      ...hostlessCtx,
+      thread: { ...hostlessCtx.thread, id: 'thr_hostless_off' },
+    });
+    assert.deepEqual(configuredOff.tools, []);
+    assert.deepEqual(configuredOff.skills, []);
+
+    const modeReadFailures = h.harness.inspection.logEntries.filter(
+      (entry) => (entry.level === 'warn' || entry.level === 'error') && entry.message.includes('aif-mode read failed'),
+    );
+    assert.deepEqual(modeReadFailures, []);
+
+    // Armed Handoff thread receives alwaysListed handoff_start
+    await h.rpc('enableHandoff', { threadId: h.threadId, previous: null });
+    const configuredHandoff = await h.harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: { id: h.threadId, parentThreadId: null },
+        project: { id: h.projectId },
+        environment: { id: h.environmentId, path: ws.root },
+        host: { id: h.hostId, name: 'Test host' },
+      }),
+    );
+    assert.equal(
+      configuredHandoff.tools.some((t) => t.name === 'handoff_start' && (t as { alwaysListed?: boolean }).alwaysListed === true),
+      true,
+    );
+  } finally {
+    await h.cleanup();
+    await ws.cleanup();
+  }
+});
+
+test('sidebarThreadStatuses returns exact Handoff/linked badges and nulls with zero host RPC calls', async () => {
+  const ws = await createTempWorkspace();
+  const extraThreads = ['thr_active', 'thr_attention', 'thr_verified', 'thr_stopped', 'thr_linked_live_child', 'thr_linked_attn_child', 'thr_linked_done_child'];
+  const h = await createSettingsHarness({ root: ws.root, extraThreads });
+  try {
+    const startThreadTask = async (targetThreadId: string, text: string) => {
+      await h.rpc('enableHandoff', { threadId: targetThreadId, previous: null });
+      const n = h.nextTurnSeq();
+      const baseSeq = (n - 1) * 10;
+      h.setThreadEvents(targetThreadId, [
+        {
+          seq: baseSeq + 1,
+          type: 'client/turn/requested',
+          scope: { kind: 'turn', turnId: `turn_${targetThreadId}_${n}` },
+          data: { requestId: `req_${targetThreadId}_${n}`, initiator: 'user', input: [{ type: 'text', text, mentions: [] }] },
+        },
+        {
+          seq: baseSeq + 2,
+          type: 'turn/input/accepted',
+          scope: { kind: 'turn', turnId: `turn_${targetThreadId}_${n}` },
+          data: { clientRequestId: `req_${targetThreadId}_${n}` },
+        },
+      ]);
+      let view = await h.rpc('handoffStatus', { threadId: targetThreadId });
+      await waitUntil(async () => {
+        view = await h.rpc('handoffStatus', { threadId: targetThreadId });
+        const st = view?.status;
+        return st === 'blocked_external' || st === 'done' || st === 'backlog' || st === 'plan_ready' || st === 'review';
+      });
+      return view;
+    };
+
+    const activeTask = await startThreadTask('thr_active', 'Active task');
+    forceTaskState(activeTask.id, { status: 'implementing', updatedAt: new Date(Date.now() + 100).toISOString() });
+
+    const attentionTask = await startThreadTask('thr_attention', 'Blocked task');
+    forceTaskState(attentionTask.id, {
+      status: 'blocked_external',
+      blockedFromStatus: 'implementing',
+      updatedAt: new Date(Date.now() + 100).toISOString(),
+    });
+
+    const verifiedTask = await startThreadTask('thr_verified', 'Verified task');
+    forceTaskState(verifiedTask.id, { status: 'verified', updatedAt: new Date(Date.now() + 100).toISOString() });
+
+    const stoppedTask = await startThreadTask('thr_stopped', 'Stopped task');
+    forceTaskState(stoppedTask.id, { status: 'implementing', updatedAt: new Date(Date.now() + 100).toISOString() });
+    await h.rpc('stopHandoff', { threadId: 'thr_stopped', toAif: false });
+
+    const linkedLiveChild = await startThreadTask('thr_linked_live_child', 'Linked live');
+    forceTaskState(linkedLiveChild.id, { status: 'implementing', updatedAt: new Date(Date.now() + 100).toISOString() });
+
+    const linkedAttnChild = await startThreadTask('thr_linked_attn_child', 'Linked attention');
+    forceTaskState(linkedAttnChild.id, {
+      status: 'blocked_external',
+      blockedFromStatus: 'verify',
+      updatedAt: new Date(Date.now() + 100).toISOString(),
+    });
+
+    const linkedDoneChild = await startThreadTask('thr_linked_done_child', 'Linked verified');
+    forceTaskState(linkedDoneChild.id, { status: 'verified', updatedAt: new Date(Date.now() + 100).toISOString() });
+
+    const db = h.bb.storage.database();
+    recordHandoffThreadLink(db, {
+      handoffThreadId: 'thr_linked_live_child',
+      originThreadId: 'thr_origin_live',
+      taskId: linkedLiveChild.id,
+      planPath: '.ai-factory/plans/demo.md',
+      planTitle: 'Demo Plan',
+    });
+    recordHandoffThreadLink(db, {
+      handoffThreadId: 'thr_linked_attn_child',
+      originThreadId: 'thr_origin_attn',
+      taskId: linkedAttnChild.id,
+      planPath: '.ai-factory/plans/demo.md',
+      planTitle: 'Demo Plan',
+    });
+    recordHandoffThreadLink(db, {
+      handoffThreadId: 'thr_linked_done_child',
+      originThreadId: 'thr_origin_verified',
+      taskId: linkedDoneChild.id,
+      planPath: '.ai-factory/plans/demo.md',
+      planTitle: 'Demo Plan',
+    });
+
+    const hostCallsBefore = h.hostCalls.length;
+    const sdkCallsBefore = h.harness.inspection.sdk.calls.length;
+
+    const statuses = await h.rpc<Record<string, unknown>>('sidebarThreadStatuses', {
+      threadIds: [
+        'thr_active',
+        'thr_attention',
+        'thr_verified',
+        'thr_stopped',
+        'thr_origin_live',
+        'thr_origin_attn',
+        'thr_origin_verified',
+        'thr_ordinary',
+      ],
+    });
+
+    assert.deepEqual(statuses, {
+      thr_active: { kind: 'handoff', tone: 'live', label: 'Handoff', needsAttention: false },
+      thr_attention: { kind: 'handoff', tone: 'warning', label: 'Handoff · Блок', needsAttention: true },
+      thr_verified: null,
+      thr_stopped: null,
+      thr_origin_live: { kind: 'linked', tone: 'live', label: 'Handoff', needsAttention: false },
+      thr_origin_attn: { kind: 'linked', tone: 'warning', label: 'Handoff · Решение', needsAttention: true },
+      thr_origin_verified: null,
+      thr_ordinary: null,
+    });
+
+    assert.deepEqual(await h.rpc('sidebarThreadStatuses', { threadIds: [] }), {});
+    assert.equal(h.hostCalls.length, hostCallsBefore, 'sidebarThreadStatuses must make zero host RPC calls');
+    assert.equal(h.harness.inspection.sdk.calls.length, sdkCallsBefore, 'sidebarThreadStatuses must make zero SDK calls');
+  } finally {
+    await h.cleanup();
+    await ws.cleanup();
   }
 });
