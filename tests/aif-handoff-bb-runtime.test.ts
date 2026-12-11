@@ -15,9 +15,17 @@ import { COORDINATOR_ID } from "../lib/handoff-core/agent/coordinator.ts";
 import {
   claimCoordinatorTaskIfEligible,
   createProject,
+  createTask,
   findTaskById,
   releaseTaskClaim,
+  updateTaskStatus,
 } from "../lib/handoff-core/data/index.ts";
+import { setActiveStageAbortController } from "../lib/handoff-core/agent/stageAbort.ts";
+import {
+  buildHandoffLinkedRunView,
+  computePermittedActionsForTask,
+  ensureHandoffServerTables,
+} from "../handoff-server-bridge.ts";
 import { bootstrapRuntimeRegistry } from "../lib/handoff-core/runtime/bootstrap.ts";
 import { RuntimeExecutionError } from "../lib/handoff-core/runtime/errors.ts";
 import type { RuntimeRegistryLogger } from "../lib/handoff-core/runtime/registry.ts";
@@ -33,6 +41,7 @@ import {
   createInitialCallReducerState,
   createRuntimeCall,
   getRuntimeCallById,
+  isSuccessfulEnvDirectoryUpdateToolCall,
   listThreadIntakesByParent,
   reduceCallEvents,
   type ThreadEventRow,
@@ -179,6 +188,9 @@ function evRequested(
     text?: string;
     retryOfRequestId?: string;
     initiator?: "user" | "agent" | "system";
+    source?: "spawn" | "tell";
+    systemMessageKind?: Extract<ThreadEventRow, { type: "client/turn/requested" }>["data"]["systemMessageKind"];
+    systemMessageSubject?: Extract<ThreadEventRow, { type: "client/turn/requested" }>["data"]["systemMessageSubject"];
     senderThreadId?: string | null;
     execution?: {
       model: string;
@@ -214,7 +226,9 @@ function evRequested(
       ...(opts.retryOfRequestId ? { retryOfRequestId: opts.retryOfRequestId } : {}),
       initiator: opts.initiator ?? "agent",
       senderThreadId: opts.senderThreadId === undefined ? "thr_parent" : opts.senderThreadId,
-      source: "spawn",
+      source: opts.source ?? "spawn",
+      ...(opts.systemMessageKind !== undefined ? { systemMessageKind: opts.systemMessageKind } : {}),
+      ...(opts.systemMessageSubject !== undefined ? { systemMessageSubject: opts.systemMessageSubject } : {}),
       target: { kind: "thread-start" },
       request: { method: "thread/start", params: {} },
       execution: opts.execution ?? {
@@ -303,6 +317,46 @@ function evAgentMessage(
         id: `item_${seq}`,
         text,
         ...(opts?.parentToolCallId ? { parentToolCallId: opts.parentToolCallId } : {}),
+      },
+    },
+  };
+}
+
+function evToolCallCompleted(
+  threadId: string,
+  seq: number,
+  turnId: string,
+  opts: {
+    id?: string;
+    tool: string;
+    server?: string;
+    arguments?: Record<string, unknown>;
+    result?: unknown;
+    status?: "completed" | "failed" | "interrupted" | "pending";
+    error?: string;
+    parentToolCallId?: string;
+    providerThreadId?: string;
+  },
+): ThreadEventRow {
+  return {
+    id: `ev_${threadId}_${seq}`,
+    threadId,
+    seq,
+    createdAt: 10_000 + seq,
+    scope: { kind: "turn", turnId },
+    type: "item/completed",
+    data: {
+      providerThreadId: opts.providerThreadId ?? "prov_thr_1",
+      item: {
+        type: "toolCall",
+        id: opts.id ?? `tool_${seq}`,
+        tool: opts.tool,
+        ...(opts.server !== undefined ? { server: opts.server } : {}),
+        ...(opts.arguments !== undefined ? { arguments: opts.arguments } : {}),
+        ...(opts.result !== undefined ? { result: opts.result } : {}),
+        status: opts.status ?? "completed",
+        ...(opts.error !== undefined ? { error: opts.error } : {}),
+        ...(opts.parentToolCallId !== undefined ? { parentToolCallId: opts.parentToolCallId } : {}),
       },
     },
   };
@@ -4660,4 +4714,2100 @@ test("threadBridge.enable re-attaches stopped unfinished task in paused state un
   });
   assert.equal(reattachedFromArmed.mode, "active");
   assert.equal(reattachedFromArmed.taskId, originalTaskId);
+});
+
+// ===========================================================================
+// BLOCK 8: Environment-Directory Switch Continuation, Recovery & Archival
+// ===========================================================================
+
+test("EnvSwitch 1: Pi codemode update_environment_directory waits for delayed Turn 2, records switchedEnvironmentId, and returns only Turn 2 text", async (t) => {
+  const { sqlite, tmpRoot, capturedLogs } = setupTestEnv(t);
+  let spawnCount = 0;
+  let pollCount = 0;
+  let activeMarker = "";
+  let activeCallId = "";
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("pi", { composerActions: [] })],
+      models: async () => makeModelsResponse("pi-default"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (args) => {
+        spawnCount += 1;
+        activeMarker =
+          extractMarkerFromSpawnInput(
+            args.input as Array<{ type: string; text?: string; visibility?: string }>,
+          ) ?? "";
+        const row = sqlite
+          .prepare("SELECT call_id FROM aifh_runtime_calls WHERE marker = ?")
+          .get(activeMarker) as { call_id: string };
+        activeCallId = row.call_id;
+        return makeThreadResponse({
+          id: "thr_child_pi_codemode",
+          projectId: args.projectId,
+          parentThreadId: args.parentThreadId ?? null,
+          environmentId: "env_1",
+          providerId: args.providerId,
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_es1",
+          environmentId: pollCount >= 3 ? "env_worktree_unmanaged" : "env_1",
+          status: pollCount >= 3 || pollCount <= 2 ? "idle" : "active",
+          runtime: threadRuntime("idle"),
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => stopOk(),
+      events: {
+        list: async ({ threadId, afterSeq }) => {
+          pollCount += 1;
+          const after = Number(afterSeq ?? "0");
+          const events: ThreadEventRow[] = [
+            evRequested(threadId, 1, {
+              requestId: "req_es1_t1",
+              marker: activeMarker,
+              text: "Switch to worktree and implement",
+              execution: {
+                model: "pi-default",
+                reasoningLevel: "medium",
+                serviceTier: "default",
+                permissionMode: "auto",
+                source: "client/thread/start",
+              },
+            }),
+            evAccepted(threadId, 2, "req_es1_t1", "turn_1"),
+            evTurnStarted(threadId, 3, "turn_1"),
+            evToolCallCompleted(threadId, 4, "turn_1", {
+              tool: "codemode",
+              arguments: {
+                code: 'await tools.update_environment_directory({ path: "/repo/.worktrees/pf-bb052" });',
+              },
+              result:
+                "Script completed\n...\nEnvironment directory updated to /repo/.worktrees/pf-bb052. This applies to future turns...",
+            }),
+            evAgentMessage(threadId, 5, "turn_1", "Переключил чат на worktree, правки ещё не внесены"),
+            evTurnCompleted(threadId, 6, "turn_1", "completed"),
+          ];
+          if (pollCount >= 3) {
+            events.push(
+              evRequested(threadId, 7, {
+                requestId: "req_es1_t2",
+                source: "tell",
+                initiator: "system",
+                senderThreadId: null,
+                systemMessageKind: "environment-directory-updated",
+                systemMessageSubject: { kind: "directory", path: "/repo/.worktrees/pf-bb052" },
+                text: "Your working environment directory is now /repo/.worktrees/pf-bb052.",
+                execution: {
+                  model: "pi-default",
+                  reasoningLevel: "medium",
+                  serviceTier: "default",
+                  permissionMode: "auto",
+                  source: "client/turn/start",
+                },
+              }),
+              evAccepted(threadId, 8, "req_es1_t2", "turn_2"),
+              evTurnStarted(threadId, 9, "turn_2"),
+              evAgentMessage(threadId, 10, "turn_2", "Правки успешно внесены в worktree"),
+              evTurnCompleted(threadId, 11, "turn_2", "completed"),
+            );
+          }
+          return queryMockEvents(events, { afterSeq: String(after) });
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    pollIntervalMs: 5,
+    envSwitchContinuationWaitMs: 5_000,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_es1",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "pi", model: "pi-default" }),
+  });
+
+  const res = await adapter.run({
+    runtimeId: "pi",
+    providerId: "pi",
+    transport: RuntimeTransport.SDK,
+    projectRoot: tmpRoot,
+    workflowKind: "implementer",
+    prompt: "Implement feature in worktree",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_es1" },
+  });
+
+  assert.equal(spawnCount, 1);
+  assert.equal(res.outputText, "Правки успешно внесены в worktree");
+  assert.ok(!res.outputText.includes("Переключил чат на worktree"));
+
+  const call = getRuntimeCallById(sqlite, activeCallId)!;
+  assert.equal(call.environmentId, "env_1");
+  assert.equal(call.switchedEnvironmentId, "env_worktree_unmanaged");
+  assert.equal(call.pendingEnvSwitchTurnId, null);
+
+  assert.ok(
+    capturedLogs.some(
+      (l) =>
+        l.level === "debug" &&
+        l.line.includes("[handoff:runtime]") &&
+        l.line.includes("Armed environment-directory continuation wait"),
+    ),
+  );
+  assert.ok(
+    capturedLogs.some(
+      (l) =>
+        l.level === "debug" &&
+        l.line.includes("[handoff:runtime]") &&
+        l.line.includes("Linked BB environment-directory-updated continuation request"),
+    ),
+  );
+  assert.ok(
+    capturedLogs.some(
+      (l) =>
+        l.level === "info" &&
+        l.line.includes("[handoff:runtime]") &&
+        l.line.includes("Recorded switched child thread environment"),
+    ),
+  );
+});
+
+test("EnvSwitch 2: Direct MCP / Codex update_environment_directory tool shapes wait for Turn 2 and return Turn 2 output", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+
+  const cases = [
+    {
+      taskId: "task_es2_mcp",
+      threadId: "thr_child_es2_mcp",
+      switchedEnv: "env_wt_es2_mcp",
+      tool: "mcp__bb-bridge__update_environment_directory",
+      server: undefined,
+    },
+    {
+      taskId: "task_es2_codex",
+      threadId: "thr_child_es2_codex",
+      switchedEnv: "env_wt_es2_codex",
+      tool: "update_environment_directory",
+      server: "bb-bridge",
+    },
+  ];
+
+  for (const c of cases) {
+    let pollCount = 0;
+    let marker = "";
+    let spawnCount = 0;
+
+    const sdk: BbRuntimeSdk = {
+      providers: {
+        list: async () => [makeProvider("codex")],
+        models: async () => makeModelsResponse("gpt-5.4"),
+      },
+      projects: { commands: async () => ({ commands: [] }) },
+      threads: {
+        spawn: async (args) => {
+          spawnCount += 1;
+          marker =
+            extractMarkerFromSpawnInput(
+              args.input as Array<{ type: string; text?: string; visibility?: string }>,
+            ) ?? "";
+          return makeThreadResponse({
+            id: c.threadId,
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId ?? null,
+            environmentId: "env_1",
+            providerId: args.providerId,
+            status: "idle",
+            runtime: threadRuntime("idle"),
+          });
+        },
+        send: async () => {
+          throw new Error("unexpected send");
+        },
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_es2",
+            environmentId: pollCount >= 3 ? c.switchedEnv : "env_1",
+            status: "idle",
+            runtime: threadRuntime("idle"),
+          }),
+        list: async () => [],
+        output: async () => ({ output: null }),
+        stop: async () => stopOk(),
+        events: {
+          list: async ({ threadId, afterSeq }) => {
+            pollCount += 1;
+            const events: ThreadEventRow[] = [
+              evRequested(threadId, 1, {
+                requestId: `req_${c.taskId}_1`,
+                marker,
+                text: "Switch dir",
+              }),
+              evAccepted(threadId, 2, `req_${c.taskId}_1`, "turn_1"),
+              evToolCallCompleted(threadId, 3, "turn_1", {
+                tool: c.tool,
+                ...(c.server ? { server: c.server } : {}),
+                arguments: { path: "/repo/.worktrees/direct" },
+                result: "Environment directory updated to /repo/.worktrees/direct",
+              }),
+              evAgentMessage(threadId, 4, "turn_1", "Interim direct switch message"),
+              evTurnCompleted(threadId, 5, "turn_1", "completed"),
+            ];
+            if (pollCount >= 3) {
+              events.push(
+                evRequested(threadId, 6, {
+                  requestId: `req_${c.taskId}_2`,
+                  source: "tell",
+                  initiator: "system",
+                  senderThreadId: null,
+                  systemMessageKind: "environment-directory-updated",
+                  systemMessageSubject: { kind: "directory", path: "/repo/.worktrees/direct" },
+                  text: "Continue in new directory",
+                }),
+                evAccepted(threadId, 7, `req_${c.taskId}_2`, "turn_2"),
+                evAgentMessage(threadId, 8, "turn_2", `Turn 2 output for ${c.tool}`),
+                evTurnCompleted(threadId, 9, "turn_2", "completed"),
+              );
+            }
+            return queryMockEvents(events, { afterSeq });
+          },
+        },
+        queuedMessages: { list: async () => [] },
+      },
+    };
+
+    const adapter = createBbRuntimeAdapter({
+      sdk,
+      sqlite,
+      pollIntervalMs: 5,
+      envSwitchContinuationWaitMs: 5_000,
+      resolveTaskThreadContext: () => ({
+        projectId: "bb_proj_1",
+        parentThreadId: "thr_parent_es2",
+        environmentId: "env_1",
+        hostId: "host_1",
+        rootPath: tmpRoot,
+      }),
+      resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+    });
+
+    const res = await adapter.run({
+      runtimeId: "codex",
+      providerId: "codex",
+      transport: RuntimeTransport.SDK,
+      projectRoot: tmpRoot,
+      workflowKind: "implementer",
+      prompt: "Implement feature",
+      usageContext: { source: UsageSource.SUBAGENT, taskId: c.taskId },
+    });
+
+    assert.equal(spawnCount, 1);
+    assert.equal(res.outputText, `Turn 2 output for ${c.tool}`);
+    const row = sqlite
+      .prepare("SELECT call_id FROM aifh_runtime_calls WHERE task_id = ?")
+      .get(c.taskId) as { call_id: string };
+    const call = getRuntimeCallById(sqlite, row.call_id)!;
+    assert.equal(call.environmentId, "env_1");
+    assert.equal(call.switchedEnvironmentId, c.switchedEnv);
+    assert.equal(call.pendingEnvSwitchTurnId, null);
+  }
+});
+
+test("EnvSwitch 3: Provider-agnostic fallback waits when child thread environmentId changes without recognized tool name", async (t) => {
+  const { sqlite, tmpRoot, capturedLogs } = setupTestEnv(t);
+  let pollCount = 0;
+  let marker = "";
+  let callId = "";
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("acp-custom", { composerActions: [] })],
+      models: async () => makeModelsResponse("custom-model"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (args) => {
+        marker =
+          extractMarkerFromSpawnInput(
+            args.input as Array<{ type: string; text?: string; visibility?: string }>,
+          ) ?? "";
+        const row = sqlite
+          .prepare("SELECT call_id FROM aifh_runtime_calls WHERE marker = ?")
+          .get(marker) as { call_id: string };
+        callId = row.call_id;
+        return makeThreadResponse({
+          id: "thr_child_es3_fallback",
+          projectId: args.projectId,
+          parentThreadId: args.parentThreadId ?? null,
+          environmentId: "env_orig",
+          providerId: args.providerId,
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_es3",
+          environmentId: "env_new",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => stopOk(),
+      events: {
+        list: async ({ threadId, afterSeq }) => {
+          pollCount += 1;
+          const events: ThreadEventRow[] = [
+            evRequested(threadId, 1, {
+              requestId: "req_es3_1",
+              marker,
+              text: "Switch via custom wrapper",
+              execution: {
+                model: "custom-model",
+                reasoningLevel: "medium",
+                serviceTier: "default",
+                permissionMode: "auto",
+                source: "client/thread/start",
+              },
+            }),
+            evAccepted(threadId, 2, "req_es3_1", "turn_1"),
+            evToolCallCompleted(threadId, 3, "turn_1", {
+              tool: "custom_wrapper",
+              arguments: { dir: "/repo/.worktrees/custom" },
+              result: "ok",
+            }),
+            evAgentMessage(threadId, 4, "turn_1", "Interim custom wrapper output"),
+            evTurnCompleted(threadId, 5, "turn_1", "completed"),
+          ];
+          if (pollCount >= 3) {
+            events.push(
+              evRequested(threadId, 6, {
+                requestId: "req_es3_2",
+                source: "tell",
+                initiator: "system",
+                senderThreadId: null,
+                systemMessageKind: "environment-directory-updated",
+                systemMessageSubject: { kind: "directory", path: "/repo/.worktrees/custom" },
+                text: "Directory updated",
+                execution: {
+                  model: "custom-model",
+                  reasoningLevel: "medium",
+                  serviceTier: "default",
+                  permissionMode: "auto",
+                  source: "client/turn/start",
+                },
+              }),
+              evAccepted(threadId, 7, "req_es3_2", "turn_2"),
+              evAgentMessage(threadId, 8, "turn_2", "Fallback Turn 2 final output"),
+              evTurnCompleted(threadId, 9, "turn_2", "completed"),
+            );
+          }
+          return queryMockEvents(events, { afterSeq });
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    pollIntervalMs: 5,
+    envSwitchContinuationWaitMs: 5_000,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_es3",
+      environmentId: "env_orig",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "acp-custom", model: "custom-model" }),
+  });
+
+  const res = await adapter.run({
+    runtimeId: "acp-custom",
+    providerId: "acp-custom",
+    transport: RuntimeTransport.SDK,
+    projectRoot: tmpRoot,
+    workflowKind: "implementer",
+    prompt: "Implement feature",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_es3" },
+  });
+
+  assert.equal(res.outputText, "Fallback Turn 2 final output");
+  const call = getRuntimeCallById(sqlite, callId)!;
+  assert.equal(call.environmentId, "env_orig");
+  assert.equal(call.switchedEnvironmentId, "env_new");
+  assert.ok(
+    capturedLogs.some(
+      (l) =>
+        l.level === "debug" &&
+        l.line.includes("Armed environment-directory continuation wait") &&
+        l.line.includes("reason=environment_id_changed"),
+    ),
+  );
+});
+
+test("EnvSwitch 4: Chained switches (Turn 1 -> Turn 2 -> Turn 3) reset wait timer and complete cleanly without competing turns", async (t) => {
+  const { sqlite, tmpRoot, capturedLogs } = setupTestEnv(t);
+  let pollCount = 0;
+  let marker = "";
+  let callId = "";
+  let fakeNowMs = 100_000;
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (args) => {
+        marker =
+          extractMarkerFromSpawnInput(
+            args.input as Array<{ type: string; text?: string; visibility?: string }>,
+          ) ?? "";
+        const row = sqlite
+          .prepare("SELECT call_id FROM aifh_runtime_calls WHERE marker = ?")
+          .get(marker) as { call_id: string };
+        callId = row.call_id;
+        return makeThreadResponse({
+          id: "thr_child_es4_chained",
+          projectId: args.projectId,
+          parentThreadId: args.parentThreadId ?? null,
+          environmentId: "env_1",
+          providerId: args.providerId,
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_es4",
+          environmentId: pollCount >= 5 ? "env_3" : pollCount >= 3 ? "env_2" : "env_1",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => stopOk(),
+      events: {
+        list: async ({ threadId, afterSeq }) => {
+          pollCount += 1;
+          if (pollCount === 2 || pollCount === 4) {
+            fakeNowMs += 80;
+          }
+          const events: ThreadEventRow[] = [
+            evRequested(threadId, 1, {
+              requestId: "req_es4_1",
+              marker,
+              text: "Switch twice",
+            }),
+            evAccepted(threadId, 2, "req_es4_1", "turn_1"),
+            evToolCallCompleted(threadId, 3, "turn_1", {
+              tool: "update_environment_directory",
+              server: "bb-bridge",
+              arguments: { path: "/repo/wt2" },
+              result: "Environment directory updated to /repo/wt2",
+            }),
+            evAgentMessage(threadId, 4, "turn_1", "Turn 1 switched to wt2"),
+            evTurnCompleted(threadId, 5, "turn_1", "completed"),
+          ];
+          if (pollCount >= 3) {
+            events.push(
+              evRequested(threadId, 6, {
+                requestId: "req_es4_2",
+                source: "tell",
+                initiator: "system",
+                senderThreadId: null,
+                systemMessageKind: "environment-directory-updated",
+                systemMessageSubject: { kind: "directory", path: "/repo/wt2" },
+                text: "Now in wt2",
+              }),
+              evAccepted(threadId, 7, "req_es4_2", "turn_2"),
+              evToolCallCompleted(threadId, 8, "turn_2", {
+                tool: "update_environment_directory",
+                server: "bb-bridge",
+                arguments: { path: "/repo/wt3" },
+                result: "Environment directory updated to /repo/wt3",
+              }),
+              evAgentMessage(threadId, 9, "turn_2", "Turn 2 switched to wt3"),
+              evTurnCompleted(threadId, 10, "turn_2", "completed"),
+            );
+          }
+          if (pollCount >= 5) {
+            events.push(
+              evRequested(threadId, 11, {
+                requestId: "req_es4_3",
+                source: "tell",
+                initiator: "system",
+                senderThreadId: null,
+                systemMessageKind: "environment-directory-updated",
+                systemMessageSubject: { kind: "directory", path: "/repo/wt3" },
+                text: "Now in wt3",
+              }),
+              evAccepted(threadId, 12, "req_es4_3", "turn_3"),
+              evAgentMessage(threadId, 13, "turn_3", "Turn 3 final output in wt3"),
+              evTurnCompleted(threadId, 14, "turn_3", "completed"),
+            );
+          }
+          return queryMockEvents(events, { afterSeq });
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    pollIntervalMs: 5,
+    envSwitchContinuationWaitMs: 100,
+    now: () => fakeNowMs,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_es4",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+  });
+
+  const res = await adapter.run({
+    runtimeId: "codex",
+    providerId: "codex",
+    transport: RuntimeTransport.SDK,
+    projectRoot: tmpRoot,
+    workflowKind: "implementer",
+    prompt: "Implement across chained switches",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_es4" },
+  });
+
+  assert.equal(res.outputText, "Turn 3 final output in wt3");
+  const call = getRuntimeCallById(sqlite, callId)!;
+  assert.equal(call.switchedEnvironmentId, "env_3");
+  assert.equal(call.pendingEnvSwitchTurnId, null);
+  assert.ok(
+    !capturedLogs.some((l) => l.line.includes("timed out")),
+    "Chained switch must reset envSwitchWaitStartedAtMs so cumulative wait > 100ms does not time out",
+  );
+});
+
+test("EnvSwitch 5: Turn 2 provider-retry succeeds cleanly and manual-stop during Turn 2 triggers onManualChildStop", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+
+  // (a) provider-retry during Turn 2
+  {
+    let pollCount = 0;
+    let spawnCount = 0;
+    let marker = "";
+    let callId = "";
+
+    const sdk: BbRuntimeSdk = {
+      providers: {
+        list: async () => [makeProvider("claude-code")],
+        models: async () => makeModelsResponse("claude-sonnet-4-6"),
+      },
+      projects: { commands: async () => ({ commands: [] }) },
+      plugins: {
+        callRpc: async <TOutput>({ method }: { method: string }): Promise<TOutput> => {
+          if (method === "decision.get") {
+            return { requestId: "req_es5a_2", willRetry: true, sendAt: Date.now() + 20 } as TOutput;
+          }
+          return {} as TOutput;
+        },
+      },
+      threads: {
+        spawn: async (args) => {
+          spawnCount += 1;
+          marker =
+            extractMarkerFromSpawnInput(
+              args.input as Array<{ type: string; text?: string; visibility?: string }>,
+            ) ?? "";
+          const row = sqlite
+            .prepare("SELECT call_id FROM aifh_runtime_calls WHERE marker = ?")
+            .get(marker) as { call_id: string };
+          callId = row.call_id;
+          return makeThreadResponse({
+            id: "thr_child_es5a",
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId ?? null,
+            environmentId: "env_1",
+            providerId: args.providerId,
+            status: "idle",
+            runtime: threadRuntime("idle"),
+          });
+        },
+        send: async () => {
+          throw new Error("unexpected send");
+        },
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_es5a",
+            environmentId: pollCount >= 2 ? "env_wt_5a" : "env_1",
+            status: pollCount === 2 || pollCount === 3 ? "error" : "idle",
+            runtime: threadRuntime(pollCount === 2 || pollCount === 3 ? "error" : "idle"),
+          }),
+        list: async () => [],
+        output: async () => ({ output: null }),
+        stop: async () => stopOk(),
+        events: {
+          list: async ({ threadId, afterSeq }) => {
+            pollCount += 1;
+            const events: ThreadEventRow[] = [
+              evRequested(threadId, 1, {
+                requestId: "req_es5a_1",
+                marker,
+                text: "Switch then run",
+                execution: {
+                  model: "claude-sonnet-4-6",
+                  reasoningLevel: "medium",
+                  serviceTier: "default",
+                  permissionMode: "auto",
+                  source: "client/thread/start",
+                },
+              }),
+              evAccepted(threadId, 2, "req_es5a_1", "turn_1"),
+              evToolCallCompleted(threadId, 3, "turn_1", {
+                tool: "mcp__bb-bridge__update_environment_directory",
+                arguments: { path: "/repo/wt5a" },
+                result: "Environment directory updated to /repo/wt5a",
+              }),
+              evAgentMessage(threadId, 4, "turn_1", "Switched dir"),
+              evTurnCompleted(threadId, 5, "turn_1", "completed"),
+            ];
+            if (pollCount >= 2) {
+              events.push(
+                evRequested(threadId, 6, {
+                  requestId: "req_es5a_2",
+                  source: "tell",
+                  initiator: "system",
+                  senderThreadId: null,
+                  systemMessageKind: "environment-directory-updated",
+                  systemMessageSubject: { kind: "directory", path: "/repo/wt5a" },
+                  text: "Continue in wt5a",
+                  execution: {
+                    model: "claude-sonnet-4-6",
+                    reasoningLevel: "medium",
+                    serviceTier: "default",
+                    permissionMode: "auto",
+                    source: "client/turn/start",
+                  },
+                }),
+                evAccepted(threadId, 7, "req_es5a_2", "turn_2"),
+                evProviderError(threadId, 8, "turn_2", {
+                  category: "overloaded",
+                  httpStatusCode: 529,
+                  message: "Overloaded during Turn 2",
+                  willRetry: true,
+                }),
+                evTurnCompleted(threadId, 9, "turn_2", "failed", "Overloaded during Turn 2"),
+              );
+            }
+            if (pollCount >= 4) {
+              events.push(
+                evRequested(threadId, 10, {
+                  requestId: "req_es5a_2b",
+                  retryOfRequestId: "req_es5a_2",
+                  text: "Retried Turn 2",
+                  execution: {
+                    model: "claude-sonnet-4-6",
+                    reasoningLevel: "medium",
+                    serviceTier: "default",
+                    permissionMode: "auto",
+                    source: "client/turn/start",
+                  },
+                }),
+                evAccepted(threadId, 11, "req_es5a_2b", "turn_2b"),
+                evAgentMessage(threadId, 12, "turn_2b", "Turn 2b retried output"),
+                evTurnCompleted(threadId, 13, "turn_2b", "completed"),
+              );
+            }
+            return queryMockEvents(events, { afterSeq });
+          },
+        },
+        queuedMessages: {
+          list: async () =>
+            pollCount >= 2 && pollCount < 4
+              ? [
+                  makeQueueEntry({
+                    id: "q_retry_es5a",
+                    threadId: "thr_child_es5a",
+                    state: "waiting",
+                    payload: {
+                      kind: "retry",
+                      attempt: 1,
+                      reason: "overloaded",
+                      retryOfTurnRequestId: "req_es5a_2",
+                    },
+                  }),
+                ]
+              : [],
+        },
+      },
+    };
+
+    const adapter = createBbRuntimeAdapter({
+      sdk,
+      sqlite,
+      pollIntervalMs: 5,
+      retryDecisionWaitMs: 5_000,
+      envSwitchContinuationWaitMs: 5_000,
+      resolveTaskThreadContext: () => ({
+        projectId: "bb_proj_1",
+        parentThreadId: "thr_parent_es5a",
+        environmentId: "env_1",
+        hostId: "host_1",
+        rootPath: tmpRoot,
+      }),
+      resolveStageSelection: () => ({ providerId: "claude-code", model: "claude-sonnet-4-6" }),
+    });
+
+    const res = await adapter.run({
+      runtimeId: "claude-code",
+      providerId: "claude-code",
+      transport: RuntimeTransport.SDK,
+      projectRoot: tmpRoot,
+      workflowKind: "implementer",
+      prompt: "Implement feature",
+      usageContext: { source: UsageSource.SUBAGENT, taskId: "task_es5a" },
+    });
+
+    assert.equal(spawnCount, 1);
+    assert.equal(res.outputText, "Turn 2b retried output");
+    const call = getRuntimeCallById(sqlite, callId)!;
+    assert.equal(call.switchedEnvironmentId, "env_wt_5a");
+    assert.equal(call.pendingEnvSwitchTurnId, null);
+  }
+
+  // (b) manual-stop during Turn 2 triggers onManualChildStop
+  {
+    let pollCount = 0;
+    let marker = "";
+    let callId = "";
+    const manualStoppedTasks: string[] = [];
+
+    const sdk: BbRuntimeSdk = {
+      providers: {
+        list: async () => [makeProvider("codex")],
+        models: async () => makeModelsResponse("gpt-5.4"),
+      },
+      projects: { commands: async () => ({ commands: [] }) },
+      threads: {
+        spawn: async (args) => {
+          marker =
+            extractMarkerFromSpawnInput(
+              args.input as Array<{ type: string; text?: string; visibility?: string }>,
+            ) ?? "";
+          const row = sqlite
+            .prepare("SELECT call_id FROM aifh_runtime_calls WHERE marker = ?")
+            .get(marker) as { call_id: string };
+          callId = row.call_id;
+          return makeThreadResponse({
+            id: "thr_child_es5b",
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId ?? null,
+            environmentId: "env_1",
+            providerId: args.providerId,
+            status: "idle",
+            runtime: threadRuntime("idle"),
+          });
+        },
+        send: async () => {
+          throw new Error("unexpected send");
+        },
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_es5b",
+            environmentId: pollCount >= 2 ? "env_wt_5b" : "env_1",
+            status: "idle",
+            runtime: threadRuntime("idle"),
+          }),
+        list: async () => [],
+        output: async () => ({ output: null }),
+        stop: async () => stopOk(),
+        events: {
+          list: async ({ threadId, afterSeq }) => {
+            pollCount += 1;
+            const events: ThreadEventRow[] = [
+              evRequested(threadId, 1, {
+                requestId: "req_es5b_1",
+                marker,
+                text: "Switch then work",
+              }),
+              evAccepted(threadId, 2, "req_es5b_1", "turn_1"),
+              evToolCallCompleted(threadId, 3, "turn_1", {
+                tool: "update_environment_directory",
+                server: "bb-bridge",
+                arguments: { path: "/repo/wt5b" },
+                result: "Environment directory updated to /repo/wt5b",
+              }),
+              evAgentMessage(threadId, 4, "turn_1", "Switched dir"),
+              evTurnCompleted(threadId, 5, "turn_1", "completed"),
+            ];
+            if (pollCount >= 2) {
+              events.push(
+                evRequested(threadId, 6, {
+                  requestId: "req_es5b_2",
+                  source: "tell",
+                  initiator: "system",
+                  senderThreadId: null,
+                  systemMessageKind: "environment-directory-updated",
+                  systemMessageSubject: { kind: "directory", path: "/repo/wt5b" },
+                  text: "Continue in wt5b",
+                }),
+                evAccepted(threadId, 7, "req_es5b_2", "turn_2"),
+                evTurnStarted(threadId, 8, "turn_2"),
+                {
+                  id: `ev_${threadId}_9`,
+                  threadId,
+                  seq: 9,
+                  createdAt: 10_009,
+                  scope: { kind: "thread" },
+                  type: "system/thread/interrupted",
+                  data: { reason: "manual-stop" },
+                },
+                evTurnCompleted(threadId, 10, "turn_2", "interrupted"),
+              );
+            }
+            return queryMockEvents(events, { afterSeq });
+          },
+        },
+        queuedMessages: { list: async () => [] },
+      },
+    };
+
+    const adapter = createBbRuntimeAdapter({
+      sdk,
+      sqlite,
+      pollIntervalMs: 5,
+      envSwitchContinuationWaitMs: 5_000,
+      onManualChildStop: (taskId) => {
+        manualStoppedTasks.push(taskId);
+      },
+      resolveTaskThreadContext: () => ({
+        projectId: "bb_proj_1",
+        parentThreadId: "thr_parent_es5b",
+        environmentId: "env_1",
+        hostId: "host_1",
+        rootPath: tmpRoot,
+      }),
+      resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+    });
+
+    await assert.rejects(
+      () =>
+        adapter.run({
+          runtimeId: "codex",
+          providerId: "codex",
+          transport: RuntimeTransport.SDK,
+          projectRoot: tmpRoot,
+          workflowKind: "implementer",
+          prompt: "Implement feature",
+          usageContext: { source: UsageSource.SUBAGENT, taskId: "task_es5b" },
+        }),
+      (err: unknown) => err instanceof RuntimeExecutionError,
+    );
+
+    assert.deepEqual(manualStoppedTasks, ["task_es5b"]);
+    const call = getRuntimeCallById(sqlite, callId)!;
+    assert.equal(call.state, "cancelled");
+    assert.equal(call.stopRequested, true);
+  }
+});
+
+test("EnvSwitch 6: Negative controls — failed/subagent toolCalls do not arm wait, and foreign/non-switch requests never link into requestGraph", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+
+  // Unit assertions on isSuccessfulEnvDirectoryUpdateToolCall
+  assert.equal(
+    isSuccessfulEnvDirectoryUpdateToolCall({
+      type: "toolCall",
+      id: "tc_failed",
+      tool: "update_environment_directory",
+      status: "failed",
+    }),
+    false,
+  );
+  assert.equal(
+    isSuccessfulEnvDirectoryUpdateToolCall({
+      type: "toolCall",
+      id: "tc_err",
+      tool: "update_environment_directory",
+      status: "completed",
+      error: "Permission denied",
+    }),
+    false,
+  );
+  assert.equal(
+    isSuccessfulEnvDirectoryUpdateToolCall({
+      type: "toolCall",
+      id: "tc_subagent",
+      tool: "update_environment_directory",
+      status: "completed",
+      parentToolCallId: "parent_tool_1",
+    }),
+    false,
+  );
+  assert.equal(
+    isSuccessfulEnvDirectoryUpdateToolCall({
+      type: "toolCall",
+      id: "tc_codemode_fail",
+      tool: "codemode",
+      status: "completed",
+      arguments: { code: "await tools.update_environment_directory({ path: '/x' })" },
+      result: "Error: path outside workspace",
+    }),
+    false,
+  );
+
+  // Reducer: foreign user message & non-switch system message never link into requestGraph
+  {
+    const marker = "aifh_neg_foreign";
+    const init = createInitialCallReducerState({ marker, bbThreadId: "thr_neg" });
+    const after = reduceCallEvents(init, [
+      evRequested("thr_neg", 1, { requestId: "req_neg_1", marker, text: "Start" }),
+      evAccepted("thr_neg", 2, "req_neg_1", "turn_1"),
+      evAgentMessage("thr_neg", 3, "turn_1", "Turn 1 done"),
+      evTurnCompleted("thr_neg", 4, "turn_1", "completed"),
+      evRequested("thr_neg", 5, {
+        requestId: "req_foreign_user",
+        initiator: "user",
+        senderThreadId: null,
+        source: "tell",
+        text: "Side user prompt",
+      }),
+      evRequested("thr_neg", 6, {
+        requestId: "req_sys_other",
+        initiator: "system",
+        senderThreadId: null,
+        source: "tell",
+        systemMessageKind: "tool-result-delivered",
+        text: "Other system message",
+      }),
+    ]);
+
+    assert.equal(after.foreignActivityDetected, true);
+    assert.equal(after.confirmedForeignActivity, true);
+    assert.deepEqual(after.envSwitchContinuationRequestIds, []);
+    assert.equal("req_foreign_user" in after.requestGraph, false);
+    assert.equal("req_sys_other" in after.requestGraph, false);
+  }
+
+  // Adapter: failed toolCall and subagent toolCall complete immediately on Turn 1 without waiting
+  for (const negCase of [
+    {
+      taskId: "task_es6_failed",
+      threadId: "thr_child_es6_failed",
+      toolOpts: {
+        tool: "update_environment_directory",
+        status: "failed" as const,
+        error: "Directory missing",
+      },
+    },
+    {
+      taskId: "task_es6_subagent",
+      threadId: "thr_child_es6_subagent",
+      toolOpts: {
+        tool: "update_environment_directory",
+        status: "completed" as const,
+        parentToolCallId: "parent_tc_1",
+      },
+    },
+  ]) {
+    let eventsListCalls = 0;
+    let marker = "";
+    let callId = "";
+
+    const sdk: BbRuntimeSdk = {
+      providers: {
+        list: async () => [makeProvider("codex")],
+        models: async () => makeModelsResponse("gpt-5.4"),
+      },
+      projects: { commands: async () => ({ commands: [] }) },
+      threads: {
+        spawn: async (args) => {
+          marker =
+            extractMarkerFromSpawnInput(
+              args.input as Array<{ type: string; text?: string; visibility?: string }>,
+            ) ?? "";
+          const row = sqlite
+            .prepare("SELECT call_id FROM aifh_runtime_calls WHERE marker = ?")
+            .get(marker) as { call_id: string };
+          callId = row.call_id;
+          return makeThreadResponse({
+            id: negCase.threadId,
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId ?? null,
+            environmentId: "env_1",
+            providerId: args.providerId,
+            status: "idle",
+            runtime: threadRuntime("idle"),
+          });
+        },
+        send: async () => {
+          throw new Error("unexpected send");
+        },
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_es6",
+            environmentId: "env_1",
+            status: "idle",
+            runtime: threadRuntime("idle"),
+          }),
+        list: async () => [],
+        output: async () => ({ output: null }),
+        stop: async () => stopOk(),
+        events: {
+          list: async ({ threadId, afterSeq }) => {
+            eventsListCalls += 1;
+            if (eventsListCalls > 1) return [];
+            return queryMockEvents(
+              [
+                evRequested(threadId, 1, {
+                  requestId: `req_${negCase.taskId}_1`,
+                  marker,
+                  text: "Work",
+                }),
+                evAccepted(threadId, 2, `req_${negCase.taskId}_1`, "turn_1"),
+                evToolCallCompleted(threadId, 3, "turn_1", negCase.toolOpts),
+                evAgentMessage(threadId, 4, "turn_1", "Immediate Turn 1 result"),
+                evTurnCompleted(threadId, 5, "turn_1", "completed"),
+              ],
+              { afterSeq },
+            );
+          },
+        },
+        queuedMessages: { list: async () => [] },
+      },
+    };
+
+    const adapter = createBbRuntimeAdapter({
+      sdk,
+      sqlite,
+      pollIntervalMs: 5,
+      envSwitchContinuationWaitMs: 60_000,
+      resolveTaskThreadContext: () => ({
+        projectId: "bb_proj_1",
+        parentThreadId: "thr_parent_es6",
+        environmentId: "env_1",
+        hostId: "host_1",
+        rootPath: tmpRoot,
+      }),
+      resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+    });
+
+    const res = await adapter.run({
+      runtimeId: "codex",
+      providerId: "codex",
+      transport: RuntimeTransport.SDK,
+      projectRoot: tmpRoot,
+      workflowKind: "implementer",
+      prompt: "Run task",
+      usageContext: { source: UsageSource.SUBAGENT, taskId: negCase.taskId },
+    });
+
+    assert.equal(res.outputText, "Immediate Turn 1 result");
+    assert.equal(eventsListCalls, 1, "must complete on Turn 1 without polling for continuation");
+    const call = getRuntimeCallById(sqlite, callId)!;
+    assert.equal(call.pendingEnvSwitchTurnId, null);
+    assert.equal(call.switchedEnvironmentId, null);
+  }
+});
+
+test("EnvSwitch 7: Bounded continuation wait times out cleanly when Turn 2 never arrives and completes with Turn 1 settled output", async (t) => {
+  const { sqlite, tmpRoot, capturedLogs } = setupTestEnv(t);
+  let fakeNowMs = 200_000;
+  let pollCount = 0;
+  let marker = "";
+  let callId = "";
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (args) => {
+        marker =
+          extractMarkerFromSpawnInput(
+            args.input as Array<{ type: string; text?: string; visibility?: string }>,
+          ) ?? "";
+        const row = sqlite
+          .prepare("SELECT call_id FROM aifh_runtime_calls WHERE marker = ?")
+          .get(marker) as { call_id: string };
+        callId = row.call_id;
+        return makeThreadResponse({
+          id: "thr_child_es7_timeout",
+          projectId: args.projectId,
+          parentThreadId: args.parentThreadId ?? null,
+          environmentId: "env_1",
+          providerId: args.providerId,
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_es7",
+          environmentId: "env_1",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => stopOk(),
+      events: {
+        list: async ({ threadId, afterSeq }) => {
+          pollCount += 1;
+          if (pollCount >= 2) {
+            fakeNowMs += 60;
+            return [];
+          }
+          return queryMockEvents(
+            [
+              evRequested(threadId, 1, {
+                requestId: "req_es7_1",
+                marker,
+                text: "Switch without follow-up",
+              }),
+              evAccepted(threadId, 2, "req_es7_1", "turn_1"),
+              evToolCallCompleted(threadId, 3, "turn_1", {
+                tool: "update_environment_directory",
+                server: "bb-bridge",
+                arguments: { path: "/repo/wt_timeout" },
+                result: "Environment directory updated to /repo/wt_timeout",
+              }),
+              evAgentMessage(threadId, 4, "turn_1", "Turn 1 settled fallback output"),
+              evTurnCompleted(threadId, 5, "turn_1", "completed"),
+            ],
+            { afterSeq },
+          );
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    pollIntervalMs: 5,
+    envSwitchContinuationWaitMs: 50,
+    now: () => fakeNowMs,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_es7",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+  });
+
+  const res = await adapter.run({
+    runtimeId: "codex",
+    providerId: "codex",
+    transport: RuntimeTransport.SDK,
+    projectRoot: tmpRoot,
+    workflowKind: "implementer",
+    prompt: "Run task",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_es7" },
+  });
+
+  assert.equal(res.outputText, "Turn 1 settled fallback output");
+  const call = getRuntimeCallById(sqlite, callId)!;
+  assert.equal(call.state, "completed");
+  assert.equal(call.pendingEnvSwitchTurnId, null);
+  assert.ok(
+    capturedLogs.some(
+      (l) =>
+        l.level === "warn" &&
+        l.line.includes("[handoff:runtime]") &&
+        l.line.includes("Environment-directory continuation wait timed out"),
+    ),
+  );
+});
+
+test("EnvSwitch 8: Crash recovery reconcile holds barrier during Turn 1->2 gap, recovers Turn 2 via seq-0 replay, and executeCall reattach completes Turn 2", async (t) => {
+  const { sqlite, tmpRoot, capturedLogs } = setupTestEnv(t);
+  const baseMs = Date.parse("2026-12-11T10:00:00.000Z");
+  let fakeNowMs = baseMs + 5_000;
+
+  // Bootstrap parent thread + task via threadBridge (populate parent events after enable so activation_since_seq=0)
+  const parentEvents = new Map<string, ThreadEventRow[]>();
+
+  let childPhase: "gap" | "turn2_done" = "gap";
+  let childEnv = "env_1";
+  const childMarker = "aifh_es8_reconcile";
+
+  const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => {
+        throw new Error("crash recovery must not respawn child thread");
+      },
+      send: async () => {
+        throw new Error("crash recovery must not send new turn");
+      },
+      archive: async () => ({ archivedCount: 0, threadIds: [] } as never),
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_es8",
+          environmentId: threadId === "thr_child_es8_rec" ? childEnv : "env_1",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => stopOk(),
+      events: {
+        list: async ({ threadId, afterSeq }) => {
+          if (threadId === "thr_parent_es8") {
+            return queryMockEvents(parentEvents.get(threadId) ?? [], { afterSeq });
+          }
+          if (threadId === "thr_child_es8_rec") {
+            const events: ThreadEventRow[] = [
+              evRequested(threadId, 1, {
+                requestId: "req_es8_1",
+                marker: childMarker,
+                text: "Switch dir",
+              }),
+              evAccepted(threadId, 2, "req_es8_1", "turn_1"),
+              evToolCallCompleted(threadId, 3, "turn_1", {
+                tool: "update_environment_directory",
+                server: "bb-bridge",
+                arguments: { path: "/repo/wt_es8" },
+                result: "Environment directory updated to /repo/wt_es8",
+              }),
+              evAgentMessage(threadId, 4, "turn_1", "Interim Turn 1 gap message"),
+              evTurnCompleted(threadId, 5, "turn_1", "completed"),
+            ];
+            if (childPhase === "turn2_done") {
+              events.push(
+                evRequested(threadId, 6, {
+                  requestId: "req_es8_2",
+                  source: "tell",
+                  initiator: "system",
+                  senderThreadId: null,
+                  systemMessageKind: "environment-directory-updated",
+                  systemMessageSubject: { kind: "directory", path: "/repo/wt_es8" },
+                  text: "Continue in wt_es8",
+                }),
+                evAccepted(threadId, 7, "req_es8_2", "turn_2"),
+                evAgentMessage(threadId, 8, "turn_2", "Recovered Turn 2 offline output"),
+                evTurnCompleted(threadId, 9, "turn_2", "completed"),
+              );
+            }
+            return queryMockEvents(events, { afterSeq });
+          }
+          return [];
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk,
+    autoStart: false,
+    pollIntervalMs: 10,
+    envSwitchContinuationWaitMs: 15_000,
+    now: () => fakeNowMs,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  await engine.threadBridge.enable({
+    threadId: "thr_parent_es8",
+    projectId: "bb_proj_1",
+    environmentId: "env_1",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: false,
+    grilling: false,
+  });
+  parentEvents.set("thr_parent_es8", [
+    evRequested("thr_parent_es8", 1, {
+      requestId: "req_parent_es8",
+      initiator: "user",
+      senderThreadId: null,
+      text: "Task for env switch crash recovery",
+    }),
+    evAccepted("thr_parent_es8", 2, "req_parent_es8", "turn_parent_es8"),
+  ]);
+  const intake = await engine.threadBridge.ensureIntake("thr_parent_es8");
+  assert.ok(intake.taskId);
+
+  createRuntimeCall(sqlite, {
+    callId: "call_es8_reconcile",
+    taskId: intake.taskId,
+    stageAttemptId: "attempt_es8_1",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    bbThreadId: "thr_child_es8_rec",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    rootRequestId: "req_es8_1",
+    turnId: "turn_1",
+    pendingEnvSwitchTurnId: "turn_1",
+    marker: childMarker,
+    cursorSeq: 0,
+    state: "running",
+    now: new Date(baseMs).toISOString(),
+  });
+
+  // 8a-1: Gap between Turn 1 and Turn 2 -> holds barrier, does NOT complete on Turn 1
+  const gapSummary = await engine.reconcileNow();
+  assert.equal(gapSummary.heldBarriers, 1);
+  assert.equal(gapSummary.settledOrphaned, 0);
+  const callDuringGap = getRuntimeCallById(sqlite, "call_es8_reconcile")!;
+  assert.equal(callDuringGap.state, "running");
+  assert.equal(callDuringGap.cursorSeq, 5);
+  assert.equal(callDuringGap.pendingEnvSwitchTurnId, "turn_1");
+  assert.ok(
+    capturedLogs.some(
+      (l) =>
+        l.level === "debug" &&
+        l.line.includes("[handoff:engine]") &&
+        l.line.includes("Holding orphaned call barrier during environment-directory continuation gap"),
+    ),
+  );
+
+  // 8a-2: Turn 2 completes while offline (cursorSeq still 5 -> triggers seq-0 replay!)
+  childPhase = "turn2_done";
+  childEnv = "env_switched_wt_es8";
+  const recoveredSummary = await engine.reconcileNow();
+  assert.equal(recoveredSummary.settledOrphaned, 1);
+  const recoveredCall = getRuntimeCallById(sqlite, "call_es8_reconcile")!;
+  assert.equal(recoveredCall.state, "completed");
+  assert.equal(recoveredCall.resultText, "Recovered Turn 2 offline output");
+  assert.equal(recoveredCall.pendingEnvSwitchTurnId, null);
+  assert.equal(recoveredCall.switchedEnvironmentId, "env_switched_wt_es8");
+  assert.equal(recoveredCall.environmentId, "env_1");
+  assert.ok(
+    capturedLogs.some(
+      (l) =>
+        l.level === "debug" &&
+        l.line.includes("[handoff:engine]") &&
+        l.line.includes("Replaying child thread events from seq 0 during reconcile"),
+    ),
+  );
+
+  // 8b: executeCall reattach with existingInFlight (pendingEnvSwitchTurnId + cursorSeq past prior turn)
+  const reattachMarker = "aifh_es8_reattach";
+  createRuntimeCall(sqlite, {
+    callId: "call_es8_reattach",
+    taskId: intake.taskId,
+    stageAttemptId: "attempt_es8_reattach",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    bbThreadId: "thr_child_es8_reattach",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    rootRequestId: "req_es8_r1",
+    turnId: "turn_1",
+    pendingEnvSwitchTurnId: "turn_1",
+    marker: reattachMarker,
+    cursorSeq: 15,
+    state: "running",
+    now: new Date(baseMs).toISOString(),
+  });
+
+  let reattachSpawns = 0;
+  let reattachSends = 0;
+  const reattachEvents: ThreadEventRow[] = [
+    evRequested("thr_child_es8_reattach", 11, {
+      requestId: "req_es8_r1",
+      marker: reattachMarker,
+      text: "Switch in resumed thread",
+    }),
+    evAccepted("thr_child_es8_reattach", 12, "req_es8_r1", "turn_1"),
+    evToolCallCompleted("thr_child_es8_reattach", 13, "turn_1", {
+      tool: "update_environment_directory",
+      server: "bb-bridge",
+      arguments: { path: "/repo/wt_reattach" },
+      result: "Environment directory updated to /repo/wt_reattach",
+    }),
+    evAgentMessage("thr_child_es8_reattach", 14, "turn_1", "Interim reattach Turn 1"),
+    evTurnCompleted("thr_child_es8_reattach", 15, "turn_1", "completed"),
+    evRequested("thr_child_es8_reattach", 16, {
+      requestId: "req_es8_r2",
+      source: "tell",
+      initiator: "system",
+      senderThreadId: null,
+      systemMessageKind: "environment-directory-updated",
+      systemMessageSubject: { kind: "directory", path: "/repo/wt_reattach" },
+      text: "Continue in wt_reattach",
+    }),
+    evAccepted("thr_child_es8_reattach", 17, "req_es8_r2", "turn_2"),
+    evAgentMessage(
+      "thr_child_es8_reattach",
+      18,
+      "turn_2",
+      "Reattached Turn 2 final output",
+    ),
+    evTurnCompleted("thr_child_es8_reattach", 19, "turn_2", "completed"),
+  ];
+
+  const reattachAdapter = createBbRuntimeAdapter({
+    sdk: {
+      providers: {
+        list: async () => [makeProvider("codex")],
+        models: async () => makeModelsResponse("gpt-5.4"),
+      },
+      projects: { commands: async () => ({ commands: [] }) },
+      threads: {
+        spawn: async () => {
+          reattachSpawns += 1;
+          throw new Error("reattach must not spawn");
+        },
+        send: async () => {
+          reattachSends += 1;
+          throw new Error("reattach must not send");
+        },
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_es8",
+            environmentId: "env_reattach_wt",
+            status: "idle",
+            runtime: threadRuntime("idle"),
+          }),
+        list: async () => [],
+        output: async () => ({ output: null }),
+        stop: async () => stopOk(),
+        events: {
+          list: async ({ afterSeq }) => queryMockEvents(reattachEvents, { afterSeq }),
+        },
+        queuedMessages: { list: async () => [] },
+      },
+    },
+    sqlite,
+    pollIntervalMs: 5,
+    envSwitchContinuationWaitMs: 5_000,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_es8",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+  });
+
+  const reattachRes = await reattachAdapter.run({
+    runtimeId: "codex",
+    providerId: "codex",
+    transport: RuntimeTransport.SDK,
+    projectRoot: tmpRoot,
+    workflowKind: "implementer",
+    prompt: "Implement feature",
+    options: { stageAttemptId: "attempt_es8_reattach", logicalSlot: "implementer" },
+    usageContext: { source: UsageSource.SUBAGENT, taskId: intake.taskId },
+  });
+
+  assert.equal(reattachSpawns, 0);
+  assert.equal(reattachSends, 0);
+  assert.equal(reattachRes.outputText, "Reattached Turn 2 final output");
+  const reattachedCall = getRuntimeCallById(sqlite, "call_es8_reattach")!;
+  assert.equal(reattachedCall.state, "completed");
+  assert.equal(reattachedCall.switchedEnvironmentId, "env_reattach_wt");
+  assert.equal(reattachedCall.pendingEnvSwitchTurnId, null);
+});
+
+test("EnvSwitch 9: Switched-environment archiver archives verified unmanaged worktree, skips managed worktrees and unavailable environments.get, and rejects unverified mismatch", async (t) => {
+  const { sqlite, tmpRoot, capturedLogs } = setupTestEnv(t);
+  const nowIso = "2026-12-11T10:00:00.000Z";
+
+  // (a) Verified switched unmanaged worktree -> archived
+  createRuntimeCall(sqlite, {
+    callId: "call_es9_unmanaged",
+    taskId: "task_es9",
+    stageAttemptId: "sa_es9_1",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    providerId: "codex",
+    model: "gpt-5.4",
+    environmentId: "env_orig",
+    switchedEnvironmentId: "env_unmanaged_wt",
+    marker: "m_es9_1",
+    bbThreadId: "thr_es9_unmanaged",
+    state: "completed",
+    now: nowIso,
+  });
+
+  // (b) Managed worktrees (all 4 shapes) -> skipped
+  const managedCases = [
+    {
+      callId: "call_es9_m1",
+      threadId: "thr_es9_m1",
+      envId: "env_es9_m1",
+      envInfo: { isWorktree: true, managed: true, environmentProviderId: null },
+    },
+    {
+      callId: "call_es9_m2",
+      threadId: "thr_es9_m2",
+      envId: "env_es9_m2",
+      envInfo: { isWorktree: true, managed: undefined, environmentProviderId: null },
+    },
+    {
+      callId: "call_es9_m3",
+      threadId: "thr_es9_m3",
+      envId: "env_es9_m3",
+      envInfo: { isWorktree: false, managed: false, environmentProviderId: "git-worktree" },
+    },
+    {
+      callId: "call_es9_m4",
+      threadId: "thr_es9_m4",
+      envId: "env_es9_m4",
+      envInfo: { isWorktree: true, managed: false, environmentProviderId: "aif-chat-worktree" },
+    },
+  ];
+  for (let i = 0; i < managedCases.length; i += 1) {
+    const mc = managedCases[i]!;
+    createRuntimeCall(sqlite, {
+      callId: mc.callId,
+      taskId: "task_es9",
+      stageAttemptId: `sa_es9_m_${i}`,
+      workflowKind: "implementer",
+      logicalSlot: `implementer_${i}`,
+      iteration: 1,
+      providerId: "codex",
+      model: "gpt-5.4",
+      environmentId: "env_orig",
+      switchedEnvironmentId: mc.envId,
+      marker: `m_es9_m_${i}`,
+      bbThreadId: mc.threadId,
+      state: "completed",
+      now: nowIso,
+    });
+  }
+
+  // (d) Unverified mismatch (switchedEnvironmentId: null, child.environmentId !== call.environmentId) -> skipped
+  createRuntimeCall(sqlite, {
+    callId: "call_es9_mismatch",
+    taskId: "task_es9",
+    stageAttemptId: "sa_es9_mismatch",
+    workflowKind: "implementer",
+    logicalSlot: "implementer_mismatch",
+    iteration: 1,
+    providerId: "codex",
+    model: "gpt-5.4",
+    environmentId: "env_orig",
+    switchedEnvironmentId: null,
+    marker: "m_es9_mismatch",
+    bbThreadId: "thr_es9_mismatch",
+    state: "completed",
+    now: nowIso,
+  });
+
+  const archivedThreads: string[] = [];
+  const threadEnvMap: Record<string, string> = {
+    thr_es9_unmanaged: "env_unmanaged_wt",
+    thr_es9_mismatch: "env_other",
+    ...Object.fromEntries(managedCases.map((m) => [m.threadId, m.envId])),
+  };
+  const envInfoMap: Record<string, Record<string, unknown>> = {
+    env_unmanaged_wt: { isWorktree: true, managed: false, environmentProviderId: null },
+    ...Object.fromEntries(managedCases.map((m) => [m.envId, m.envInfo])),
+  };
+
+  const sdkWithEnvGet: ChildArchiverSdk = {
+    threads: {
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_es9",
+          environmentId: threadEnvMap[threadId]!,
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      archive: async ({ threadId }) => {
+        archivedThreads.push(threadId);
+        return { archivedThreadIds: [threadId], ok: true };
+      },
+      queuedMessages: { list: async () => [] },
+    },
+    environments: {
+      get: async ({ environmentId }) =>
+        ({
+          id: environmentId,
+          projectId: "bb_proj_1",
+          hostId: "host_1",
+          path: tmpRoot,
+          status: "ready",
+          ...(envInfoMap[environmentId] ?? {}),
+        }) as never,
+    },
+  };
+
+  const summary1 = await archiveFinishedHandoffChildren({
+    sqlite,
+    sdk: sdkWithEnvGet,
+    getParentThreadId: () => "thr_parent_es9",
+  });
+
+  assert.equal(summary1.archived, 1);
+  assert.equal(summary1.skipped, 5);
+  assert.deepEqual(archivedThreads, ["thr_es9_unmanaged"]);
+  assert.ok(
+    capturedLogs.some(
+      (l) =>
+        l.level === "debug" &&
+        l.line.includes("[handoff:archiver]") &&
+        l.line.includes("Accepted verified switched unmanaged environment for archive"),
+    ),
+  );
+  const worktreeWarns = capturedLogs.filter(
+    (l) =>
+      l.level === "warn" &&
+      l.line.includes("[handoff:archiver]") &&
+      l.line.includes("Skipped archive on worktree environment"),
+  );
+  assert.equal(worktreeWarns.length, 4);
+  assert.ok(
+    capturedLogs.some(
+      (l) =>
+        l.level === "warn" &&
+        l.line.includes("[handoff:archiver]") &&
+        l.line.includes("Skipped archive due to thread identity or environment mismatch"),
+    ),
+  );
+
+  // (c) Switched environment when sdk.environments.get is omitted -> fail closed, skipped
+  createRuntimeCall(sqlite, {
+    callId: "call_es9_no_env_api",
+    taskId: "task_es9_c",
+    stageAttemptId: "sa_es9_c",
+    workflowKind: "implementer",
+    logicalSlot: "implementer_c",
+    iteration: 1,
+    providerId: "codex",
+    model: "gpt-5.4",
+    environmentId: "env_orig",
+    switchedEnvironmentId: "env_unmanaged_wt",
+    marker: "m_es9_c",
+    bbThreadId: "thr_es9_no_env_api",
+    state: "completed",
+    now: nowIso,
+  });
+
+  const archivedWithoutEnvApi: string[] = [];
+  const summary2 = await archiveFinishedHandoffChildren({
+    sqlite,
+    sdk: {
+      threads: {
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_es9",
+            environmentId: threadId === "thr_es9_no_env_api" ? "env_unmanaged_wt" : threadEnvMap[threadId]!,
+            status: "idle",
+            runtime: threadRuntime("idle"),
+          }),
+        archive: async ({ threadId }) => {
+          archivedWithoutEnvApi.push(threadId);
+          return { archivedThreadIds: [threadId], ok: true };
+        },
+        queuedMessages: { list: async () => [] },
+      },
+    },
+    getParentThreadId: () => "thr_parent_es9",
+  });
+
+  assert.equal(summary2.archived, 0);
+  assert.deepEqual(archivedWithoutEnvApi, []);
+  assert.ok(
+    capturedLogs.some(
+      (l) =>
+        l.level === "warn" &&
+        l.line.includes("[handoff:archiver]") &&
+        l.line.includes("Skipped archive on switched environment: environments.get unavailable"),
+    ),
+  );
+});
+
+test("CommitStatus 1: reconcileNow recovers stale pending and orphaned running commit states on done tasks without touching live commits", async (t) => {
+  const { sqlite, tmpRoot, capturedLogs } = setupTestEnv(t);
+  const project = createProject({
+    name: "commit-reconcile-proj",
+    rootPath: tmpRoot,
+  })!;
+
+  const stalePendingTask = (await createTask({
+    projectId: project.id,
+    title: "Stale pending commit after rework_requested",
+    description: "Reproduces thr_cyxkupw85w stuck done/pending",
+  }))!;
+  updateTaskStatus(stalePendingTask.id, "done", {
+    autoQueueCommitStatus: "pending",
+  });
+
+  const orphanedRunningTask = (await createTask({
+    projectId: project.id,
+    title: "Orphaned running commit after server restart",
+    description: "Reproduces server restart mid background commit",
+  }))!;
+  updateTaskStatus(orphanedRunningTask.id, "done", {
+    autoQueueCommitStatus: "running",
+  });
+
+  const liveRunningTask = (await createTask({
+    projectId: project.id,
+    title: "Live running commit with active abort controller",
+    description: "Negative control: active in-process commit must stay running",
+  }))!;
+  updateTaskStatus(liveRunningTask.id, "done", {
+    autoQueueCommitStatus: "running",
+  });
+  setActiveStageAbortController(liveRunningTask.id, new AbortController());
+  t.after(() => setActiveStageAbortController(liveRunningTask.id, null));
+
+  const implementingWithPending = (await createTask({
+    projectId: project.id,
+    title: "Implementing task with legacy pending flag",
+    description: "Non-done task must not appear committing in linked run view",
+  }))!;
+  updateTaskStatus(implementingWithPending.id, "implementing", {
+    autoQueueCommitStatus: "pending",
+  });
+  ensureHandoffServerTables(sqlite);
+  const linkedView = buildHandoffLinkedRunView(sqlite, {
+    origin_thread_id: "thr_origin_cs1",
+    handoff_thread_id: "thr_handoff_cs1",
+    task_id: implementingWithPending.id,
+    plan_path: ".ai-factory/plans/test.md",
+    plan_title: "Test plan",
+    verify_only: 0,
+    created_at: "2026-12-11T14:30:00.000Z",
+    updated_at: "2026-12-11T14:30:00.000Z",
+    imported_at: null,
+    imported_task_updated_at: null,
+  });
+  assert.ok(linkedView);
+  assert.equal(linkedView.status, "implementing");
+  assert.equal(linkedView.needsAttention, false);
+  assert.equal(linkedView.attentionReason, null);
+
+  const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => {
+        throw new Error("should not spawn");
+      },
+      send: async () => {
+        throw new Error("should not send");
+      },
+      archive: async () => ({ archivedThreadIds: [], ok: true }),
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          environmentId: "env_1",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => stopOk(),
+      events: { list: async () => [] },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const handle = startHandoffCore({
+    sqlite,
+    sdk,
+    autoStart: false,
+    now: () => Date.parse("2026-12-11T14:40:00.000Z"),
+  });
+  t.after(async () => {
+    await handle.stop();
+  });
+
+  await handle.reconcileNow();
+
+  const healedPending = findTaskById(stalePendingTask.id)!;
+  assert.equal(healedPending.autoQueueCommitStatus, null);
+  const pendingActions = computePermittedActionsForTask(healedPending);
+  assert.ok(pendingActions.includes("approve_done"), `expected approve_done, got ${pendingActions.join(",")}`);
+  assert.ok(pendingActions.includes("request_changes"));
+
+  const healedRunning = findTaskById(orphanedRunningTask.id)!;
+  assert.equal(healedRunning.autoQueueCommitStatus, "failed");
+  assert.ok(healedRunning.autoQueueCommitError && healedRunning.autoQueueCommitError.length > 0);
+  const runningActions = computePermittedActionsForTask(healedRunning);
+  assert.ok(runningActions.includes("approve_done"), `expected approve_done, got ${runningActions.join(",")}`);
+
+  const untouchedLive = findTaskById(liveRunningTask.id)!;
+  assert.equal(untouchedLive.autoQueueCommitStatus, "running");
+  assert.deepEqual(computePermittedActionsForTask(untouchedLive), []);
+
+  assert.ok(
+    capturedLogs.some(
+      (l) =>
+        l.level === "warn" &&
+        l.line.includes("[handoff:engine]") &&
+        l.line.includes("Cleared stale pending commit status"),
+    ),
+  );
+  assert.ok(
+    capturedLogs.some(
+      (l) =>
+        l.level === "warn" &&
+        l.line.includes("[handoff:engine]") &&
+        l.line.includes("Marked orphaned running commit as failed"),
+    ),
+  );
+});
+
+test("EnvSwitch 7b: Continuation timeout waits while queuedMessages holds a live queued turn, then captures Turn 2", async (t) => {
+  const { sqlite, capturedLogs } = setupTestEnv(t);
+  let fakeNowMs = Date.parse("2026-12-11T12:00:00.000Z");
+  let marker = "";
+  let pollCount = 0;
+  let queueChecks = 0;
+  let turn2Delivered = false;
+  let childEnv = "env_orig";
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (input) => {
+        marker = extractMarkerFromSpawnInput(input.input ?? []) ?? "";
+        return makeThreadResponse({
+          id: "thr_es7b_child",
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_es7b",
+          environmentId: "env_orig",
+          status: "active",
+          runtime: threadRuntime("active"),
+        });
+      },
+      send: async () => {
+        throw new Error("should not call send");
+      },
+      archive: async () => ({ archivedThreadIds: [], ok: true }),
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_es7b",
+          environmentId: childEnv,
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => stopOk(),
+      events: {
+        list: async ({ threadId, afterSeq }) => {
+          pollCount += 1;
+          if (pollCount >= 2 && !turn2Delivered) {
+            fakeNowMs += 200;
+          }
+          const events: ThreadEventRow[] = [
+            evRequested(threadId, 1, {
+              requestId: "req_es7b_1",
+              marker,
+              text: "Switch dir and work",
+            }),
+            evAccepted(threadId, 2, "req_es7b_1", "turn_1"),
+            evToolCallCompleted(threadId, 3, "turn_1", {
+              tool: "update_environment_directory",
+              server: "bb-bridge",
+              arguments: { path: "/repo/.worktrees/es7b" },
+              result: "Environment directory updated to /repo/.worktrees/es7b",
+            }),
+            evAgentMessage(threadId, 4, "turn_1", "Turn 1 interim before queued Turn 2"),
+            evTurnCompleted(threadId, 5, "turn_1", "completed"),
+          ];
+          if (turn2Delivered) {
+            events.push(
+              evRequested(threadId, 6, {
+                requestId: "req_es7b_2",
+                source: "tell",
+                initiator: "system",
+                senderThreadId: null,
+                systemMessageKind: "environment-directory-updated",
+                systemMessageSubject: { kind: "directory", path: "/repo/.worktrees/es7b" },
+                text: "Continue in es7b",
+              }),
+              evAccepted(threadId, 7, "req_es7b_2", "turn_2"),
+              evAgentMessage(threadId, 8, "turn_2", "Turn 2 final output after queue flush"),
+              evTurnCompleted(threadId, 9, "turn_2", "completed"),
+            );
+          }
+          return queryMockEvents(events, { afterSeq });
+        },
+      },
+      queuedMessages: {
+        list: async () => {
+          queueChecks += 1;
+          if (queueChecks <= 2) {
+            // Live queued Turn 2 still pending after timeout expires
+            return [makeQueueEntry({ id: "q_es7b_1", state: "queued" })];
+          }
+          // Queue flushes into Turn 2 on the next poll
+          childEnv = "env_wt_es7b";
+          turn2Delivered = true;
+          return [];
+        },
+      },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sqlite,
+    sdk,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_es7b",
+      environmentId: "env_orig",
+      hostId: "host_1",
+      rootPath: "/repo",
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+    pollIntervalMs: 5,
+    envSwitchContinuationWaitMs: 300,
+    now: () => fakeNowMs,
+  });
+
+  const res = await adapter.run({
+    runtimeId: "codex",
+    workflowKind: "implementer",
+    prompt: "Switch directory and finish",
+    options: {
+      taskId: "task_es7b",
+      parentThreadId: "thr_parent_es7b",
+      stageAttemptId: "sa_es7b",
+      logicalSlot: "implementer",
+      iteration: 1,
+    },
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_es7b" },
+  });
+
+  assert.equal(res.outputText, "Turn 2 final output after queue flush");
+  assert.ok(queueChecks >= 2, `expected queuedMessages.list check on timeout, got ${queueChecks}`);
+  assert.equal(
+    capturedLogs.some((l) => l.line.includes("Environment-directory continuation wait timed out")),
+    false,
+    "must not time out prematurely while a queued continuation exists",
+  );
+});
+
+test("CommitStatus 2: buildHandoffLinkedRunView scopes commitInProgress and commitFailed strictly to done status", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  ensureHandoffServerTables(sqlite);
+  const project = createProject({ name: "linked-view-commit-scope", rootPath: tmpRoot })!;
+
+  const makeLink = (taskId: string) => ({
+    origin_thread_id: `thr_orig_${taskId}`,
+    handoff_thread_id: `thr_hoff_${taskId}`,
+    task_id: taskId,
+    plan_path: ".ai-factory/plans/test.md",
+    plan_title: "Test plan",
+    verify_only: 0,
+    created_at: "2026-12-11T14:30:00.000Z",
+    updated_at: "2026-12-11T14:30:00.000Z",
+    imported_at: null,
+    imported_task_updated_at: null,
+  });
+
+  const implPending = (await createTask({ projectId: project.id, title: "Impl pending", description: "d" }))!;
+  updateTaskStatus(implPending.id, "implementing", { autoQueueCommitStatus: "pending" });
+  const vImplPending = buildHandoffLinkedRunView(sqlite, makeLink(implPending.id))!;
+  assert.equal(vImplPending.needsAttention, false);
+  assert.equal(vImplPending.attentionReason, null);
+
+  const implFailed = (await createTask({ projectId: project.id, title: "Impl failed", description: "d" }))!;
+  updateTaskStatus(implFailed.id, "implementing", { autoQueueCommitStatus: "failed" });
+  const vImplFailed = buildHandoffLinkedRunView(sqlite, makeLink(implFailed.id))!;
+  assert.equal(vImplFailed.needsAttention, false);
+  assert.equal(vImplFailed.attentionReason, null);
+
+  const doneRunning = (await createTask({ projectId: project.id, title: "Done running", description: "d" }))!;
+  updateTaskStatus(doneRunning.id, "done", { autoQueueCommitStatus: "running" });
+  const vDoneRunning = buildHandoffLinkedRunView(sqlite, makeLink(doneRunning.id))!;
+  assert.equal(vDoneRunning.needsAttention, false);
+  assert.equal(vDoneRunning.attentionReason, null);
+
+  const doneFailed = (await createTask({ projectId: project.id, title: "Done failed", description: "d" }))!;
+  updateTaskStatus(doneFailed.id, "done", { autoQueueCommitStatus: "failed" });
+  const vDoneFailed = buildHandoffLinkedRunView(sqlite, makeLink(doneFailed.id))!;
+  assert.equal(vDoneFailed.needsAttention, true);
+  assert.equal(vDoneFailed.attentionReason, "Ошибка коммита · нужно решение");
+
+  const doneIdle = (await createTask({ projectId: project.id, title: "Done idle", description: "d" }))!;
+  updateTaskStatus(doneIdle.id, "done", { autoQueueCommitStatus: null });
+  const vDoneIdle = buildHandoffLinkedRunView(sqlite, makeLink(doneIdle.id))!;
+  assert.equal(vDoneIdle.needsAttention, true);
+  assert.equal(vDoneIdle.attentionReason, "Ожидает подтверждения результата");
 });

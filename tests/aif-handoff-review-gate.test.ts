@@ -596,7 +596,7 @@ test("evaluateReviewCommentsForAutoMode legacy fallback handles bullets, SUCCESS
 // ---------------------------------------------------------------------------
 
 test("handleAutoReviewGate returns null when autoMode is false or task is human-owned", async (t) => {
-  const { project, spawnedCalls } = setupReviewGateRuntimeEnv(t, []);
+  const { project } = setupReviewGateRuntimeEnv(t, []);
 
   const manualTask = await createTask({
     projectId: project.id,
@@ -633,7 +633,7 @@ test("handleAutoReviewGate returns null when autoMode is false or task is human-
 });
 
 test("handleAutoReviewGate handles accepted, rework_requested, and manual_review_required (max_iterations + new_blockers_after_rework + malformed fallback)", async (t) => {
-  const { project, spawnedCalls } = setupReviewGateRuntimeEnv(t, ["- Fallback blocker"]);
+  const { project } = setupReviewGateRuntimeEnv(t, ["- Fallback blocker"]);
 
   // 1. accepted (leads coordinator to transition review -> done)
   const acceptedTask = await createTask({
@@ -840,7 +840,7 @@ test("handleAutoReviewGate handles accepted, rework_requested, and manual_review
 });
 
 test("parseStructuredReviewComments ignores nested headings inside Raw Code Review, Raw Security Audit, and Verification", async (t) => {
-  const { project, spawnedCalls } = setupReviewGateRuntimeEnv(t, []);
+  const { project } = setupReviewGateRuntimeEnv(t, []);
   const task = await createTask({
     projectId: project.id,
     title: "Structured Roundtrip With Raw Headings",

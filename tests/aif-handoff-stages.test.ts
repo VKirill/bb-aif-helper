@@ -19,6 +19,7 @@ import {
   updateTaskStatus,
 } from "../lib/handoff-core/data/index.ts";
 import { pollAndProcess } from "../lib/handoff-core/agent/coordinator.ts";
+import { computePermittedActionsForTask } from "../handoff-server-bridge.ts";
 import { handleAutoReviewGate } from "../lib/handoff-core/agent/autoReviewHandler.ts";
 import {
   computePendingPlanLayers,
@@ -1472,4 +1473,90 @@ test("search_then_close runs full_re_review on rounds 1..N-1 and switches to clo
   assert.equal(round3Gate.status, "accepted");
   assert.equal(round3Gate.metrics.strategy, "closure_first");
   assert.equal(round3Gate.metrics.parserMode, "structured");
+});
+
+test("coordinator rework_requested with auto-queue commit gate disabled keeps autoQueueCommitStatus null through done", async (t) => {
+  const findingId = createAutoReviewFindingId("code_review", "Fix missing validation in handler.ts");
+  const { project } = setupStageEnv(
+    t,
+    [
+      // 1. Round 1 code review finds a blocking bug -> rework_requested
+      {
+        type: "ok",
+        text: [
+          "## Blocking Findings",
+          "- Fix missing validation in handler.ts",
+          "",
+          "## Advisories",
+          "- none",
+          "",
+          "## Previous Findings",
+          "- none",
+        ].join("\n"),
+      },
+      // 2. Round 2 implementer rework
+      {
+        type: "ok",
+        text: "Fixed validation in handler.ts",
+      },
+      // 3. Round 2 code review resolves finding -> accepted -> done
+      {
+        type: "ok",
+        text: [
+          "## Blocking Findings",
+          "- none",
+          "",
+          "## Advisories",
+          "- none",
+          "",
+          "## Previous Findings",
+          `- [${findingId}] resolved | Verified validation fix`,
+        ].join("\n"),
+      },
+    ],
+  );
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+  setHandoffRuntimeSettingsResolver({
+    resolveReviewSettings: () => ({ reviewStrategy: "closure_first", runSecurityAudit: false }),
+  });
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Rework must not leave stale pending commit",
+    description: "Verify coordinator rework_requested -> done commit status",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: false,
+    maxReviewIterations: 3,
+  });
+  assert.ok(task);
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "review", {
+    plan: "# Plan\n- [x] Implement handler",
+  });
+
+  // First poll: review finds blocker -> rework_requested -> implementing (and auto-runs round 2 -> done or stops at implementing)
+  await pollAndProcess();
+  let current = findTaskById(task.id)!;
+  if (current.status === "implementing") {
+    assert.equal(current.autoQueueCommitStatus, null, "rework_requested must not set pending when commit gate is disabled");
+    await pollAndProcess();
+    current = findTaskById(task.id)!;
+  }
+  assert.equal(current.status, "done");
+  assert.equal(current.autoQueueCommitStatus, null, "done task after rework must not carry stale pending commit status");
+  const actions = computePermittedActionsForTask(current);
+  assert.ok(actions.includes("approve_done"), `expected approve_done in ${actions.join(",")}`);
+  assert.ok(actions.includes("request_changes"));
 });

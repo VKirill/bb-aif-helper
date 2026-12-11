@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
 import { readDelegation, writeDelegation } from '../delegation.ts';
@@ -470,7 +471,6 @@ async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs 
 async function startTaskInBridge(h: Awaited<ReturnType<typeof createSettingsHarness>>, text = 'Implement demo feature') {
   const mode = await h.rpc('enableHandoff', { threadId: h.threadId, previous: null });
   assertStrictJsonNoUndefined(mode, 'enableHandoff');
-  const spawnsBefore = h.spawnedCalls.length;
   const n = h.nextTurnSeq();
   const baseSeq = (n - 1) * 10;
   h.setParentEvents([
@@ -1181,5 +1181,104 @@ test('resolveStageSelection resolves section profile from live thread environmen
   } finally {
     await h.cleanup();
     await fs.rm(parentRoot, { recursive: true, force: true });
+  }
+});
+
+test('handoffTaskEvent approve_done with commitOnApprove clears running state on human-owned task and surfaces failed state on commit error', async () => {
+  // Case 1: human-owned task in done -> ensureAutoQueueTaskCommit clears running at ownership boundary -> done transitions to verified
+  {
+    const ws = await createTempWorkspace();
+    const h = await createSettingsHarness({ root: ws.root });
+    try {
+      const started = await startTaskInBridge(h);
+      const taskId = started.id;
+      forceTaskState(taskId, {
+        status: 'done',
+        executionOwner: 'human',
+        autoQueueCommitStatus: null,
+        updatedAt: new Date(Date.now() + 200).toISOString(),
+      });
+      const before = await h.rpc('handoffStatus', { threadId: h.threadId });
+      assert.ok(before);
+
+      const immediate = await h.rpc('handoffTaskEvent', {
+        threadId: h.threadId,
+        taskId: before.id,
+        revision: before.revision,
+        event: 'approve_done',
+        comment: null,
+        commitOnApprove: true,
+      });
+      assert.ok(immediate.commit?.status === 'running' || immediate.commit?.status === 'idle');
+
+      await waitUntil(() => {
+        const task = findTaskById(taskId);
+        return Boolean(task && task.autoQueueCommitStatus !== 'running' && task.autoQueueCommitStatus !== 'pending');
+      }, 2000);
+      const settled = findTaskById(taskId)!;
+      assert.equal(settled.status, 'verified');
+      assert.equal(settled.autoQueueCommitStatus, null);
+    } finally {
+      await h.cleanup();
+      await ws.cleanup();
+    }
+  }
+
+  // Case 2: commit throws (branch mismatch on dirty git repo) -> background approve_done marks failed instead of staying stuck in running
+  {
+    const ws = await createTempWorkspace();
+    execFileSync('git', ['init', '-b', 'other-branch'], { cwd: ws.root, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: ws.root, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: ws.root, stdio: 'ignore' });
+    await fs.writeFile(path.join(ws.root, 'README.md'), 'init\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: ws.root, stdio: 'ignore' });
+    execFileSync('git', ['commit', '--no-verify', '--no-gpg-sign', '--allow-empty', '-m', 'init'], { cwd: ws.root, stdio: 'ignore' });
+    await fs.writeFile(path.join(ws.root, 'dirty.txt'), 'uncommitted change\n');
+    const dirty: DirtyFileEntry[] = [
+      { path: 'dirty.txt', staged: false, unstaged: false, untracked: true },
+    ];
+    const h = await createSettingsHarness({ root: ws.root, dirtyFiles: dirty, actualBranch: 'other-branch' });
+    try {
+      const started = await startTaskInBridge(h);
+      const taskId = started.id;
+      await h.rpc('setHandoffSettings', {
+        threadId: h.threadId,
+        scope: 'task',
+        patch: { git: true, commitMode: 'commit' },
+      });
+      forceTaskState(taskId, {
+        status: 'done',
+        branchName: 'feature/expected-branch',
+        autoQueueCommitStatus: null,
+        updatedAt: new Date(Date.now() + 200).toISOString(),
+      });
+      const before = await h.rpc('handoffStatus', { threadId: h.threadId });
+      assert.ok(before);
+
+      const immediate = await h.rpc('handoffTaskEvent', {
+        threadId: h.threadId,
+        taskId: before.id,
+        revision: before.revision,
+        event: 'approve_done',
+        comment: null,
+        commitOnApprove: true,
+      });
+      assert.ok(
+        immediate.commit?.status === 'running' || immediate.commit?.status === 'failed',
+        `expected running or failed immediately, got ${immediate.commit?.status}`,
+      );
+
+      await waitUntil(() => {
+        const task = findTaskById(taskId);
+        return Boolean(task && task.autoQueueCommitStatus !== 'running' && task.autoQueueCommitStatus !== 'pending');
+      }, 2000);
+      const settled = findTaskById(taskId)!;
+      assert.equal(settled.status, 'done');
+      assert.equal(settled.autoQueueCommitStatus, 'failed');
+      assert.ok(settled.autoQueueCommitError && settled.autoQueueCommitError.length > 0);
+    } finally {
+      await h.cleanup();
+      await ws.cleanup();
+    }
   }
 });

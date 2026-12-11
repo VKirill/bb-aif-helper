@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { registerWorktreeProvider, WORKTREE_PROVIDER_ID } from '../worktree-provider.ts';
+import {
+  BB_BUILTIN_WORKTREE_PROVIDER_ID,
+  hasWorktreeProviderId,
+  isManagedWorktreeEnvironment,
+  isWorktreeEnvironment,
+  registerWorktreeProvider,
+  WORKTREE_PROVIDER_ID,
+} from '../worktree-provider.ts';
 import { hostContract } from '../contract.ts';
 
 type Host = Parameters<typeof registerWorktreeProvider>[1];
@@ -337,5 +344,89 @@ test('provider.remove returns failed when hostId is null and pathKey is present 
     assert.ok(warns.some(line => line.includes('reason=empty-pathKey')));
   } finally {
     await h.harness.lifecycle.dispose();
+  }
+});
+
+test('hasWorktreeProviderId, isWorktreeEnvironment, and isManagedWorktreeEnvironment return false for null, undefined, and empty descriptors', () => {
+  for (const descriptor of [null, undefined, {}]) {
+    assert.equal(hasWorktreeProviderId(descriptor), false);
+    assert.equal(isWorktreeEnvironment(descriptor), false);
+    assert.equal(isManagedWorktreeEnvironment(descriptor), false);
+  }
+});
+
+test('non-worktree checkouts return false for isWorktreeEnvironment and isManagedWorktreeEnvironment', () => {
+  const cases = [
+    { isWorktree: false, managed: false, environmentProviderId: 'project-checkout' },
+    { isWorktree: false, managed: true, environmentProviderId: null },
+    { environmentIsWorktree: false, managed: true, providerId: 'project-checkout' },
+  ];
+  for (const descriptor of cases) {
+    assert.equal(hasWorktreeProviderId(descriptor), false);
+    assert.equal(isWorktreeEnvironment(descriptor), false);
+    assert.equal(isManagedWorktreeEnvironment(descriptor), false);
+  }
+});
+
+test('unmanaged user worktrees are classified as worktrees but not managed by BB', () => {
+  const cases = [
+    { isWorktree: true, managed: false, environmentProviderId: null },
+    { isWorktree: true, managed: false, environmentProviderId: 'project-checkout' },
+    { environmentIsWorktree: true, managed: false, providerId: 'project-checkout' },
+    { environmentIsWorktree: true, managed: false, providerId: null },
+  ];
+  for (const descriptor of cases) {
+    assert.equal(isWorktreeEnvironment(descriptor), true);
+    assert.equal(hasWorktreeProviderId(descriptor), false);
+    assert.equal(isManagedWorktreeEnvironment(descriptor), false);
+  }
+});
+
+test('managed BB worktrees without a worktree provider ID are classified as managed worktrees', () => {
+  const cases = [
+    { isWorktree: true, managed: true, environmentProviderId: null },
+    { environmentIsWorktree: true, managed: true },
+  ];
+  for (const descriptor of cases) {
+    assert.equal(hasWorktreeProviderId(descriptor), false);
+    assert.equal(isWorktreeEnvironment(descriptor), true);
+    assert.equal(isManagedWorktreeEnvironment(descriptor), true);
+  }
+});
+
+test('provider-owned worktrees (git-worktree and aif-chat-worktree) always classify as managed worktrees', () => {
+  assert.equal(BB_BUILTIN_WORKTREE_PROVIDER_ID, 'git-worktree');
+  assert.equal(WORKTREE_PROVIDER_ID, 'aif-chat-worktree');
+
+  const cases = [
+    { environmentProviderId: BB_BUILTIN_WORKTREE_PROVIDER_ID },
+    { providerId: BB_BUILTIN_WORKTREE_PROVIDER_ID },
+    { environmentProviderId: WORKTREE_PROVIDER_ID },
+    { providerId: WORKTREE_PROVIDER_ID },
+    { environmentProviderId: BB_BUILTIN_WORKTREE_PROVIDER_ID, managed: false, isWorktree: false },
+    { providerId: BB_BUILTIN_WORKTREE_PROVIDER_ID, managed: false, isWorktree: false },
+    { environmentProviderId: WORKTREE_PROVIDER_ID, managed: false, isWorktree: false },
+    { providerId: WORKTREE_PROVIDER_ID, managed: false, isWorktree: false },
+    { environmentProviderId: null, providerId: WORKTREE_PROVIDER_ID, managed: false, environmentIsWorktree: false },
+  ];
+  for (const descriptor of cases) {
+    assert.equal(hasWorktreeProviderId(descriptor), true);
+    assert.equal(isWorktreeEnvironment(descriptor), true);
+    assert.equal(isManagedWorktreeEnvironment(descriptor), true);
+  }
+});
+
+test('fail-closed unknown ownership treats worktrees with null or undefined managed flag as managed', () => {
+  const cases = [
+    { isWorktree: true },
+    { isWorktree: true, managed: undefined },
+    { isWorktree: true, managed: null },
+    { environmentIsWorktree: true, managed: undefined },
+    { environmentIsWorktree: true, managed: null },
+  ];
+  for (const descriptor of cases) {
+    assert.equal(hasWorktreeProviderId(descriptor), false);
+    assert.equal(isWorktreeEnvironment(descriptor), true);
+    assert.equal(isManagedWorktreeEnvironment(descriptor), true);
   }
 });
