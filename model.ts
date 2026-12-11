@@ -385,8 +385,35 @@ export const handoffRunViewSchema = z.object({
   recoveryFix: handoffRecoveryFixViewSchema.nullable(),
   activeWorkers: z.array(handoffWorkerChipSchema),
   completedSources: z.array(handoffWorkerChipSchema),
+  originThreadId: z.string().nullable().optional(),
 });
 export type HandoffRunView = z.infer<typeof handoffRunViewSchema>;
+
+export const handoffLinkedRunViewSchema = z.object({
+  originThreadId: z.string(),
+  handoffThreadId: z.string(),
+  taskId: z.string(),
+  planPath: z.string(),
+  planTitle: z.string(),
+  verifyOnly: z.boolean(),
+  status: handoffUiStatusSchema,
+  stopping: z.boolean(),
+  branchName: z.string().nullable(),
+  checklistProgress: z.object({
+    completed: z.number().int().nonnegative(),
+    total: z.number().int().nonnegative(),
+  }).nullable(),
+  reviewIterationCount: z.number().int().nonnegative(),
+  maxReviewIterations: z.number().int().positive(),
+  needsAttention: z.boolean(),
+  attentionReason: z.string().nullable(),
+  blockingCount: z.number().int().nonnegative(),
+  summary: z.string().nullable(),
+  importedAt: z.string().nullable(),
+  canImportSummary: z.boolean(),
+  updatedAt: z.string(),
+});
+export type HandoffLinkedRunView = z.infer<typeof handoffLinkedRunViewSchema>;
 
 /** Recursively strips keys whose value is `undefined` from plain objects so RPC outputs pass `normalizeRpcJsonResult`. */
 export function cleanRpcObject<T>(value: T): T {

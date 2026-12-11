@@ -939,6 +939,7 @@ export interface LaunchFromPlanInput {
   branchName?: string | null;
   autoMode?: boolean;
   plannerMode?: "fast" | "full";
+  originContext?: string | null;
   rootRequestId?: string;
   seq?: number;
 }
@@ -2113,9 +2114,11 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     }
 
     const cleanTitle = input.planTitle.trim() || input.planPath;
-    const description = input.verifyOnly
+    const baseDescription = input.verifyOnly
       ? `Verify and review completed plan: ${input.planPath}`
       : `Implement existing plan: ${input.planPath}`;
+    const originNote = input.originContext?.trim();
+    const description = originNote ? `${baseDescription}\n\n${originNote}` : baseDescription;
 
     await createAndTransitionTask({
       row,

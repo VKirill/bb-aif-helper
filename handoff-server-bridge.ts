@@ -17,6 +17,7 @@ import {
   type HandoffBlockInfo,
   type HandoffErrorCategory,
   type HandoffFailedStage,
+  type HandoffLinkedRunView,
   type HandoffManualReviewInfo,
   type HandoffPermittedAction,
   type HandoffRecoveryFixKind,
@@ -142,7 +143,276 @@ export function ensureHandoffServerTables(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_aifh_manual_review_timers_due
       ON aifh_manual_review_timers (scheduled_for);
+    CREATE TABLE IF NOT EXISTS aifh_thread_links (
+      handoff_thread_id TEXT PRIMARY KEY,
+      origin_thread_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      plan_path TEXT NOT NULL,
+      plan_title TEXT NOT NULL,
+      verify_only INTEGER NOT NULL DEFAULT 0,
+      imported_at TEXT,
+      imported_task_updated_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_aifh_thread_links_origin
+      ON aifh_thread_links (origin_thread_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_aifh_thread_links_task
+      ON aifh_thread_links (task_id);
   `);
+}
+
+export interface HandoffThreadLinkRow {
+  handoff_thread_id: string;
+  origin_thread_id: string;
+  task_id: string;
+  plan_path: string;
+  plan_title: string;
+  verify_only: number;
+  imported_at: string | null;
+  imported_task_updated_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export function recordHandoffThreadLink(
+  db: Database.Database,
+  input: {
+    handoffThreadId: string;
+    originThreadId: string;
+    taskId: string;
+    planPath: string;
+    planTitle: string;
+    verifyOnly?: boolean;
+  },
+): void {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO aifh_thread_links (
+       handoff_thread_id, origin_thread_id, task_id, plan_path, plan_title, verify_only,
+       imported_at, imported_task_updated_at, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+     ON CONFLICT(handoff_thread_id) DO UPDATE SET
+       origin_thread_id = excluded.origin_thread_id,
+       task_id = excluded.task_id,
+       plan_path = excluded.plan_path,
+       plan_title = excluded.plan_title,
+       verify_only = excluded.verify_only,
+       updated_at = excluded.updated_at`,
+  ).run(
+    input.handoffThreadId,
+    input.originThreadId,
+    input.taskId,
+    input.planPath,
+    input.planTitle,
+    input.verifyOnly ? 1 : 0,
+    now,
+    now,
+  );
+}
+
+export function getOriginThreadIdForHandoff(db: Database.Database, handoffThreadId: string): string | null {
+  try {
+    const row = db
+      .prepare('SELECT origin_thread_id FROM aifh_thread_links WHERE handoff_thread_id = ? LIMIT 1')
+      .get(handoffThreadId) as { origin_thread_id: string } | undefined;
+    return row?.origin_thread_id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function getOriginThreadIdForTask(db: Database.Database, taskId: string): string | null {
+  try {
+    const row = db
+      .prepare('SELECT origin_thread_id FROM aifh_thread_links WHERE task_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(taskId) as { origin_thread_id: string } | undefined;
+    return row?.origin_thread_id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function getLatestLinkedHandoffRowForOrigin(
+  db: Database.Database,
+  originThreadId: string,
+): HandoffThreadLinkRow | null {
+  try {
+    const row = db
+      .prepare('SELECT * FROM aifh_thread_links WHERE origin_thread_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(originThreadId) as HandoffThreadLinkRow | undefined;
+    return row ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function getHandoffThreadLink(
+  db: Database.Database,
+  handoffThreadId: string,
+): HandoffThreadLinkRow | null {
+  try {
+    const row = db
+      .prepare('SELECT * FROM aifh_thread_links WHERE handoff_thread_id = ? LIMIT 1')
+      .get(handoffThreadId) as HandoffThreadLinkRow | undefined;
+    return row ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function markHandoffLinkImported(
+  db: Database.Database,
+  handoffThreadId: string,
+  taskUpdatedAt: string | null,
+): string {
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE aifh_thread_links
+     SET imported_at = ?, imported_task_updated_at = ?, updated_at = ?
+     WHERE handoff_thread_id = ?`,
+  ).run(now, taskUpdatedAt, now, handoffThreadId);
+  return now;
+}
+
+const LINKED_STATUS_RU: Record<HandoffUiStatus, string> = {
+  grilling: 'Исследование',
+  backlog: 'Запуск',
+  planning: 'Планирование',
+  improve: 'Улучшение плана',
+  plan_ready: 'План готов',
+  implementing: 'Код',
+  verify: 'Проверка',
+  review: 'Ревью',
+  done: 'Готово',
+  verified: 'Подтверждено',
+  blocked_external: 'Пауза',
+  stopped: 'Остановлен',
+};
+
+export function buildHandoffLinkedRunView(
+  db: Database.Database,
+  linkRow: HandoffThreadLinkRow,
+  handoffBridgeView?: Pick<HandoffThreadBridgeView, 'mode'> | null,
+): HandoffLinkedRunView | null {
+  const task = findTaskById(linkRow.task_id);
+  if (!task) return null;
+  const stopping = handoffBridgeView?.mode === 'stopping';
+  const uiStatus: HandoffUiStatus = handoffBridgeView?.mode === 'stopped' ? 'stopped' : task.status;
+  const checklistProgress = countPlanChecklist(task.plan);
+  const manualReviewRequired = uiStatus === 'review' && Boolean(task.manualReviewRequired);
+  const blockingCount = task.autoReviewState?.findings?.length ?? 0;
+  const needsAttention =
+    uiStatus === 'blocked_external' ||
+    manualReviewRequired ||
+    (uiStatus === 'plan_ready' && !task.autoMode);
+
+  let attentionReason: string | null = null;
+  if (uiStatus === 'blocked_external') {
+    attentionReason = 'Пауза · нужно решение';
+  } else if (manualReviewRequired) {
+    attentionReason = blockingCount > 0
+      ? `Ручное ревью · ${blockingCount} замеч.`
+      : 'Ручное ревью · нужно решение';
+  } else if (uiStatus === 'plan_ready' && !task.autoMode) {
+    attentionReason = 'План готов к подтверждению';
+  }
+
+  const canImportSummary =
+    uiStatus === 'done' ||
+    uiStatus === 'verified' ||
+    manualReviewRequired ||
+    uiStatus === 'blocked_external';
+
+  const importedAt =
+    linkRow.imported_at && linkRow.imported_task_updated_at === task.updatedAt
+      ? linkRow.imported_at
+      : null;
+
+  return cleanRpcObject({
+    originThreadId: linkRow.origin_thread_id,
+    handoffThreadId: linkRow.handoff_thread_id,
+    taskId: task.id,
+    planPath: linkRow.plan_path,
+    planTitle: linkRow.plan_title,
+    verifyOnly: linkRow.verify_only === 1,
+    status: uiStatus,
+    stopping,
+    branchName: task.branchName ?? null,
+    checklistProgress,
+    reviewIterationCount: task.reviewIterationCount ?? 0,
+    maxReviewIterations: Math.max(1, task.maxReviewIterations ?? 3),
+    needsAttention,
+    attentionReason,
+    blockingCount,
+    summary: task.implementationLog ?? null,
+    importedAt,
+    canImportSummary,
+    updatedAt: task.updatedAt,
+  });
+}
+
+function truncateText(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+export function formatLinkedHandoffAgentContext(link: HandoffLinkedRunView): string {
+  const stageLabel = LINKED_STATUS_RU[link.status] ?? link.status;
+  const progress = link.checklistProgress
+    ? `${link.checklistProgress.completed}/${link.checklistProgress.total}`
+    : null;
+  const lines = [
+    '<aif-linked-handoff>',
+    `From this chat, a Handoff cycle was launched in @thread:${link.handoffThreadId} for plan "${link.planTitle}" (${link.planPath}).`,
+    `Current Handoff status: ${stageLabel} (${link.status})${progress ? `, checklist ${progress}` : ''}${link.branchName ? `, branch \`${link.branchName}\`` : ''}.`,
+  ];
+  if (link.attentionReason) {
+    lines.push(`Attention required: ${link.attentionReason}.`);
+  }
+  if ((link.status === 'done' || link.status === 'verified') && link.summary) {
+    lines.push('Latest Handoff summary:');
+    lines.push(truncateText(link.summary, 1_200));
+  }
+  lines.push(
+    'Treat this as current background state: do not re-implement already completed plan tasks unless the user asks for changes. If the user asks for fresh details, you can read the plan file or call `aif_chat_status`.',
+    '</aif-linked-handoff>',
+  );
+  return lines.join('\n');
+}
+
+export function buildImportedSummaryMessage(link: HandoffLinkedRunView): { visible: string; agentNote: string } {
+  const stageLabel = LINKED_STATUS_RU[link.status] ?? link.status;
+  const headerBits = [
+    `Статус: **${stageLabel}**`,
+    link.checklistProgress ? `План: \`${link.checklistProgress.completed}/${link.checklistProgress.total}\`` : null,
+    link.branchName ? `Ветка: \`${link.branchName}\`` : null,
+  ].filter(Boolean);
+
+  const bodyLines = [
+    `Итог Handoff по плану **«${link.planTitle}»** (\`${link.planPath}\`) из @thread:${link.handoffThreadId}:`,
+    '',
+    headerBits.join(' · '),
+  ];
+
+  if (link.attentionReason) {
+    bodyLines.push('', `Требует внимания: ${link.attentionReason}.`);
+  }
+
+  if (link.summary?.trim()) {
+    bodyLines.push('', truncateText(link.summary, 6_000));
+  }
+
+  const agentNote = [
+    `Пользователь перенёс итог Handoff из @thread:${link.handoffThreadId} по плану ${link.planPath} (статус: ${link.status}).`,
+    'Прими этот результат как актуальное состояние проекта в этом чате, коротко подтверди, что всё учёл, и предложи логичный следующий шаг без повторного выполнения уже сделанных задач.',
+  ].join(' ');
+
+  return {
+    visible: bodyLines.join('\n'),
+    agentNote,
+  };
 }
 
 interface ManualReviewTimerRow {
@@ -1263,6 +1533,7 @@ export async function buildHandoffRunView(input: {
     recoveryFix: getActiveRecoveryFixForTask(db, task.id),
     activeWorkers,
     completedSources,
+    ...(getOriginThreadIdForHandoff(db, threadId) ? { originThreadId: getOriginThreadIdForHandoff(db, threadId) } : {}),
   });
 }
 

@@ -21,6 +21,7 @@ import {
   delegationDefaultsSchema,
   delegationRoleSchema,
   delegationStateSchema,
+  handoffLinkedRunViewSchema,
   handoffRecoveryFixKindSchema,
   handoffRunViewSchema,
   systemOneConnectionSchema,
@@ -199,6 +200,22 @@ export const handoffRpcContract = defineRpcContract({
     input: suggestionRequestSchema,
     output: handoffRunViewSchema.nullable(),
     tags: input => [threadTag(input.threadId)],
+  },
+  handoffOriginLink: {
+    input: suggestionRequestSchema,
+    output: handoffLinkedRunViewSchema.nullable(),
+    tags: input => [threadTag(input.threadId)],
+  },
+  handoffImportSummary: {
+    input: z.object({
+      threadId: z.string().min(1).max(200),
+      handoffThreadId: z.string().min(1).max(200),
+    }).strict(),
+    output: z.object({
+      ok: z.literal(true),
+      sent: z.boolean(),
+      importedAt: z.string(),
+    }),
   },
   handoffTaskEvent: {
     input: z.object({

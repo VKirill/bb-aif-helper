@@ -3,7 +3,7 @@ import { flushSync } from 'react-dom';
 import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_InfoSection as InfoSection, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderIcon as ProviderIcon, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadContextSegmentInput, type ExperimentalThreadContextSegmentProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi, type PluginNewThreadPanelProps } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
 import type { AifProjectConfigPatch, AifProjectConfigView } from './aif-config.ts';
-import { CHECKER_ROLES, cleanRpcObject, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type HandoffBlockInfo, type HandoffRunView, type HandoffUiStatus, type HandoffWorkerChip, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
+import { CHECKER_ROLES, cleanRpcObject, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type HandoffBlockInfo, type HandoffLinkedRunView, type HandoffRunView, type HandoffUiStatus, type HandoffWorkerChip, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
 import { GIT_SETTING_KEYS, HANDOFF_ROLE_KEYS, describeModelSelection, profileSchema, roleHelp, roleNames, type HandoffProfile, type HandoffRoleKey, type HandoffSelection, type HandoffSettings, type ProviderDisplayCatalog, type Research, type Scope } from './handoff-settings.ts';
 import { groupWorkerChipsIntoColumns, handoffBlockGuidance, handoffGrillingGuidance, type HandoffRecoveryAction } from './handoff-recovery-view.ts';
 import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessHelp, type SkippableStepId } from './readiness.ts';
@@ -4452,6 +4452,133 @@ function formatRetryCountdown(retryAfter: string | null, nowMs: number): string 
   return `Автоповтор через ${diffSec} с (${timeStr})`;
 }
 
+function HandoffOriginBeaconCard({
+  link,
+  threadId,
+  onImported,
+}: {
+  link: HandoffLinkedRunView;
+  threadId: string;
+  onImported: () => void;
+}) {
+  const navigate = useBbNavigate();
+  const rpc = useRpc<typeof rpcContract>();
+  const lock = useActionLock();
+  const [importError, setImportError] = useState('');
+
+  const isFinished = link.status === 'done' || link.status === 'verified';
+  const isStopped = link.status === 'stopped';
+  const isRunning = !isFinished && !isStopped && !link.needsAttention;
+  const stageLabel = handoffStageLabels[link.status] ?? link.status;
+  const progressText = link.checklistProgress ? ` (${link.checklistProgress.completed}/${link.checklistProgress.total})` : '';
+
+  const headline = link.needsAttention
+    ? `Handoff ждёт решения · ${link.attentionReason ?? stageLabel}`
+    : isFinished
+      ? `Handoff завершил план · ${stageLabel}`
+      : isStopped
+        ? 'Handoff остановлен'
+        : `Handoff в работе · ${stageLabel}${progressText}`;
+
+  const openLabel = link.needsAttention
+    ? 'Перейти к решению'
+    : isFinished
+      ? 'Открыть отчёт'
+      : 'Открыть рядом';
+
+  const borderClass = link.needsAttention
+    ? 'border-amber-500/45'
+    : isFinished
+      ? 'border-emerald-500/40'
+      : isStopped
+        ? 'border-border'
+        : 'border-primary/25';
+
+  const iconBg = link.needsAttention
+    ? '#D97706'
+    : isFinished
+      ? '#10B981'
+      : isStopped
+        ? '#6B7280'
+        : '#8B2D8B';
+
+  async function importSummary() {
+    await lock.runLocked('handoff-import-summary', async () => {
+      setImportError('');
+      try {
+        await rpc.call('handoffImportSummary', {
+          threadId,
+          handoffThreadId: link.handoffThreadId,
+        });
+        toast.success('Итог Handoff перенесён в этот чат.');
+        onImported();
+      } catch (e) {
+        setImportError(e instanceof Error ? e.message : String(e));
+      }
+    });
+  }
+
+  return (
+    <section
+      aria-label="Связанный запуск Handoff"
+      aria-live="polite"
+      className={cn('flex min-w-0 flex-col gap-1.5 rounded-xl border bg-card px-3 py-2 text-sm shadow-xs', borderClass)}
+    >
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span
+            className="grid size-5 shrink-0 place-items-center rounded-md text-white"
+            style={{ background: iconBg }}
+          >
+            <HandoffIcon className="size-3" />
+          </span>
+          <div className="flex min-w-0 flex-1 flex-col">
+            <span className="flex min-w-0 items-center gap-1.5">
+              {isRunning && (
+                <span className="inline-block size-1.5 shrink-0 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" aria-hidden="true" />
+              )}
+              <strong className="truncate text-xs font-semibold leading-snug text-foreground" title={headline}>
+                {headline}
+              </strong>
+            </span>
+            <span className="truncate text-[11px] text-muted-foreground" title={link.planPath}>
+              {link.planTitle}{link.branchName ? ` · ${link.branchName}` : ''}
+            </span>
+          </div>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {link.canImportSummary && link.importedAt && (
+            <span className="inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+              ✓ В чате
+            </span>
+          )}
+          {link.canImportSummary && (
+            <Button
+              type="button"
+              size="sm"
+              variant={link.importedAt ? 'outline' : 'default'}
+              disabled={lock.busy}
+              onClick={() => void importSummary()}
+            >
+              {lock.busy ? 'Переношу…' : link.importedAt ? 'Обновить итог' : 'Забрать итог в этот чат'}
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant={link.needsAttention ? 'default' : 'outline'}
+            onClick={() => navigate.toThread(link.handoffThreadId, { split: true })}
+          >
+            {openLabel}
+            <Icon name="ExternalLink" className="ml-1 size-3 text-muted-foreground" aria-hidden="true" />
+          </Button>
+        </div>
+      </div>
+      {importError && <Callout tone="error" role="alert">{importError}</Callout>}
+    </section>
+  );
+}
+
 function HandoffRunCard() {
   const navigate = useBbNavigate();
   const rpc = useRpc<typeof rpcContract>();
@@ -4477,6 +4604,13 @@ function HandoffRunCard() {
   const statusQuery = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffStatus', input: modeInput, enabled: !!threadId });
   const mode = modeQuery.data;
   const run = statusQuery.data ?? null;
+  const originLinkQuery = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: 'handoffOriginLink',
+    input: modeInput,
+    enabled: !!threadId && (!run || run.status === 'stopped'),
+  });
+  const originLink = originLinkQuery.data ?? null;
 
   const blockSettingsQuery = experimental_useRpcQuery({
     contract: rpcContract,
@@ -4536,6 +4670,15 @@ function HandoffRunCard() {
 
   if (!threadId) return null;
   const queryError = modeQuery.error?.message || statusQuery.error?.message || '';
+  if (originLink && (!run || run.status === 'stopped')) {
+    return (
+      <HandoffOriginBeaconCard
+        link={originLink}
+        threadId={threadId}
+        onImported={() => void originLinkQuery.refetch()}
+      />
+    );
+  }
   if (mode?.mode === 'off' && mode.reason && !run) {
     return <Callout tone="error" role="alert">{mode.reason}</Callout>;
   }
@@ -5453,6 +5596,19 @@ function HandoffRunCard() {
                     <span>Режим · <code className="text-foreground/80">{run.plannerMode === 'fast' ? 'Lite' : 'Full'} · {run.autoMode ? 'Авто' : 'По шагам'}</code></span>
                     <span className="flex items-center gap-1 min-w-0">План · <code className="truncate text-foreground/80" title={run.planPath}>{run.planPath}</code></span>
                     {run.branchName && <span>Ветка · <code className="text-foreground/80">{run.branchName}</code></span>}
+                    {run.originThreadId && (
+                      <span className="flex items-center gap-1.5">
+                        <span>Запущено из чата ·</span>
+                        <button
+                          type="button"
+                          onClick={() => navigate.toThread(run.originThreadId!, { split: true })}
+                          className="inline-flex cursor-pointer items-center gap-1 font-medium text-foreground underline-offset-2 hover:underline"
+                        >
+                          Открыть исходный чат
+                          <Icon name="ExternalLink" className="size-2.5 text-muted-foreground" aria-hidden="true" />
+                        </button>
+                      </span>
+                    )}
                   </div>
                 </details>
               </div>

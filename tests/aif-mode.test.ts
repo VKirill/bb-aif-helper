@@ -636,7 +636,19 @@ test('handoffLaunchPlan spawns a new top-level Handoff thread adopting an existi
       : makeThreadResponse({ id: threadId, projectId: 'proj_launch', sectionId: 'sec_demo', environmentId: 'env_launch', providerId: 'antigravity-pool', status: 'idle', runtime: threadRuntime('idle') }),
   );
   h.harness.sdk.stub('threads.list', () => [sourceThread]);
-  h.harness.sdk.stub('threads.events.list', () => []);
+  const sentOriginMessages: any[] = [];
+  h.harness.sdk.stub('threads.send', async (args: any) => {
+    sentOriginMessages.push(args);
+    return { messageId: 'msg_imported' };
+  });
+  h.harness.sdk.stub('threads.events.list', ({ threadId }: any) => (
+    threadId === 'thr_plan_src'
+      ? [
+          { seq: 2, type: 'item/completed', data: { item: { type: 'agentMessage', text: 'Согласовали использовать строгий парсер без регрессий.' } } },
+          { seq: 1, type: 'client/turn/requested', data: { input: [{ type: 'text', text: 'Нужно сделать аккуратно и покрыть тестами.' }] } },
+        ]
+      : []
+  ));
   h.harness.sdk.stub('threads.interactions.list', () => []);
   h.harness.sdk.stub('environments.get', () => ({
     id: 'env_launch',
@@ -716,12 +728,49 @@ test('handoffLaunchPlan spawns a new top-level Handoff thread adopting an existi
     assert.match(cfg.instructions ?? '', /Координатор ведёт задачу в фоне/);
     assert.deepEqual(cfg.tools, ['handoff_start']);
 
-    // Handoff status on the new thread reflects adopted plan_ready task with preserved branch
+    // Handoff status on the new thread reflects adopted plan_ready task with preserved branch & originThreadId
     const status = await rpc('handoffStatus', { threadId: 'thr_hoff_1' }) as any;
     assert.equal(status.id, res.taskId);
     assert.equal(status.status, 'plan_ready');
     assert.equal(status.branchName, 'feature/demo');
     assert.equal(status.planPath, '.ai-factory/plans/feature-demo.md');
+    assert.equal(status.originThreadId, 'thr_plan_src');
+
+    // Origin discussion context was attached as an agent-only block on spawn
+    assert.equal(spawnedArgs[0].input.length, 2);
+    assert.equal(spawnedArgs[0].input[1].visibility, 'agent-only');
+    assert.match(spawnedArgs[0].input[1].text, /@thread:thr_plan_src/);
+    assert.match(spawnedArgs[0].input[1].text, /Согласовали использовать строгий парсер/);
+
+    // Origin thread gets live linked status via handoffOriginLink and silent <aif-linked-handoff> context in agents.configure
+    const originLink = await rpc('handoffOriginLink', { threadId: 'thr_plan_src' }) as any;
+    assert.equal(originLink.handoffThreadId, 'thr_hoff_1');
+    assert.equal(originLink.originThreadId, 'thr_plan_src');
+    assert.equal(originLink.planTitle, 'Feature Demo');
+    assert.equal(originLink.status, 'plan_ready');
+    assert.deepEqual(originLink.checklistProgress, { completed: 1, total: 2 });
+    assert.equal(originLink.importedAt, null);
+
+    const originCfg = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_launch' },
+      thread: { id: 'thr_plan_src', parentThreadId: null },
+    }));
+    assert.match(originCfg.instructions ?? '', /<aif-linked-handoff>/);
+    assert.match(originCfg.instructions ?? '', /@thread:thr_hoff_1/);
+
+    // Importing summary sends a visible Markdown digest + agent-only note into the origin thread and marks importedAt
+    const imported = await rpc('handoffImportSummary', {
+      threadId: 'thr_plan_src',
+      handoffThreadId: 'thr_hoff_1',
+    }) as any;
+    assert.equal(imported.ok, true);
+    assert.equal(imported.sent, true);
+    assert.equal(sentOriginMessages.length, 1);
+    assert.equal(sentOriginMessages[0].threadId, 'thr_plan_src');
+    assert.match(sentOriginMessages[0].input[0].text, /@thread:thr_hoff_1/);
+    assert.equal(sentOriginMessages[0].input[1].visibility, 'agent-only');
+    const originLinkAfterImport = await rpc('handoffOriginLink', { threadId: 'thr_plan_src' }) as any;
+    assert.ok(originLinkAfterImport.importedAt);
 
     // Second launch on the same checkout while Handoff is active must be rejected
     await assert.rejects(

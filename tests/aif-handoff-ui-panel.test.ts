@@ -207,6 +207,7 @@ function baseComposerRpc(
     aifMode: () => ({ projectId: 'proj_test', on: false, configured: true }),
     handoffMode: () => getMode(),
     handoffStatus: () => getRun(),
+    handoffOriginLink: () => null,
     ...extra,
   };
 }
@@ -1381,5 +1382,110 @@ test('describeModelSelection and StageModelRow render native ProviderIcon, human
   } finally {
     slot.lifecycle.unmount();
     window.sessionStorage.clear();
+  }
+});
+
+test('HandoffOriginBeaconCard replaces stale stopped Handoff card, imports summary, and HandoffRunCard shows back-link to origin thread', async () => {
+  // 1) Origin thread with stale stopped local Handoff shows compact live beacon instead of «Handoff · Остановлен»
+  let importedAt: string | null = null;
+  const importCalls: any[] = [];
+  const makeLink = (patch: Record<string, unknown> = {}) => ({
+    originThreadId: 'thr_origin',
+    handoffThreadId: 'thr_hoff_live',
+    taskId: 'task_live',
+    planPath: '.ai-factory/plans/webhooks.md',
+    planTitle: 'Webhooks & Telegram',
+    verifyOnly: false,
+    status: 'implementing',
+    stopping: false,
+    branchName: 'feature/webhooks',
+    checklistProgress: { completed: 4, total: 11 },
+    reviewIterationCount: 0,
+    maxReviewIterations: 3,
+    needsAttention: false,
+    attentionReason: null,
+    blockingCount: 0,
+    summary: null,
+    importedAt,
+    canImportSummary: false,
+    updatedAt: '2026-12-11T01:00:00.000Z',
+    ...patch,
+  });
+
+  const runningSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_origin') },
+    rpc: baseComposerRpc(
+      () => makeRun({ status: 'stopped' }),
+      () => makeMode({ mode: 'stopped' }),
+      { handoffOriginLink: () => makeLink() },
+    ),
+  });
+  try {
+    await runningSlot.findByText('Handoff в работе · Реализация (4/11)');
+    assert.equal(runningSlot.queryByText('Handoff · Остановлен'), null);
+    fireEvent.click(runningSlot.getByRole('button', { name: 'Открыть рядом' }));
+    assert.deepEqual(runningSlot.inspection.navigateCalls, [
+      { method: 'toThread', threadId: 'thr_hoff_live', options: { split: true } },
+    ]);
+    assertAllRpcCallsClean(runningSlot);
+  } finally {
+    runningSlot.lifecycle.unmount();
+  }
+
+  // 2) Finished Handoff shows «Открыть отчёт» and «Забрать итог в этот чат», updating to «✓ В чате» after import
+  const doneSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_origin') },
+    rpc: baseComposerRpc(
+      () => null,
+      () => makeMode({ mode: 'off' }),
+      {
+        handoffOriginLink: () => makeLink({
+          status: 'done',
+          checklistProgress: { completed: 11, total: 11 },
+          summary: '**Готово**',
+          canImportSummary: true,
+          importedAt,
+        }),
+        handoffImportSummary: (input: any) => {
+          importCalls.push(input);
+          importedAt = '2026-12-11T01:05:00.000Z';
+          return { ok: true, sent: true, importedAt };
+        },
+      },
+    ),
+  });
+  try {
+    await doneSlot.findByText('Handoff завершил план · Готово');
+    assert.ok(doneSlot.getByRole('button', { name: 'Открыть отчёт' }));
+    fireEvent.click(doneSlot.getByRole('button', { name: 'Забрать итог в этот чат' }));
+    await waitFor(() => assert.equal(importCalls.length, 1));
+    assert.deepEqual(importCalls[0], { threadId: 'thr_origin', handoffThreadId: 'thr_hoff_live' });
+    await doneSlot.findByText('✓ В чате');
+    assert.ok(doneSlot.getByRole('button', { name: 'Обновить итог' }));
+    assertAllRpcCallsClean(doneSlot);
+  } finally {
+    doneSlot.lifecycle.unmount();
+  }
+
+  // 3) Handoff thread itself exposes «Открыть исходный чат» back-link inside «Данные запуска»
+  const hoffSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_hoff_live') },
+    rpc: baseComposerRpc(
+      () => makeRun({ status: 'implementing', originThreadId: 'thr_origin' }),
+      () => makeMode({ mode: 'active' }),
+    ),
+  });
+  try {
+    const backBtn = await hoffSlot.findByRole('button', { name: 'Открыть исходный чат' });
+    fireEvent.click(backBtn);
+    assert.deepEqual(hoffSlot.inspection.navigateCalls, [
+      { method: 'toThread', threadId: 'thr_origin', options: { split: true } },
+    ]);
+    assertAllRpcCallsClean(hoffSlot);
+  } finally {
+    hoffSlot.lifecycle.unmount();
   }
 });

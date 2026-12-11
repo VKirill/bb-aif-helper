@@ -47,7 +47,9 @@ import {
 } from './handoff-settings.ts';
 import {
   buildHandoffBlockInfo,
+  buildHandoffLinkedRunView,
   buildHandoffRunView,
+  buildImportedSummaryMessage,
   buildSafeRecoveryFixPrompt,
   cancelManualReviewAutoReworkTimer,
   canonicalCheckoutKey,
@@ -56,9 +58,15 @@ import {
   clearPausedTaskRoleOverridesForProject,
   DELEGATION_TO_HANDOFF_ROLE,
   ensureHandoffServerTables,
+  formatLinkedHandoffAgentContext,
+  getHandoffThreadLink,
+  getLatestLinkedHandoffRowForOrigin,
+  getOriginThreadIdForHandoff,
+  getOriginThreadIdForTask,
   hasActiveHandoffRunOnCheckout,
   listDueManualReviewAutoReworks,
   listManualReviewWaitingTasks,
+  markHandoffLinkImported,
   overlayDelegationPendingSync,
   projectConfigToHandoffLayer,
   projectConfigToInheritedGit,
@@ -66,6 +74,7 @@ import {
   readPendingDelegationSync,
   readStoredProfile,
   readTaskRevision,
+  recordHandoffThreadLink,
   runNativeFastFix,
   syncManualReviewAutoReworkTimer,
   upsertPendingDelegationSync,
@@ -1992,10 +2001,14 @@ export default async function plugin(bb: BbPluginApi) {
     broadcastHandler: (event) => {
       if (event.kind === 'task') {
         const parentThreadId = handoffCore?.threadBridge.getParentThreadId(event.taskId);
+        const originThreadId =
+          (parentThreadId ? getOriginThreadIdForHandoff(db, parentThreadId) : null) ??
+          getOriginThreadIdForTask(db, event.taskId);
         const task = findTaskById(event.taskId);
         const binding = task ? getProjectBinding(task.projectId) : null;
         bb.rpc.experimental_invalidate([
           ...(parentThreadId ? [threadTag(parentThreadId)] : []),
+          ...(originThreadId && originThreadId !== parentThreadId ? [threadTag(originThreadId)] : []),
           ...(binding?.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
         ]);
         if (parentThreadId && task && task.status === 'review' && task.manualReviewRequired && !task.paused) {
@@ -2007,7 +2020,11 @@ export default async function plugin(bb: BbPluginApi) {
       }
     },
     invalidateThread: (threadId) => {
-      bb.rpc.experimental_invalidate([threadTag(threadId)]);
+      const originThreadId = getOriginThreadIdForHandoff(db, threadId);
+      bb.rpc.experimental_invalidate([
+        threadTag(threadId),
+        ...(originThreadId && originThreadId !== threadId ? [threadTag(originThreadId)] : []),
+      ]);
     },
     resolveIntakeSettings: async (threadId) => {
       const bundle = await readHandoffSettingsBundle({ threadId, scope: 'task' }).catch(() => null);
@@ -2740,6 +2757,38 @@ export default async function plugin(bb: BbPluginApi) {
       });
     },
     handoffStatus: async ({ threadId }) => cleanRpcObject(await getHandoffStatusView(threadId)),
+    handoffOriginLink: async ({ threadId }) => {
+      const row = getLatestLinkedHandoffRowForOrigin(db, threadId);
+      if (!row) return null;
+      await handoffCore.threadBridge.refresh(row.handoff_thread_id).catch(() => undefined);
+      const handoffBridgeView = handoffCore.threadBridge.view(row.handoff_thread_id);
+      const view = buildHandoffLinkedRunView(db, row, handoffBridgeView);
+      return view ? cleanRpcObject(view) : null;
+    },
+    handoffImportSummary: input => serial(`handoff-import:${input.threadId}`, async () => {
+      const row = getHandoffThreadLink(db, input.handoffThreadId);
+      if (!row || row.origin_thread_id !== input.threadId) {
+        throw new Error('Связь между этим чатом и указанным тредом Handoff не найдена.');
+      }
+      await handoffCore.threadBridge.refresh(row.handoff_thread_id).catch(() => undefined);
+      const handoffBridgeView = handoffCore.threadBridge.view(row.handoff_thread_id);
+      const linkView = buildHandoffLinkedRunView(db, row, handoffBridgeView);
+      if (!linkView) {
+        throw new Error('Задача Handoff не найдена.');
+      }
+      const { visible, agentNote } = buildImportedSummaryMessage(linkView);
+      await bb.sdk.threads.send({
+        threadId: input.threadId,
+        mode: 'queue-if-active',
+        input: [
+          { type: 'text', text: visible, mentions: [] },
+          { type: 'text', text: agentNote, mentions: [], visibility: 'agent-only' },
+        ],
+      });
+      const importedAt = markHandoffLinkImported(db, row.handoff_thread_id, linkView.updatedAt);
+      bb.rpc.experimental_invalidate([threadTag(input.threadId), threadTag(row.handoff_thread_id)]);
+      return { ok: true as const, sent: true, importedAt };
+    }),
     handoffTaskEvent: input => serial(`handoff-task:${input.threadId}`, async () => {
       const task = findTaskById(input.taskId);
       if (!task) throw new Error('Задача Handoff не найдена.');
@@ -2860,8 +2909,10 @@ export default async function plugin(bb: BbPluginApi) {
       }
       const updatedView = await getHandoffStatusView(input.threadId);
       if (!updatedView) throw new Error('Не удалось собрать состояние задачи после перехода.');
+      const originThreadId = getOriginThreadIdForHandoff(db, input.threadId);
       bb.rpc.experimental_invalidate([
         threadTag(input.threadId),
+        ...(originThreadId && originThreadId !== input.threadId ? [threadTag(originThreadId)] : []),
         ...(binding?.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
       ]);
       return cleanRpcObject(updatedView);
@@ -3068,6 +3119,61 @@ export default async function plugin(bb: BbPluginApi) {
         const fallbackTitle = cleanPlanPath.split('/').pop()?.replace(/\.md$/i, '') || 'Handoff plan';
         const planTitle = (input.planTitle?.trim() || fallbackTitle).slice(0, 140);
         const verifyOnly = Boolean(input.verifyOnly);
+        const originContext = await (async () => {
+          const lines: string[] = [`Origin discussion thread: @thread:${input.threadId}`];
+          try {
+            const events = await bb.sdk.threads.events.list({
+              threadId: input.threadId,
+              order: 'desc',
+              limit: '20',
+              types: ['client/turn/requested', 'item/completed'],
+            });
+            const snippets: string[] = [];
+            let userCount = 0;
+            let assistantCount = 0;
+            for (const ev of events) {
+              const data = (ev as { data?: Record<string, unknown> }).data;
+              if (!data) continue;
+              if (ev.type === 'client/turn/requested' && userCount < 2) {
+                const blocks = Array.isArray(data.input) ? data.input : [];
+                const text = blocks
+                  .filter((b): b is { type: string; text?: string; visibility?: string } =>
+                    Boolean(b && typeof b === 'object' && (b as { type?: unknown }).type === 'text' && (b as { visibility?: unknown }).visibility !== 'agent-only'),
+                  )
+                  .map(b => (typeof b.text === 'string' ? b.text.trim() : ''))
+                  .filter(Boolean)
+                  .join(' ')
+                  .replace(/\s+/g, ' ');
+                if (text) {
+                  snippets.unshift(`- User: ${text.length > 320 ? `${text.slice(0, 319)}…` : text}`);
+                  userCount += 1;
+                }
+              } else if (ev.type === 'item/completed' && assistantCount < 1) {
+                const item = (data.item && typeof data.item === 'object' ? data.item : data) as Record<string, unknown>;
+                const kind = typeof item.type === 'string' ? item.type : '';
+                if (kind === 'agentMessage' || kind === 'assistant_message' || kind === 'message') {
+                  const rawText = typeof item.text === 'string'
+                    ? item.text
+                    : typeof item.content === 'string'
+                      ? item.content
+                      : '';
+                  const cleaned = rawText.replace(/\s+/g, ' ').trim();
+                  if (cleaned) {
+                    snippets.unshift(`- Last assistant note: ${cleaned.length > 420 ? `${cleaned.slice(0, 419)}…` : cleaned}`);
+                    assistantCount += 1;
+                  }
+                }
+              }
+              if (userCount >= 2 && assistantCount >= 1) break;
+            }
+            if (snippets.length > 0) {
+              lines.push('Recent context from origin chat:', ...snippets);
+            }
+          } catch {
+            // Origin event lookup is best-effort; keep thread reference even if unavailable.
+          }
+          return lines.join('\n').slice(0, 1_400);
+        })();
         const launchId = randomUUID();
         const launchPayload: Omit<LaunchFromPlanInput, 'threadId'> = {
           projectId: thread.projectId,
@@ -3083,6 +3189,7 @@ export default async function plugin(bb: BbPluginApi) {
           branchName,
           autoMode: effective.autoMode,
           plannerMode: effective.planMode,
+          originContext,
         };
         pendingPlanLaunches.set(launchId, launchPayload);
 
@@ -3099,20 +3206,25 @@ export default async function plugin(bb: BbPluginApi) {
             title: `HOFF · ${planTitle}`,
             environment: { type: 'reuse', environmentId: environment.id },
             ...(thread.providerId ? { providerId: thread.providerId } : {}),
-            input: [{
-              type: 'text',
-              text: promptText,
-              mentions: [{
-                start: 0,
-                end: 8,
-                resource: {
-                  kind: 'plugin',
-                  pluginId: 'aif-chat',
-                  itemId: `handoff:launch/${launchId}`,
-                  label: 'Handoff',
-                },
-              }],
-            }],
+            input: [
+              {
+                type: 'text',
+                text: promptText,
+                mentions: [{
+                  start: 0,
+                  end: 8,
+                  resource: {
+                    kind: 'plugin',
+                    pluginId: 'aif-chat',
+                    itemId: `handoff:launch/${launchId}`,
+                    label: 'Handoff',
+                  },
+                }],
+              },
+              ...(originContext
+                ? [{ type: 'text' as const, text: originContext, mentions: [], visibility: 'agent-only' as const }]
+                : []),
+            ],
           });
           spawnedThreadId = spawned.id;
           if (pendingPlanLaunches.has(launchId)) {
@@ -3131,6 +3243,14 @@ export default async function plugin(bb: BbPluginApi) {
         if (!bridgeView.taskId) {
           throw new Error('Не удалось привязать задачу Handoff к новой сессии.');
         }
+        recordHandoffThreadLink(db, {
+          handoffThreadId: spawnedThreadId,
+          originThreadId: input.threadId,
+          taskId: bridgeView.taskId,
+          planPath: cleanPlanPath,
+          planTitle,
+          verifyOnly,
+        });
         bb.rpc.experimental_invalidate([
           threadTag(spawnedThreadId),
           threadTag(input.threadId),
@@ -3158,7 +3278,11 @@ export default async function plugin(bb: BbPluginApi) {
     },
     stopHandoff: async input => {
       const stoppedBridge = await handoffCore.threadBridge.stop(input.threadId);
-      const invalidationTags = [threadTag(input.threadId)];
+      const originThreadId = getOriginThreadIdForHandoff(db, input.threadId);
+      const invalidationTags = [
+        threadTag(input.threadId),
+        ...(originThreadId && originThreadId !== input.threadId ? [threadTag(originThreadId)] : []),
+      ];
       if (input.toAif) {
         const { scope } = await resolveWorkflowScope({ threadId: input.threadId });
         if (input.remember === false) {
@@ -3464,11 +3588,27 @@ export default async function plugin(bb: BbPluginApi) {
     presentation: { label: { pending: 'Читаю статус AI Factory', completed: 'Статус AI Factory' } },
     async execute(input, ctx) {
       const result = await show({ threadId: ctx.threadId, target: input.target ?? '', phase: input.phase ?? 'unknown' });
+      const linkedRow = getLatestLinkedHandoffRowForOrigin(db, ctx.threadId);
+      const linkedHandoff = linkedRow
+        ? buildHandoffLinkedRunView(db, linkedRow, handoffCore.threadBridge.view(linkedRow.handoff_thread_id))
+        : null;
       return JSON.stringify({ previewDirective: result.previewDirective, versions: result.snapshot.versions, profile: result.snapshot.profile,
         target: result.snapshot.target?.path ?? null, progress: result.snapshot.target ? { completed: result.snapshot.target.tasks.filter(t => t.done).length, total: result.snapshot.target.tasks.length } : null,
         chatPlan: result.snapshot.chatPlan ?? null,
         awaitingUser: !!(result.snapshot.pendingConfirmation || result.snapshot.pendingQuestions),
-        checks: result.snapshot.checks, diagnostics: result.snapshot.diagnostics });
+        checks: result.snapshot.checks, diagnostics: result.snapshot.diagnostics,
+        ...(linkedHandoff ? { linkedHandoff: {
+          threadId: linkedHandoff.handoffThreadId,
+          taskId: linkedHandoff.taskId,
+          status: linkedHandoff.status,
+          planPath: linkedHandoff.planPath,
+          planTitle: linkedHandoff.planTitle,
+          branchName: linkedHandoff.branchName,
+          checklistProgress: linkedHandoff.checklistProgress,
+          needsAttention: linkedHandoff.needsAttention,
+          attentionReason: linkedHandoff.attentionReason,
+          summary: linkedHandoff.summary ? linkedHandoff.summary.slice(0, 1_500) : null,
+        } } : {}) });
     },
   });
   bb.agents.registerTool({
@@ -3504,8 +3644,18 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return { tools: [], skills: [], instructions: '' };
     }
+    const linkedRow = getLatestLinkedHandoffRowForOrigin(db, ctx.thread.id);
+    const linkedContext = linkedRow
+      ? (() => {
+          const linkedView = buildHandoffLinkedRunView(db, linkedRow, handoffCore.threadBridge.view(linkedRow.handoff_thread_id));
+          return linkedView ? formatLinkedHandoffAgentContext(linkedView) : '';
+        })()
+      : '';
+    const appendLinked = (base: string) =>
+      linkedContext ? (base ? `${base}\n\n${linkedContext}` : linkedContext) : base;
     const bridgeView = handoffCore.threadBridge.view(ctx.thread.id);
-    if ((bridgeView.mode !== 'off' || threadPendingPlanLaunch.has(ctx.thread.id)) && !threadExplicitAifMention.has(ctx.thread.id)) {
+    const ownHandoffActive = (bridgeView.mode !== 'off' && !(bridgeView.mode === 'stopped' && linkedContext)) || threadPendingPlanLaunch.has(ctx.thread.id);
+    if (ownHandoffActive && !threadExplicitAifMention.has(ctx.thread.id)) {
       const instructions = bridgeView.mode !== 'off'
         ? handoffCore.threadBridge.instructions(ctx.thread.id, {
             providerId: ctx.provider?.id ?? null,
@@ -3538,14 +3688,14 @@ export default async function plugin(bb: BbPluginApi) {
         return {
           tools: ['aif_chat_status'],
           skills: [...PLUGIN_SKILLS],
-          instructions: threadExplicitAifMention.has(ctx.thread.id) ? withQuestionHint(AIF_SYSTEM_INSTRUCTIONS, ctx) : '',
+          instructions: appendLinked(threadExplicitAifMention.has(ctx.thread.id) ? withQuestionHint(AIF_SYSTEM_INSTRUCTIONS, ctx) : ''),
         };
       }
-      return { tools: [], skills: [], instructions: '' };
+      return { tools: [], skills: [], instructions: linkedContext };
     }
     addBounded(threadHasAifContext, ctx.thread.id);
     threadNeedsActivation.delete(ctx.thread.id);
-    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: withQuestionHint(AIF_SYSTEM_INSTRUCTIONS, ctx) };
+    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: appendLinked(withQuestionHint(AIF_SYSTEM_INSTRUCTIONS, ctx)) };
   });
   bb.ui.registerMentionProvider({
     id: AIF_MENTION.provider,
