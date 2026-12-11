@@ -5,6 +5,8 @@ import { compileBriefCommand, sessionBriefBlocked, sessionBriefCommandAvailable 
 import { preparationCommands } from './project-preparation.ts';
 
 /** Task progress guides navigation without declaring an active agent invocation. */
+export const EVOLVE_PATCH_THRESHOLD = 5;
+
 export const planExecutionStarted = (s: Snapshot) => !!s.target && (
   s.target.tasks.some(t => t.done) || ['implement', 'verify', 'fix', 'done'].includes(s.phase)
 );
@@ -43,6 +45,15 @@ export function workflowActions(s: Snapshot): Action[] {
   addSetup('build-setup', 'Команды сборки', 'aif-build-automation', 'Makefile, Taskfile или Justfile');
   addSetup('docker-setup', 'Docker', 'aif-dockerize', 'Dockerfile и compose');
   addSetup('archive-plans', 'Архив планов', 'aif-archive', 'Убрать выполненные планы в архив');
+  addSetup('roadmap-next', 'Следующая веха', 'aif-roadmap-next', 'Взять ближайшую открытую веху из ROADMAP.md и собрать план');
+  addSetup('evolve-skills', 'Обучить навыки', 'aif-evolve', 'Перенести накопленные уроки из патчей в правила навыков');
+  {
+    const unprocessedPatches = s.maintenance?.unprocessedPatches ?? 0;
+    if (unprocessedPatches >= EVOLVE_PATCH_THRESHOLD && s.skills.includes('aif-evolve')) {
+      const evolve = maintenance.find(a => a.id === 'evolve-skills');
+      if (evolve) evolve.reason = `Накопилось ${unprocessedPatches} новых патчей — пора обновить правила навыков`;
+    }
+  }
   if (s.extensions.length) maintenance.push({ id: 'update-extensions', label: 'Обновить расширения', command: 'ai-factory extension update', group: 'maintenance',
     reason: 'Сначала обновить AI Factory и установку проекта, затем зарегистрированные расширения и проверить версии/команды; без --force', available: s.configured });
   if (s.configured && supportsAif222(s.versions.installed)) maintenance.push({ id: 'check-worktree', label: 'Проверить ресурсы worktree', command: 'ai-factory worktree-check --json', group: 'check',
@@ -93,9 +104,12 @@ export function workflowActions(s: Snapshot): Action[] {
   }
   if (!s.target) {
     add('plan', 'Составить план', 'aif-plan', 'next', 'Подготовить план новой задачи', hub ? ' full' : '');
+    if ((s.maintenance?.openRoadmapMilestones ?? 0) > 0 && s.skills.includes('aif-roadmap-next')) {
+      add('roadmap-next', 'Следующая веха', 'aif-roadmap-next', 'next', 'Взять ближайшую открытую веху из ROADMAP.md', '');
+    }
     if (!hub && s.phase === 'explore') add('fix-new', 'Исправить проблему', 'aif-fix', 'next', 'Для исследованного дефекта; команда уточнит fix-now / plan-first', '');
     add('explore', 'Продолжить исследование', 'aif-explore', 'next', 'Уточнить требования до реализации', '');
-    return [...result, ...maintenance];
+    return [...result, ...maintenance].filter((v, i, a) => a.findIndex(x => x.id === v.id) === i);
   }
   if (s.target.kind === 'fix') {
     add('execute-fix', 'Выполнить исправление', 'aif-fix', 'next', 'Fix-план выполняет владелец aif-fix');
@@ -111,6 +125,9 @@ export function workflowActions(s: Snapshot): Action[] {
       add('done', 'Проверить готовность и завершить', 'aif-done', 'next', 'Verify и done readiness различаются; финализатор проверит актуальность evidence');
     } else add('verify', 'Проверить реализацию', 'aif-verify', 'next', 'Проверить завершённые задачи и обязательные gates');
     if (!hub && !commitNavigationDeferred(s)) add('commit', 'Подготовить коммит', 'aif-commit', 'next', 'Verify необязателен в upstream; project-required checks сохраняются', '');
+    if (!failed && (s.worktree.hasTrackedUncommitted ?? s.worktree.hasUncommitted) !== true && (s.target.kind === 'full' || s.target.kind === 'ultra') && s.skills.includes('aif-archive') && (!hub || s.profile !== 'aifhub-ultra')) {
+      add('archive-plan', 'Архивировать план', 'aif-archive', 'next', 'Убрать завершённый план в архив .ai-factory/archive/plans/', ` ${JSON.stringify(s.target.id)}`);
+    }
   } else {
     // Improvement can be repeated, and an unrelated phase cannot attest that it
     // has or has not happened. Keep both owners reachable for an unfinished plan.
@@ -157,6 +174,8 @@ export function actionPrompt(s: Snapshot, action: Action): string {
     'После операции обнови карточку через aif_chat_status с принудительным чтением. Не запускай реализацию или проверки приложения.',
   ].join('\n');
   if (action.id === 'setup-context' || action.group === 'setup') return `${action.command}\n\nПользователь выбрал отдельный шаг подготовки проекта или другую команду на вкладке AI Factory («${action.label}»). Примени именно ${action.command} по установленному skill-контракту. Не выполняй план и не начинай реализацию. Выбранный план не является аргументом команды. После шага обнови карточку через aif_chat_status.`;
+  if (action.id === 'archive-plan') return `${action.command}\n\nАрхивируй завершённый план через /aif-archive: ${JSON.stringify(s.target?.id ?? s.target?.path ?? '')}. Не запускай реализацию, проверки или коммит. После архивации обнови карточку через aif_chat_status.`;
+  if (action.id === 'roadmap-next') return `${action.command}\n\nВозьми ближайшую открытую веху из ROADMAP.md и собери план через установленный aif-roadmap-next. Не подставляй текущий выбранный план как аргумент команды. Не запускай реализацию. После шага обнови карточку через aif_chat_status.`;
   if (action.id === 'commit') return `${action.command}\n\nКонтекст кнопки AI Factory: ${JSON.stringify({ target: s.target?.path ?? null, profile: s.profile, expectedFingerprint: s.fingerprint })}.\nПользователь выбрал подготовку коммита. Примени установленный aif-commit в текущем проекте: сначала перечитай правила, git status и diff, определи относящиеся к задаче изменения и сообщение коммита. Незакоммиченные файлы не означают, что все они согласованы для включения: сохрани несвязанные изменения и не добавляй все файлы автоматически. Соблюдай действующие gates и разрешения на коммит; не выполняй push или публикацию без отдельного разрешения. Активный план может отсутствовать после архивации. После действия обнови карточку через aif_chat_status.`;
   const readiness = action.id === 'implement'
     ? '\nНаличие кнопки не подтверждает прохождение improve, sync или готовность к выполнению. Проверь обязательные handoff, артефакты и условия установленного aif-implement/AIFHub. Сохрани действующие blockers; не обходи отсутствующие обязательные условия и не запускай повторное улучшение только из-за неизвестного этапа карточки.' : '';

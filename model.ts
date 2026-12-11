@@ -67,6 +67,11 @@ export const snapshotSchema = z.object({
       result: z.lazy(() => gateResultSchema), freshness: z.enum(['unknown', 'unchanged', 'changed']),
       inputFingerprint: z.string().length(64).optional(), observedAt: z.string().optional() }).optional() })),
   actions: z.array(actionSchema), readiness: z.array(readinessStepSchema).default([]), diagnostics: z.array(z.string()),
+  maintenance: z.object({
+    unprocessedPatches: z.number().int().nonnegative(),
+    totalPatches: z.number().int().nonnegative(),
+    openRoadmapMilestones: z.number().int().nonnegative(),
+  }).optional(),
 });
 export type Snapshot = z.infer<typeof snapshotSchema>;
 export type Action = z.infer<typeof actionSchema>;

@@ -11,6 +11,7 @@ import { BUILD_FILES, DOCKER_FILES, readinessSteps, type ReadinessFacts } from '
 import { BASIC_PLAN_ROOTS, usesBasicWorkflow, isCompletedPlan } from './basic-workflow.ts';
 import { planVerification } from './plan-verification.ts';
 import { planSettings, supportsAif222 } from './aif222.ts';
+import { markdownOutsideFences } from './markdown-fences.ts';
 
 const exec = promisify(execFile);
 const MAX_FILE = 1024 * 1024;
@@ -826,6 +827,44 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
   } catch { s.inputsFingerprint = null; }
   s.fingerprint = hash(JSON.stringify([s.fingerprint, s.inputsFingerprint, s.preparation]));
   if (!agent && s.skills.length) s.fingerprint = hash(JSON.stringify([s.fingerprint, s.skills]));
+  try {
+    const patchesDir = dir(paths.patches, '.ai-factory/patches');
+    const evolutionsDir = dir(paths.evolutions, '.ai-factory/evolutions');
+    const roadmapPath = str(paths.roadmap) ?? '.ai-factory/ROADMAP.md';
+    let patchFiles: string[] = [];
+    try {
+      patchFiles = (await read.list(patchesDir))
+        .filter(item => !item.directory && item.name.endsWith('.md'))
+        .map(item => item.name)
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    } catch { patchFiles = []; }
+    const totalPatches = patchFiles.length;
+    let unprocessedPatches = totalPatches;
+    try {
+      const cursorText = await read.read(`${evolutionsDir}/patch-cursor.json`);
+      if (cursorText !== null) {
+        const last = obj(JSON.parse(cursorText)).last_processed_patch;
+        if (typeof last === 'string' && last.length > 0 && patchFiles.includes(last)) {
+          unprocessedPatches = patchFiles.filter(name => name > last).length;
+        }
+      }
+    } catch { unprocessedPatches = totalPatches; }
+    let openRoadmapMilestones = 0;
+    try {
+      const roadmapText = await read.read(roadmapPath);
+      if (roadmapText !== null) {
+        let inMilestones = false;
+        let seenMilestones = false;
+        for (const line of markdownOutsideFences(roadmapText).split(/\r?\n/)) {
+          if (/^##\s+milestones\b/i.test(line)) { inMilestones = true; seenMilestones = true; continue; }
+          if (/^##\s+/.test(line)) { inMilestones = false; continue; }
+          if (inMilestones && /^\s*-\s*\[\s\]/.test(line)) openRoadmapMilestones += 1;
+        }
+        if (!seenMilestones) openRoadmapMilestones = 0;
+      }
+    } catch { openRoadmapMilestones = 0; }
+    s.maintenance = { unprocessedPatches, totalPatches, openRoadmapMilestones };
+  } catch { s.maintenance = { unprocessedPatches: 0, totalPatches: 0, openRoadmapMilestones: 0 }; }
   s.readiness = s.profile === 'invalid' ? [] : readinessSteps(readinessFacts, []);
   s.actions = workflowActions(s);
   return snapshotSchema.parse(s);
