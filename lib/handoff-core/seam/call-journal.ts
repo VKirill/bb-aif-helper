@@ -83,12 +83,14 @@ export interface RuntimeCallRecord {
   iteration: number;
   bbThreadId: string | null;
   environmentId: string;
+  switchedEnvironmentId: string | null;
   providerId: string;
   model: string;
   reasoningLevel: string | null;
   serviceTier: string | null;
   rootRequestId: string | null;
   turnId: string | null;
+  pendingEnvSwitchTurnId: string | null;
   providerThreadId: string | null;
   marker: string;
   cursorSeq: number;
@@ -126,12 +128,14 @@ interface RuntimeCallDbRow {
   iteration: number;
   bb_thread_id: string | null;
   environment_id: string;
+  switched_environment_id: string | null;
   provider_id: string;
   model: string;
   reasoning_level: string | null;
   service_tier: string | null;
   root_request_id: string | null;
   turn_id: string | null;
+  pending_env_switch_turn_id: string | null;
   provider_thread_id: string | null;
   marker: string;
   cursor_seq: number;
@@ -170,12 +174,14 @@ function rowToRuntimeCall(row: RuntimeCallDbRow): RuntimeCallRecord {
     iteration: row.iteration,
     bbThreadId: row.bb_thread_id,
     environmentId: row.environment_id,
+    switchedEnvironmentId: row.switched_environment_id ?? null,
     providerId: row.provider_id,
     model: row.model,
     reasoningLevel: row.reasoning_level,
     serviceTier: row.service_tier,
     rootRequestId: row.root_request_id,
     turnId: row.turn_id,
+    pendingEnvSwitchTurnId: row.pending_env_switch_turn_id ?? null,
     providerThreadId: row.provider_thread_id,
     marker: row.marker,
     cursorSeq: row.cursor_seq,
@@ -207,6 +213,18 @@ function rowToThreadIntake(row: ThreadIntakeDbRow): ThreadIntakeRecord {
   };
 }
 
+function ensureColumn(
+  sqlite: Database.Database,
+  table: string,
+  column: string,
+  definition: string,
+): void {
+  const columns = sqlite.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!columns.some((c) => c.name === column)) {
+    sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
 /**
  * Create durable runtime call journal and parent thread intake tables if absent.
  */
@@ -221,12 +239,14 @@ export function ensureRuntimeJournalTables(sqlite: Database.Database): void {
       iteration INTEGER NOT NULL,
       bb_thread_id TEXT,
       environment_id TEXT NOT NULL,
+      switched_environment_id TEXT,
       provider_id TEXT NOT NULL,
       model TEXT NOT NULL,
       reasoning_level TEXT,
       service_tier TEXT,
       root_request_id TEXT,
       turn_id TEXT,
+      pending_env_switch_turn_id TEXT,
       provider_thread_id TEXT,
       marker TEXT NOT NULL,
       cursor_seq INTEGER NOT NULL DEFAULT 0,
@@ -267,6 +287,9 @@ export function ensureRuntimeJournalTables(sqlite: Database.Database): void {
       ON aifh_thread_intake (parent_thread_id, activation, root_request_id)
       WHERE root_request_id IS NOT NULL;
   `);
+
+  ensureColumn(sqlite, "aifh_runtime_calls", "switched_environment_id", "TEXT");
+  ensureColumn(sqlite, "aifh_runtime_calls", "pending_env_switch_turn_id", "TEXT");
 }
 
 export interface CreateRuntimeCallInput {
@@ -278,12 +301,14 @@ export interface CreateRuntimeCallInput {
   iteration: number;
   bbThreadId?: string | null;
   environmentId: string;
+  switchedEnvironmentId?: string | null;
   providerId: string;
   model: string;
   reasoningLevel?: string | null;
   serviceTier?: string | null;
   rootRequestId?: string | null;
   turnId?: string | null;
+  pendingEnvSwitchTurnId?: string | null;
   providerThreadId?: string | null;
   marker: string;
   cursorSeq?: number;
@@ -305,12 +330,13 @@ export function createRuntimeCall(
       `
       INSERT INTO aifh_runtime_calls (
         call_id, task_id, stage_attempt_id, workflow_kind, logical_slot, iteration,
-        bb_thread_id, environment_id, provider_id, model, reasoning_level, service_tier,
-        root_request_id, turn_id, provider_thread_id, marker, cursor_seq,
+        bb_thread_id, environment_id, switched_environment_id, provider_id, model,
+        reasoning_level, service_tier, root_request_id, turn_id, pending_env_switch_turn_id,
+        provider_thread_id, marker, cursor_seq,
         state, stop_requested, archived_at, result_text, error_json, block_info_json,
         created_at, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)
       `,
     )
     .run(
@@ -322,12 +348,14 @@ export function createRuntimeCall(
       input.iteration,
       input.bbThreadId ?? null,
       input.environmentId,
+      input.switchedEnvironmentId ?? null,
       input.providerId,
       input.model,
       input.reasoningLevel ?? null,
       input.serviceTier ?? null,
       input.rootRequestId ?? null,
       input.turnId ?? null,
+      input.pendingEnvSwitchTurnId ?? null,
       input.providerThreadId ?? null,
       input.marker,
       input.cursorSeq ?? 0,
@@ -469,8 +497,10 @@ export function getNextCallIteration(
 
 export interface UpdateRuntimeCallPatch {
   bbThreadId?: string | null;
+  switchedEnvironmentId?: string | null;
   rootRequestId?: string | null;
   turnId?: string | null;
+  pendingEnvSwitchTurnId?: string | null;
   providerThreadId?: string | null;
   cursorSeq?: number;
   state?: RuntimeCallState;
@@ -495,6 +525,10 @@ export function updateRuntimeCall(
     sets.push("bb_thread_id = ?");
     values.push(patch.bbThreadId);
   }
+  if (patch.switchedEnvironmentId !== undefined) {
+    sets.push("switched_environment_id = ?");
+    values.push(patch.switchedEnvironmentId);
+  }
   if (patch.rootRequestId !== undefined) {
     sets.push("root_request_id = ?");
     values.push(patch.rootRequestId);
@@ -502,6 +536,10 @@ export function updateRuntimeCall(
   if (patch.turnId !== undefined) {
     sets.push("turn_id = ?");
     values.push(patch.turnId);
+  }
+  if (patch.pendingEnvSwitchTurnId !== undefined) {
+    sets.push("pending_env_switch_turn_id = ?");
+    values.push(patch.pendingEnvSwitchTurnId);
   }
   if (patch.providerThreadId !== undefined) {
     sets.push("provider_thread_id = ?");
@@ -891,9 +929,13 @@ export interface CallReducerState {
   lastFailureSeq: number;
   lastInterruptedReason: string | null;
   lastInterruptedCause: string | null;
+  envSwitchRequestedTurnIds: string[];
+  pendingEnvSwitchContinuationTurnId: string | null;
+  envSwitchContinuationRequestIds: string[];
+  lastEnvSwitchTargetPath: string | null;
 }
 
-export function createInitialCallReducerState(input: {
+export interface CreateInitialCallReducerStateInput {
   marker: string;
   minSeq?: number;
   cursorSeq?: number;
@@ -901,7 +943,12 @@ export function createInitialCallReducerState(input: {
   rootRequestId?: string | null;
   turnId?: string | null;
   providerThreadId?: string | null;
-}): CallReducerState {
+  pendingEnvSwitchContinuationTurnId?: string | null;
+}
+
+export function createInitialCallReducerState(
+  input: CreateInitialCallReducerStateInput,
+): CallReducerState {
   const requestGraph: Record<string, string | null> = {};
   if (input.rootRequestId) {
     requestGraph[input.rootRequestId] = null;
@@ -943,6 +990,10 @@ export function createInitialCallReducerState(input: {
     lastFailureSeq: 0,
     lastInterruptedReason: null,
     lastInterruptedCause: null,
+    envSwitchRequestedTurnIds: [],
+    pendingEnvSwitchContinuationTurnId: input.pendingEnvSwitchContinuationTurnId ?? null,
+    envSwitchContinuationRequestIds: [],
+    lastEnvSwitchTargetPath: null,
   };
 }
 
@@ -963,7 +1014,55 @@ function cloneReducerState(state: CallReducerState): CallReducerState {
     failures: [...state.failures],
     modelFallbacks: [...state.modelFallbacks],
     latestTokenUsage: state.latestTokenUsage ? { ...state.latestTokenUsage } : null,
+    envSwitchRequestedTurnIds: [...state.envSwitchRequestedTurnIds],
+    envSwitchContinuationRequestIds: [...state.envSwitchContinuationRequestIds],
   };
+}
+
+/**
+ * Return `true` when an `item/completed` payload represents a successful top-level
+ * `update_environment_directory` invocation (either direct tool call or Pi `codemode`).
+ */
+export function isSuccessfulEnvDirectoryUpdateToolCall(item: unknown): boolean {
+  if (!item || typeof item !== "object") return false;
+  const record = item as Record<string, unknown>;
+  if (record.type !== "toolCall") return false;
+  if (record.parentToolCallId) return false;
+  if (record.status !== "completed") return false;
+  if (record.error) return false;
+
+  const tool = typeof record.tool === "string" ? record.tool : "";
+  if (
+    tool === "update_environment_directory" ||
+    tool.endsWith("__update_environment_directory") ||
+    tool.endsWith(":update_environment_directory")
+  ) {
+    return true;
+  }
+
+  if (tool === "codemode") {
+    const args =
+      record.arguments && typeof record.arguments === "object"
+        ? (record.arguments as Record<string, unknown>)
+        : null;
+    const code = args && typeof args.code === "string" ? args.code : "";
+    if (!code.includes("update_environment_directory")) {
+      return false;
+    }
+    let serializedResult = "";
+    if (typeof record.result === "string") {
+      serializedResult = record.result;
+    } else if (record.result !== undefined && record.result !== null) {
+      try {
+        serializedResult = JSON.stringify(record.result) ?? "";
+      } catch {
+        serializedResult = String(record.result);
+      }
+    }
+    return serializedResult.includes("Environment directory updated to ");
+  }
+
+  return false;
 }
 
 function inputBlocksContainMarker(
@@ -1082,6 +1181,53 @@ export function reduceCallEvents(
             }
             break;
           }
+        }
+
+        if (
+          state.rootRequestId != null &&
+          !retryOfRequestId &&
+          !hasMarker &&
+          event.data.initiator === "system" &&
+          event.data.systemMessageKind === "environment-directory-updated" &&
+          !event.data.senderThreadId &&
+          (state.pendingEnvSwitchContinuationTurnId != null ||
+            state.completedTurnIds.length > 0 ||
+            state.turnId != null)
+        ) {
+          const latestOwnedRequestId = Object.keys(state.requestGraph).pop() ?? state.rootRequestId;
+          const parentReqId =
+            latestOwnedRequestId && latestOwnedRequestId !== requestId
+              ? latestOwnedRequestId
+              : state.rootRequestId;
+          if (
+            !(requestId in state.requestGraph) &&
+            parentReqId &&
+            requestId !== parentReqId
+          ) {
+            state.requestGraph[requestId] = parentReqId;
+          }
+          addUnique(state.envSwitchContinuationRequestIds, requestId);
+          state.pendingEnvSwitchContinuationTurnId = null;
+          state.finalResultTurnId = null;
+          state.finalResultText = null;
+          if (execution) {
+            state.latestExecution = {
+              model: execution.model,
+              reasoningLevel: execution.reasoningLevel,
+              serviceTier: execution.serviceTier,
+              permissionMode: execution.permissionMode,
+              source: execution.source,
+              requestId,
+            };
+          }
+          if (
+            event.data.systemMessageSubject &&
+            event.data.systemMessageSubject.kind === "directory" &&
+            typeof event.data.systemMessageSubject.path === "string"
+          ) {
+            state.lastEnvSwitchTargetPath = event.data.systemMessageSubject.path;
+          }
+          break;
         }
 
         if (!state.rootRequestId && hasMarker) {
@@ -1207,6 +1353,9 @@ export function reduceCallEvents(
             const list = state.agentMessagesByTurn[turnId] ?? [];
             list.push(event.data.item.text);
             state.agentMessagesByTurn[turnId] = list;
+          }
+          if (isSuccessfulEnvDirectoryUpdateToolCall(event.data.item)) {
+            addUnique(state.envSwitchRequestedTurnIds, turnId);
           }
         }
         break;
@@ -1353,6 +1502,14 @@ export function reduceCallEvents(
           }
           if (event.data.status === "completed") {
             addUnique(state.completedTurnIds, turnId);
+            if (state.envSwitchRequestedTurnIds.includes(turnId)) {
+              state.pendingEnvSwitchContinuationTurnId = turnId;
+            } else if (
+              state.pendingEnvSwitchContinuationTurnId != null &&
+              turnId !== state.pendingEnvSwitchContinuationTurnId
+            ) {
+              state.pendingEnvSwitchContinuationTurnId = null;
+            }
             const messages = state.agentMessagesByTurn[turnId] ?? [];
             const finalText = messages.length > 0 ? messages[messages.length - 1]! : null;
             if (state.finalResultTurnId && state.finalResultTurnId !== turnId) {

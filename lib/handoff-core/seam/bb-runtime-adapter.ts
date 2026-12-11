@@ -128,6 +128,7 @@ export interface BbRuntimeAdapterDeps {
   stopConfirmTimeoutMs?: number;
   retryDecisionWaitMs?: number;
   retryDecisionGraceMs?: number;
+  envSwitchContinuationWaitMs?: number;
   subscribeThreadSettled?: (
     threadId: string,
     listener: (outcome?: string) => void,
@@ -1833,6 +1834,7 @@ export function createBbRuntimeAdapter(
     const pollMs = deps.pollIntervalMs ?? 250;
     const retryWaitMs = deps.retryDecisionWaitMs ?? 60_000;
     const retryGraceMs = deps.retryDecisionGraceMs ?? 1_500;
+    const envSwitchWaitMs = deps.envSwitchContinuationWaitMs ?? 15_000;
     const abortSignal = runInput.execution?.abortController?.signal;
 
     let state = input.initialState;
@@ -1841,6 +1843,11 @@ export function createBbRuntimeAdapter(
     let retryWaitStartedAtMs: number | null = null;
     let retryGraceStartedAtMs: number | null = null;
     let lastEmittedCursorSeq = state.cursorSeq;
+    let lastPersistedPendingEnvSwitchTurnId: string | null = call.pendingEnvSwitchTurnId;
+    let lastObservedEnvironmentId: string = call.switchedEnvironmentId ?? call.environmentId;
+    let persistedSwitchedEnvironmentId: string | null = call.switchedEnvironmentId;
+    let envSwitchWaitStartedAtMs: number | null = null;
+    let confirmedEnvSwitchCount = 0;
 
     const hydrateHistoryFromZeroIfNeeded = async (
       page: Awaited<ReturnType<BbRuntimeSdk["threads"]["events"]["list"]>>,
@@ -1849,6 +1856,12 @@ export function createBbRuntimeAdapter(
       const needsHydration = page.some((ev) => {
         if (ev.type === "client/turn/requested" && ev.data.retryOfRequestId) {
           return !(ev.data.retryOfRequestId in state.requestGraph);
+        }
+        if (
+          ev.type === "client/turn/requested" &&
+          ev.data.systemMessageKind === "environment-directory-updated"
+        ) {
+          return !(ev.data.requestId in state.requestGraph);
         }
         if (
           (ev.type === "turn/completed" || ev.type === "item/completed") &&
@@ -1863,6 +1876,7 @@ export function createBbRuntimeAdapter(
       hydratedFromZero = true;
       let rebuilt = createInitialCallReducerState({
         marker: call.marker,
+        minSeq: input.initialState.minSeq,
         bbThreadId,
       });
       while (true) {
@@ -1909,6 +1923,29 @@ export function createBbRuntimeAdapter(
           }
         }
 
+        if (
+          state.envSwitchContinuationRequestIds.length >
+          prev.envSwitchContinuationRequestIds.length
+        ) {
+          envSwitchWaitStartedAtMs = null;
+          for (const requestId of state.envSwitchContinuationRequestIds) {
+            if (!prev.envSwitchContinuationRequestIds.includes(requestId)) {
+              writeHandoffLog(
+                "debug",
+                LOG_PREFIX,
+                "Linked BB environment-directory-updated continuation request",
+                {
+                  callId: call.callId,
+                  bbThreadId,
+                  requestId,
+                  targetPath: state.lastEnvSwitchTargetPath,
+                  continuationCount: state.envSwitchContinuationRequestIds.length,
+                },
+              );
+            }
+          }
+        }
+
         if (state.cursorSeq > lastEmittedCursorSeq) {
           lastEmittedCursorSeq = state.cursorSeq;
           writeHandoffLog("debug", LOG_PREFIX, "Advanced call event cursor", {
@@ -1920,13 +1957,21 @@ export function createBbRuntimeAdapter(
           });
         }
 
+        const pendingEnvSwitchChanged =
+          state.pendingEnvSwitchContinuationTurnId !== lastPersistedPendingEnvSwitchTurnId;
         updateRuntimeCall(deps.sqlite, call.callId, {
           cursorSeq: state.cursorSeq,
           rootRequestId: state.rootRequestId,
           turnId: state.turnId,
           providerThreadId: state.providerThreadId,
+          ...(pendingEnvSwitchChanged
+            ? { pendingEnvSwitchTurnId: state.pendingEnvSwitchContinuationTurnId }
+            : {}),
           now: new Date(nowFn()).toISOString(),
         });
+        if (pendingEnvSwitchChanged) {
+          lastPersistedPendingEnvSwitchTurnId = state.pendingEnvSwitchContinuationTurnId;
+        }
 
         projectActivityCallbacks(runInput, prev, state, input.providerId, nowFn());
 
@@ -1975,7 +2020,9 @@ export function createBbRuntimeAdapter(
       wakeSettledWaiter?.(pendingSettledOutcome);
     });
 
-    const waitNextPoll = async (): Promise<void> => {
+    const waitNextPoll = async (
+      waitForEventType: "turn/completed" | "client/turn/requested" = "turn/completed",
+    ): Promise<void> => {
       throwIfEngineStopped(deps);
       if (pendingSettledOutcome !== null) {
         const outcome = pendingSettledOutcome;
@@ -2015,7 +2062,7 @@ export function createBbRuntimeAdapter(
                 .wait({
                   threadId: bbThreadId,
                   afterSeq: String(state.cursorSeq),
-                  type: "turn/completed",
+                  type: waitForEventType,
                   waitMs: String(pollMs),
                 })
                 .then(() => "poll" as const)
@@ -2076,6 +2123,13 @@ export function createBbRuntimeAdapter(
         }
         await waitNextPoll();
         continue;
+      }
+
+      if (
+        state.activeTurnId !== null ||
+        state.envSwitchContinuationRequestIds.length > confirmedEnvSwitchCount
+      ) {
+        envSwitchWaitStartedAtMs = null;
       }
 
       // 1. Check structural conflicts (ambiguous roots, retry cycles, competing completions)
@@ -2141,6 +2195,147 @@ export function createBbRuntimeAdapter(
           });
         }
 
+        // Check whether an environment-directory-updated continuation turn is pending or completed
+        let liveThread: ThreadResponse | null = null;
+        let threadGetError: unknown = null;
+        try {
+          liveThread = (await deps.sdk.threads.get({ threadId: bbThreadId })) as ThreadResponse;
+        } catch (getErr) {
+          threadGetError = getErr;
+        }
+
+        const pendingByTool =
+          state.pendingEnvSwitchContinuationTurnId === state.finalResultTurnId;
+        if (threadGetError !== null && pendingByTool) {
+          throwIfEngineStopped(deps);
+          const details = readHttpErrorDetails(threadGetError);
+          if (details.httpStatus === 404) {
+            return failWithBbFailure(
+              {
+                op: "thread_get",
+                httpStatus: 404,
+                providerCode: details.code ?? "thread_not_found",
+                message: `BB child thread "${bbThreadId}" was deleted or not found`,
+              },
+              threadGetError,
+            );
+          }
+        }
+
+        if (
+          state.envSwitchContinuationRequestIds.length > 0 &&
+          liveThread?.environmentId &&
+          liveThread.environmentId !== call.environmentId &&
+          persistedSwitchedEnvironmentId !== liveThread.environmentId
+        ) {
+          updateRuntimeCall(deps.sqlite, call.callId, {
+            switchedEnvironmentId: liveThread.environmentId,
+            now: new Date(nowFn()).toISOString(),
+          });
+          persistedSwitchedEnvironmentId = liveThread.environmentId;
+          lastObservedEnvironmentId = liveThread.environmentId;
+          confirmedEnvSwitchCount = state.envSwitchContinuationRequestIds.length;
+          writeHandoffLog("info", LOG_PREFIX, "Recorded switched child thread environment", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId,
+            originalEnvironmentId: call.environmentId,
+            switchedEnvironmentId: liveThread.environmentId,
+          });
+        } else if (
+          liveThread &&
+          state.envSwitchContinuationRequestIds.length > confirmedEnvSwitchCount
+        ) {
+          if (liveThread.environmentId) {
+            if (
+              liveThread.environmentId === call.environmentId &&
+              persistedSwitchedEnvironmentId !== null
+            ) {
+              updateRuntimeCall(deps.sqlite, call.callId, {
+                switchedEnvironmentId: null,
+                now: new Date(nowFn()).toISOString(),
+              });
+              persistedSwitchedEnvironmentId = null;
+            }
+            lastObservedEnvironmentId = liveThread.environmentId;
+          }
+          confirmedEnvSwitchCount = state.envSwitchContinuationRequestIds.length;
+        }
+
+        const pendingByEnvChange =
+          liveThread?.environmentId != null &&
+          liveThread.environmentId !== lastObservedEnvironmentId &&
+          state.envSwitchContinuationRequestIds.length <= confirmedEnvSwitchCount;
+
+        if (pendingByTool || pendingByEnvChange) {
+          if (envSwitchWaitStartedAtMs === null) {
+            envSwitchWaitStartedAtMs = nowFn();
+            writeHandoffLog("debug", LOG_PREFIX, "Armed environment-directory continuation wait", {
+              callId: call.callId,
+              bbThreadId,
+              turnId: state.finalResultTurnId,
+              reason: pendingByTool ? "tool_call" : "environment_id_changed",
+              expectedEnvironmentId: lastObservedEnvironmentId,
+              observedEnvironmentId: liveThread?.environmentId ?? null,
+              waitMs: envSwitchWaitMs,
+            });
+          }
+
+          const waitedMs = Math.max(0, nowFn() - envSwitchWaitStartedAtMs);
+          if (waitedMs < envSwitchWaitMs) {
+            await waitNextPoll("client/turn/requested");
+            continue;
+          }
+
+          const threadStillActive =
+            liveThread != null &&
+            (liveThread.status !== "idle" ||
+              liveThread.runtime.displayStatus !== "idle" ||
+              (liveThread.activeBackgroundAgentCount ?? 0) > 0);
+          let hasLiveQueue = false;
+          if (!threadStillActive) {
+            try {
+              const queuedNow = await deps.sdk.threads.queuedMessages.list({ threadId: bbThreadId });
+              hasLiveQueue = hasAnyLiveQueuedRow(queuedNow);
+            } catch {
+              // Transient queue lookup failure: treat as potentially live until settled
+              hasLiveQueue = true;
+            }
+          }
+          if (threadStillActive || hasLiveQueue) {
+            await waitNextPoll("client/turn/requested");
+            continue;
+          }
+
+          // Guard against TOCTOU race where a queued continuation flushed into events.list
+          // between this iteration's initial drain and the queue/status checks above.
+          try {
+            const trailingEvents = await deps.sdk.threads.events.list({
+              threadId: bbThreadId,
+              afterSeq: String(state.cursorSeq),
+              limit: "10",
+            });
+            if (trailingEvents.length > 0) {
+              continue;
+            }
+          } catch {
+            // Transient check failure: fall through to settled turn output
+          }
+
+          writeHandoffLog(
+            "warn",
+            LOG_PREFIX,
+            "Environment-directory continuation wait timed out; completing with settled turn output",
+            {
+              callId: call.callId,
+              taskId: call.taskId,
+              bbThreadId,
+              turnId: state.finalResultTurnId,
+              waitedMs,
+            },
+          );
+        }
+
         let resultText = state.finalResultText;
 
         // Guarded `threads.output` fallback ONLY when proven unchanged before & after reading
@@ -2204,6 +2399,7 @@ export function createBbRuntimeAdapter(
           turnId: state.finalResultTurnId,
           providerThreadId: state.providerThreadId,
           cursorSeq: state.cursorSeq,
+          pendingEnvSwitchTurnId: null,
           now: completedAt,
         });
         const parentForComplete =
@@ -2536,6 +2732,7 @@ export function createBbRuntimeAdapter(
         rootRequestId: existingInFlight.rootRequestId,
         turnId: existingInFlight.turnId,
         providerThreadId: existingInFlight.providerThreadId,
+        pendingEnvSwitchContinuationTurnId: existingInFlight.pendingEnvSwitchTurnId,
       });
 
       if (existingInFlight.stopRequested || existingInFlight.state === "stop_pending" || isAbortErrorLike(abortSignal)) {

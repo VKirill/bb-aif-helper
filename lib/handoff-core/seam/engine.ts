@@ -83,6 +83,7 @@ export interface HandoffCoreDeps {
   stopConfirmTimeoutMs?: number;
   retryDecisionWaitMs?: number;
   retryDecisionGraceMs?: number;
+  envSwitchContinuationWaitMs?: number;
   autoStart?: boolean;
   now?: () => number;
 }
@@ -158,6 +159,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
   }
 
   const nowFn = deps.now ?? Date.now;
+  const envSwitchWaitMs = deps.envSwitchContinuationWaitMs ?? 15_000;
   if (deps.pollIntervalMs !== undefined) {
     configureHandoffEnv({ POLL_INTERVAL_MS: deps.pollIntervalMs });
   }
@@ -263,6 +265,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     stopConfirmTimeoutMs: deps.stopConfirmTimeoutMs,
     retryDecisionWaitMs: deps.retryDecisionWaitMs,
     retryDecisionGraceMs: deps.retryDecisionGraceMs,
+    envSwitchContinuationWaitMs: deps.envSwitchContinuationWaitMs,
     subscribeThreadSettled,
     engineShutdownSignal: engineShutdownController.signal,
     now: nowFn,
@@ -447,10 +450,12 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           rootRequestId: call.rootRequestId,
           turnId: call.turnId,
           providerThreadId: call.providerThreadId,
+          pendingEnvSwitchContinuationTurnId: call.pendingEnvSwitchTurnId,
         });
 
         // Drain new events if any
         try {
+          let hydratedFromZero = call.cursorSeq === 0;
           let cursor = call.cursorSeq;
           for (let pageIdx = 0; pageIdx < 50; pageIdx += 1) {
             const page = await sdk.threads.events.list({
@@ -460,6 +465,74 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
               limit: "100",
             });
             if (page.length === 0) break;
+
+            const needsReplay =
+              !hydratedFromZero &&
+              page.some((ev) => {
+                if (ev.type === "client/turn/requested") {
+                  if (
+                    ev.data.retryOfRequestId &&
+                    !(ev.data.retryOfRequestId in reducerState.requestGraph)
+                  ) {
+                    return true;
+                  }
+                  if (
+                    ev.data.systemMessageKind === "environment-directory-updated" &&
+                    !(ev.data.requestId in reducerState.requestGraph)
+                  ) {
+                    return true;
+                  }
+                }
+                if (
+                  (ev.type === "turn/completed" || ev.type === "item/completed") &&
+                  ev.scope.kind === "turn"
+                ) {
+                  return !reducerState.acceptedTurnIds.includes(ev.scope.turnId);
+                }
+                return false;
+              });
+
+            if (needsReplay) {
+              hydratedFromZero = true;
+              writeHandoffLog(
+                "debug",
+                LOG_PREFIX,
+                "Replaying child thread events from seq 0 during reconcile",
+                {
+                  callId: call.callId,
+                  bbThreadId,
+                  previousCursorSeq: call.cursorSeq,
+                },
+              );
+              let rebuilt = createInitialCallReducerState({
+                marker: call.marker,
+                bbThreadId,
+              });
+              let replayCaughtUp = false;
+              for (let replayIdx = 0; replayIdx < 50; replayIdx += 1) {
+                const histPage = await sdk.threads.events.list({
+                  threadId: bbThreadId,
+                  afterSeq: String(rebuilt.cursorSeq),
+                  order: "asc",
+                  limit: "100",
+                });
+                if (histPage.length === 0) {
+                  replayCaughtUp = true;
+                  break;
+                }
+                const prevReplayCursor = rebuilt.cursorSeq;
+                rebuilt = reduceCallEvents(rebuilt, histPage);
+                if (histPage.length < 100 || rebuilt.cursorSeq <= prevReplayCursor) {
+                  replayCaughtUp = true;
+                  break;
+                }
+              }
+              reducerState = rebuilt;
+              cursor = reducerState.cursorSeq;
+              if (replayCaughtUp) break;
+              continue;
+            }
+
             reducerState = reduceCallEvents(reducerState, page);
             cursor = reducerState.cursorSeq;
             if (page.length < 100) break;
@@ -468,13 +541,15 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             reducerState.cursorSeq > call.cursorSeq ||
             reducerState.rootRequestId !== call.rootRequestId ||
             reducerState.turnId !== call.turnId ||
-            reducerState.providerThreadId !== call.providerThreadId
+            reducerState.providerThreadId !== call.providerThreadId ||
+            reducerState.pendingEnvSwitchContinuationTurnId !== call.pendingEnvSwitchTurnId
           ) {
             updateRuntimeCall(sqlite, call.callId, {
               cursorSeq: reducerState.cursorSeq,
               rootRequestId: reducerState.rootRequestId,
               turnId: reducerState.turnId,
               providerThreadId: reducerState.providerThreadId,
+              pendingEnvSwitchTurnId: reducerState.pendingEnvSwitchContinuationTurnId,
               now: nowIso,
             });
           }
@@ -489,12 +564,14 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         let threadProvisioningFailed = false;
         let threadError = false;
         let threadDeleted = false;
+        let threadEnvironmentId: string | null = null;
 
         try {
           const [thread, queuedRows] = await Promise.all([
             sdk.threads.get({ threadId: bbThreadId }),
             sdk.threads.queuedMessages.list({ threadId: bbThreadId }),
           ]);
+          threadEnvironmentId = thread.environmentId ?? null;
           if (thread.deletedAt != null) {
             threadDeleted = true;
           } else if (
@@ -579,12 +656,65 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
 
         // Orphaned call from crashed process that finished while server was offline
         if (reducerState.finalResultTurnId && reducerState.finalResultText !== null) {
+          const pendingByState =
+            reducerState.pendingEnvSwitchContinuationTurnId === reducerState.finalResultTurnId;
+          const pendingByEnvChange =
+            threadEnvironmentId != null &&
+            threadEnvironmentId !== call.environmentId &&
+            call.switchedEnvironmentId !== threadEnvironmentId &&
+            reducerState.envSwitchContinuationRequestIds.length === 0;
+
+          if (pendingByState || pendingByEnvChange) {
+            const updatedMs = Date.parse(call.updatedAt);
+            const ageMs = Number.isFinite(updatedMs) ? Math.max(0, nowFn() - updatedMs) : 0;
+            if (ageMs < envSwitchWaitMs) {
+              writeHandoffLog(
+                "debug",
+                LOG_PREFIX,
+                "Holding orphaned call barrier during environment-directory continuation gap",
+                {
+                  callId: call.callId,
+                  taskId: call.taskId,
+                  bbThreadId,
+                  pendingTurnId: reducerState.finalResultTurnId,
+                  ageMs,
+                  waitMs: envSwitchWaitMs,
+                },
+              );
+              holdTaskBarrier(call.taskId, call.stageAttemptId);
+              summary.heldBarriers += 1;
+              continue;
+            }
+            writeHandoffLog(
+              "warn",
+              LOG_PREFIX,
+              "Orphaned call continuation wait expired; completing with settled turn output",
+              {
+                callId: call.callId,
+                taskId: call.taskId,
+                bbThreadId,
+                turnId: reducerState.finalResultTurnId,
+                ageMs,
+                waitMs: envSwitchWaitMs,
+              },
+            );
+          }
+
+          const switchedEnvironmentId =
+            reducerState.envSwitchContinuationRequestIds.length > 0 &&
+            threadEnvironmentId &&
+            threadEnvironmentId !== call.environmentId
+              ? threadEnvironmentId
+              : call.switchedEnvironmentId;
+
           updateRuntimeCall(sqlite, call.callId, {
             state: "completed",
             resultText: reducerState.finalResultText,
             turnId: reducerState.finalResultTurnId,
             providerThreadId: reducerState.providerThreadId,
             cursorSeq: reducerState.cursorSeq,
+            pendingEnvSwitchTurnId: null,
+            ...(switchedEnvironmentId ? { switchedEnvironmentId } : {}),
             now: nowIso,
           });
           releaseOrphanedTaskBarrierIfIdle(call.taskId, {
@@ -597,6 +727,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             taskId: call.taskId,
             bbThreadId,
             turnId: reducerState.finalResultTurnId,
+            switchedEnvironmentId: switchedEnvironmentId ?? null,
           });
           continue;
         }
