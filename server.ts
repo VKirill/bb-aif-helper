@@ -112,14 +112,20 @@ export function cardDirective(request: { target?: string; phase?: Phase; cardId?
 }
 const envListOutputSchema = z.looseObject({ variables: z.array(z.looseObject({ name: z.string() })) });
 const envValueOutputSchema = z.looseObject({ name: z.string(), value: z.string().nullable() });
+const projectFolderEntrySchema = z.looseObject({
+  id: z.string(),
+  projectId: z.string(),
+  hostId: z.string(),
+  path: z.string(),
+  name: z.string().optional(),
+  kind: z.string().optional(),
+  paths: z.array(z.looseObject({ hostId: z.string(), path: z.string() })).optional(),
+});
+const projectFoldersSectionsSchema = z.looseObject({
+  sections: z.array(projectFolderEntrySchema).default([]),
+});
 const projectFoldersListSchema = z.looseObject({
-  folders: z.array(z.looseObject({
-    id: z.string(),
-    projectId: z.string(),
-    hostId: z.string(),
-    path: z.string(),
-    name: z.string().optional(),
-  })).default([]),
+  folders: z.array(projectFolderEntrySchema).default([]),
 });
 
 export default async function plugin(bb: BbPluginApi) {
@@ -370,18 +376,60 @@ export default async function plugin(bb: BbPluginApi) {
     };
   };
   type WorkflowScopeInput = { threadId?: string; projectId?: string; environmentId?: string; hostId?: string; path?: string; folderId?: string };
-  async function resolveProjectFolderById(projectId: string, folderId: string): Promise<{ hostId: string; path: string; name?: string } | null> {
+  type ProjectFolderEntry = z.infer<typeof projectFolderEntrySchema>;
+  const projectFolderLocations = (folder: ProjectFolderEntry): { hostId: string; path: string }[] => {
+    const out: { hostId: string; path: string }[] = [];
+    if (folder.hostId && folder.path && !folder.path.startsWith('@group/')) {
+      out.push({ hostId: folder.hostId, path: folder.path });
+    }
+    for (const p of folder.paths ?? []) {
+      if (p.hostId && p.path && !p.path.startsWith('@group/')) {
+        out.push({ hostId: p.hostId, path: p.path });
+      }
+    }
+    return out;
+  };
+  async function listProjectFolders(projectId: string): Promise<ProjectFolderEntry[]> {
     try {
       const res = await bb.sdk.plugins.callRpc({
         pluginId: 'project-folders',
-        method: 'list',
-        input: null,
-        outputSchema: projectFoldersListSchema,
+        method: 'sections_list',
+        input: { projectId },
+        outputSchema: projectFoldersSectionsSchema,
         signal: AbortSignal.timeout(2000),
       });
-      const found = res.folders.find(f => f.id === folderId && f.projectId === projectId);
-      return found ? { hostId: found.hostId, path: found.path, name: found.name } : null;
-    } catch { return null; }
+      return res.sections.filter(f => f.projectId === projectId && f.kind !== 'group' && !f.path.startsWith('@group/'));
+    } catch {
+      try {
+        const res = await bb.sdk.plugins.callRpc({
+          pluginId: 'project-folders',
+          method: 'list',
+          input: null,
+          outputSchema: projectFoldersListSchema,
+          signal: AbortSignal.timeout(2000),
+        });
+        return res.folders.filter(f => f.projectId === projectId && f.kind !== 'group' && !f.path.startsWith('@group/'));
+      } catch { return []; }
+    }
+  }
+  async function resolveProjectFolderById(projectId: string, folderId: string, preferredHostId?: string | null): Promise<{ hostId: string; path: string; name?: string } | null> {
+    const folders = await listProjectFolders(projectId);
+    const found = folders.find(f => f.id === folderId);
+    if (!found) return null;
+    const locations = projectFolderLocations(found);
+    const chosen = (preferredHostId ? locations.find(l => l.hostId === preferredHostId) : null) ?? locations[0];
+    return chosen ? { hostId: chosen.hostId, path: chosen.path, name: found.name } : null;
+  }
+  async function resolveProjectFolderByPath(projectId: string, hostId: string, targetPath: string): Promise<{ matched: boolean; exactName: string | null }> {
+    const folders = await listProjectFolders(projectId);
+    if (folders.length === 0) return { matched: false, exactName: null };
+    const locations = folders.flatMap(projectFolderLocations);
+    if (!isAllowedWorkspacePath(hostId, targetPath, locations)) return { matched: false, exactName: null };
+    const targetNorm = normalizeScopePath(targetPath);
+    const exact = folders.find(f =>
+      projectFolderLocations(f).some(l => l.hostId === hostId && sameWorkspaceDir(normalizeScopePath(l.path), targetNorm)),
+    );
+    return { matched: true, exactName: exact?.name ?? null };
   }
   type WorkspaceRef = { hostId: string; path: string };
   const isAllowedWorkspacePath = (hostId: string, targetPath: string, sources: readonly { hostId: string; path: string }[]) => {
@@ -432,7 +480,7 @@ export default async function plugin(bb: BbPluginApi) {
           trustedWorkspace = true;
         }
       } else if (input.folderId) {
-        const folder = await resolveProjectFolderById(projectId, input.folderId);
+        const folder = await resolveProjectFolderById(projectId, input.folderId, hostId);
         if (folder) {
           hostId = folder.hostId;
           path = folder.path;
@@ -451,6 +499,13 @@ export default async function plugin(bb: BbPluginApi) {
     if (hostId && path) {
       if (trustedWorkspace || (sources && sources.length > 0 && isAllowedWorkspacePath(hostId, path, sources))) {
         workspace = { hostId, path };
+      } else {
+        const folderMatch = await resolveProjectFolderByPath(projectId, hostId, path);
+        if (folderMatch.matched) {
+          workspace = { hostId, path };
+          explicitSection = true;
+          if (!sectionName && folderMatch.exactName) sectionName = folderMatch.exactName;
+        }
       }
     } else if (project?.sources?.length) {
       const localSources = project.sources.filter(s => s.hostId && s.path && (!hostId || s.hostId === hostId));
@@ -578,7 +633,7 @@ export default async function plugin(bb: BbPluginApi) {
       path = env.path;
       environmentId = env.id;
     } else if (scopeInput.folderId) {
-      const folder = await resolveProjectFolderById(projectId, scopeInput.folderId);
+      const folder = await resolveProjectFolderById(projectId, scopeInput.folderId, hostId);
       if (folder) {
         hostId = folder.hostId;
         path = folder.path;
@@ -597,7 +652,10 @@ export default async function plugin(bb: BbPluginApi) {
       try { project = await bb.sdk.projects.get({ projectId }); } catch { project = null; }
       const sources = (project?.sources ?? []).filter(s => s.hostId && s.path);
       if (sources.length > 0 && !isAllowedWorkspacePath(hostId, path, sources)) {
-        throw new Error('Выбранная машина или папка не принадлежат проекту.');
+        const folderMatch = await resolveProjectFolderByPath(projectId, hostId, path);
+        if (!folderMatch.matched) {
+          throw new Error('Выбранная машина или папка не принадлежат проекту.');
+        }
       }
     }
     if (!hostId || !path) throw new Error('У проекта не найдена локальная рабочая папка.');

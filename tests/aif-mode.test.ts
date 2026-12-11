@@ -885,3 +885,143 @@ test('worktree classification detects git-worktree, aif-chat-worktree, and envir
     await h.harness.lifecycle.dispose();
   }
 });
+
+test('aifMode probes out-of-root project-folders sections via sections_list, supports multi-device paths, and rejects unrelated paths', async () => {
+  const probed: { hostId: string; root: string }[] = [];
+  const h = createFakePluginHost({
+    pluginId: 'aif-chat',
+    agentSkillIds: ['aif-chat', 'aif-scout'],
+    experimental_hostEntry: true,
+    sdk: {
+      projects: {
+        get: async () => ({
+          id: 'proj_biz',
+          kind: 'standard',
+          name: 'ИП Вечкасов К.',
+          gitRemoteUrl: null,
+          createdAt: 1,
+          updatedAt: 1,
+          sources: [{
+            id: 's1',
+            projectId: 'proj_biz',
+            hostId: 'h1',
+            path: '/workspace/business/ip-vechkasov',
+            type: 'local_path',
+            isDefault: true,
+            createdAt: 1,
+            updatedAt: 1,
+          }],
+        }),
+      },
+      providers: { list: async () => [] },
+      plugins: {
+        callRpc: async ({ pluginId, method, input }: any) => {
+          if (pluginId === 'project-folders' && method === 'sections_list') {
+            assert.deepEqual(input, { projectId: 'proj_biz' });
+            return {
+              sections: [
+                {
+                  id: 'fld_site',
+                  projectId: 'proj_biz',
+                  parentId: null,
+                  name: 'vechkasov.ru',
+                  hostId: 'h1',
+                  path: '/workspace/business/vechkasov.ru',
+                  kind: 'folder',
+                  paths: [
+                    { hostId: 'h1', path: '/workspace/business/vechkasov.ru' },
+                    { hostId: 'h2', path: '/alt/vechkasov.ru' },
+                  ],
+                },
+                {
+                  id: 'grp_brand',
+                  projectId: 'proj_biz',
+                  parentId: null,
+                  name: 'Личный бренд',
+                  hostId: 'h1',
+                  path: '@group/grp_brand',
+                  kind: 'group',
+                },
+              ],
+            };
+          }
+          throw new Error(`unexpected rpc ${pluginId}.${method}`);
+        },
+      },
+    },
+    experimental_callHostRpc: async ({ method, input, hostId }: any) => {
+      if (method === 'probeWorkspace') {
+        probed.push({ hostId, root: input.root });
+        return { exists: true, configured: false, isEmpty: false, hasGit: true, hasGitHead: true };
+      }
+      if (method === 'delegation') {
+        return {
+          choice: { mode: 'self' },
+          research: { mode: 'self' },
+          research2: { mode: 'self' },
+          research3: { mode: 'self' },
+          verify: { mode: 'self' },
+          review: { mode: 'self' },
+          configured: false,
+          foreign: null,
+          error: null,
+        };
+      }
+      throw new Error(`unexpected host rpc ${method}`);
+    },
+  });
+  await plugin(h.bb);
+  try {
+    const rpc = h.harness.behavior.callRpc.bind(h.harness.behavior);
+
+    // 1. Out-of-root section passed via project-checkout path is validated against project-folders and probed.
+    const mode = await rpc('setAifMode', {
+      projectId: 'proj_biz',
+      hostId: 'h1',
+      path: '/workspace/business/vechkasov.ru',
+      on: true,
+    }) as any;
+    assert.equal(mode.on, true);
+    assert.equal(mode.configured, false);
+    assert.deepEqual(mode.workspace, { exists: true, configured: false, isEmpty: false, hasGit: true, hasGitHead: true });
+    assert.deepEqual(probed, [{ hostId: 'h1', root: '/workspace/business/vechkasov.ru' }]);
+
+    const wf = await rpc('workflowMode', {
+      projectId: 'proj_biz',
+      hostId: 'h1',
+      path: '/workspace/business/vechkasov.ru',
+    }) as any;
+    assert.equal(wf.scopeLevel, 'section');
+    assert.equal(wf.scopeLabel, 'vechkasov.ru');
+
+    // Delegation RPC for that out-of-root section also succeeds instead of throwing.
+    const del = await rpc('delegation', {
+      projectId: 'proj_biz',
+      hostId: 'h1',
+      path: '/workspace/business/vechkasov.ru',
+    }) as any;
+    assert.equal(del.configured, false);
+
+    // 2. Multi-device section lookup via folderId + hostId uses the matching device copy.
+    const altMode = await rpc('aifMode', {
+      projectId: 'proj_biz',
+      hostId: 'h2',
+      folderId: 'fld_site',
+    }) as any;
+    assert.equal(altMode.configured, false);
+    assert.deepEqual(probed[probed.length - 1], { hostId: 'h2', root: '/alt/vechkasov.ru' });
+
+    // 3. Arbitrary unrelated path outside both project.sources and project-folders is NOT probed.
+    const probedBefore = probed.length;
+    const rogue = await rpc('aifMode', {
+      projectId: 'proj_biz',
+      hostId: 'h1',
+      path: '/workspace/unrelated/secret',
+    }) as any;
+    assert.equal(rogue.configured, null);
+    assert.equal(rogue.workspace, undefined);
+    assert.equal(probed.length, probedBefore);
+  } finally {
+    await h.harness.lifecycle.dispose();
+  }
+});
