@@ -242,8 +242,21 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     sqlite,
     resolveStageSelection: deps.resolveStageSelection,
     resolveTaskThreadContext: (taskId) => threadBridge.resolveTaskThreadContext(taskId),
-    syncTaskEnvironmentId: (parentThreadId, environmentId) => {
-      threadBridge.syncEnvironmentId(parentThreadId, environmentId);
+    syncTaskEnvironmentId: (parentThreadId, environmentId, options) => {
+      threadBridge.syncEnvironmentId(parentThreadId, environmentId, options);
+    },
+    onCallStateChanged: (parentThreadId) => {
+      deps.invalidateThread?.(parentThreadId);
+    },
+    onManualChildStop: (taskId) => {
+      const nowIso = new Date(nowFn()).toISOString();
+      getDb()
+        .update(tasks)
+        .set({ paused: true, updatedAt: nowIso })
+        .where(eq(tasks.id, taskId))
+        .run();
+      const pid = threadBridge.getParentThreadId(taskId);
+      if (pid) deps.invalidateThread?.(pid);
     },
     resolveSkillFile: deps.resolveSkillFile,
     pollIntervalMs: deps.pollIntervalMs,
@@ -339,6 +352,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             bindCallThreadId(sqlite, call.callId, locatedId, nowIso);
             call = getRuntimeCallById(sqlite, call.callId) ?? call;
             summary.reboundDispatchUnknown += 1;
+            if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
             writeHandoffLog("info", LOG_PREFIX, "Rebound dispatch_unknown call to existing child thread", {
               callId: call.callId,
               taskId: call.taskId,
@@ -387,6 +401,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
               ? call.stageAttemptId
               : null,
           });
+          if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
           summary.failedDispatchUnknown += 1;
           writeHandoffLog("warn", LOG_PREFIX, "Marked unlocated dispatch_unknown call as failed for retry", {
             callId: call.callId,
@@ -550,6 +565,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                 ? call.stageAttemptId
                 : null,
             });
+            if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
             summary.settledOrphaned += 1;
             continue;
           }
@@ -574,6 +590,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           releaseOrphanedTaskBarrierIfIdle(call.taskId, {
             preserveStageAttemptId: call.stageAttemptId,
           });
+          if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
           summary.settledOrphaned += 1;
           writeHandoffLog("info", LOG_PREFIX, "Recovered completed orphaned runtime call", {
             callId: call.callId,
@@ -606,6 +623,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
               .run();
           }
           await threadBridge.finalizeStopForTask(call.taskId);
+          if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
           summary.confirmedStops += 1;
           writeHandoffLog("info", LOG_PREFIX, "Paused task after manual-stop of orphaned child thread", {
             callId: call.callId,
@@ -659,6 +677,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
               ? call.stageAttemptId
               : null,
           });
+          if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
           summary.settledOrphaned += 1;
           continue;
         }

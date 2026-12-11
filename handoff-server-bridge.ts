@@ -45,6 +45,7 @@ import { looksLikeFullPlanUpdate } from './lib/handoff-core/shared/attachments.t
 import { resolveTaskPermissions } from './lib/handoff-core/shared/stateMachine.ts';
 
 export const ACTIVE_PIPELINE_STATUSES = [
+  'backlog',
   'planning',
   'improve',
   'plan_ready',
@@ -52,6 +53,7 @@ export const ACTIVE_PIPELINE_STATUSES = [
   'verify',
   'review',
   'blocked_external',
+  'done',
 ] as const;
 
 export const DELEGATION_TO_HANDOFF_ROLE: Partial<Record<DelegationRole, HandoffRoleKey>> = {
@@ -293,29 +295,47 @@ const LINKED_STATUS_RU: Record<HandoffUiStatus, string> = {
 export function buildHandoffLinkedRunView(
   db: Database.Database,
   linkRow: HandoffThreadLinkRow,
-  handoffBridgeView?: Pick<HandoffThreadBridgeView, 'mode'> | null,
+  handoffBridgeView?: Pick<HandoffThreadBridgeView, 'mode' | 'errorText'> | null,
+  livePlanText?: string | null,
 ): HandoffLinkedRunView | null {
   const task = findTaskById(linkRow.task_id);
   if (!task) return null;
   const stopping = handoffBridgeView?.mode === 'stopping';
   const uiStatus: HandoffUiStatus = handoffBridgeView?.mode === 'stopped' ? 'stopped' : task.status;
-  const checklistProgress = countPlanChecklist(task.plan);
+  const checklistProgress = countPlanChecklist(livePlanText ?? task.plan);
   const manualReviewRequired = uiStatus === 'review' && Boolean(task.manualReviewRequired);
   const blockingCount = task.autoReviewState?.findings?.length ?? 0;
+  const commitStatus = task.autoQueueCommitStatus ?? null;
+  const commitInProgress = commitStatus === 'pending' || commitStatus === 'running';
+  const commitFailed = commitStatus === 'failed';
+  const paused = Boolean(task.paused) && uiStatus !== 'verified' && uiStatus !== 'stopped';
+  const modeError = handoffBridgeView?.mode === 'error' ? (handoffBridgeView.errorText ?? 'Ошибка Handoff') : null;
   const needsAttention =
     uiStatus === 'blocked_external' ||
     manualReviewRequired ||
-    (uiStatus === 'plan_ready' && !task.autoMode);
+    (uiStatus === 'plan_ready' && !task.autoMode) ||
+    (uiStatus === 'done' && !commitInProgress) ||
+    commitFailed ||
+    paused ||
+    Boolean(modeError);
 
   let attentionReason: string | null = null;
-  if (uiStatus === 'blocked_external') {
+  if (modeError) {
+    attentionReason = 'Ошибка запуска · нужно решение';
+  } else if (commitFailed) {
+    attentionReason = 'Ошибка коммита · нужно решение';
+  } else if (uiStatus === 'blocked_external') {
     attentionReason = 'Пауза · нужно решение';
+  } else if (paused) {
+    attentionReason = 'Цикл на паузе';
   } else if (manualReviewRequired) {
     attentionReason = blockingCount > 0
       ? `Ручное ревью · ${blockingCount} замеч.`
       : 'Ручное ревью · нужно решение';
   } else if (uiStatus === 'plan_ready' && !task.autoMode) {
     attentionReason = 'План готов к подтверждению';
+  } else if (uiStatus === 'done' && !commitInProgress) {
+    attentionReason = 'Ожидает подтверждения результата';
   }
 
   const canImportSummary =
@@ -349,6 +369,9 @@ export function buildHandoffLinkedRunView(
     importedAt,
     canImportSummary,
     updatedAt: task.updatedAt,
+    paused,
+    commitStatus,
+    modeError,
   });
 }
 
@@ -883,7 +906,22 @@ export function countPlanChecklist(planText: string | null | undefined): { compl
   if (!planText) return null;
   let total = 0;
   let completed = 0;
+  let fence: string | null = null;
   for (const line of planText.split('\n')) {
+    const trimmed = line.trimStart();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      if (!fence) {
+        fence = marker[0]!;
+        continue;
+      }
+      if (marker[0] === fence) {
+        fence = null;
+        continue;
+      }
+    }
+    if (fence) continue;
     const match = /^\s*[-*]\s+\[([ xX~!])\]\s+/.exec(line);
     if (!match) continue;
     total += 1;
@@ -912,6 +950,7 @@ function stageForBlockedStatus(
         return 'security-sidecar';
       case 'review-gate': return 'review-gate';
       case 'fast-fix': return 'fast-fix';
+      case 'commit': return 'commit';
       default: break;
     }
   }
@@ -922,12 +961,32 @@ function stageForBlockedStatus(
     case 'implementing': return 'implementer';
     case 'verify': return 'verifier';
     case 'review': return 'reviewer';
+    case 'done': return 'commit';
     default: return 'implementer';
   }
 }
 
 function workflowKindForFailedStage(stage: HandoffFailedStage): string {
-  return stage === 'security-sidecar' ? 'review-security' : stage;
+  if (stage === 'security-sidecar') return 'review-security';
+  if (stage === 'commit') return 'implementer';
+  return stage;
+}
+
+function callMatchesBlockedStatus(
+  blockedFromStatus: AifHandoffCoreStatus,
+  call: RuntimeCallRecord,
+): boolean {
+  const kind = call.workflowKind;
+  switch (blockedFromStatus) {
+    case 'planning': return kind === 'planner';
+    case 'improve': return kind === 'improver';
+    case 'plan_ready': return kind === 'plan-checker' || kind === 'fast-fix';
+    case 'implementing': return kind === 'implementer' || kind === 'implementer_checklist_sync';
+    case 'verify': return kind === 'verifier' || kind === 'verify-fix';
+    case 'review': return kind === 'reviewer' || kind === 'review-security' || kind === 'security-sidecar' || kind === 'review-gate' || kind === 'commit';
+    case 'done': return kind === 'commit';
+    default: return true;
+  }
 }
 
 function parseBranchIsolationKind(reason: string): HandoffErrorCategory | null {
@@ -1000,9 +1059,19 @@ export async function buildHandoffBlockInfo(input: {
 }): Promise<HandoffBlockInfo> {
   const { task, calls, effective, projectRoot, baseBranch } = input;
   const blockedFromStatus: AifHandoffCoreStatus = task.blockedFromStatus ?? 'implementing';
-  const failedCalls = calls.filter(c => c.state === 'failed');
-  const latestCall = failedCalls.at(-1) ?? calls.at(-1);
-  const failedStage = stageForBlockedStatus(blockedFromStatus, latestCall);
+  const failedCalls = calls.filter(c => c.state === 'failed' || c.state === 'uncertain');
+  const attemptFailed = task.stageAttemptId
+    ? failedCalls.filter(c => c.stageAttemptId === task.stageAttemptId)
+    : [];
+  const statusMatchedFailed = failedCalls.filter(c => callMatchesBlockedStatus(blockedFromStatus, c));
+  const latestCall =
+    attemptFailed.at(-1) ??
+    statusMatchedFailed.at(-1) ??
+    calls.filter(c => callMatchesBlockedStatus(blockedFromStatus, c)).at(-1);
+  const failedStage: HandoffFailedStage =
+    task.autoQueueCommitStatus === 'failed'
+      ? 'commit'
+      : stageForBlockedStatus(blockedFromStatus, latestCall);
   const stageResolution = resolveRoleForStage(
     effective,
     workflowKindForFailedStage(failedStage),
@@ -1042,6 +1111,19 @@ export async function buildHandoffBlockInfo(input: {
     errorCategory = 'rate_limit';
   } else if (parsedCallBlock) {
     errorCategory = mapCallBlockCategory(parsedCallBlock);
+  } else if (blockedReason.startsWith('Configured model was not found')) {
+    errorCategory = 'model_not_found';
+  } else if (blockedReason.startsWith('Runtime authentication failed')) {
+    errorCategory = 'auth';
+  } else if (blockedReason.startsWith('Runtime usage limit reached')) {
+    errorCategory = 'rate_limit';
+  } else if (blockedReason.startsWith('Runtime request timed out')) {
+    errorCategory = 'timeout';
+  } else if (
+    blockedReason.startsWith('Provider temporarily unavailable') ||
+    blockedReason.startsWith('Runtime request failed')
+  ) {
+    errorCategory = 'transport';
   }
 
   let dirtyFiles: DirtyFileEntry[] = [];
@@ -1165,13 +1247,13 @@ function mapCallsToWorkerChips(
     }).role;
     let state: HandoffWorkerChip['state'];
     if (call.state === 'prepared' || call.state === 'dispatch_unknown') state = 'reserved';
-    else if (call.state === 'running' || call.state === 'stop_pending' || call.state === 'uncertain') state = 'sent';
+    else if (call.state === 'running' || call.state === 'stop_pending') state = 'sent';
     else if (call.state === 'completed') state = 'completed';
     else if (call.state === 'cancelled') state = 'cancelled';
     else state = 'failed';
 
     let reason: string | null = null;
-    if (call.state === 'failed' && call.blockInfoJson) {
+    if ((call.state === 'failed' || call.state === 'uncertain') && call.blockInfoJson) {
       try {
         const parsed = JSON.parse(call.blockInfoJson) as { message?: unknown };
         if (typeof parsed.message === 'string') reason = parsed.message;
@@ -1214,7 +1296,11 @@ function mapCallsToWorkerChips(
         .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
       for (const child of children) {
         const meta = parseSubWorkerMeta(child.title, call.workflowKind, role);
-        const childFinished = !isParentActive || child.archivedAt !== null || child.status === 'error';
+        const childFinished =
+          !isParentActive ||
+          child.archivedAt !== null ||
+          child.status === 'error' ||
+          child.status === 'idle';
         const childState: HandoffWorkerChip['state'] = childFinished
           ? (child.status === 'error' ? 'failed' : 'completed')
           : 'sent';
@@ -1275,6 +1361,12 @@ export function getActiveRecoveryFixForTask(
 }
 
 export function computePermittedActionsForTask(task: HydratedTaskRow): HandoffPermittedAction[] {
+  const commitInProgress =
+    task.status === 'done' &&
+    (task.autoQueueCommitStatus === 'pending' || task.autoQueueCommitStatus === 'running');
+  if (commitInProgress) {
+    return [];
+  }
   const useHumanContext =
     task.status === 'review' && task.manualReviewRequired && task.executionOwner === 'human';
   const perms = resolveTaskPermissions(
@@ -1311,9 +1403,17 @@ export function computePermittedActionsForTask(task: HydratedTaskRow): HandoffPe
     'request_changes',
     'retry_from_blocked',
   ]);
-  return perms.permittedActions.filter((action): action is HandoffPermittedAction =>
-    allowed.has(action),
-  );
+  const actions: HandoffPermittedAction[] = [];
+  for (const action of perms.permittedActions) {
+    if (allowed.has(action)) actions.push(action as HandoffPermittedAction);
+  }
+  if (task.paused && task.status !== 'verified' && task.status !== 'blocked_external') {
+    actions.push('resume_paused');
+  }
+  if (task.status === 'blocked_external' && task.blockedFromStatus === 'verify') {
+    actions.push('request_verify_rework');
+  }
+  return actions;
 }
 
 export async function buildHandoffRunView(input: {
@@ -1322,9 +1422,10 @@ export async function buildHandoffRunView(input: {
   bridgeView: HandoffThreadBridgeView;
   effective: HandoffSettings;
   questionText: string | null;
+  livePlanText?: string | null;
   listChildThreads?: (parentThreadId: string) => Promise<SubWorkerThreadInfo[]>;
 }): Promise<HandoffRunView | null> {
-  const { db, threadId, bridgeView, effective, questionText, listChildThreads } = input;
+  const { db, threadId, bridgeView, effective, questionText, livePlanText, listChildThreads } = input;
 
   if (bridgeView.mode === 'off') return null;
 
@@ -1420,6 +1521,12 @@ export async function buildHandoffRunView(input: {
       recoveryFix: null,
       activeWorkers: [],
       completedSources: [],
+      paused: false,
+      verifyOnly: false,
+      planChecking: false,
+      grillingAwaitingReply: Boolean(questionText || bridgeView.grillingTurnHasQuestion),
+      commit: null,
+      recentError: bridgeView.errorText ?? null,
     });
   }
 
@@ -1453,7 +1560,16 @@ export async function buildHandoffRunView(input: {
     Boolean(task.reworkRequested),
     subWorkersByParent,
   );
-  const verifyFixAttempt = calls.filter(c => c.workflowKind === 'verify-fix').length;
+  let lastImplIndex = -1;
+  for (let i = calls.length - 1; i >= 0; i -= 1) {
+    if (calls[i]?.workflowKind === 'implementer') {
+      lastImplIndex = i;
+      break;
+    }
+  }
+  const verifyFixAttempt = calls
+    .slice(lastImplIndex + 1)
+    .filter(c => c.workflowKind === 'verify-fix').length;
   const uiStatus: HandoffUiStatus =
     bridgeView.mode === 'stopped' ? 'stopped' : task.status;
 
@@ -1471,12 +1587,16 @@ export async function buildHandoffRunView(input: {
   let manualReview: HandoffManualReviewInfo | null = null;
   if (uiStatus === 'review' && task.manualReviewRequired) {
     const autoState = task.autoReviewState;
+    const maxReviewIters = Math.max(1, task.maxReviewIterations ?? 3);
+    const findingsCount = autoState?.findings.length ?? 0;
     const handoffReason =
-      autoState?.iteration && autoState.iteration >= Math.max(1, task.maxReviewIterations ?? 3)
+      autoState?.iteration && autoState.iteration >= maxReviewIters
         ? 'max_iterations'
-        : task.reviewIterationCount > 0 && (autoState?.findings.length ?? 0) > 0
+        : task.reviewIterationCount > 0 && findingsCount > 0
           ? 'new_blockers_after_rework'
-          : null;
+          : findingsCount === 0
+            ? 'malformed_review_output_fallback'
+            : null;
     const timerState = syncManualReviewAutoReworkTimer(db, {
       taskId: task.id,
       parentThreadId: threadId,
@@ -1504,6 +1624,24 @@ export async function buildHandoffRunView(input: {
     clearManualReviewAutoReworkSchedule(db, task.id);
   }
 
+  const originThreadId = getOriginThreadIdForHandoff(db, threadId);
+  const verifyOnlyRow = db
+    .prepare('SELECT verify_only FROM aifh_thread_links WHERE handoff_thread_id = ? LIMIT 1')
+    .get(threadId) as { verify_only: number } | undefined;
+  const planChecking =
+    uiStatus === 'plan_ready' &&
+    activeWorkers.some(w => w.stage === 'plan-checker');
+  const commit = {
+    status: (task.autoQueueCommitStatus ?? 'idle') as HandoffRunView['commit'] extends infer C
+      ? C extends { status: infer S }
+        ? S
+        : never
+      : never,
+    sha: task.commitSha ?? null,
+    error: task.autoQueueCommitError ?? null,
+    defaultOnApprove: effective.git && effective.commitMode !== 'none',
+  };
+
   return cleanRpcObject({
     id: task.id,
     threadId,
@@ -1523,7 +1661,7 @@ export async function buildHandoffRunView(input: {
     runPostVerify: Boolean(task.runPostVerify),
     skipReview: Boolean(task.skipReview),
     exploreEnabled: bridgeView.explore,
-    checklistProgress: countPlanChecklist(task.plan),
+    checklistProgress: countPlanChecklist(livePlanText ?? task.plan),
     reviewIterationCount: task.reviewIterationCount ?? 0,
     maxReviewIterations: Math.max(1, task.maxReviewIterations ?? 3),
     verifyFixAttempt,
@@ -1537,7 +1675,13 @@ export async function buildHandoffRunView(input: {
     recoveryFix: getActiveRecoveryFixForTask(db, task.id),
     activeWorkers,
     completedSources,
-    ...(getOriginThreadIdForHandoff(db, threadId) ? { originThreadId: getOriginThreadIdForHandoff(db, threadId) } : {}),
+    ...(originThreadId ? { originThreadId } : {}),
+    paused: Boolean(task.paused),
+    verifyOnly: verifyOnlyRow?.verify_only === 1,
+    planChecking,
+    grillingAwaitingReply: false,
+    commit,
+    recentError: bridgeView.mode === 'error' ? (bridgeView.errorText ?? null) : null,
   });
 }
 

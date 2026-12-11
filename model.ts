@@ -238,6 +238,7 @@ export const handoffFailedStageSchema = z.enum([
   'security-sidecar',
   'review-gate',
   'fast-fix',
+  'commit',
 ]);
 export type HandoffFailedStage = z.infer<typeof handoffFailedStageSchema>;
 
@@ -335,6 +336,25 @@ export const handoffGrillingStallKindSchema = z.enum([
 ]);
 export type HandoffGrillingStallKind = z.infer<typeof handoffGrillingStallKindSchema>;
 
+export const handoffCommitStatusSchema = z.enum([
+  'idle',
+  'pending',
+  'running',
+  'committed',
+  'no_changes',
+  'not_applicable',
+  'failed',
+]);
+export type HandoffCommitStatus = z.infer<typeof handoffCommitStatusSchema>;
+
+export const handoffCommitInfoSchema = z.object({
+  status: handoffCommitStatusSchema,
+  sha: z.string().nullable(),
+  error: z.string().nullable(),
+  defaultOnApprove: z.boolean(),
+});
+export type HandoffCommitInfo = z.infer<typeof handoffCommitInfoSchema>;
+
 export const handoffPermittedActionSchema = z.enum([
   'start_ai',
   'accept_existing_plan',
@@ -346,6 +366,8 @@ export const handoffPermittedActionSchema = z.enum([
   'approve_done',
   'request_changes',
   'retry_from_blocked',
+  'resume_paused',
+  'request_verify_rework',
 ]);
 export type HandoffPermittedAction = z.infer<typeof handoffPermittedActionSchema>;
 
@@ -386,6 +408,12 @@ export const handoffRunViewSchema = z.object({
   activeWorkers: z.array(handoffWorkerChipSchema),
   completedSources: z.array(handoffWorkerChipSchema),
   originThreadId: z.string().nullable().optional(),
+  paused: z.boolean().optional(),
+  verifyOnly: z.boolean().optional(),
+  planChecking: z.boolean().optional(),
+  grillingAwaitingReply: z.boolean().optional(),
+  commit: handoffCommitInfoSchema.nullable().optional(),
+  recentError: z.string().nullable().optional(),
 });
 export type HandoffRunView = z.infer<typeof handoffRunViewSchema>;
 
@@ -412,6 +440,9 @@ export const handoffLinkedRunViewSchema = z.object({
   importedAt: z.string().nullable(),
   canImportSummary: z.boolean(),
   updatedAt: z.string(),
+  paused: z.boolean().optional(),
+  commitStatus: handoffCommitStatusSchema.nullable().optional(),
+  modeError: z.string().nullable().optional(),
 });
 export type HandoffLinkedRunView = z.infer<typeof handoffLinkedRunViewSchema>;
 

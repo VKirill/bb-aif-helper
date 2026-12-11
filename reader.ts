@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -244,12 +245,31 @@ export async function findSkillInstall(read: Reader, meta: Record<string, any> |
 }
 
 const FALLBACK_SKILL_DIRS = ['.claude/skills', '.agents/skills', '.codex/skills', '.gemini/skills'];
+const USER_HOME_SKILL_DIRS = [
+  '.agents/skills',
+  '.claude/skills',
+  '.codex/skills',
+  '.gemini/skills',
+  '.gemini/antigravity-cli/skills',
+];
 
-/** Locate an installed AI Factory SKILL.md inside the workspace checkout for cross-provider fallback. */
-export async function resolveSkillFile({ root, skill }: { root: string; skill: string }): Promise<{ path: string | null }> {
-  if (!/^aif(?:-[a-z0-9]+)*$/.test(skill)) return { path: null };
-  const checkout = await fs.realpath(root).catch(() => null);
-  if (!checkout) return { path: null };
+async function readSkillContent(filePath: string): Promise<string | null> {
+  try {
+    const st = await fs.stat(filePath);
+    if (!st.isFile() || st.size > MAX_FILE) return null;
+    return await fs.readFile(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+async function scanCheckoutForSkill(
+  baseDir: string,
+  skill: string,
+  inlineAlways: boolean,
+): Promise<{ path: string; content?: string | null } | null> {
+  const checkout = await fs.realpath(baseDir).catch(() => null);
+  if (!checkout) return null;
   const dirs = new Set<string>();
   try {
     const raw = JSON.parse(await fs.readFile(path.join(checkout, '.ai-factory.json'), 'utf8')) as { agents?: Array<{ skillsDir?: unknown }> };
@@ -264,11 +284,55 @@ export async function resolveSkillFile({ root, skill }: { root: string; skill: s
     const candidate = path.join(checkout, clean, skill, 'SKILL.md');
     try {
       const real = await fs.realpath(candidate);
+      if (!(await fs.stat(real)).isFile()) continue;
       const rel = path.relative(checkout, real);
-      if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) continue;
-      if ((await fs.stat(real)).isFile()) return { path: `${clean}/${skill}/SKILL.md` };
+      const insideCheckout = !(rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel));
+      if (insideCheckout && !inlineAlways) {
+        return { path: `${clean}/${skill}/SKILL.md` };
+      }
+      const content = await readSkillContent(real);
+      if (content) return { path: `${clean}/${skill}/SKILL.md`, content };
     } catch { /* missing */ }
   }
+  return null;
+}
+
+/**
+ * Locate an installed AI Factory SKILL.md for cross-provider fallback.
+ * Search order: workspace `root` -> `fallbackRoot` (e.g. live BB section checkout)
+ * -> user-home skill dirs -> global `ai-factory` package skills (with inline content).
+ */
+export async function resolveSkillFile(
+  { root, fallbackRoot, skill }: { root: string; fallbackRoot?: string; skill: string },
+): Promise<{ path: string | null; content?: string | null }> {
+  if (!/^aif(?:-[a-z0-9]+)*$/.test(skill)) return { path: null };
+
+  const fromRoot = await scanCheckoutForSkill(root, skill, false);
+  if (fromRoot) return fromRoot;
+
+  if (fallbackRoot && fallbackRoot !== root) {
+    const fromFallback = await scanCheckoutForSkill(fallbackRoot, skill, true);
+    if (fromFallback) return fromFallback;
+  }
+
+  const home = os.homedir();
+  if (home) {
+    for (const relDir of USER_HOME_SKILL_DIRS) {
+      const candidate = path.join(home, relDir, skill, 'SKILL.md');
+      const real = await fs.realpath(candidate).catch(() => null);
+      if (!real) continue;
+      const content = await readSkillContent(real);
+      if (content) return { path: `${relDir}/${skill}/SKILL.md`, content };
+    }
+  }
+
+  const pkg = await globalPackage().catch(() => ({ version: null, source: null }));
+  if (pkg.source) {
+    const pkgSkill = path.join(path.dirname(pkg.source), 'skills', skill, 'SKILL.md');
+    const content = await readSkillContent(pkgSkill);
+    if (content) return { path: `ai-factory/skills/${skill}/SKILL.md`, content };
+  }
+
   return { path: null };
 }
 

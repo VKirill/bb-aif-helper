@@ -488,6 +488,14 @@
   padding: 0;
   flex: none;
 }
+@media (pointer: coarse) {
+  [data-bb-plugin="aif-chat"] .aif-context-banner-action-icon,
+  [data-bb-plugin="aif-chat"] .aif-icon-touch {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+  }
+}
 [data-bb-plugin="aif-chat"] .aif-context-banner-error {
   color: var(--destructive);
   font-size: 11px;

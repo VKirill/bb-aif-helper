@@ -27,8 +27,8 @@ function forceTaskState(
   const { status, executionOwner, ...fields } = patch;
   const current = findTaskById(taskId);
   if (!current) throw new Error(`Task ${taskId} not found`);
-  if (Object.keys(fields).length > 0) {
-    setTaskFields(taskId, fields);
+  if (Object.keys(fields).length > 0 || status) {
+    setTaskFields(taskId, { ...fields, ...(status ? { stageAttemptId: null } : {}) });
   }
   if (status && status !== current.status) {
     const res = transitionTaskStatus({
@@ -71,7 +71,7 @@ function assertStrictJsonNoUndefined(value: unknown, pathLabel = '$result'): voi
 async function createTempWorkspace(): Promise<{ root: string; cleanup: () => Promise<void> }> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'aifh-settings-pause-'));
   await fs.mkdir(path.join(root, '.ai-factory', 'plans'), { recursive: true });
-  for (const skill of ['aif-plan', 'aif-implement', 'aif-verify', 'aif-review', 'aif-explore']) {
+  for (const skill of ['aif-plan', 'aif-implement', 'aif-verify', 'aif-review', 'aif-security-checklist', 'aif-explore']) {
     const dir = path.join(root, '.ai-factory', 'skill-context', skill);
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(path.join(dir, 'SKILL.md'), `# ${skill}\n\nStub skill context for test.\n`);

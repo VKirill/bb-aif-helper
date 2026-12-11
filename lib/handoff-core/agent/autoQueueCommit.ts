@@ -12,6 +12,7 @@ import {
 } from "@aif/shared";
 import { executeSubagentQuery } from "./subagentQuery.js";
 import { StageManualBlockError } from "./stageErrorHandler.js";
+import { notifyTaskBroadcast } from "./notifier.js";
 import { resolveGitOverride } from "../seam/settings-overlay.js";
 
 const log = logger("auto-queue-commit");
@@ -43,6 +44,7 @@ function recordCommitOutcome(
       ? `[${completedAt}] [auto-queue-commit] Commit verified: ${outcome.commitSha}`
       : `[${completedAt}] [auto-queue-commit] ${outcome.status}`,
   );
+  void notifyTaskBroadcast(taskId, "task:updated", {});
   log.info(
     { taskId, status: outcome.status, commitSha: outcome.commitSha },
     "Auto-queue commit gate completed",
@@ -59,6 +61,7 @@ function blockForCommitFailure(taskId: string, reason: string, err?: unknown): n
     updatedAt: failedAt,
   });
   appendTaskActivityLog(taskId, `[${failedAt}] [auto-queue-commit] Failed: ${reason}`);
+  void notifyTaskBroadcast(taskId, "task:updated", {});
   log.error({ taskId, err, reason }, "Auto-queue commit gate failed");
   throw new StageManualBlockError(reason);
 }
@@ -98,6 +101,10 @@ export async function ensureAutoQueueTaskCommit(input: {
     throw new StageManualBlockError(`Auto-queue commit failed: task ${input.taskId} not found.`);
   }
   if (task.executionOwner !== "ai") {
+    if (task.autoQueueCommitStatus === "pending" || task.autoQueueCommitStatus === "running") {
+      setTaskFields(task.id, { autoQueueCommitStatus: null, updatedAt: new Date().toISOString() });
+      void notifyTaskBroadcast(task.id, "task:updated", {});
+    }
     log.debug(
       { taskId: task.id, executionOwner: task.executionOwner },
       "Auto-queue commit skipped for human-owned task",
@@ -120,6 +127,9 @@ export async function ensureAutoQueueTaskCommit(input: {
     projectRoot: input.projectRoot,
   });
   if (gitOverride && !gitOverride.enabled) {
+    if (task.autoQueueCommitStatus === "pending" || task.autoQueueCommitStatus === "running") {
+      recordCommitOutcome(task.id, { status: "not_applicable", commitSha: null });
+    }
     return { status: "not_applicable", commitSha: null };
   }
   const uiAutoCommit = Boolean(gitOverride && gitOverride.enabled && gitOverride.commitMode !== "none");
@@ -143,16 +153,17 @@ export async function ensureAutoQueueTaskCommit(input: {
   }
 
   const currentSha = await getHeadCommitSha(executionRoot);
-  const baseSha = task.autoQueueCommitStatus == null ? currentSha : task.autoQueueCommitBaseSha;
-  if (task.autoQueueCommitStatus == null) {
+  const baseSha = task.autoQueueCommitBaseSha ?? currentSha;
+  if (task.autoQueueCommitStatus == null || task.autoQueueCommitBaseSha == null) {
     setTaskFields(task.id, {
-      autoQueueCommitStatus: "pending",
+      autoQueueCommitStatus: task.autoQueueCommitStatus ?? "pending",
       autoQueueCommitBaseSha: baseSha,
       commitSha: null,
       autoQueueCommitError: null,
       autoQueueCommitCompletedAt: null,
       updatedAt: new Date().toISOString(),
     });
+    void notifyTaskBroadcast(task.id, "task:updated", {});
   }
 
   const dirtyBefore = await describeDirtyWorkingTree(executionRoot);
@@ -182,6 +193,7 @@ export async function ensureAutoQueueTaskCommit(input: {
     autoQueueCommitError: null,
     updatedAt: new Date().toISOString(),
   });
+  void notifyTaskBroadcast(task.id, "task:updated", {});
 
   const shouldPush = gitOverride?.commitMode === "commit_and_push";
   const prompt = buildCommitPrompt(shouldPush);

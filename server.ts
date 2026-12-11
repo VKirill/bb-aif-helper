@@ -84,6 +84,7 @@ import {
   type RecoveryFixRow,
 } from './handoff-server-bridge.ts';
 import { ensureAutoQueueTaskCommit } from './lib/handoff-core/agent/autoQueueCommit.ts';
+import { setActiveStageAbortController } from './lib/handoff-core/agent/stageAbort.ts';
 import {
   clearTaskActiveRuntimeSelection,
   clearTaskRuntimeLimitSnapshot,
@@ -91,6 +92,7 @@ import {
   findTaskById,
   handoffTaskExecution,
   setTaskFields,
+  updateTaskStatus as updateHandoffTaskStatus,
 } from './lib/handoff-core/data/index.ts';
 import { applyTaskAction } from './lib/handoff-core/data/taskTransitions.ts';
 import { clearProjectConfigCache } from './lib/handoff-core/seam/host-config.ts';
@@ -259,9 +261,17 @@ export default async function plugin(bb: BbPluginApi) {
   const threadExplicitAifMention = new Set<string>();
   const pendingPlanLaunches = new Map<string, Omit<LaunchFromPlanInput, 'threadId'>>();
   const threadPendingPlanLaunch = new Set<string>();
-  bb.events.on('experimental_thread.events', async ({ thread }) => {
+  const grillingLastEventSeq = new Map<string, number>();
+  bb.events.on('experimental_thread.events', async ({ thread, sequence }) => {
     setBounded(threadSectionIds, thread.id, thread.sectionId ?? null);
     rememberWorktreeFromThread(thread);
+    if (handoffCore && thread.parentThreadId === null) {
+      const bridgeView = handoffCore.threadBridge.view(thread.id);
+      if (bridgeView.mode === 'grilling' && grillingLastEventSeq.get(thread.id) !== sequence) {
+        setBounded(grillingLastEventSeq, thread.id, sequence);
+        invalidateHandoffScope(thread.id);
+      }
+    }
   });
   const AIF_SYSTEM_INSTRUCTIONS = 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.\n\n' + aifModeInstructions() + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.';
   bb.experimental_hooks.on('message.dispatch', async ctx => {
@@ -941,6 +951,12 @@ export default async function plugin(bb: BbPluginApi) {
   async function suggested(threadId: string, fresh = false) {
     const empty: Suggestions = { sourceKey: '', fingerprint: '', threadState: 'unknown', items: [], gate: null, gateError: null, origin: 'reply' };
     if (!enabled) return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
+    if (handoffCore) {
+      const hv = handoffCore.threadBridge.view(threadId);
+      if (hv.mode !== 'off' && hv.mode !== 'stopped' && hv.taskStatus !== 'verified') {
+        return { view: empty, ids: [] as string[], hidden: [] as string[], snapshot: null, proposal: null };
+      }
+    }
     const { output } = await bb.sdk.threads.output({ threadId });
     const reply = analyzeReply(output ?? '');
     const ids = [...reply.ids];
@@ -1997,6 +2013,47 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
+  function resolveHandoffParentForWorker(workerThreadId: string): string | null {
+    try {
+      const row = db
+        .prepare('SELECT task_id FROM aifh_runtime_calls WHERE bb_thread_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(workerThreadId) as { task_id: string } | undefined;
+      if (row?.task_id && handoffCore) {
+        return handoffCore.threadBridge.getParentThreadId(row.task_id);
+      }
+    } catch { /* table may not be initialized yet */ }
+    return null;
+  }
+
+  function invalidateHandoffScope(
+    threadId: string | null | undefined,
+    extraProjectId?: string | null,
+    extraTags: string[] = [],
+  ): void {
+    const tags = new Set<string>(extraTags);
+    if (threadId) {
+      tags.add(threadTag(threadId));
+      const originThreadId = getOriginThreadIdForHandoff(db, threadId);
+      if (originThreadId) tags.add(threadTag(originThreadId));
+    }
+    if (extraProjectId) tags.add(projectTag(extraProjectId));
+    if (tags.size > 0) bb.rpc.experimental_invalidate([...tags]);
+  }
+
+  async function readLivePlanTextForTask(
+    task: ReturnType<typeof findTaskById>,
+    rootPath: string | null,
+    hostId: string | null,
+  ): Promise<string | null> {
+    if (!task || task.status !== 'implementing' || !task.planPath || !hostId) return null;
+    const projectRoot = task.worktreePath ?? rootPath;
+    if (!projectRoot) return null;
+    const res = await host
+      .call('hwaReadTextFile', { projectRoot, targetPath: task.planPath }, { hostId })
+      .catch(() => null);
+    return res?.ok && typeof res.value === 'string' && res.value.trim() ? res.value : null;
+  }
+
   handoffCore = startHandoffCore({
     sqlite: db,
     bb: bb as unknown as Parameters<typeof startHandoffCore>[0]['bb'],
@@ -2010,25 +2067,24 @@ export default async function plugin(bb: BbPluginApi) {
           getOriginThreadIdForTask(db, event.taskId);
         const task = findTaskById(event.taskId);
         const binding = task ? getProjectBinding(task.projectId) : null;
-        bb.rpc.experimental_invalidate([
-          ...(parentThreadId ? [threadTag(parentThreadId)] : []),
-          ...(originThreadId && originThreadId !== parentThreadId ? [threadTag(originThreadId)] : []),
-          ...(binding?.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
-        ]);
+        invalidateHandoffScope(
+          parentThreadId,
+          binding?.bbProjectId ?? null,
+          originThreadId ? [threadTag(originThreadId)] : [],
+        );
         if (parentThreadId && task && task.status === 'review' && task.manualReviewRequired && !task.paused) {
           void syncManualReviewTimerForTask(task.id, parentThreadId, task.updatedAt).catch(() => undefined);
         }
       } else if (event.kind === 'project') {
         const binding = getProjectBinding(event.projectId);
         if (binding?.bbProjectId) bb.rpc.experimental_invalidate([projectTag(binding.bbProjectId)]);
+      } else if (event.kind === 'runtime_limit' && handoffCore) {
+        const activeParents = handoffCore.threadBridge.listActiveParentThreadIds();
+        for (const pid of activeParents) invalidateHandoffScope(pid);
       }
     },
     invalidateThread: (threadId) => {
-      const originThreadId = getOriginThreadIdForHandoff(db, threadId);
-      bb.rpc.experimental_invalidate([
-        threadTag(threadId),
-        ...(originThreadId && originThreadId !== threadId ? [threadTag(originThreadId)] : []),
-      ]);
+      invalidateHandoffScope(threadId);
     },
     resolveIntakeSettings: async (threadId) => {
       const bundle = await readHandoffSettingsBundle({ threadId, scope: 'task' }).catch(() => null);
@@ -2136,9 +2192,13 @@ export default async function plugin(bb: BbPluginApi) {
         commitMode: effective.commitMode,
       };
     },
-    resolveSkillFile: async ({ hostId, root, skill }) => {
-      const res = await host.call('resolveSkillFile', { root, skill }, { hostId }).catch(() => null);
-      return res?.path ? { path: res.path } : null;
+    resolveSkillFile: async ({ hostId, root, fallbackRoot, skill }) => {
+      const res = await host
+        .call('resolveSkillFile', { root, ...(fallbackRoot ? { fallbackRoot } : {}), skill }, { hostId })
+        .catch(() => null);
+      return res?.path
+        ? { path: res.path, ...(res.content ? { content: res.content } : {}) }
+        : null;
     },
     resolveStageSelection: async (stageCtx) => {
       const task = findTaskById(stageCtx.taskId);
@@ -2283,16 +2343,19 @@ export default async function plugin(bb: BbPluginApi) {
     let questionText: string | null = null;
     if (bridgeView.mode === 'grilling') {
       const interactions = await bb.sdk.threads.interactions.list({ threadId }).catch(() => []);
-      if (interactions.length > 0) {
+      if (interactions.length > 0 || bridgeView.grillingTurnHasQuestion) {
         questionText = 'Ожидается ответ на вопрос в чате.';
       }
     }
+    const taskForPlan = bridgeView.taskId ? findTaskById(bridgeView.taskId) : undefined;
+    const livePlanText = await readLivePlanTextForTask(taskForPlan, bridgeView.rootPath, bridgeView.hostId);
     return buildHandoffRunView({
       db,
       threadId,
       bridgeView,
       effective: bundle.effective,
       questionText,
+      livePlanText,
       listChildThreads: async (parentThreadId) => {
         const [open, archived] = await Promise.all([
           listAllThreads({ parentThreadId, archived: false, includeHidden: true }, { label: 'handoff-open' }).catch(() => []),
@@ -2766,7 +2829,9 @@ export default async function plugin(bb: BbPluginApi) {
       if (!row) return null;
       await handoffCore.threadBridge.refresh(row.handoff_thread_id).catch(() => undefined);
       const handoffBridgeView = handoffCore.threadBridge.view(row.handoff_thread_id);
-      const view = buildHandoffLinkedRunView(db, row, handoffBridgeView);
+      const taskForPlan = findTaskById(row.task_id);
+      const livePlanText = await readLivePlanTextForTask(taskForPlan, handoffBridgeView.rootPath, handoffBridgeView.hostId);
+      const view = buildHandoffLinkedRunView(db, row, handoffBridgeView, livePlanText);
       return view ? cleanRpcObject(view) : null;
     },
     handoffImportSummary: input => serial(`handoff-import:${input.threadId}`, async () => {
@@ -2816,6 +2881,59 @@ export default async function plugin(bb: BbPluginApi) {
       }
       const binding = getProjectBinding(task.projectId);
       const projectRoot = task.worktreePath ?? binding?.rootPath ?? null;
+
+      if (input.event === 'resume_paused') {
+        if (!task.paused) {
+          throw new Error('Задача уже не на паузе.');
+        }
+        setTaskFields(task.id, { paused: false, updatedAt: new Date().toISOString() });
+        writeHandoffLog('info', '[handoff:rpc]', 'Resumed paused handoff task', {
+          threadId: input.threadId,
+          taskId: task.id,
+          status: task.status,
+        });
+        await handoffCore.wake('task_event:resume_paused');
+        const updatedView = await getHandoffStatusView(input.threadId);
+        if (!updatedView) throw new Error('Не удалось собрать состояние задачи после возобновления.');
+        invalidateHandoffScope(input.threadId, binding?.bbProjectId ?? null);
+        return cleanRpcObject(updatedView);
+      }
+
+      if (input.event === 'request_verify_rework') {
+        if (task.status !== 'blocked_external' || task.blockedFromStatus !== 'verify') {
+          throw new Error('Возврат на доработку кодеру доступен только после остановки на этапе Verify.');
+        }
+        clearTaskRuntimeLimitSnapshot(task.id);
+        clearManualReviewAutoReworkSchedule(db, task.id);
+        updateHandoffTaskStatus(
+          task.id,
+          'implementing',
+          {
+            reworkRequested: true,
+            paused: false,
+            manualReviewRequired: false,
+            blockedReason: null,
+            blockedFromStatus: null,
+            retryAfter: null,
+            autoQueueCommitStatus: null,
+            autoQueueCommitBaseSha: null,
+            commitSha: null,
+            autoQueueCommitError: null,
+            autoQueueCommitCompletedAt: null,
+          },
+          { kind: 'anonymous', id: null, displayNameSnapshot: 'Owner' },
+        );
+        writeHandoffLog('info', '[handoff:rpc]', 'Sent verify-blocked task to coder rework', {
+          threadId: input.threadId,
+          taskId: task.id,
+        });
+        await handoffCore.wake('task_event:request_verify_rework');
+        const updatedView = await getHandoffStatusView(input.threadId);
+        if (!updatedView) throw new Error('Не удалось собрать состояние задачи после возврата кодеру.');
+        invalidateHandoffScope(input.threadId, binding?.bbProjectId ?? null);
+        return cleanRpcObject(updatedView);
+      }
+
       const useHumanReviewContext =
         (input.event === 'complete_review' || input.event === 'request_review_changes') &&
         task.status === 'review' &&
@@ -2859,8 +2977,61 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       if (input.event === 'approve_done' && input.commitOnApprove && projectRoot) {
-        setTaskFields(task.id, { autoQueueCommitStatus: 'pending', updatedAt: new Date().toISOString() });
-        await ensureAutoQueueTaskCommit({ taskId: task.id, projectRoot });
+        if (task.autoQueueCommitStatus === 'pending' || task.autoQueueCommitStatus === 'running') {
+          throw new Error('Коммит уже создаётся в фоне.');
+        }
+        setTaskFields(task.id, {
+          autoQueueCommitStatus: 'running',
+          autoQueueCommitError: null,
+          updatedAt: new Date().toISOString(),
+        });
+        invalidateHandoffScope(input.threadId, binding?.bbProjectId ?? null);
+
+        // Run commit-then-approve asynchronously so the card immediately switches to "Создаётся коммит…"
+        // and survives browser refreshes without blocking the RPC call.
+        void (async () => {
+          const commitAbort = new AbortController();
+          setActiveStageAbortController(task.id, commitAbort);
+          try {
+            await ensureAutoQueueTaskCommit({ taskId: task.id, projectRoot });
+            const latest = findTaskById(task.id);
+            if (!latest || latest.status !== 'done') return;
+            const bgTransition = applyTaskAction({
+              taskId: task.id,
+              event: 'approve_done',
+              expectedStatus: 'done',
+              ...actionContext,
+            });
+            if (bgTransition.ok) {
+              if (binding?.hostId && binding.rootPath) {
+                await flushPendingDelegationSyncForCheckout(binding.hostId, binding.rootPath).catch(() => undefined);
+              }
+              await handoffCore.wake('task_event:approve_done_committed').catch(() => undefined);
+            }
+          } catch (commitErr) {
+            const msg = commitErr instanceof Error ? commitErr.message : String(commitErr);
+            const afterFail = findTaskById(task.id);
+            if (afterFail && afterFail.autoQueueCommitStatus !== 'failed') {
+              setTaskFields(task.id, {
+                autoQueueCommitStatus: 'failed',
+                autoQueueCommitError: msg,
+                updatedAt: new Date().toISOString(),
+              });
+            }
+            writeHandoffLog('warn', '[handoff:rpc]', 'Background approve_done commit failed', {
+              threadId: input.threadId,
+              taskId: task.id,
+              error: msg,
+            });
+          } finally {
+            setActiveStageAbortController(task.id, null);
+            invalidateHandoffScope(input.threadId, binding?.bbProjectId ?? null);
+          }
+        })();
+
+        const immediateView = await getHandoffStatusView(input.threadId);
+        if (!immediateView) throw new Error('Не удалось собрать состояние задачи после запуска коммита.');
+        return cleanRpcObject(immediateView);
       }
       const transition = applyTaskAction({
         taskId: task.id,
@@ -2895,7 +3066,22 @@ export default async function plugin(bb: BbPluginApi) {
         input.event === 'request_review_changes'
       ) {
         clearManualReviewAutoReworkSchedule(db, task.id);
-        setTaskFields(task.id, { paused: false, manualReviewRequired: false, updatedAt: new Date().toISOString() });
+        const resetCommit =
+          input.event === 'request_changes' || input.event === 'request_review_changes'
+            ? {
+                autoQueueCommitStatus: null,
+                autoQueueCommitBaseSha: null,
+                commitSha: null,
+                autoQueueCommitError: null,
+                autoQueueCommitCompletedAt: null,
+              }
+            : {};
+        setTaskFields(task.id, {
+          paused: false,
+          manualReviewRequired: false,
+          ...resetCommit,
+          updatedAt: new Date().toISOString(),
+        });
       }
       writeHandoffLog('info', '[handoff:rpc]', 'Applied handoffTaskEvent', {
         threadId: input.threadId,
@@ -2908,22 +3094,22 @@ export default async function plugin(bb: BbPluginApi) {
         if (binding?.hostId && binding.rootPath) {
           await flushPendingDelegationSyncForCheckout(binding.hostId, binding.rootPath);
         }
+        await handoffCore.wake('task_event:approve_done');
       } else {
         await handoffCore.wake(`task_event:${input.event}`);
       }
       const updatedView = await getHandoffStatusView(input.threadId);
       if (!updatedView) throw new Error('Не удалось собрать состояние задачи после перехода.');
-      const originThreadId = getOriginThreadIdForHandoff(db, input.threadId);
-      bb.rpc.experimental_invalidate([
-        threadTag(input.threadId),
-        ...(originThreadId && originThreadId !== input.threadId ? [threadTag(originThreadId)] : []),
-        ...(binding?.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
-      ]);
+      invalidateHandoffScope(input.threadId, binding?.bbProjectId ?? null);
       return cleanRpcObject(updatedView);
     }),
     handoffRecoveryFix: input => serial(`handoff-task:${input.threadId}`, async () => {
       const task = findTaskById(input.taskId);
       if (!task) throw new Error('Задача Handoff не найдена.');
+      const parentThreadId = handoffCore.threadBridge.getParentThreadId(task.id);
+      if (parentThreadId !== input.threadId) {
+        throw new Error('Задача не принадлежит текущему треду.');
+      }
       if (task.status !== 'blocked_external') {
         throw new Error('Автоматическое восстановление доступно только на паузе blocked_external.');
       }
@@ -3002,17 +3188,22 @@ export default async function plugin(bb: BbPluginApi) {
         const msg = err instanceof Error ? err.message : String(err);
         db.prepare("UPDATE aifh_recovery_fixes SET state = 'failed', error_text = ?, updated_at = ? WHERE id = ?")
           .run(msg, new Date().toISOString(), fixId);
+        invalidateHandoffScope(input.threadId);
         throw err;
       }
 
       const view = await getHandoffStatusView(input.threadId);
       if (!view) throw new Error('Не удалось прочитать состояние задачи.');
-      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      invalidateHandoffScope(input.threadId);
       return cleanRpcObject(view);
     }),
     cancelHandoffRecoveryFix: input => serial(`handoff-task:${input.threadId}`, async () => {
       const task = findTaskById(input.taskId);
       if (!task) throw new Error('Задача Handoff не найдена.');
+      const parentThreadId = handoffCore.threadBridge.getParentThreadId(task.id);
+      if (parentThreadId !== input.threadId) {
+        throw new Error('Задача не принадлежит текущему треду.');
+      }
       const currentRevision = readTaskRevision(db, task);
       if (currentRevision !== input.revision) {
         throw new Error('Состояние задачи изменилось. Обновите карточку и повторите действие.');
@@ -3029,7 +3220,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       const view = await getHandoffStatusView(input.threadId);
       if (!view) throw new Error('Не удалось прочитать состояние задачи.');
-      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      invalidateHandoffScope(input.threadId);
       return cleanRpcObject(view);
     }),
     handoffCancelAutoRework: ({ threadId }) => serial(`handoff-task:${threadId}`, async () => {
@@ -3041,7 +3232,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       const view = await getHandoffStatusView(threadId);
-      bb.rpc.experimental_invalidate([threadTag(threadId)]);
+      invalidateHandoffScope(threadId);
       return view ? cleanRpcObject(view) : null;
     }),
     handoffLaunchPlan: async input => {
@@ -3277,7 +3468,7 @@ export default async function plugin(bb: BbPluginApi) {
         const { scope } = await resolveWorkflowScope({ threadId: input.threadId });
         saveWorkflowModeRecord(scope.scopeKey, scope.projectId, 'handoff', scope.scopeLevel === 'project');
       }
-      bb.rpc.experimental_invalidate([threadTag(input.threadId), projectTag(thread.projectId)]);
+      invalidateHandoffScope(input.threadId, thread.projectId);
       return buildHandoffModeView(input.threadId);
     },
     stopHandoff: async input => {
@@ -3323,6 +3514,8 @@ export default async function plugin(bb: BbPluginApi) {
         projectId: input.projectId,
         hostId: input.hostId,
         environmentId: input.environmentId,
+        folderId: input.folderId,
+        path: input.path,
       });
       const bundle = await readHandoffSettingsBundle({
         projectId: input.projectId,
@@ -3475,6 +3668,9 @@ export default async function plugin(bb: BbPluginApi) {
         if (touchedKeys.has('maxReviewIterations')) taskPatch.maxReviewIterations = nextOverrides.maxReviewIterations ?? bundle.projectEffective.maxReviewIterations;
         if (Object.keys(taskPatch).length > 0) {
           setTaskFields(bundle.task.id, { ...taskPatch, updatedAt: new Date().toISOString() });
+          if (touchedKeys.has('autoMode') && bundle.task.status === 'plan_ready' && taskPatch.autoMode === true) {
+            await handoffCore.wake('settings_auto_mode');
+          }
         }
       } else if (input.scope === 'project' && bundle.projectId && changedRoleKeys.length > 0) {
         touchedThreadIds = clearPausedTaskRoleOverridesForProject(db, bundle.projectId, changedRoleKeys);
@@ -3486,12 +3682,12 @@ export default async function plugin(bb: BbPluginApi) {
         taskId: bundle.task?.id ?? null,
       });
 
-      bb.rpc.experimental_invalidate([
-        'handoff-settings',
-        ...(bundle.projectId ? [projectTag(bundle.projectId)] : []),
-        ...(bundle.threadId ? [threadTag(bundle.threadId)] : []),
-        ...touchedThreadIds.map(threadTag),
-      ]);
+      const extraTags = ['handoff-settings', ...touchedThreadIds.map(threadTag)];
+      for (const tid of touchedThreadIds) {
+        const linkedOrigin = getOriginThreadIdForHandoff(db, tid);
+        if (linkedOrigin) extraTags.push(threadTag(linkedOrigin));
+      }
+      invalidateHandoffScope(bundle.threadId, bundle.projectId, extraTags);
       return buildHandoffSettingsView(input);
     },
   });
@@ -3516,6 +3712,16 @@ export default async function plugin(bb: BbPluginApi) {
       if (match) for (const id of watchers.get(key) ?? []) threadIds.add(id);
       return match;
     });
+    if (handoffCore) {
+      for (const pid of handoffCore.threadBridge.listActiveParentThreadIds()) {
+        const hv = handoffCore.threadBridge.view(pid);
+        if (hv.rootPath && sameWorkspaceDir(hv.rootPath, root)) {
+          threadIds.add(pid);
+          const originId = getOriginThreadIdForHandoff(db, pid);
+          if (originId) threadIds.add(originId);
+        }
+      }
+    }
     bb.log.debug(`aif-chat: files changed root=${root} hostId=${hostId} threads=${threadIds.size}`);
     if (threadIds.size) bb.rpc.experimental_invalidate([...threadIds].map(threadTag));
   };
@@ -3542,11 +3748,11 @@ export default async function plugin(bb: BbPluginApi) {
       rewatch(hostId, live.root);
     }
   });
-  bb.rpc.experimental_whileWatched('status', (read, signal) => {
-    if (!('input' in read)) return;
-    const input = read.input;
+  const attachThreadWatch = (read: unknown, signal: AbortSignal) => {
+    if (!read || typeof read !== 'object' || !('input' in read)) return;
+    const input = (read as { input?: unknown }).input;
     if (!input || typeof input !== 'object' || !('threadId' in input)) return;
-    const threadId = input.threadId;
+    const threadId = (input as { threadId?: unknown }).threadId;
     if (typeof threadId !== 'string') return;
     void (async () => {
       const { environment } = await context(threadId);
@@ -3581,7 +3787,9 @@ export default async function plugin(bb: BbPluginApi) {
       signal.addEventListener('abort', release, { once: true });
       if (signal.aborted) release();
     })().catch(error => bb.log.warn(`aif-chat: status watch failed threadId=${threadId}: ${errMessage(error)}`));
-  });
+  };
+  bb.rpc.experimental_whileWatched('status', attachThreadWatch);
+  bb.rpc.experimental_whileWatched('handoffStatus', attachThreadWatch);
   bb.agents.registerTool({
     name: 'aif_chat_status',
     description: 'Read AI Factory versions, installed extensions, selected plan progress and QA reports in this thread. Returns a previewDirective for a live workflow card. Does not run workflow commands, tests or update installations. phase is agent-declared, not a QA verdict.',
@@ -3658,7 +3866,11 @@ export default async function plugin(bb: BbPluginApi) {
     const appendLinked = (base: string) =>
       linkedContext ? (base ? `${base}\n\n${linkedContext}` : linkedContext) : base;
     const bridgeView = handoffCore.threadBridge.view(ctx.thread.id);
-    const ownHandoffActive = (bridgeView.mode !== 'off' && !(bridgeView.mode === 'stopped' && linkedContext)) || threadPendingPlanLaunch.has(ctx.thread.id);
+    const ownHandoffActive =
+      (bridgeView.mode !== 'off' &&
+        bridgeView.taskStatus !== 'verified' &&
+        !(bridgeView.mode === 'stopped' && linkedContext)) ||
+      threadPendingPlanLaunch.has(ctx.thread.id);
     if (ownHandoffActive && !threadExplicitAifMention.has(ctx.thread.id)) {
       const instructions = bridgeView.mode !== 'off'
         ? handoffCore.threadBridge.instructions(ctx.thread.id, {
@@ -4036,7 +4248,18 @@ export default async function plugin(bb: BbPluginApi) {
       for (const key of histories.keys()) if (key.includes(thread.id)) histories.delete(key);
       cache.invalidate(key => !!watchers.get(key)?.has(thread.id) || !!thread.environmentId && key.includes(thread.environmentId));
     }
-    bb.rpc.experimental_invalidate([threadTag(thread.id), ...(thread.parentThreadId ? [threadTag(thread.parentThreadId)] : [])]);
+    const extraTags: string[] = [threadTag(thread.id)];
+    let handoffRoot: string | null = null;
+    if (thread.parentThreadId) {
+      extraTags.push(threadTag(thread.parentThreadId));
+      handoffRoot =
+        resolveHandoffParentForWorker(thread.id) ??
+        resolveHandoffParentForWorker(thread.parentThreadId) ??
+        thread.parentThreadId;
+    } else {
+      handoffRoot = thread.id;
+    }
+    invalidateHandoffScope(handoffRoot, null, extraTags);
   });
   bb.events.on('thread.failed', ({ thread, error }) => {
     const recoveryFix = db
@@ -4045,7 +4268,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (recoveryFix) {
       db.prepare("UPDATE aifh_recovery_fixes SET state = 'failed', error_text = ?, updated_at = ? WHERE id = ?")
         .run(error || 'Ремонтный тред завершился с ошибкой.', new Date().toISOString(), recoveryFix.id);
-      bb.rpc.experimental_invalidate([threadTag(recoveryFix.parent_thread_id)]);
+      invalidateHandoffScope(recoveryFix.parent_thread_id);
     }
   });
   bb.events.on('experimental_thread.settled', payload => {
@@ -4077,14 +4300,15 @@ export default async function plugin(bb: BbPluginApi) {
           await handoffCore.wake('recovery_fix_done');
         }
       }
-      bb.rpc.experimental_invalidate([threadTag(recoveryFix.parent_thread_id)]);
+      const blockedBinding = blockedTask ? getProjectBinding(blockedTask.projectId) : null;
+      invalidateHandoffScope(recoveryFix.parent_thread_id, blockedBinding?.bbProjectId ?? null);
       return;
     }
     if (thread.parentThreadId === null) {
       const bridgeView = handoffCore.threadBridge.view(thread.id);
       if (bridgeView.mode !== 'off' && bridgeView.mode !== 'stopped') {
         await handoffCore.threadBridge.ensureIntake(thread.id).catch(() => undefined);
-        bb.rpc.experimental_invalidate([threadTag(thread.id)]);
+        invalidateHandoffScope(thread.id);
       }
     }
     try { await saveCompletedPlan(thread.id); }
@@ -4258,7 +4482,8 @@ export default async function plugin(bb: BbPluginApi) {
           maxRounds: bundle.effective.autoReworkMaxRounds,
         });
         await handoffCore.wake('auto_rework_timer');
-        bb.rpc.experimental_invalidate([threadTag(entry.parentThreadId)]);
+        const autoReworkBinding = getProjectBinding(task.projectId);
+        invalidateHandoffScope(entry.parentThreadId, autoReworkBinding?.bbProjectId ?? null);
       }).catch(err => {
         writeHandoffLog('warn', '[handoff:auto-rework]', 'Auto-rework timer tick failed', {
           taskId: entry.taskId,

@@ -97,8 +97,15 @@ const chipScoringInput = z.object({
 export type ChipScoringInput = z.infer<typeof chipScoringInput>;
 const rootInput = z.object({ root: z.string().min(1).max(4096) }).strict();
 export const hostContract = defineRpcContract({
-  resolveSkillFile: { input: z.object({ root: z.string().min(1).max(4096), skill: z.string().regex(/^aif(?:-[a-z0-9]+)*$/) }).strict(),
-    output: z.object({ path: z.string().nullable() }), experimental_retryable: true },
+  resolveSkillFile: {
+    input: z.object({
+      root: z.string().min(1).max(4096),
+      fallbackRoot: z.string().min(1).max(4096).optional(),
+      skill: z.string().regex(/^aif(?:-[a-z0-9]+)*$/),
+    }).strict(),
+    output: z.object({ path: z.string().nullable(), content: z.string().nullable().optional() }),
+    experimental_retryable: true,
+  },
   collect: { input: hostInputSchema, output: snapshotSchema, experimental_retryable: true },
   probeWorkspace: { input: rootInput, output: workspaceProbeSchema, experimental_retryable: true },
   delegation: { input: z.object({ root: z.string().min(1).max(4096), readOnly: z.boolean().optional() }).strict(), output: delegationStateSchema, experimental_retryable: true },
@@ -222,7 +229,7 @@ export const handoffRpcContract = defineRpcContract({
       threadId: z.string().min(1).max(200),
       taskId: z.string().min(1).max(200),
       revision: z.number().int().nonnegative(),
-      event: z.enum(TASK_EVENTS),
+      event: z.enum([...TASK_EVENTS, 'resume_paused', 'request_verify_rework'] as const),
       comment: z.string().max(16000).nullable().default(null),
       commitOnApprove: z.boolean().default(false),
     }).strict(),
@@ -296,6 +303,8 @@ export const handoffRpcContract = defineRpcContract({
       projectId: z.string().min(1).max(200),
       hostId: z.string().min(1).max(200).optional(),
       environmentId: z.string().min(1).max(200).optional(),
+      folderId: z.string().min(1).max(200).optional(),
+      path: z.string().min(1).max(4096).optional(),
       previous: selectionSchema.nullable(),
       research: researchSchema.partial().optional(),
       system: z.boolean().optional(),

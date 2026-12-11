@@ -189,6 +189,7 @@ export interface HandoffThreadBridgeView {
   route: string | null;
   taskId: string | null;
   taskStatus: TaskStatus | null;
+  grillingTurnHasQuestion?: boolean;
   grillingStallKind: GrillingStallKind | null;
   brief: HandoffBrief | null;
   errorText: string | null;
@@ -969,7 +970,11 @@ export interface HandoffThreadBridge {
   finalizeStopForTask(taskId: string): Promise<boolean>;
   instructions(threadId: string, providerCapabilities?: BridgeProviderCapabilities): string;
   view(threadId: string): HandoffThreadBridgeView;
-  syncEnvironmentId(threadId: string, environmentId: string): boolean;
+  syncEnvironmentId(
+    threadId: string,
+    environmentId: string,
+    options?: { rootPath?: string | null; hostId?: string | null },
+  ): boolean;
   resolveTaskThreadContext(taskId: string): TaskThreadContext | null;
   getParentThreadId(taskId: string): string | null;
   listActiveParentThreadIds(): string[];
@@ -1263,6 +1268,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       route: intake?.route ?? null,
       taskId: intake?.taskId ?? null,
       taskStatus: task?.status ?? null,
+      grillingTurnHasQuestion: row.grilling_turn_has_question === 1,
       grillingStallKind: stallKind,
       brief,
       errorText: row.error_text ?? intake?.errorText ?? null,
@@ -1664,6 +1670,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
   const finalizeStopForThread = async (threadId: string): Promise<boolean> => {
     const row = getBridgeStateRow(sqlite, threadId);
     if (!row) return true;
+    if (row.state === "stopped") return true;
     const intake = getActiveIntake(row);
 
     let allCallsSettled = true;
@@ -1764,11 +1771,13 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       return true;
     }
 
-    updateBridgeState(threadId, {
-      stopRequested: true,
-      state: "stopping",
-    });
-    deps.invalidateThread?.(threadId);
+    if (row.state !== "stopping" || row.stop_requested !== 1) {
+      updateBridgeState(threadId, {
+        stopRequested: true,
+        state: "stopping",
+      });
+      deps.invalidateThread?.(threadId);
+    }
     return false;
   };
 
@@ -2165,12 +2174,12 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       return view(threadId);
     }
 
-    if (row.stop_requested === 1 || row.state === "stopping") {
-      await finalizeStopForThread(threadId);
+    if (row.state === "stopped") {
       return view(threadId);
     }
 
-    if (row.state === "stopped") {
+    if (row.stop_requested === 1 || row.state === "stopping") {
+      await finalizeStopForThread(threadId);
       return view(threadId);
     }
 
@@ -2180,7 +2189,17 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         const liveThread = await sdk.threads.get({ threadId });
         const realEnvId = liveThread?.environmentId?.trim();
         if (realEnvId && !isSyntheticEnvironmentId(realEnvId)) {
-          syncEnvironmentId(threadId, realEnvId);
+          let envPath: string | null = null;
+          let envHostId: string | null = null;
+          if (sdk.environments?.get) {
+            const env = await sdk.environments.get({ environmentId: realEnvId }).catch(() => null);
+            if (env?.path) envPath = env.path;
+            if (env?.hostId) envHostId = env.hostId;
+          }
+          syncEnvironmentId(threadId, realEnvId, {
+            rootPath: !getActiveIntake(row)?.taskId ? envPath : null,
+            hostId: !getActiveIntake(row)?.taskId ? envHostId : null,
+          });
           row = getBridgeStateRow(sqlite, threadId) ?? row;
         }
       } catch {
@@ -2304,6 +2323,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
               grillingStallKind: null,
               errorText: null,
             });
+            deps.invalidateThread?.(threadId);
             row = getBridgeStateRow(sqlite, threadId)!;
           }
           continue;
@@ -2683,20 +2703,55 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     return "Координатор ведёт задачу в фоне. Ответ владельца передаётся при необходимости; не начинай своё планирование или реализацию.";
   };
 
-  const syncEnvironmentId = (threadId: string, environmentId: string): boolean => {
+  const syncEnvironmentId = (
+    threadId: string,
+    environmentId: string,
+    options?: { rootPath?: string | null; hostId?: string | null },
+  ): boolean => {
     const trimmed = environmentId.trim();
     if (!trimmed || isSyntheticEnvironmentId(trimmed)) return false;
     const row = getBridgeStateRow(sqlite, threadId);
-    if (!row || row.bb_environment_id === trimmed) return false;
+    if (!row) return false;
+    const nextRootPath = options?.rootPath?.trim() || row.root_path;
+    const nextHostId = options?.hostId?.trim() || row.host_id;
+    const changed =
+      row.bb_environment_id !== trimmed ||
+      nextRootPath !== row.root_path ||
+      nextHostId !== row.host_id;
+    if (!changed) return false;
     const prevEnvId = row.bb_environment_id;
+    const prevRootPath = row.root_path;
     const nowIso = new Date(nowFn()).toISOString();
 
-    updateBridgeState(threadId, { bbEnvironmentId: trimmed });
-    sqlite
-      .prepare("UPDATE aifh_thread_drafts SET environment_id = ?, updated_at = ? WHERE thread_id = ?")
-      .run(trimmed, nowIso, threadId);
+    let nextProjectId = row.project_id;
+    if (nextRootPath !== prevRootPath || nextHostId !== row.host_id) {
+      try {
+        const rebound = ensureProjectBinding({
+          bbProjectId: row.bb_project_id,
+          bbEnvironmentId: trimmed,
+          hostId: nextHostId,
+          rootPath: nextRootPath,
+          projectName: row.project_name || undefined,
+        });
+        nextProjectId = rebound.projectId;
+      } catch {
+        // Keep existing project binding if root_key is owned by another host.
+      }
+    }
 
-    const binding = getProjectBinding(row.project_id);
+    updateBridgeState(threadId, {
+      projectId: nextProjectId,
+      bbEnvironmentId: trimmed,
+      hostId: nextHostId,
+      rootPath: nextRootPath,
+    });
+    sqlite
+      .prepare(
+        "UPDATE aifh_thread_drafts SET environment_id = ?, host_id = ?, root_path = ?, updated_at = ? WHERE thread_id = ?",
+      )
+      .run(trimmed, nextHostId, nextRootPath, nowIso, threadId);
+
+    const binding = getProjectBinding(nextProjectId);
     if (
       binding &&
       (isSyntheticEnvironmentId(binding.bbEnvironmentId) || binding.bbEnvironmentId === prevEnvId)
@@ -2715,6 +2770,8 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       threadId,
       previousEnvironmentId: prevEnvId,
       environmentId: trimmed,
+      previousRootPath: prevRootPath,
+      rootPath: nextRootPath,
     });
     deps.invalidateThread?.(threadId);
     return true;

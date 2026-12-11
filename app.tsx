@@ -3417,6 +3417,45 @@ function useContextBannerVisible({ threadId }: ExperimentalThreadContextSegmentI
 }
 function ContextBannerSummary({ threadId, isExpanded, onToggle, toggleRef }: ExperimentalThreadContextSegmentProps) {
   const query = useContextBannerStatus(threadId);
+  const handoffQuery = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: 'handoffStatus',
+    input: cleanRpcObject({ threadId }),
+    enabled: !!threadId,
+  });
+  const handoffRun = handoffQuery.data ?? null;
+  if (handoffRun && handoffRun.status !== 'verified' && handoffRun.status !== 'stopped') {
+    const commitRunning = handoffRun.commit?.status === 'pending' || handoffRun.commit?.status === 'running';
+    const isWarn = handoffRun.status === 'blocked_external' || Boolean(handoffRun.paused) || handoffRun.commit?.status === 'failed';
+    const isLive = !isWarn && !handoffRun.stopping && (
+      commitRunning || ['grilling', 'backlog', 'planning', 'improve', 'implementing', 'verify', 'review'].includes(handoffRun.status)
+    );
+    const tone: Tone = isWarn ? 'error' : isLive ? 'live' : 'idle';
+    const stageText = commitRunning
+      ? 'Коммит…'
+      : handoffRun.paused
+        ? 'Пауза'
+        : handoffStageLabels[handoffRun.status] ?? handoffRun.status;
+    const progress = handoffRun.checklistProgress
+      ? `${handoffRun.checklistProgress.completed}/${handoffRun.checklistProgress.total}`
+      : '';
+    const summaryText = ['Handoff', stageText, progress].filter(Boolean).join(' · ');
+    return (
+      <button
+        ref={toggleRef}
+        type="button"
+        className="aif-context-banner-toggle"
+        aria-expanded={isExpanded}
+        aria-label={summaryText}
+        title={summaryText}
+        onClick={onToggle}
+      >
+        <StatusDot tone={tone} />
+        <span className="aif-context-banner-label">Handoff · {stageText}</span>
+        {progress && <span className="aif-context-banner-count">· {progress}</span>}
+      </button>
+    );
+  }
   const snapshot = query.data;
   if (query.error) {
     return (
@@ -4080,6 +4119,8 @@ function useNewHandoff(composer: PluginComposerApi) {
           previous,
           environmentId: envHint.environmentId,
           hostId: envHint.environmentId ? undefined : envHint.hostId,
+          folderId: envHint.environmentId ? undefined : envHint.folderId,
+          path: envHint.environmentId ? undefined : envHint.path,
           research: research ? { ...draft?.research, ...research } : undefined,
         }));
         if (!await isCurrent()) return false;
@@ -4205,8 +4246,15 @@ type HandoffPipelineStepId = 'explore' | 'plan' | 'implement' | 'verify' | 'revi
 
 function buildHandoffPipelineSteps(run: HandoffRunView): Array<{ id: HandoffPipelineStepId; label: string }> {
   const showExplore = run.exploreEnabled || run.status === 'grilling';
-  const showVerify = run.runPostVerify || run.status === 'verify' || run.block?.blockedFromStatus === 'verify';
+  const showVerify = run.runPostVerify || Boolean(run.verifyOnly) || run.status === 'verify' || run.block?.blockedFromStatus === 'verify';
   const showReview = !run.skipReview || run.status === 'review' || run.block?.blockedFromStatus === 'review';
+  if (run.verifyOnly) {
+    return [
+      ...(showVerify ? [{ id: 'verify' as const, label: 'Проверка' }] : []),
+      ...(showReview ? [{ id: 'review' as const, label: 'Ревью' }] : []),
+      { id: 'done' as const, label: 'Готово' },
+    ];
+  }
   return [
     ...(showExplore ? [{ id: 'explore' as const, label: 'Исследование' }] : []),
     { id: 'plan' as const, label: 'План' },
@@ -4412,9 +4460,15 @@ function formatWorkerChipPresentation(
 }
 
 function handoffActivityHint(run: HandoffRunView): string | null {
+  if (run.paused && run.status !== 'blocked_external' && run.status !== 'verified' && run.status !== 'stopped') {
+    return 'Цикл Handoff поставлен на паузу — нажмите «Возобновить», чтобы продолжить.';
+  }
+  if (run.status === 'done' && (run.commit?.status === 'pending' || run.commit?.status === 'running')) {
+    return 'Создаётся коммит изменений в фоновом треде. После завершения результат подтвердится автоматически.';
+  }
   switch (run.status) {
     case 'grilling':
-      return run.question || run.grillingStallKind
+      return run.grillingAwaitingReply || run.question || run.grillingStallKind
         ? null
         : 'Исследователь уточняет требования перед планированием.';
     case 'backlog':
@@ -4424,6 +4478,7 @@ function handoffActivityHint(run: HandoffRunView): string | null {
     case 'improve':
       return 'Этап Improve проверяет пробелы и усиливает план в фоне.';
     case 'plan_ready':
+      if (run.planChecking) return 'Проверка плана (plan-checker) выполняется в фоновом треде…';
       return run.autoMode ? 'План проверен (plan-checker) — передаю в реализацию.' : null;
     case 'implementing':
       if (run.checklistProgress) {
@@ -4434,9 +4489,11 @@ function handoffActivityHint(run: HandoffRunView): string | null {
       }
       return 'Выполняется реализация по плану в фоновом треде…';
     case 'verify':
-      return 'Верификатор проверяет реализацию (/aif-verify)…';
+      return run.verifyFixAttempt > 0
+        ? 'Фиксер устраняет замечания верификации в фоне…'
+        : 'Верификатор проверяет реализацию (/aif-verify)…';
     case 'review':
-      return run.manualReview?.required ? null : 'Независимое ревью кода и аудит безопасности в фоне…';
+      return run.manualReview?.required ? null : 'Независимое ревью кода выполняется в фоне…';
     default:
       return null;
   }
@@ -4465,20 +4522,37 @@ function HandoffOriginBeaconCard({
   const rpc = useRpc<typeof rpcContract>();
   const lock = useActionLock();
   const [importError, setImportError] = useState('');
+  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
 
-  const isFinished = link.status === 'done' || link.status === 'verified';
+  const linkKey = `${link.handoffThreadId}:${link.updatedAt}`;
+  useEffect(() => {
+    setImportError('');
+  }, [threadId, link.handoffThreadId, link.updatedAt]);
+
+  const commitInProgress = link.commitStatus === 'pending' || link.commitStatus === 'running';
+  const isVerified = link.status === 'verified';
+  const isFinished = isVerified || (link.status === 'done' && !link.needsAttention && !commitInProgress);
   const isStopped = link.status === 'stopped';
-  const isRunning = !isFinished && !isStopped && !link.needsAttention;
+  const canDismiss = isVerified || isStopped;
+  if (canDismiss && dismissedKey === linkKey) return null;
+
+  const isRunning = !isFinished && !isStopped && !link.needsAttention && !link.stopping;
   const stageLabel = handoffStageLabels[link.status] ?? link.status;
   const progressText = link.checklistProgress ? ` (${link.checklistProgress.completed}/${link.checklistProgress.total})` : '';
 
-  const headline = link.needsAttention
-    ? `Handoff ждёт решения · ${link.attentionReason ?? stageLabel}`
-    : isFinished
-      ? `Handoff завершил план · ${stageLabel}`
-      : isStopped
-        ? 'Handoff остановлен'
-        : `Handoff в работе · ${stageLabel}${progressText}`;
+  const headline = link.stopping
+    ? 'Handoff останавливается…'
+    : commitInProgress
+      ? 'Handoff создаёт коммит…'
+      : link.needsAttention
+        ? `Handoff ждёт решения · ${link.attentionReason ?? stageLabel}`
+        : isFinished
+          ? (link.verifyOnly ? `Handoff проверил план · ${stageLabel}` : `Handoff завершил план · ${stageLabel}`)
+          : isStopped
+            ? 'Handoff остановлен'
+            : link.verifyOnly
+              ? `Проверка плана в Handoff · ${stageLabel}`
+              : `Handoff в работе · ${stageLabel}${progressText}`;
 
   const openLabel = link.needsAttention
     ? 'Перейти к решению'
@@ -4490,7 +4564,7 @@ function HandoffOriginBeaconCard({
     ? 'border-amber-500/45'
     : isFinished
       ? 'border-emerald-500/40'
-      : isStopped
+      : isStopped || link.stopping
         ? 'border-border'
         : 'border-primary/25';
 
@@ -4498,9 +4572,13 @@ function HandoffOriginBeaconCard({
     ? '#D97706'
     : isFinished
       ? '#10B981'
-      : isStopped
+      : isStopped || link.stopping
         ? '#6B7280'
         : '#8B2D8B';
+
+  const showImport = link.canImportSummary && (!link.needsAttention || Boolean(link.summary?.trim()));
+  const importIsPrimary = showImport && !link.needsAttention && !link.importedAt;
+  const wrapBtn = 'h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left';
 
   async function importSummary() {
     await lock.runLocked('handoff-import-summary', async () => {
@@ -4534,7 +4612,7 @@ function HandoffOriginBeaconCard({
           </span>
           <div className="flex min-w-0 flex-1 flex-col">
             <span className="flex min-w-0 items-center gap-1.5">
-              {isRunning && (
+              {(isRunning || commitInProgress) && (
                 <span className="inline-block size-1.5 shrink-0 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" aria-hidden="true" />
               )}
               <strong className="truncate text-xs font-semibold leading-snug text-foreground" title={headline}>
@@ -4547,16 +4625,17 @@ function HandoffOriginBeaconCard({
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-          {link.canImportSummary && link.importedAt && (
+          {showImport && link.importedAt && (
             <span className="inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
               ✓ В чате
             </span>
           )}
-          {link.canImportSummary && (
+          {showImport && (
             <Button
               type="button"
               size="sm"
-              variant={link.importedAt ? 'outline' : 'default'}
+              className={wrapBtn}
+              variant={importIsPrimary ? 'default' : 'outline'}
               disabled={lock.busy}
               onClick={() => void importSummary()}
             >
@@ -4566,12 +4645,23 @@ function HandoffOriginBeaconCard({
           <Button
             type="button"
             size="sm"
+            className={wrapBtn}
             variant={link.needsAttention ? 'default' : 'outline'}
             onClick={() => navigate.toThread(link.handoffThreadId, { split: true })}
           >
             {openLabel}
-            <Icon name="ExternalLink" className="ml-1 size-3 text-muted-foreground" aria-hidden="true" />
+            <Icon name="ExternalLink" className="ml-1 size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
           </Button>
+          {canDismiss && (
+            <button
+              type="button"
+              aria-label="Скрыть карточку связанного Handoff"
+              onClick={() => setDismissedKey(linkKey)}
+              className="aif-icon-touch inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <Icon name="X" className="size-3.5" aria-hidden="true" />
+            </button>
+          )}
         </div>
       </div>
       {importError && <Callout tone="error" role="alert">{importError}</Callout>}
@@ -4597,7 +4687,10 @@ function HandoffRunCard() {
   const [rolePickerOpen, setRolePickerOpen] = useState(false);
   const [pendingRoleSelection, setPendingRoleSelection] = useState<HandoffSelection | null | undefined>(undefined);
   const [retryNowMs, setRetryNowMs] = useState(() => Date.now());
+  const [dismissedRunKey, setDismissedRunKey] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const prevNeedsDecisionRef = useRef(false);
+  const countdownRefetchedRef = useRef<string | null>(null);
 
   const modeInput = cleanRpcObject({ threadId });
   const modeQuery = experimental_useRpcQuery({ contract: rpcContract, method: 'handoffMode', input: modeInput, enabled: !!threadId });
@@ -4608,7 +4701,7 @@ function HandoffRunCard() {
     contract: rpcContract,
     method: 'handoffOriginLink',
     input: modeInput,
-    enabled: !!threadId && (!run || run.status === 'stopped'),
+    enabled: !!threadId && (!run || run.status === 'stopped') && mode?.mode !== 'armed',
   });
   const originLink = originLinkQuery.data ?? null;
 
@@ -4629,24 +4722,88 @@ function HandoffRunCard() {
     setConfirmDestructiveId(null);
     setRolePickerOpen(false);
     setPendingRoleSelection(undefined);
+    setDismissedRunKey(null);
     setError('');
+    prevNeedsDecisionRef.current = false;
+    countdownRefetchedRef.current = null;
   }, [threadId]);
 
   useEffect(() => {
     setConfirmDestructiveId(null);
     setRolePickerOpen(false);
     setPendingRoleSelection(undefined);
-  }, [run?.status, run?.block?.errorCategory, run?.block?.failedRole]);
+    setError('');
+  }, [run?.status, run?.revision, run?.block?.errorCategory, run?.block?.failedRole]);
+
+  useEffect(() => {
+    if (run?.status === 'done' && run.commit && !run.commit.sha) {
+      setCommitOnApprove(Boolean(run.commit.defaultOnApprove));
+    }
+  }, [run?.id, run?.status, run?.commit?.defaultOnApprove, run?.commit?.sha]);
 
   const retryAfterValue = run?.block?.retryAfter ?? null;
   const autoReworkAtValue = run?.status === 'review' && run.manualReview?.required ? (run.manualReview.autoReworkAt ?? null) : null;
   const countdownTarget = retryAfterValue ?? autoReworkAtValue;
   useEffect(() => {
-    if (!countdownTarget) return;
-    setRetryNowMs(Date.now());
-    const id = window.setInterval(() => setRetryNowMs(Date.now()), 1000);
+    if (!countdownTarget) {
+      countdownRefetchedRef.current = null;
+      return;
+    }
+    const targetMs = Date.parse(countdownTarget);
+    const tick = () => {
+      const now = Date.now();
+      setRetryNowMs(now);
+      if (Number.isFinite(targetMs) && now >= targetMs && countdownRefetchedRef.current !== countdownTarget) {
+        countdownRefetchedRef.current = countdownTarget;
+        void Promise.all([statusQuery.refetch(), modeQuery.refetch()]);
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
-  }, [countdownTarget]);
+  }, [countdownTarget]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const commitInProgress = Boolean(
+    run?.status === 'done' && (run.commit?.status === 'pending' || run.commit?.status === 'running'),
+  );
+  const commitFailed = Boolean(run?.status === 'done' && run.commit?.status === 'failed');
+  const isPausedStage = Boolean(
+    run?.paused && !run.stopping && run.status !== 'blocked_external' && run.status !== 'verified' && run.status !== 'stopped',
+  );
+  const recoveryFixRunning = run?.recoveryFix?.state === 'running';
+  const grillingWaiting = Boolean(
+    run?.status === 'grilling' && (run.grillingAwaitingReply || Boolean(run.question) || run.grillingStallKind !== null),
+  );
+  const needsDecision = !!(run && !run.stopping && (
+    run.status === 'blocked_external'
+    || isPausedStage
+    || (run.status === 'done' && !commitInProgress)
+    || (run.status === 'plan_ready' && !run.autoMode && !run.planChecking)
+    || (run.status === 'review' && run.manualReview?.required)
+    || grillingWaiting
+  ));
+  const isRunningInBg = !!(run && !run.stopping && !isPausedStage && (
+    recoveryFixRunning
+    || commitInProgress
+    || (!needsDecision && ['grilling', 'backlog', 'planning', 'improve', 'plan_ready', 'implementing', 'verify', 'review'].includes(run.status))
+  ));
+
+  // Auto-expand the card (including on compact mobile screens) whenever user attention becomes required.
+  useEffect(() => {
+    if (needsDecision && !prevNeedsDecisionRef.current) {
+      setExpandedOverride(true);
+    }
+    prevNeedsDecisionRef.current = needsDecision;
+  }, [needsDecision]);
+
+  // Safety-net periodic refresh while background work / stopping / commit is active.
+  useEffect(() => {
+    if (!threadId || (!isRunningInBg && !run?.stopping && !commitInProgress)) return;
+    const id = window.setInterval(() => {
+      void Promise.all([statusQuery.refetch(), modeQuery.refetch()]);
+    }, 10_000);
+    return () => window.clearInterval(id);
+  }, [threadId, isRunningInBg, run?.stopping, commitInProgress]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const draft = composer.draft;
   useEffect(() => {
@@ -4670,7 +4827,7 @@ function HandoffRunCard() {
 
   if (!threadId) return null;
   const queryError = modeQuery.error?.message || statusQuery.error?.message || '';
-  if (originLink && (!run || run.status === 'stopped')) {
+  if (originLink && (!run || run.status === 'stopped') && mode?.mode !== 'armed') {
     return (
       <HandoffOriginBeaconCard
         link={originLink}
@@ -4683,9 +4840,22 @@ function HandoffRunCard() {
     return <Callout tone="error" role="alert">{mode.reason}</Callout>;
   }
   if (!run && (!mode || mode.mode === 'off' || mode.mode === 'stopped')) {
-    return queryError ? <Callout tone="error" role="alert">{queryError}</Callout> : null;
+    return queryError ? (
+      <Callout tone="error" role="alert">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span>{queryError}</span>
+          <Button type="button" size="sm" variant="outline" onClick={() => void Promise.all([statusQuery.refetch(), modeQuery.refetch()])}>
+            Повторить
+          </Button>
+        </div>
+      </Callout>
+    ) : null;
   }
   if (run && mode?.mode === 'off' && (run.status === 'verified' || run.status === 'stopped')) {
+    return null;
+  }
+  const terminalDismissKey = run && (run.status === 'verified' || run.status === 'stopped') ? `${run.id}:${run.status}:${run.revision}` : null;
+  if (terminalDismissKey && dismissedRunKey === terminalDismissKey) {
     return null;
   }
 
@@ -4695,34 +4865,28 @@ function HandoffRunCard() {
       ? researchStage(mode.research)
       : undefined;
 
-  const expanded = expandedOverride !== null ? expandedOverride : !compact;
-  const recoveryFixRunning = run?.recoveryFix?.state === 'running';
-  const needsDecision = !!(run && (
-    run.status === 'blocked_external'
-    || run.status === 'done'
-    || (run.status === 'plan_ready' && !run.autoMode)
-    || (run.status === 'review' && run.manualReview?.required)
-    || (run.status === 'grilling' && (Boolean(run.question) || run.grillingStallKind !== null))
-  ));
-  const isRunningInBg = !!(run && !run.stopping && (
-    recoveryFixRunning || (!needsDecision && ['grilling', 'backlog', 'planning', 'improve', 'plan_ready', 'implementing', 'verify', 'review'].includes(run.status))
-  ));
+  const expanded = expandedOverride !== null ? expandedOverride : (needsDecision || !compact);
+  const wrapBtn = 'h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left';
 
   type PillTone = 'live' | 'accent' | 'warning' | 'muted';
   const statusPill: { label: string; tone: PillTone; pulse: boolean } | null = (() => {
-    if (!run) return null;
+    if (!run) return mode?.mode === 'armed' ? { label: 'Готов к запуску', tone: 'accent', pulse: false } : null;
     if (run.stopping) return { label: 'Останавливается…', tone: 'muted', pulse: false };
     if (recoveryFixRunning) return { label: 'Исправляет в фоне', tone: 'live', pulse: true };
+    if (isPausedStage) return { label: 'На паузе', tone: 'warning', pulse: false };
     switch (run.status) {
       case 'blocked_external':
         return { label: 'Пауза · нужно решение', tone: 'warning', pulse: false };
       case 'done':
+        if (commitInProgress) return { label: 'Создаётся коммит…', tone: 'live', pulse: true };
+        if (commitFailed) return { label: 'Ошибка коммита', tone: 'warning', pulse: false };
         return { label: 'Готово', tone: 'accent', pulse: false };
       case 'verified':
         return { label: 'Подтверждено', tone: 'muted', pulse: false };
       case 'stopped':
         return { label: 'Остановлен', tone: 'muted', pulse: false };
       case 'plan_ready':
+        if (run.planChecking) return { label: 'Проверка плана…', tone: 'live', pulse: true };
         return run.autoMode
           ? { label: 'Работает в фоне', tone: 'live', pulse: true }
           : { label: 'План готов · ждёт решения', tone: 'accent', pulse: false };
@@ -4735,7 +4899,7 @@ function HandoffRunCard() {
           ? { label: `Работает в фоне · Fix ${run.verifyFixAttempt}/${Math.max(1, run.verifyMaxFixAttempts)}`, tone: 'live', pulse: true }
           : { label: 'Работает в фоне', tone: 'live', pulse: true };
       case 'grilling':
-        return run.question || run.grillingStallKind
+        return grillingWaiting
           ? { label: 'Ждёт ответа', tone: 'muted', pulse: false }
           : { label: 'Работает в фоне', tone: 'live', pulse: true };
       case 'backlog':
@@ -4756,7 +4920,7 @@ function HandoffRunCard() {
 
   async function submitTaskEvent(
     actionId: string,
-    event: 'start_implementation' | 'fast_fix' | 'request_replanning' | 'approve_done' | 'request_changes' | 'complete_review' | 'request_review_changes' | 'retry_from_blocked',
+    event: 'start_implementation' | 'fast_fix' | 'request_replanning' | 'approve_done' | 'request_changes' | 'complete_review' | 'request_review_changes' | 'retry_from_blocked' | 'resume_paused' | 'request_verify_rework',
     comment: string | null,
     commitFlag = false,
     onSuccess?: () => void,
@@ -4774,9 +4938,37 @@ function HandoffRunCard() {
           commitOnApprove: commitFlag,
         }));
         onSuccess?.();
-        await Promise.all([statusQuery.refetch(), modeQuery.refetch()]);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        await Promise.all([statusQuery.refetch(), modeQuery.refetch()]);
+      }
+    });
+  }
+
+  async function startFreshHandoffCycle() {
+    await lock.runLocked('restart-handoff-cycle', async () => {
+      const selected = composer.selection;
+      if (!selected?.providerId) {
+        setError('Для нового цикла Handoff выберите провайдера и модель в поле ввода.');
+        return;
+      }
+      setError('');
+      try {
+        await rpc.call('enableHandoff', cleanRpcObject({
+          threadId,
+          previous: selected.model ? {
+            providerId: selected.providerId,
+            model: selected.model,
+            reasoningLevel: selected.reasoningLevel ?? null,
+            serviceTier: selected.serviceTier ?? null,
+          } : null,
+        }));
+        setDismissedRunKey(null);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        await Promise.all([modeQuery.refetch(), statusQuery.refetch()]);
       }
     });
   }
@@ -4786,9 +4978,10 @@ function HandoffRunCard() {
       setError('');
       try {
         await rpc.call('stopHandoff', cleanRpcObject({ threadId, toAif: false }));
-        await Promise.all([modeQuery.refetch(), statusQuery.refetch()]);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        await Promise.all([modeQuery.refetch(), statusQuery.refetch()]);
       }
     });
   }
@@ -4810,7 +5003,13 @@ function HandoffRunCard() {
     });
   }
 
-  const canStopRun = Boolean(run && !run.stopping && run.status !== 'verified' && run.status !== 'stopped');
+  const canStopRun = Boolean(
+    run &&
+    !run.stopping &&
+    run.status !== 'verified' &&
+    run.status !== 'stopped' &&
+    (run.status !== 'done' || commitInProgress),
+  );
   const showFooterStop = canStopRun && (run?.status !== 'blocked_external' || recoveryFixRunning || !blockGuidance);
 
   return (
@@ -4838,26 +5037,39 @@ function HandoffRunCard() {
             </span>
           )}
           {statusPill && (
-            <span className={cn(
-              'inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums',
-              statusPill.tone === 'live'
-                ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'
-                : statusPill.tone === 'warning'
-                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
-                  : statusPill.tone === 'accent'
-                    ? 'bg-primary/15 text-primary'
-                    : 'bg-muted text-muted-foreground',
-            )}>
-              {statusPill.pulse && <span className="inline-block size-1.5 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" aria-hidden="true" />}
-              {statusPill.label}
+            <span
+              title={statusPill.label}
+              className={cn(
+                'inline-flex min-w-0 max-w-[55vw] items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums sm:max-w-none',
+                statusPill.tone === 'live'
+                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'
+                  : statusPill.tone === 'warning'
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
+                    : statusPill.tone === 'accent'
+                      ? 'bg-primary/15 text-primary'
+                      : 'bg-muted text-muted-foreground',
+              )}
+            >
+              {statusPill.pulse && <span className="inline-block size-1.5 shrink-0 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" aria-hidden="true" />}
+              <span className="truncate">{statusPill.label}</span>
             </span>
           )}
           <button
             type="button"
+            aria-label="Обновить статус Handoff"
+            title="Обновить статус Handoff"
+            disabled={statusQuery.isFetching || modeQuery.isFetching}
+            onClick={() => void Promise.all([statusQuery.refetch(), modeQuery.refetch()])}
+            className="aif-icon-touch inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+          >
+            <Icon name="RefreshCw" className={cn('size-3', (statusQuery.isFetching || modeQuery.isFetching) && 'animate-spin')} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
             aria-expanded={expanded}
             aria-label={expanded ? 'Свернуть панель Handoff' : 'Развернуть панель Handoff'}
-            onClick={() => setExpandedOverride(prev => !(prev !== null ? prev : !compact))}
-            className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            onClick={() => setExpandedOverride(prev => !(prev !== null ? prev : (needsDecision || !compact)))}
+            className="aif-icon-touch inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             <Icon name={expanded ? 'ChevronUp' : 'ChevronDown'} className="size-3.5" aria-hidden="true" />
           </button>
@@ -4865,8 +5077,13 @@ function HandoffRunCard() {
       </div>
 
       {expanded && (
-        <div className={cn('flex min-w-0 flex-col gap-1.5', compact ? 'max-h-[42dvh] overflow-y-auto overscroll-contain pt-0.5' : 'max-h-[46dvh] overflow-y-auto overscroll-contain')}>
-          {mode?.reason && <span className="break-words text-xs text-muted-foreground">{mode.reason}</span>}
+        <div className={cn('flex min-w-0 flex-col gap-1.5', compact ? 'max-h-[46dvh] overflow-y-auto overscroll-contain pt-0.5' : 'max-h-[48dvh] overflow-y-auto overscroll-contain')}>
+          {mode?.reason && !grillingGuidance && !blockGuidance && (
+            <span className="break-words text-xs text-muted-foreground">{mode.reason}</span>
+          )}
+          {run?.recentError && !grillingGuidance && !blockGuidance && run.recentError !== mode?.reason && (
+            <Callout tone="error" role="alert">{run.recentError}</Callout>
+          )}
 
           {mode?.mode === 'armed' && mode.research?.offered && (
             <fieldset className="m-0 grid min-w-0 border-0 p-0" disabled={lock.busy}>
@@ -4891,29 +5108,52 @@ function HandoffRunCard() {
             </fieldset>
           )}
           {mode?.mode === 'armed' && (
-            <span className="text-xs text-muted-foreground">
-              {mode.research?.explore === false ? 'Отправьте задачу для планирования.' : 'Отправьте задачу для исследования.'}
-            </span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-muted-foreground">
+                {mode.research?.explore === false ? 'Отправьте задачу для планирования.' : 'Отправьте задачу для исследования.'}
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className={wrapBtn}
+                disabled={lock.busy}
+                onClick={() => void triggerStopHandoff()}
+              >
+                Выключить Handoff
+              </Button>
+            </div>
           )}
 
           {run && (
             <>
               {pipeline && pipeline.steps.length > 0 && (
-                <ol aria-label="Этапы Handoff" className="m-0 flex list-none flex-wrap items-center gap-1 p-0 text-[11px]">
+                <ol
+                  aria-label="Этапы Handoff"
+                  className={cn(
+                    'm-0 flex list-none items-center gap-1 p-0 text-[11px]',
+                    compact ? 'flex-nowrap overflow-x-auto pb-0.5' : 'flex-wrap',
+                  )}
+                >
                   {pipeline.steps.map((step, i) => {
                     const done = pipeline.allDone || i < pipeline.activeIndex;
                     const activeStep = !pipeline.allDone && i === pipeline.activeIndex;
                     return (
-                      <Fragment key={step.id}>
+                      <li
+                        key={step.id}
+                        aria-current={activeStep ? 'step' : undefined}
+                        className="inline-flex shrink-0 items-center gap-1"
+                      >
                         {i > 0 && <span className="text-muted-foreground/40 select-none" aria-hidden="true">→</span>}
-                        <li
-                          aria-current={activeStep ? 'step' : undefined}
+                        <span
                           className={cn(
                             'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 leading-tight',
                             activeStep
-                              ? run.status === 'blocked_external'
+                              ? run.status === 'blocked_external' || isPausedStage || commitFailed
                                 ? 'bg-amber-500/15 font-medium text-amber-700 dark:text-amber-400'
-                                : 'bg-primary/15 font-medium text-primary'
+                                : run.status === 'stopped'
+                                  ? 'bg-muted font-medium text-muted-foreground'
+                                  : 'bg-primary/15 font-medium text-primary'
                               : done
                                 ? 'text-muted-foreground'
                                 : 'text-muted-foreground/50',
@@ -4922,16 +5162,34 @@ function HandoffRunCard() {
                           {done && <span aria-hidden="true">✓</span>}
                           {activeStep && isRunningInBg && <span className="inline-block size-1.5 animate-pulse rounded-full bg-primary motion-reduce:animate-none" aria-hidden="true" />}
                           <span>{step.label}</span>
-                        </li>
-                      </Fragment>
+                        </span>
+                      </li>
                     );
                   })}
                 </ol>
               )}
 
+              {run.stopping && (
+                <p className="m-0 text-xs text-muted-foreground">Останавливаю активных исполнителей…</p>
+              )}
+
               {activityHint && <p className="m-0 text-xs text-muted-foreground">{activityHint}</p>}
 
-              {run.status === 'grilling' && run.question && (
+              {isPausedStage && run.permittedActions.includes('resume_paused') && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    className={wrapBtn}
+                    disabled={lock.busy}
+                    onClick={() => void submitTaskEvent('resume_paused', 'resume_paused', null)}
+                  >
+                    {lock.activeActionId === 'resume_paused' ? 'Возобновляю…' : 'Возобновить'}
+                  </Button>
+                </div>
+              )}
+
+              {run.status === 'grilling' && !run.stopping && (run.grillingAwaitingReply || run.question) && (
                 <span className="text-xs text-muted-foreground">Ответьте на вопросы исследования выше, чтобы перейти к планированию.</span>
               )}
 
@@ -5014,7 +5272,7 @@ function HandoffRunCard() {
                 );
               })()}
 
-              {run.status === 'plan_ready' && !run.autoMode && (
+              {run.status === 'plan_ready' && !run.autoMode && !run.planChecking && !run.stopping && !isPausedStage && (
                 <div className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted/25 p-2">
                   <Input
                     aria-label="Комментарий к плану"
@@ -5028,10 +5286,11 @@ function HandoffRunCard() {
                       <Button
                         type="button"
                         size="sm"
+                        className={wrapBtn}
                         disabled={lock.busy}
                         onClick={() => void submitTaskEvent('start_implementation', 'start_implementation', null, false, () => setReadyComment(''))}
                       >
-                        Начать реализацию
+                        {lock.activeActionId === 'start_implementation' ? 'Запускаю…' : 'Начать реализацию'}
                       </Button>
                     )}
                     {run.permittedActions.includes('fast_fix') && (
@@ -5039,10 +5298,11 @@ function HandoffRunCard() {
                         type="button"
                         size="sm"
                         variant="outline"
+                        className={wrapBtn}
                         disabled={lock.busy || !readyComment.trim()}
                         onClick={() => void submitTaskEvent('fast_fix', 'fast_fix', readyComment.trim(), false, () => setReadyComment(''))}
                       >
-                        Исправить план (Fast Fix)
+                        {lock.activeActionId === 'fast_fix' ? 'Исправляю план…' : 'Исправить план (Fast Fix)'}
                       </Button>
                     )}
                     {run.permittedActions.includes('request_replanning') && (
@@ -5050,17 +5310,18 @@ function HandoffRunCard() {
                         type="button"
                         size="sm"
                         variant="outline"
+                        className={wrapBtn}
                         disabled={lock.busy || !readyComment.trim()}
                         onClick={() => void submitTaskEvent('request_replanning', 'request_replanning', readyComment.trim(), false, () => setReadyComment(''))}
                       >
-                        Вернуть на планирование
+                        {lock.activeActionId === 'request_replanning' ? 'Перепланирую…' : 'Вернуть на планирование'}
                       </Button>
                     )}
                   </div>
                 </div>
               )}
 
-              {run.status === 'review' && run.manualReview?.required && (
+              {run.status === 'review' && run.manualReview?.required && !run.stopping && !isPausedStage && (
                 <div className="flex flex-col gap-2 rounded-lg border border-border/70 bg-muted/30 p-2">
                   <p className="m-0 text-xs font-medium text-foreground">
                     {run.manualReview.handoffReason
@@ -5095,8 +5356,14 @@ function HandoffRunCard() {
                           variant="outline"
                           disabled={lock.busy}
                           onClick={() => void lock.runLocked('cancel-auto-rework', async () => {
-                            await rpc.call('handoffCancelAutoRework', { threadId });
-                            await statusQuery.refetch();
+                            setError('');
+                            try {
+                              await rpc.call('handoffCancelAutoRework', { threadId });
+                            } catch (e) {
+                              setError(e instanceof Error ? e.message : String(e));
+                            } finally {
+                              await statusQuery.refetch();
+                            }
                           })}
                         >
                           Отменить автодоработку
@@ -5140,102 +5407,220 @@ function HandoffRunCard() {
                 </div>
               )}
 
-              {run.status === 'done' && (
+              {run.status === 'done' && !run.stopping && (
                 <div className="flex flex-col gap-2">
                   {run.summary && (
                     <div className="max-h-72 overflow-y-auto rounded-lg border border-border/60 bg-background/70 px-3 py-2">
                       <Markdown content={run.summary} className="aif-handoff-markdown" />
                     </div>
                   )}
-                  <Input
-                    aria-label="Комментарий к результату"
-                    placeholder="Опишите, что нужно доработать (для возврата кодеру)"
-                    disabled={lock.busy}
-                    value={outcomeComment}
-                    onChange={e => setOutcomeComment(e.target.value)}
-                  />
-                  <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-                    <Checkbox
-                      checked={commitOnApprove}
-                      onCheckedChange={checked => setCommitOnApprove(checked === true)}
-                      disabled={lock.busy}
-                      aria-label="Создать коммит при подтверждении"
-                    />
-                    <span>Создать коммит при подтверждении</span>
-                  </label>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {run.permittedActions.includes('approve_done') && (
-                      <Button
-                        type="button"
-                        size="sm"
+                  {run.commit?.sha && (
+                    <span className="inline-flex w-fit items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-700 dark:text-emerald-400">
+                      Коммит создан · <code className="font-mono">{run.commit.sha.slice(0, 7)}</code>
+                    </span>
+                  )}
+                  {commitFailed && (
+                    <Callout tone="error" role="alert">
+                      {run.commit?.error || 'Не удалось создать коммит при подтверждении.'}
+                    </Callout>
+                  )}
+                  {!commitInProgress && (
+                    <>
+                      <Input
+                        aria-label="Комментарий к результату"
+                        placeholder="Опишите, что нужно доработать (для возврата кодеру)"
                         disabled={lock.busy}
-                        onClick={() => void submitTaskEvent('approve_done', 'approve_done', outcomeComment.trim() || null, commitOnApprove, () => setOutcomeComment(''))}
-                      >
-                        Подтвердить результат
-                      </Button>
-                    )}
-                    {run.permittedActions.includes('request_changes') && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={lock.busy || !outcomeComment.trim()}
-                        onClick={() => void submitTaskEvent('request_changes', 'request_changes', outcomeComment.trim(), false, () => setOutcomeComment(''))}
-                      >
-                        Запросить изменения
-                      </Button>
-                    )}
+                        value={outcomeComment}
+                        onChange={e => setOutcomeComment(e.target.value)}
+                      />
+                      {!run.commit?.sha && !commitFailed && (
+                        <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                          <Checkbox
+                            checked={commitOnApprove}
+                            onCheckedChange={checked => setCommitOnApprove(checked === true)}
+                            disabled={lock.busy}
+                            aria-label="Создать коммит при подтверждении"
+                          />
+                          <span>Создать коммит при подтверждении</span>
+                        </label>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {commitFailed && run.permittedActions.includes('approve_done') && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            className={wrapBtn}
+                            disabled={lock.busy}
+                            onClick={() => void submitTaskEvent('retry_commit', 'approve_done', outcomeComment.trim() || null, true, () => setOutcomeComment(''))}
+                          >
+                            {lock.activeActionId === 'retry_commit' ? 'Запускаю коммит…' : 'Повторить коммит'}
+                          </Button>
+                        )}
+                        {run.permittedActions.includes('approve_done') && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={commitFailed ? 'outline' : 'default'}
+                            className={wrapBtn}
+                            disabled={lock.busy}
+                            onClick={() => void submitTaskEvent('approve_done', 'approve_done', outcomeComment.trim() || null, commitFailed ? false : commitOnApprove, () => setOutcomeComment(''))}
+                          >
+                            {lock.activeActionId === 'approve_done'
+                              ? (commitOnApprove && !commitFailed ? 'Запускаю коммит…' : 'Подтверждаю…')
+                              : commitFailed
+                                ? 'Подтвердить без коммита'
+                                : 'Подтвердить результат'}
+                          </Button>
+                        )}
+                        {run.permittedActions.includes('request_changes') && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className={wrapBtn}
+                            disabled={lock.busy || !outcomeComment.trim()}
+                            onClick={() => void submitTaskEvent('request_changes', 'request_changes', outcomeComment.trim(), false, () => setOutcomeComment(''))}
+                          >
+                            {lock.activeActionId === 'request_changes' ? 'Отправляю…' : 'Запросить изменения'}
+                          </Button>
+                        )}
+                        {!commitFailed && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className={wrapBtn}
+                            disabled={lock.busy || !run.permittedActions.includes('approve_done')}
+                            onClick={() => void lock.runLocked('repeat-handoff', async () => {
+                              const selected = composer.selection;
+                              if (!selected?.providerId) {
+                                setError('Для повтора цикла Handoff выберите провайдера и модель в поле ввода.');
+                                return;
+                              }
+                              setError('');
+                              try {
+                                await rpc.call('handoffTaskEvent', cleanRpcObject({
+                                  threadId,
+                                  taskId: run.id,
+                                  revision: run.revision,
+                                  event: 'approve_done' as const,
+                                  comment: null,
+                                  commitOnApprove: false,
+                                }));
+                                try {
+                                  await rpc.call('enableHandoff', cleanRpcObject({
+                                    threadId,
+                                    previous: selected.model ? {
+                                      providerId: selected.providerId,
+                                      model: selected.model,
+                                      reasoningLevel: selected.reasoningLevel ?? null,
+                                      serviceTier: selected.serviceTier ?? null,
+                                    } : null,
+                                  }));
+                                } catch (e) {
+                                  const msg = e instanceof Error ? e.message : String(e);
+                                  toast.error(`Результат подтверждён, но не удалось запустить новый цикл Handoff: ${msg}`);
+                                }
+                                setOutcomeComment('');
+                              } catch (e) {
+                                setError(e instanceof Error ? e.message : String(e));
+                              } finally {
+                                await Promise.all([modeQuery.refetch(), statusQuery.refetch()]);
+                              }
+                            })}
+                          >
+                            {lock.activeActionId === 'repeat-handoff' ? 'Запускаю…' : 'Повторить цикл Handoff'}
+                          </Button>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {run.status === 'verified' && (
+                <div className="flex flex-col gap-2">
+                  {run.commit?.sha && (
+                    <span className="inline-flex w-fit items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-700 dark:text-emerald-400">
+                      Коммит · <code className="font-mono">{run.commit.sha.slice(0, 7)}</code>
+                    </span>
+                  )}
+                  {run.summary && (
+                    <div className="max-h-72 overflow-y-auto rounded-lg border border-border/60 bg-background/70 px-3 py-2">
+                      <Markdown content={run.summary} className="aif-handoff-markdown" />
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
-                      disabled={lock.busy || !run.permittedActions.includes('approve_done')}
-                      onClick={() => void lock.runLocked('repeat-handoff', async () => {
-                        const selected = composer.selection;
-                        if (!selected?.providerId) {
-                          setError('Для повтора цикла Handoff выберите провайдера и модель в поле ввода.');
-                          return;
-                        }
-                        setError('');
-                        try {
-                          await rpc.call('handoffTaskEvent', cleanRpcObject({
-                            threadId,
-                            taskId: run.id,
-                            revision: run.revision,
-                            event: 'approve_done' as const,
-                            comment: null,
-                            commitOnApprove,
-                          }));
-                          try {
-                            await rpc.call('enableHandoff', cleanRpcObject({
-                              threadId,
-                              previous: selected.model ? {
-                                providerId: selected.providerId,
-                                model: selected.model,
-                                reasoningLevel: selected.reasoningLevel ?? null,
-                                serviceTier: selected.serviceTier ?? null,
-                              } : null,
-                            }));
-                          } catch (e) {
-                            const msg = e instanceof Error ? e.message : String(e);
-                            toast.error(`Результат подтверждён, но не удалось запустить новый цикл Handoff: ${msg}`);
-                          }
-                          setOutcomeComment('');
-                          await Promise.all([modeQuery.refetch(), statusQuery.refetch()]);
-                        } catch (e) {
-                          setError(e instanceof Error ? e.message : String(e));
-                        }
-                      })}
+                      className={wrapBtn}
+                      disabled={lock.busy}
+                      onClick={() => void startFreshHandoffCycle()}
                     >
-                      Повторить цикл Handoff
+                      {lock.activeActionId === 'restart-handoff-cycle' ? 'Запускаю…' : 'Новый цикл Handoff'}
                     </Button>
+                    {run.originThreadId && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className={wrapBtn}
+                        onClick={() => navigate.toThread(run.originThreadId!, { split: true })}
+                      >
+                        Вернуться в исходный чат
+                        <Icon name="ExternalLink" className="ml-1 size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      </Button>
+                    )}
+                    {terminalDismissKey && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setDismissedRunKey(terminalDismissKey)}
+                      >
+                        Скрыть
+                      </Button>
+                    )}
                   </div>
                 </div>
               )}
 
-              {run.status === 'verified' && run.summary && (
-                <div className="max-h-72 overflow-y-auto rounded-lg border border-border/60 bg-background/70 px-3 py-2">
-                  <Markdown content={run.summary} className="aif-handoff-markdown" />
+              {run.status === 'stopped' && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className={wrapBtn}
+                    disabled={lock.busy}
+                    onClick={() => void startFreshHandoffCycle()}
+                  >
+                    {lock.activeActionId === 'restart-handoff-cycle' ? 'Запускаю…' : 'Новый цикл Handoff'}
+                  </Button>
+                  {run.originThreadId && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className={wrapBtn}
+                      onClick={() => navigate.toThread(run.originThreadId!, { split: true })}
+                    >
+                      Вернуться в исходный чат
+                      <Icon name="ExternalLink" className="ml-1 size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    </Button>
+                  )}
+                  {terminalDismissKey && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setDismissedRunKey(terminalDismissKey)}
+                    >
+                      Скрыть
+                    </Button>
+                  )}
                 </div>
               )}
 
@@ -5340,9 +5725,10 @@ function HandoffRunCard() {
                                   fixKind: action.fixKind,
                                   targetPaths: action.targetPaths,
                                 }));
-                                await Promise.all([statusQuery.refetch(), modeQuery.refetch()]);
                               } catch (e) {
                                 setError(e instanceof Error ? e.message : String(e));
+                              } finally {
+                                await Promise.all([statusQuery.refetch(), modeQuery.refetch()]);
                               }
                             });
                             return;
@@ -5360,9 +5746,12 @@ function HandoffRunCard() {
                           }
                           if (action.kind === 'send_to_rework') {
                             setConfirmDestructiveId(null);
+                            const reworkEvent = run.permittedActions.includes('request_verify_rework')
+                              ? 'request_verify_rework'
+                              : 'retry_from_blocked';
                             await submitTaskEvent(
                               'send_to_rework',
-                              'retry_from_blocked',
+                              reworkEvent,
                               recoveryComment.trim() || 'Доработай замечания Verify и повтори проверку.',
                               false,
                               () => setRecoveryComment(''),
@@ -5458,9 +5847,10 @@ function HandoffRunCard() {
                                           setPendingRoleSelection(undefined);
                                           setRolePickerOpen(false);
                                           setRecoveryComment('');
-                                          await Promise.all([statusQuery.refetch(), modeQuery.refetch()]);
                                         } catch (e) {
                                           setError(e instanceof Error ? e.message : String(e));
+                                        } finally {
+                                          await Promise.all([statusQuery.refetch(), modeQuery.refetch(), blockSettingsQuery.refetch()]);
                                         }
                                       })}
                                     >
@@ -5470,7 +5860,7 @@ function HandoffRunCard() {
                                 )}
                               </div>
                             )}
-                            {blockGuidance.showCommentInput && (
+                            {blockGuidance.showCommentInput && canRetryBlock && (
                               <Input
                                 aria-label="Комментарий к восстановлению"
                                 placeholder={blockGuidance.commentPlaceholder ?? 'Комментарий (необязательно)'}
@@ -5480,24 +5870,40 @@ function HandoffRunCard() {
                               />
                             )}
                             <div role="group" aria-label="Варианты восстановления" className="flex flex-wrap items-center gap-1.5">
-                              {blockGuidance.actions.map(action => {
-                                const awaitingConfirm = action.destructive && confirmDestructiveId === action.id;
-                                const isRetryBlocked = (action.kind === 'retry_from_blocked' || action.kind === 'send_to_rework') && !canRetryBlock;
-                                const isStopping = action.kind === 'stop_handoff' && run.stopping;
-                                const disabled = lock.busy || isRetryBlocked || isStopping;
-                                return (
-                                  <Button
-                                    key={action.id}
-                                    type="button"
-                                    size="sm"
-                                    variant={awaitingConfirm ? 'destructive' : action.primary ? 'default' : 'outline'}
-                                    disabled={disabled}
-                                    onClick={() => void handleRecoveryAction(action)}
-                                  >
-                                    {awaitingConfirm ? `Подтвердить: ${action.label}` : action.label}
-                                  </Button>
-                                );
-                              })}
+                              {blockGuidance.actions
+                                .filter(action => {
+                                  if (action.kind === 'switch_model' && roleRowOpen) return false;
+                                  if (
+                                    action.kind === 'recovery_fix' &&
+                                    (action.fixKind === 'commit_dirty' || action.fixKind === 'stash_dirty' || action.fixKind === 'discard_dirty') &&
+                                    blockGuidance.dirtyFiles.length === 0
+                                  ) {
+                                    return false;
+                                  }
+                                  if ((action.kind === 'retry_from_blocked' || action.kind === 'send_to_rework') && !canRetryBlock && run.revision === 0) {
+                                    return false;
+                                  }
+                                  return true;
+                                })
+                                .map(action => {
+                                  const awaitingConfirm = action.destructive && confirmDestructiveId === action.id;
+                                  const isRetryBlocked = (action.kind === 'retry_from_blocked' || action.kind === 'send_to_rework') && !canRetryBlock;
+                                  const isStopping = action.kind === 'stop_handoff' && run.stopping;
+                                  const disabled = lock.busy || isRetryBlocked || isStopping;
+                                  return (
+                                    <Button
+                                      key={action.id}
+                                      type="button"
+                                      size="sm"
+                                      className={wrapBtn}
+                                      variant={awaitingConfirm ? 'destructive' : action.primary ? 'default' : 'outline'}
+                                      disabled={disabled}
+                                      onClick={() => void handleRecoveryAction(action)}
+                                    >
+                                      {awaitingConfirm ? `Подтвердить: ${action.label}` : action.label}
+                                    </Button>
+                                  );
+                                })}
                               {confirmDestructiveId && (
                                 <Button
                                   type="button"
@@ -6055,7 +6461,14 @@ function AifModeAction() {
     }
   }
 
-  const handoffOn = threadId ? !!mode && mode.mode !== 'off' && mode.mode !== 'stopped' : fresh.on;
+  const handoffStatusForToggle = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: 'handoffStatus',
+    input: cleanRpcObject({ threadId: threadId ?? '' }),
+    enabled: !!threadId && mode?.mode === 'active',
+  });
+  const handoffTaskVerified = handoffStatusForToggle.data?.status === 'verified';
+  const handoffOn = threadId ? !!mode && mode.mode !== 'off' && mode.mode !== 'stopped' && !handoffTaskVerified : fresh.on;
   const factoryOn = (localFactory || !!view?.on) && !handoffOn;
   const currentMode: WorkflowMode = handoffOn ? 'handoff' : factoryOn ? 'aif' : 'off';
   const isOn = currentMode !== 'off';
@@ -6071,7 +6484,7 @@ function AifModeAction() {
   async function toggleMode() {
     await lock.runLocked('aif-mode-toggle', async () => {
       if (handoffOn) {
-        if (threadId && (mode?.mode === 'active' || mode?.mode === 'grilling')) {
+        if (threadId && !handoffTaskVerified && (mode?.mode === 'active' || mode?.mode === 'grilling')) {
           setConfirm(true);
           return;
         }

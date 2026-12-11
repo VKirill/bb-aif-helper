@@ -1489,3 +1489,141 @@ test('HandoffOriginBeaconCard replaces stale stopped Handoff card, imports summa
     hoffSlot.lifecycle.unmount();
   }
 });
+
+test('HandoffRunCard renders commit running/failed states, paused resume button, and verify rework action accurately', async () => {
+  // 1) done + commit running -> pill «Создаётся коммит…», approval buttons hidden/locked server-side
+  const committingSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_commit_run') },
+    rpc: baseComposerRpc(
+      () => makeRun({
+        status: 'done',
+        permittedActions: [],
+        commit: { status: 'running', sha: null, error: null, defaultOnApprove: true },
+        activeWorkers: [{
+          attemptId: 'call_commit_1',
+          stage: 'commit',
+          role: 'coder',
+          threadId: 'thr_commit_child',
+          state: 'sent',
+          modelLabel: 'codex · gpt-5.4',
+          taskLabel: 'commit',
+          round: 1,
+          reason: null,
+        }],
+      }),
+      () => makeMode({ mode: 'active' }),
+    ),
+  });
+  try {
+    await committingSlot.findByText('Создаётся коммит…');
+    assert.equal(committingSlot.queryByRole('button', { name: 'Подтвердить результат' }), null);
+    assert.equal(committingSlot.queryByRole('button', { name: 'Запросить изменения' }), null);
+    assertAllRpcCallsClean(committingSlot);
+  } finally {
+    committingSlot.lifecycle.unmount();
+  }
+
+  // 2) done + commit failed -> pill «Ошибка коммита» + Повторить коммит / Подтвердить без коммита
+  const commitEvents: any[] = [];
+  const failedCommitSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_commit_fail') },
+    rpc: baseComposerRpc(
+      () => makeRun({
+        status: 'done',
+        permittedActions: ['approve_done', 'request_changes'],
+        commit: { status: 'failed', sha: null, error: 'pre-commit hook rejected', defaultOnApprove: true },
+      }),
+      () => makeMode({ mode: 'active' }),
+      {
+        handoffTaskEvent: async (input: any) => {
+          commitEvents.push(input);
+          return makeRun({ status: 'verified' });
+        },
+      },
+    ),
+  });
+  try {
+    await failedCommitSlot.findByText('Ошибка коммита');
+    await failedCommitSlot.findByText('pre-commit hook rejected');
+    fireEvent.click(failedCommitSlot.getByRole('button', { name: 'Повторить коммит' }));
+    await waitFor(() => assert.equal(commitEvents.length, 1));
+    assert.equal(commitEvents[0].event, 'approve_done');
+    assert.equal(commitEvents[0].commitOnApprove, true);
+
+    fireEvent.click(failedCommitSlot.getByRole('button', { name: 'Подтвердить без коммита' }));
+    await waitFor(() => assert.equal(commitEvents.length, 2));
+    assert.equal(commitEvents[1].event, 'approve_done');
+    assert.equal(commitEvents[1].commitOnApprove, false);
+    assertAllRpcCallsClean(failedCommitSlot);
+  } finally {
+    failedCommitSlot.lifecycle.unmount();
+  }
+
+  // 3) paused active stage -> amber «На паузе» + «Возобновить» dispatching resume_paused
+  const pauseEvents: any[] = [];
+  const pausedSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_paused_stage') },
+    rpc: baseComposerRpc(
+      () => makeRun({
+        status: 'implementing',
+        paused: true,
+        permittedActions: ['resume_paused'],
+      }),
+      () => makeMode({ mode: 'active' }),
+      {
+        handoffTaskEvent: async (input: any) => {
+          pauseEvents.push(input);
+          return makeRun({ status: 'implementing', paused: false });
+        },
+      },
+    ),
+  });
+  try {
+    await pausedSlot.findByText('На паузе');
+    fireEvent.click(pausedSlot.getByRole('button', { name: 'Возобновить' }));
+    await waitFor(() => assert.equal(pauseEvents.length, 1));
+    assert.equal(pauseEvents[0].event, 'resume_paused');
+    assertAllRpcCallsClean(pausedSlot);
+  } finally {
+    pausedSlot.lifecycle.unmount();
+  }
+
+  // 4) verify_blocking_gate with request_verify_rework dispatches real rework transition to implementing
+  const reworkEvents: any[] = [];
+  const verifyReworkSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_verify_rework') },
+    rpc: baseComposerRpc(
+      () => makeRun({
+        status: 'blocked_external',
+        permittedActions: ['retry_from_blocked', 'request_verify_rework'],
+        block: makeBlock({
+          errorCategory: 'verify_blocking_gate',
+          blockedFromStatus: 'verify',
+          failedStage: 'verifier',
+          failedRole: 'verifier',
+          blockedReason: 'Verify stage returned a blocking gate result.',
+        }),
+      }),
+      () => makeMode({ mode: 'active' }),
+      {
+        handoffTaskEvent: async (input: any) => {
+          reworkEvents.push(input);
+          return makeRun({ status: 'implementing' });
+        },
+      },
+    ),
+  });
+  try {
+    const reworkBtn = await verifyReworkSlot.findByRole('button', { name: 'Отправить в доработку кодеру' });
+    fireEvent.click(reworkBtn);
+    await waitFor(() => assert.equal(reworkEvents.length, 1));
+    assert.equal(reworkEvents[0].event, 'request_verify_rework');
+    assertAllRpcCallsClean(verifyReworkSlot);
+  } finally {
+    verifyReworkSlot.lifecycle.unmount();
+  }
+});

@@ -69,6 +69,7 @@ export interface BbRuntimeSdk {
   };
   providers: Pick<PluginBbSdk["providers"], "list" | "models">;
   projects: Pick<PluginBbSdk["projects"], "commands">;
+  environments?: Partial<Pick<PluginBbSdk["environments"], "get">>;
   plugins?: Partial<Pick<PluginBbSdk["plugins"], "callRpc">>;
 }
 
@@ -110,10 +111,17 @@ export interface BbRuntimeAdapterDeps {
   resolveTaskThreadContext: (
     taskId: string,
   ) => Promise<TaskThreadContext | null> | TaskThreadContext | null;
-  syncTaskEnvironmentId?: (parentThreadId: string, environmentId: string) => void;
+  syncTaskEnvironmentId?: (
+    parentThreadId: string,
+    environmentId: string,
+    options?: { rootPath?: string | null; hostId?: string | null },
+  ) => void;
+  onCallStateChanged?: (parentThreadId: string, taskId: string) => void;
+  onManualChildStop?: (taskId: string) => void;
   resolveSkillFile?: (input: {
     hostId: string;
     root: string;
+    fallbackRoot?: string;
     skill: string;
   }) => Promise<{ path: string; content?: string } | null>;
   pollIntervalMs?: number;
@@ -373,11 +381,11 @@ function mapProviderErrorCategory(
       if (MODEL_NOT_FOUND_CODES.has(codeLower)) {
         return { category: "model_not_found", manualHold: false };
       }
-      return { category: "unknown", manualHold: false };
+      return { category: "model_not_found", manualHold: true };
     case "active-turn-not-steerable":
     case "structured-output-retries":
     case "thread-rollback-failed":
-      return { category: "unknown", manualHold: false };
+      return { category: "transport", manualHold: false };
     case "unknown":
     default: {
       if (MODEL_NOT_FOUND_CODES.has(codeLower)) {
@@ -389,8 +397,11 @@ function mapProviderErrorCategory(
       if (httpStatus != null) {
         const mapped = classifyByHttpStatus(httpStatus);
         if (mapped) return { category: mapped, manualHold: false };
+        if (httpStatus === 400 || httpStatus === 422) {
+          return { category: "model_not_found", manualHold: true };
+        }
       }
-      return { category: "unknown", manualHold: false };
+      return { category: "transport", manualHold: false };
     }
   }
 }
@@ -454,11 +465,13 @@ export function mapBbFailureToRuntimeError(
     }
   } else if (failure.op === "turn_rejected") {
     const reasonKey = failure.providerCode?.toLowerCase() ?? "";
-    category = REJECTED_REASON_MAP[reasonKey] ?? "unknown";
+    category = REJECTED_REASON_MAP[reasonKey] ?? "model_not_found";
     adapterCode = failure.providerCode ? `bb_turn_rejected_${failure.providerCode}` : "bb_turn_rejected";
     if (reasonKey === "environment_provider_rejected") {
       category = "transport";
       adapterCode = "bb_spawn_rejected";
+      manualHold = true;
+    } else if (!REJECTED_REASON_MAP[reasonKey]) {
       manualHold = true;
     }
   } else if (failure.providerCategory) {
@@ -485,8 +498,11 @@ export function mapBbFailureToRuntimeError(
           ? "bb_environment_not_found"
           : `bb_${failure.op}_not_found`;
       manualHold = true;
+    } else if (httpStatus === 400 || httpStatus === 422) {
+      category = "model_not_found";
+      manualHold = true;
     } else {
-      category = classifyByHttpStatus(httpStatus) ?? "unknown";
+      category = classifyByHttpStatus(httpStatus) ?? "transport";
     }
   } else if (MODEL_NOT_FOUND_CODES.has(codeLower)) {
     category = "model_not_found";
@@ -1197,7 +1213,7 @@ export function createBbRuntimeAdapter(
           throw new RuntimeExecutionError(
             `Reasoning level "${explicitReasoning}" is not supported by model "${canonicalModel}" on provider "${selectedProviderId}"`,
             undefined,
-            "unknown",
+            "model_not_found",
             { adapterCode: "bb_unsupported_reasoning_level" },
           );
         }
@@ -1214,7 +1230,7 @@ export function createBbRuntimeAdapter(
         throw new RuntimeExecutionError(
           `Service tier "${explicitServiceTier}" is not supported by provider "${selectedProviderId}"`,
           undefined,
-          "unknown",
+          "model_not_found",
           { adapterCode: "bb_unsupported_service_tier" },
         );
       }
@@ -1223,7 +1239,7 @@ export function createBbRuntimeAdapter(
           throw new RuntimeExecutionError(
             `Service tier "${explicitServiceTier}" is not supported by model "${canonicalModel}" on provider "${selectedProviderId}"`,
             undefined,
-            "unknown",
+            "model_not_found",
             { adapterCode: "bb_unsupported_service_tier" },
           );
         }
@@ -1232,7 +1248,7 @@ export function createBbRuntimeAdapter(
           throw new RuntimeExecutionError(
             `Service tier "${explicitServiceTier}" is not supported by provider "${selectedProviderId}"`,
             undefined,
-            "unknown",
+            "model_not_found",
             { adapterCode: "bb_unsupported_service_tier" },
           );
         }
@@ -1339,7 +1355,7 @@ export function createBbRuntimeAdapter(
           readNonEmptyString(input.runInput.projectRoot) ??
           readNonEmptyString(input.runInput.cwd);
         const hostId = input.taskCtx.hostId ?? "";
-        const resolved =
+        let resolved =
           root && input.deps.resolveSkillFile
             ? await input.deps
                 .resolveSkillFile({
@@ -1349,12 +1365,28 @@ export function createBbRuntimeAdapter(
                 })
                 .catch(() => null)
             : null;
+        if (!resolved?.path && root && input.deps.resolveSkillFile && input.deps.sdk.environments?.get && input.taskCtx.environmentId) {
+          const liveEnv = await input.deps.sdk.environments
+            .get({ environmentId: input.taskCtx.environmentId })
+            .catch(() => null);
+          const envPath = readNonEmptyString(liveEnv?.path);
+          if (envPath && envPath !== root) {
+            resolved = await input.deps
+              .resolveSkillFile({
+                hostId,
+                root,
+                fallbackRoot: envPath,
+                skill: leadingSkill.skillName,
+              })
+              .catch(() => null);
+          }
+        }
 
         if (!resolved?.path) {
           throw new RuntimeExecutionError(
             `Skill "${leadingSkill.skillName}" is not registered natively for provider "${input.providerInfo.id}" and no SKILL.md fallback was resolved`,
             undefined,
-            "unknown",
+            "model_not_found",
             { adapterCode: "bb_skill_not_found" },
           );
         }
@@ -1923,6 +1955,16 @@ export function createBbRuntimeAdapter(
         blockInfoJson: JSON.stringify(blockInfo),
         now: blockInfo.updatedAt,
       });
+      const directParentId = readNonEmptyString(runInput.options?.parentThreadId);
+      if (directParentId) {
+        deps.onCallStateChanged?.(directParentId, call.taskId);
+      } else if (call.taskId !== "standalone") {
+        void Promise.resolve(deps.resolveTaskThreadContext(call.taskId))
+          .then((resolved) => {
+            if (resolved?.parentThreadId) deps.onCallStateChanged?.(resolved.parentThreadId, call.taskId);
+          })
+          .catch(() => undefined);
+      }
       throw error;
     };
 
@@ -2044,7 +2086,7 @@ export function createBbRuntimeAdapter(
             ? "Detected duplicate independent root request matching call marker"
             : "Detected competing completed turns for a single call";
         const blockInfo: HandoffBlockInfo = {
-          category: "unknown",
+          category: "model_not_found",
           adapterCode: "bb_ambiguous_turn_outcome",
           manualHold: true,
           message,
@@ -2055,7 +2097,13 @@ export function createBbRuntimeAdapter(
           blockInfoJson: JSON.stringify(blockInfo),
           now: blockInfo.updatedAt,
         });
-        throw new RuntimeExecutionError(message, undefined, "unknown", {
+        const parentForAmbiguous =
+          readNonEmptyString(runInput.options?.parentThreadId) ??
+          (call.taskId !== "standalone"
+            ? (await deps.resolveTaskThreadContext(call.taskId))?.parentThreadId ?? null
+            : null);
+        if (parentForAmbiguous) deps.onCallStateChanged?.(parentForAmbiguous, call.taskId);
+        throw new RuntimeExecutionError(message, undefined, "model_not_found", {
           adapterCode: "bb_ambiguous_turn_outcome",
         });
       }
@@ -2158,6 +2206,12 @@ export function createBbRuntimeAdapter(
           cursorSeq: state.cursorSeq,
           now: completedAt,
         });
+        const parentForComplete =
+          readNonEmptyString(runInput.options?.parentThreadId) ??
+          (call.taskId !== "standalone"
+            ? (await deps.resolveTaskThreadContext(call.taskId))?.parentThreadId ?? null
+            : null);
+        if (parentForComplete) deps.onCallStateChanged?.(parentForComplete, call.taskId);
 
         writeHandoffLog("info", LOG_PREFIX, "Completed BB runtime call", {
           callId: call.callId,
@@ -2219,6 +2273,9 @@ export function createBbRuntimeAdapter(
       }
 
       if (state.lastInterruptedReason === "manual-stop") {
+        if (call.taskId && call.taskId !== "standalone") {
+          deps.onManualChildStop?.(call.taskId);
+        }
         await confirmStopProtocol(deps, call, bbThreadId, state, "owner_stop");
       }
 
@@ -2669,6 +2726,7 @@ export function createBbRuntimeAdapter(
       now: new Date(nowFn()).toISOString(),
     });
     getConsumedCompletedCalls(deps).add(call.callId);
+    deps.onCallStateChanged?.(ctx.taskCtx.parentThreadId, ctx.taskId);
 
     writeHandoffLog("info", LOG_PREFIX, "Starting BB runtime call", {
       callId: call.callId,
@@ -2711,6 +2769,7 @@ export function createBbRuntimeAdapter(
           });
         }
         bindCallThreadId(deps.sqlite, call.callId, bbThreadId, new Date(nowFn()).toISOString());
+        deps.onCallStateChanged?.(ctx.taskCtx.parentThreadId, ctx.taskId);
       } catch (sendErr) {
         const details = readHttpErrorDetails(sendErr);
         const failure: BbFailure = {
@@ -2858,6 +2917,7 @@ export function createBbRuntimeAdapter(
       const spawnedThreadId = spawned.id;
       bbThreadId = spawnedThreadId;
       bindCallThreadId(deps.sqlite, call.callId, spawnedThreadId, new Date(nowFn()).toISOString());
+      deps.onCallStateChanged?.(ctx.taskCtx.parentThreadId, ctx.taskId);
 
       // Verify spawned child matches parent/project/environment
       const envMismatch =

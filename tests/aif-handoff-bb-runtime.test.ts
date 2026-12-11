@@ -53,6 +53,7 @@ import {
   type ThreadBridgeSdk,
 } from "../lib/handoff-core/seam/thread-bridge.ts";
 import { unbindDb } from "../lib/handoff-core/shared/db.ts";
+import { resolveSkillFile } from "../reader.ts";
 
 const UPSTREAM_SHA = "ef2170dc22ed2b1714ea92132094e80b81b8d0a4";
 
@@ -4308,4 +4309,88 @@ test("threadBridge preserves real binding environmentId against synthetic drafts
     .prepare("SELECT bb_environment_id FROM aifh_project_bindings WHERE root_path = ?")
     .get(tmpRoot) as { bb_environment_id: string };
   assert.equal(bindingAfterSecondDraft.bb_environment_id, "env_live_999");
+});
+
+test("threadBridge ensureIntake/refresh on already-stopped thread is a pure no-op (prevents 10Hz invalidation storm)", async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aif-stop-storm-"));
+  const sqlite = new Database(":memory:");
+  t.after(() => {
+    unbindDb();
+    sqlite.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    resetHandoffEnv();
+  });
+
+  initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  let invalidations = 0;
+  let threadGetCalls = 0;
+  const sdk: ThreadBridgeSdk = {
+    threads: {
+      get: async ({ threadId }) => {
+        threadGetCalls += 1;
+        return makeThreadResponse({
+          id: threadId,
+          projectId: "proj_stop",
+          environmentId: "env_stop",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        });
+      },
+      list: async () => [],
+      stop: async () => stopOk(),
+      events: { list: async () => [] },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const bridge = createHandoffThreadBridge({
+    sqlite,
+    sdk,
+    invalidateThread: () => {
+      invalidations += 1;
+    },
+  });
+
+  await bridge.enable({
+    threadId: "thr_stop_storm",
+    projectId: "proj_stop",
+    environmentId: "env_stop",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+  });
+  await bridge.stop("thr_stop_storm");
+  assert.equal(bridge.view("thr_stop_storm").mode, "stopped");
+
+  invalidations = 0;
+  threadGetCalls = 0;
+
+  // Repeated refresh / ensureIntake / finalizeStopForThread on an already-stopped thread must emit ZERO invalidations
+  for (let i = 0; i < 5; i += 1) {
+    await bridge.refresh("thr_stop_storm");
+    await bridge.ensureIntake("thr_stop_storm");
+    await bridge.finalizeStopForThread("thr_stop_storm");
+  }
+  assert.equal(invalidations, 0, "stopped thread must never trigger invalidation feedback loop");
+  assert.equal(threadGetCalls, 0, "stopped thread must not re-query BB threads.get");
+});
+
+test("resolveSkillFile cascades from root to fallbackRoot (section checkout) with inline content", async (t) => {
+  const parentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aif-skill-parent-"));
+  const sectionRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aif-skill-section-"));
+  t.after(() => {
+    fs.rmSync(parentRoot, { recursive: true, force: true });
+    fs.rmSync(sectionRoot, { recursive: true, force: true });
+  });
+
+  const skillDir = path.join(sectionRoot, ".claude", "skills", "aif-custom-test");
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, "SKILL.md"), "# Custom Test Skill\nDo the work.\n", "utf8");
+
+  const resolved = await resolveSkillFile({
+    root: parentRoot,
+    fallbackRoot: sectionRoot,
+    skill: "aif-custom-test",
+  });
+  assert.equal(resolved.path, ".claude/skills/aif-custom-test/SKILL.md");
+  assert.match(resolved.content ?? "", /Custom Test Skill/);
 });

@@ -298,7 +298,7 @@ async function runStageWithTimeout(
     );
   } catch (err) {
     if (!abort.signal.aborted) {
-      abort.abort();
+      abort.abort(new Error("stage_timeout"));
       log.warn({ taskId, stage: stageLabel }, "Aborted subagent process after stage timeout");
     }
     // Verify may be applying a fix when the outer stage timeout interrupts it.
@@ -316,6 +316,9 @@ async function runStageWithTimeout(
     setActiveStageAbortController(taskId, null);
   }
 }
+
+const MAX_CONSECUTIVE_STAGE_REVERTS = 2;
+const consecutiveStageReverts = new Map<string, number>();
 
 /** Update task status with optional field overrides and broadcast. */
 function updateTaskStatus(
@@ -646,6 +649,19 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
     }
     await runStageWithTimeout(stage.runner, task.id, executionRoot, stage.label);
     assertTaskAttemptCurrent(task.id);
+    const currentTaskAfterRun = findTaskById(task.id);
+    if (!currentTaskAfterRun || currentTaskAfterRun.status !== stage.inProgress) {
+      log.info(
+        {
+          taskId: task.id,
+          stage: stage.label,
+          expectedStatus: stage.inProgress,
+          actualStatus: currentTaskAfterRun?.status ?? null,
+        },
+        "Ignored stage completion after external task status transition",
+      );
+      return false;
+    }
 
     flushActivityQueue(task.id);
 
@@ -796,6 +812,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
     if (successStatus === "done" || successStatus === "verified") {
       await ensureCommitBeforeTerminalStatus(task, project.rootPath);
     }
+    consecutiveStageReverts.delete(`${task.id}:${stage.inProgress}`);
     clearTaskActiveRuntimeSelection(task.id);
     clearTaskRuntimeLimitSnapshot(task.id);
     const preserveAutoReview =
@@ -825,6 +842,19 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       log.info(
         { taskId: task.id, stage: stage.label },
         "Ignored completion from a superseded task attempt",
+      );
+      return false;
+    }
+    const currentTaskForErr = findTaskById(task.id);
+    if (!currentTaskForErr || currentTaskForErr.status !== stage.inProgress) {
+      log.info(
+        {
+          taskId: task.id,
+          stage: stage.label,
+          expectedStatus: stage.inProgress,
+          actualStatus: currentTaskForErr?.status ?? null,
+        },
+        "Ignored stage error after external task status transition",
       );
       return false;
     }
@@ -880,15 +910,42 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
         );
         break;
 
-      case "revert":
+      case "revert": {
         clearTaskRuntimeLimitSnapshot(task.id);
-        updateTaskStatus(
-          task.id,
-          stage.inProgress,
-          {},
-          { title: taskTitle, fromStatus: stage.inProgress },
-        );
+        const revertKey = `${task.id}:${stage.inProgress}`;
+        const revertCount = (consecutiveStageReverts.get(revertKey) ?? 0) + 1;
+        consecutiveStageReverts.set(revertKey, revertCount);
+        if (revertCount >= MAX_CONSECUTIVE_STAGE_REVERTS) {
+          consecutiveStageReverts.delete(revertKey);
+          const rawReason = err instanceof Error ? err.message : String(err);
+          const blockedReason = rawReason.trim()
+            ? `Этап «${stage.label}» завершился ошибкой ${revertCount} раза подряд: ${rawReason.trim().slice(0, 220)}`
+            : `Этап «${stage.label}» завершился ошибкой ${revertCount} раза подряд. Требуется проверка перед повтором.`;
+          log.warn(
+            { taskId: task.id, stage: stage.label, revertCount },
+            "Escalating repeated stage revert to blocked_external to prevent infinite loop",
+          );
+          updateTaskStatus(
+            task.id,
+            "blocked_external",
+            {
+              blockedReason,
+              blockedFromStatus: stage.inProgress,
+              retryAfter: null,
+              retryCount: (task.retryCount ?? 0) + 1,
+            },
+            { title: taskTitle, fromStatus: stage.inProgress },
+          );
+        } else {
+          updateTaskStatus(
+            task.id,
+            stage.inProgress,
+            {},
+            { title: taskTitle, fromStatus: stage.inProgress },
+          );
+        }
         break;
+      }
     }
 
     flushActivityQueue(task.id);
