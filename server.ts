@@ -2205,14 +2205,21 @@ export default async function plugin(bb: BbPluginApi) {
       const taskCtx = handoffCore.threadBridge.resolveTaskThreadContext(stageCtx.taskId);
       const binding = task ? getProjectBinding(task.projectId) : null;
       const bbProjectId = taskCtx?.projectId ?? binding?.bbProjectId ?? stageCtx.projectId ?? '';
-      const hostId = taskCtx?.hostId ?? binding?.hostId ?? null;
-      const rootPath = taskCtx?.rootPath ?? binding?.rootPath ?? null;
+      let hostId = taskCtx?.hostId ?? binding?.hostId ?? null;
+      let rootPath = taskCtx?.rootPath ?? binding?.rootPath ?? null;
       const parentThreadId = taskCtx?.parentThreadId ?? null;
 
       let scopeKey = bbProjectId ? projectScopeKey(bbProjectId) : '';
       let sectionId: string | null = null;
       if (parentThreadId) {
-        sectionId = threadSectionIds.get(parentThreadId) ?? null;
+        // Align settings/delegation resolution with the live thread environment (same path as Settings UI)
+        // so tasks bound to a parent workspace root still honor section profiles and section `.ai-factory.json`.
+        const liveCtx = await context(parentThreadId).catch(() => null);
+        if (liveCtx?.environment?.path) {
+          rootPath = liveCtx.environment.path;
+          hostId = liveCtx.environment.hostId ?? hostId;
+        }
+        sectionId = threadSectionIds.get(parentThreadId) ?? liveCtx?.thread?.sectionId ?? null;
         if (!sectionId) {
           const parentThread = await bb.sdk.threads.get({ threadId: parentThreadId }).catch(() => null);
           sectionId = parentThread?.sectionId ?? null;

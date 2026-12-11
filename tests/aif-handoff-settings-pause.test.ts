@@ -1124,3 +1124,62 @@ test('handoffSettings and delegation RPC enrich providerDisplay from BB provider
     await ws.cleanup();
   }
 });
+
+test('resolveStageSelection resolves section profile from live thread environment even when task binding points to parent workspace root', async () => {
+  const parentRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'aif-section-parent-'));
+  const sectionRoot = path.join(parentRoot, 'sub-plugin');
+  await fs.mkdir(path.join(sectionRoot, '.ai-factory', 'plans'), { recursive: true });
+  await fs.writeFile(
+    path.join(sectionRoot, '.ai-factory', 'config.yaml'),
+    'git:\n  enabled: false\n  base_branch: main\n  create_branches: false\n',
+    'utf8',
+  );
+  const h = await createSettingsHarness({ root: sectionRoot });
+  try {
+    // Override projects.get so parentRoot is the project root and sectionRoot is a nested section checkout
+    h.harness.sdk.stub('projects.get', async () => ({
+      id: h.projectId,
+      kind: 'standard',
+      name: 'Parent Workspace',
+      gitRemoteUrl: null,
+      createdAt: 1,
+      updatedAt: 1,
+      sources: [{ id: 'src_1', projectId: h.projectId, hostId: h.hostId, path: parentRoot, type: 'local_path', isDefault: true, createdAt: 1, updatedAt: 1 }],
+    }));
+
+    // Save section-level coder setting via Settings UI RPC (scoped to sectionRoot)
+    await h.rpc('setHandoffSettings', {
+      threadId: h.threadId,
+      scope: 'project',
+      patch: {
+        coder: { providerId: 'anthropic', model: 'claude-coder', reasoningLevel: 'high', serviceTier: null },
+      },
+    });
+
+    const view = await startTaskInBridge(h);
+    const taskId = view.id;
+
+    // Simulate legacy pre-fix binding where task's bridge/project binding recorded parentRoot instead of sectionRoot
+    const db = h.bb.storage.database();
+    db.prepare('UPDATE aifh_thread_bridge_state SET root_path = ? WHERE parent_thread_id = ?').run(parentRoot, h.threadId);
+    db.prepare('UPDATE aifh_project_bindings SET root_path = ?, root_key = ? WHERE bb_project_id = ?').run(parentRoot, parentRoot, h.projectId);
+
+    const deps = getBbRuntimeAdapterDeps();
+    assert.ok(deps?.resolveStageSelection, 'expected resolveStageSelection wired into BbRuntimeAdapterDeps');
+    const selected = await deps.resolveStageSelection!({
+      taskId,
+      projectId: h.projectId,
+      workflowKind: 'implementer',
+      agentName: 'implementer',
+      iteration: 1,
+      modelOverride: null,
+      runtimeId: 'codex',
+      providerId: 'codex',
+    });
+    assert.equal(selected?.providerId, 'anthropic');
+    assert.equal(selected?.model, 'claude-coder');
+  } finally {
+    await h.cleanup();
+    await fs.rm(parentRoot, { recursive: true, force: true });
+  }
+});
