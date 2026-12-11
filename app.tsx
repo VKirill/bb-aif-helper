@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useId, useRef, useState, type ReactNo
 import { flushSync } from 'react-dom';
 import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_InfoSection as InfoSection, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderIcon as ProviderIcon, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadContextSegmentInput, type ExperimentalThreadContextSegmentProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi, type PluginNewThreadPanelProps } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
-import type { AifProjectConfigPatch, AifProjectConfigView } from './aif-config.ts';
+import type { AifProjectConfigData, AifProjectConfigPatch, AifProjectConfigView } from './aif-config.ts';
 import { CHECKER_ROLES, cleanRpcObject, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type HandoffBlockInfo, type HandoffLinkedRunView, type HandoffRunView, type HandoffUiStatus, type HandoffWorkerChip, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
 import { GIT_SETTING_KEYS, HANDOFF_ROLE_KEYS, describeModelSelection, profileSchema, roleHelp, roleNames, type HandoffProfile, type HandoffRoleKey, type HandoffSelection, type HandoffSettings, type ProviderDisplayCatalog, type Research, type Scope } from './handoff-settings.ts';
 import { groupWorkerChipsIntoColumns, handoffBlockGuidance, handoffGrillingGuidance, type HandoffRecoveryAction } from './handoff-recovery-view.ts';
@@ -966,7 +966,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
           </dl>
           <div className="flex flex-wrap items-center gap-2">
             <Hint text={nextVersionCheck > Date.now() ? `Следующая проверка доступна ${new Date(nextVersionCheck).toLocaleString('ru')}` : 'Проверить upstream; результат сохраняется на сутки'}><Button type="button" variant="outline" size="sm" disabled={network || nextVersionCheck > Date.now()}
-              onClick={async () => { setNetwork(true); try { await refresh(true); } finally { if (mounted.current) setNetwork(false); } }}><Icon name="RefreshCw" className="size-3.5" aria-hidden="true" />{network ? 'Проверяю GitHub…' : 'Проверить версию в GitHub'}</Button></Hint>
+              onClick={async () => { setNetwork(true); try { await refresh(true); } finally { if (mounted.current) setNetwork(false); } }}><Icon name="RotateCcw" className="size-3.5" aria-hidden="true" />{network ? 'Проверяю GitHub…' : 'Проверить версию в GitHub'}</Button></Hint>
             {nextVersionCheck > Date.now() && <span className="text-xs text-muted-foreground">Следующая проверка GitHub — {new Date(nextVersionCheck).toLocaleString('ru')}.</span>}
           </div>
           {snapshot.extensions.length ? <ul className="m-0 flex list-none flex-col gap-3 p-0 text-xs">{snapshot.extensions.map(e => <li key={e.name}><strong className="font-medium">{e.name}</strong> {e.installedVersion ?? 'файлы отсутствуют'} <span className="text-muted-foreground">· {e.state}</span>
@@ -979,6 +979,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
               <ReadinessSection snapshot={snapshot} run={run} busy={busy} sending={sending} setReadinessSkip={setReadinessSkip} />
             )}
             <WorkflowModeSection threadId={threadId} showHints={showSettingHints} />
+            <UnifiedDefaultsSection threadId={threadId} configured={snapshot.configured} busy={busy} showHints={showSettingHints} />
             {snapshot.configured && <DelegationSection threadId={threadId} environmentId={environmentId} busy={busy} showPlanner={activeMode === 'handoff'} showHints={showSettingHints} />}
             {snapshot.configured && <HandoffSettings threadId={threadId} environmentId={environmentId} activeMode={activeMode} showHints={showSettingHints} />}
             {snapshot.configured && <AifProjectConfigSection threadId={threadId} showHints={showSettingHints} />}
@@ -2749,14 +2750,6 @@ function DelegationSection({ threadId, target, environmentId, hostId = null, bus
       if (mounted.current) setView(next);
     } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : String(e)); throw e; }
   };
-  const changeDefaults = async (action: 'from-project' | 'apply' | 'clear') => {
-    setError('');
-    try {
-      const next = await rpc.call('setDelegationDefaults', cleanRpcObject({ ...scopeInput, action }));
-      if (mounted.current) setView(next);
-      toast.success(action === 'from-project' ? 'Умолчания взяты из этого проекта' : action === 'apply' ? 'Умолчания применены к этому проекту' : 'Умолчания очищены');
-    } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : String(e)); }
-  };
   const scoutBbCount = [view.research, view.research2, view.research3].filter(c => c.mode === 'bb').length;
   const scoutSummary = scoutBbCount === 0
     ? 'агент этого чата'
@@ -2779,10 +2772,47 @@ function DelegationSection({ threadId, target, environmentId, hostId = null, bus
       </DisclosureRow>
       <ModelChoice role="verify" saved={view.verify} providerName={providerName} providerDisplay={view.providerDisplay} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('verify')} />
       <ModelChoice role="review" saved={view.review} providerName={providerName} providerDisplay={view.providerDisplay} environmentId={environmentId} hostId={hostId} busy={busy} locked={false} showHints={showHints} onSave={save('review')} />
-      <DefaultsSection view={view} busy={busy} showHints={showHints} onChange={changeDefaults} />
     </div>
     {error && <Callout tone="error" role="status">{error}</Callout>}
   </Section>;
+}
+
+function UnifiedDefaultsSection({ threadId, target, configured, busy, showHints = false }: {
+  threadId?: string;
+  target?: SettingsTarget;
+  configured?: boolean;
+  busy: boolean;
+  showHints?: boolean;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const scopeInput: SettingsTarget = target ?? { threadId };
+  const { view, setView, error, setError } = useDelegationView(scopeInput);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  if (!view) return null;
+  const isConfigured = configured ?? view.configured;
+  const changeDefaults = async (action: DefaultsAction) => {
+    setError('');
+    try {
+      const next = await rpc.call('setDelegationDefaults', cleanRpcObject({ ...scopeInput, action }));
+      if (mounted.current) setView(next);
+      toast.success(
+        action === 'from-project'
+          ? 'Единый профиль по умолчанию сохранён из этого проекта'
+          : action === 'apply'
+            ? 'Единый профиль по умолчанию применён к этому проекту'
+            : 'Профиль по умолчанию очищен',
+      );
+    } catch (e) {
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+  return (
+    <Section label="Профиль по умолчанию" title="Профиль по умолчанию">
+      <DefaultsSection view={view} configured={isConfigured} busy={busy} showHints={showHints} onChange={changeDefaults} />
+      {error && <Callout tone="error" role="status">{error}</Callout>}
+    </Section>
+  );
 }
 
 type DefaultsAction = 'from-project' | 'apply' | 'clear';
@@ -2846,13 +2876,77 @@ function summarizeHandoffCycleDefaults(profile: HandoffProfile): string[] {
   return items;
 }
 
-/** Plugin-wide default executor models and Handoff settings for new AI Factory projects. */
-function DefaultsSection({ view, busy, showHints = false, onChange }: { view: DelegationView; busy: boolean; showHints?: boolean; onChange: (action: DefaultsAction) => Promise<void> }) {
+function summarizeAifConfigDefaults(config: AifProjectConfigData): {
+  language: string;
+  workflow: string;
+  git: string;
+} {
+  const termsLabel =
+    config.language.technical_terms === 'keep'
+      ? 'оригинал'
+      : config.language.technical_terms === 'mixed'
+        ? 'смешанно'
+        : 'перевод';
+  const exploreLabel = config.workflow.explore_mode === 'ultra' ? 'ультра' : 'обычная';
+  const planLabel =
+    config.workflow.plan_mode === 'ask'
+      ? 'спрашивать'
+      : config.workflow.plan_mode === 'fast'
+        ? 'быстрый'
+        : config.workflow.plan_mode === 'ultra'
+          ? 'ультра'
+          : 'полный';
+  const fixLabel =
+    config.workflow.fix_mode === 'now'
+      ? 'сразу'
+      : config.workflow.fix_mode === 'plan'
+        ? 'через план'
+        : 'спрашивать';
+  const verifyLabel =
+    config.workflow.verify_mode === 'strict'
+      ? 'строгая'
+      : config.workflow.verify_mode === 'lenient'
+        ? 'мягкая'
+        : 'обычная';
+
+  const language = `Язык: UI ${config.language.ui} · артефакты ${config.language.artifacts} · термины: ${termsLabel}`;
+  const workflow = [
+    `Разведка: ${exploreLabel}`,
+    `План: ${planLabel}`,
+    `Improve-check: ${config.workflow.improve_check ? 'вкл' : 'выкл'}`,
+    `Фикс: ${fixLabel}`,
+    `Патчи: ${config.workflow.fix_patch ? 'вкл' : 'выкл'}`,
+    `Проверка: ${verifyLabel}`,
+    `Структура: ${config.workflow.plan_structure}`,
+    `ID: ${config.workflow.plan_id_format}`,
+    `Автопапки: ${config.workflow.auto_create_dirs ? 'вкл' : 'выкл'}`,
+  ].join(' · ');
+  const git = [
+    `Git: ${config.git.enabled ? 'вкл' : 'выкл'}`,
+    `База: ${config.git.base_branch}`,
+    `Ветки: ${config.git.create_branches ? 'вкл' : 'выкл'}`,
+    ...(config.git.branch_prefix ? [`Префикс: ${config.git.branch_prefix}`] : []),
+    `Без авто-push: ${config.git.skip_push_after_commit ? 'да' : 'нет'}`,
+    `Строгая база: ${config.git.strict_base_update ? 'вкл' : 'выкл'}`,
+  ].join(' · ');
+  return { language, workflow, git };
+}
+
+/** Plugin-wide unified default profile (workflow mode, executor models, Handoff cycle, and config.yaml) for new AI Factory projects. */
+function DefaultsSection({ view, configured = true, busy, showHints = false, onChange }: {
+  view: DelegationView;
+  configured?: boolean;
+  busy: boolean;
+  showHints?: boolean;
+  onChange: (action: DefaultsAction) => Promise<void>;
+}) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const providerName = (id: string | null) => view.providers.find(p => p.id === id)?.name ?? id;
   const handoffDefaults = view.handoffDefaults && Object.keys(view.handoffDefaults).length > 0 ? view.handoffDefaults : null;
-  const hasAnyDefaults = Boolean(view.defaults || handoffDefaults);
+  const aifConfigDefaults = view.aifConfigDefaults ?? null;
+  const workflowModeDefault = view.workflowModeDefault === 'aif' || view.workflowModeDefault === 'handoff' ? view.workflowModeDefault : null;
+  const hasAnyDefaults = Boolean(view.defaults || handoffDefaults || aifConfigDefaults || workflowModeDefault);
   const visibleHandoffRoles = handoffDefaults
     ? HANDOFF_ROLE_KEYS.filter(role => {
         if (handoffDefaults[role] === undefined) return false;
@@ -2864,36 +2958,56 @@ function DefaultsSection({ view, busy, showHints = false, onChange }: { view: De
       })
     : [];
   const handoffCycleItems = handoffDefaults ? summarizeHandoffCycleDefaults(handoffDefaults) : [];
+  const aifConfigSummary = aifConfigDefaults ? summarizeAifConfigDefaults(aifConfigDefaults) : null;
   async function act(action: DefaultsAction) {
     if (pending || busy) return;
     setPending(true);
     try { await onChange(action); } finally { setPending(false); }
   }
   return <DisclosureRow title="По умолчанию" summary={hasAnyDefaults ? 'Заданы' : 'Не заданы'} summaryAccent={hasAnyDefaults}
-    hint="Модели и настройки Handoff для новых проектов" showHint={showHints} open={open} onToggle={() => setOpen(v => !v)}>
+    hint="Единый профиль: режим, исполнители, Handoff и config.yaml" showHint={showHints} open={open} onToggle={() => setOpen(v => !v)}>
     <div className="flex flex-col gap-3">
-      <p className="m-0 text-xs text-muted-foreground">Применяются один раз сразу после установки AI Factory в новой папке, где роли ещё не настроены. Сохраняют и роли AI Factory, и настройки Handoff. Дальше проект живёт своей настройкой.</p>
-      {view.defaults && <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-xs">
-        {(Object.keys(roleText) as DelegationRole[]).map(role => {
-          const choice = view.defaults?.[role];
-          const sel = choice?.mode === 'bb'
-            ? { providerId: choice.providerId, model: choice.model, reasoningLevel: choice.reasoning ?? null, serviceTier: choice.tier ?? null }
-            : null;
-          return (
-            <li key={role} className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-              <span className="text-muted-foreground">{roleText[role].title} —</span>
-              <ModelSelectionBadge
-                selection={sel}
-                catalog={view.providerDisplay}
-                fallbackProviderName={sel ? providerName(sel.providerId) : null}
-                emptyLabel={(roleText[role] as { selfBadge?: string }).selfBadge ?? 'агент этого чата'}
-              />
-            </li>
-          );
-        })}
-      </ul>}
+      <p className="m-0 text-xs text-muted-foreground">
+        Единый профиль всех настроек панели: режим работы, исполнители, цикл Handoff и <code className="text-foreground/80">config.yaml</code>.
+        {' '}Подгружается автоматически один раз сразу после установки AI Factory в новой папке — дальше проект живёт своей настройкой.
+      </p>
+      {!configured && hasAnyDefaults && (
+        <Callout>AI Factory ещё не установлен в этой папке — сразу после установки сохранённый профиль применится сам.</Callout>
+      )}
+      {workflowModeDefault && (
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
+          <span className="font-medium text-muted-foreground">Режим работы —</span>
+          <span className="text-foreground">{workflowModeDefault === 'handoff' ? 'Handoff' : 'AI Factory'}</span>
+        </div>
+      )}
+      {view.defaults && (
+        <div className={cn('flex flex-col gap-1.5 text-xs', workflowModeDefault && 'border-t border-border pt-2')}>
+          <span className="font-medium text-muted-foreground">Исполнители</span>
+          <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-xs">
+            {(Object.keys(roleText) as DelegationRole[]).map(role => {
+              const choice = view.defaults?.[role];
+              const sel = choice?.mode === 'bb'
+                ? { providerId: choice.providerId, model: choice.model, reasoningLevel: choice.reasoning ?? null, serviceTier: choice.tier ?? null }
+                : null;
+              const parallel = choice?.mode === 'bb' && typeof choice.parallel === 'number' && choice.parallel > 1 ? choice.parallel : null;
+              return (
+                <li key={role} className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                  <span className="text-muted-foreground">{roleText[role].title} —</span>
+                  <ModelSelectionBadge
+                    selection={sel}
+                    catalog={view.providerDisplay}
+                    fallbackProviderName={sel ? providerName(sel.providerId) : null}
+                    emptyLabel={(roleText[role] as { selfBadge?: string }).selfBadge ?? 'агент этого чата'}
+                  />
+                  {parallel && <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">×{parallel}</Badge>}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
       {handoffDefaults && (visibleHandoffRoles.length > 0 || handoffCycleItems.length > 0) && (
-        <div className={cn('flex flex-col gap-1.5 text-xs', view.defaults && 'border-t border-border pt-2')}>
+        <div className={cn('flex flex-col gap-1.5 text-xs', (view.defaults || workflowModeDefault) && 'border-t border-border pt-2')}>
           <span className="font-medium text-muted-foreground">Handoff</span>
           {visibleHandoffRoles.length > 0 && (
             <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-xs">
@@ -2914,13 +3028,21 @@ function DefaultsSection({ view, busy, showHints = false, onChange }: { view: De
             </ul>
           )}
           {handoffCycleItems.length > 0 && (
-            <p className="m-0 text-xs text-muted-foreground">{handoffCycleItems.join(' · ')}</p>
+            <p className="m-0 text-xs leading-relaxed text-muted-foreground">{handoffCycleItems.join(' · ')}</p>
           )}
         </div>
       )}
+      {aifConfigSummary && (
+        <div className={cn('flex flex-col gap-1 text-xs', (view.defaults || handoffDefaults || workflowModeDefault) && 'border-t border-border pt-2')}>
+          <span className="font-medium text-muted-foreground">AI Factory (config.yaml)</span>
+          <p className="m-0 text-xs leading-relaxed text-muted-foreground">{aifConfigSummary.language}</p>
+          <p className="m-0 text-xs leading-relaxed text-muted-foreground">{aifConfigSummary.workflow}</p>
+          <p className="m-0 text-xs leading-relaxed text-muted-foreground">{aifConfigSummary.git}</p>
+        </div>
+      )}
       <div className="flex flex-wrap gap-2">
-        <Button type="button" size="sm" variant="outline" disabled={pending || busy} onClick={() => void act('from-project')}>Взять из этого проекта</Button>
-        <Button type="button" size="sm" variant="outline" disabled={pending || busy || !hasAnyDefaults} onClick={() => void act('apply')}>Применить к этому проекту</Button>
+        <Button type="button" size="sm" variant="outline" disabled={pending || busy || !configured} onClick={() => void act('from-project')}>Взять из этого проекта</Button>
+        <Button type="button" size="sm" variant="outline" disabled={pending || busy || !configured || !hasAnyDefaults} onClick={() => void act('apply')}>Применить к этому проекту</Button>
         <Button type="button" size="sm" variant="outline" disabled={pending || busy || !hasAnyDefaults} onClick={() => void act('clear')}>Очистить</Button>
       </div>
     </div>
@@ -6691,6 +6813,7 @@ function NewThreadWorkflowPanel({ projectId }: PluginNewThreadPanelProps) {
           ) : (
             <>
               <WorkflowModeSection target={target} showHints={showHints} />
+              <UnifiedDefaultsSection target={target} busy={false} showHints={showHints} />
               <DelegationSection
                 target={target}
                 environmentId={hint.environmentId ?? null}

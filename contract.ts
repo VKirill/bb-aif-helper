@@ -1,6 +1,7 @@
 import type { defineRpcContract as DefineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import {
+  aifProjectConfigDataSchema,
   aifProjectConfigHostResultSchema,
   aifProjectConfigPatchSchema,
   aifProjectConfigViewSchema,
@@ -42,6 +43,8 @@ export const delegationViewSchema = delegationStateSchema.extend({
     mismatch: z.string().nullable() })),
   defaults: delegationDefaultsSchema.nullable(),
   handoffDefaults: profileSchema.nullable().optional(),
+  aifConfigDefaults: aifProjectConfigDataSchema.nullable().optional(),
+  workflowModeDefault: z.enum(WORKFLOW_MODES).nullable().optional(),
   appliedDefaults: z.string().nullable(),
   checkersEnabled: checkerToggleSchema,
   providerDisplay: z.record(z.string(), providerDisplaySchema).optional(),

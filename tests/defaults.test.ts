@@ -5,6 +5,7 @@ import plugin from '../server.ts';
 import { snapshot, threadRuntime } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
 import type { DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from '../delegation.ts';
+import { DEFAULT_AIF_PROJECT_CONFIG, type AifProjectConfigData } from '../aif-config.ts';
 
 const pick = (providerId: string, model: string): DelegationChoice => ({ mode: 'bb', providerId, model });
 const DEFAULTS: DelegationDefaults = {
@@ -19,8 +20,9 @@ const APPLIED_KEY = 'delegation-defaults-applied:host_test:/project';
 const writes = (h: { hostCalls: { method: string; input: any }[] }) =>
   h.hostCalls.filter(c => c.method === 'setDelegation').map(c => c.input as { role?: DelegationRole; choice: DelegationChoice });
 
-async function setup(options?: { configured?: boolean }) {
+async function setup(options?: { configured?: boolean; aifConfig?: AifProjectConfigData | null }) {
   const configured = options?.configured ?? true;
+  let aifConfig: AifProjectConfigData | null = options?.aifConfig !== undefined ? structuredClone(options.aifConfig) : null;
   const state: DelegationState = {
     choice: { mode: 'self' },
     research: { mode: 'self' },
@@ -52,11 +54,45 @@ async function setup(options?: { configured?: boolean }) {
       }
       if (call.method === 'localVersions') return { aif: null, aifhub: null, aifhubProfile: null };
       if (call.method === 'handoffReadProjectConfig') return { exists: false, raw: null, parsed: null, trackedInGit: false, error: null };
+      if (call.method === 'readAifConfig') {
+        return {
+          exists: aifConfig !== null,
+          configured,
+          trackedInGit: false,
+          gitIgnored: false,
+          config: structuredClone(aifConfig ?? DEFAULT_AIF_PROJECT_CONFIG),
+          error: null,
+        };
+      }
+      if (call.method === 'writeAifConfig') {
+        const patch = (call.input as { patch: { language?: any; workflow?: any; git?: any } }).patch;
+        const base = aifConfig ?? structuredClone(DEFAULT_AIF_PROJECT_CONFIG);
+        aifConfig = {
+          language: { ...base.language, ...(patch.language ?? {}) },
+          workflow: { ...base.workflow, ...(patch.workflow ?? {}) },
+          git: { ...base.git, ...(patch.git ?? {}) },
+        };
+        return {
+          exists: true,
+          configured,
+          trackedInGit: false,
+          gitIgnored: false,
+          config: structuredClone(aifConfig),
+          error: null,
+        };
+      }
       throw new Error(`unexpected host rpc ${call.method}`);
     },
   });
   await plugin(h.bb);
-  return { ...h, state, value, hostCalls };
+  return {
+    ...h,
+    state,
+    value,
+    hostCalls,
+    getAifConfig: () => aifConfig,
+    setAifConfig: (next: AifProjectConfigData | null) => { aifConfig = next ? structuredClone(next) : null; },
+  };
 }
 
 test('from-project stores all six project roles as plugin-wide defaults; an all-self project has nothing to take', async () => {
@@ -290,5 +326,76 @@ test('status RPC auto-applies saved AI Factory and Handoff defaults once AI Fact
     // Subsequent status calls do not re-apply.
     await h.harness.behavior.callRpc('status', { threadId: 'thr_test', force: true });
     assert.equal(writes(h).length, 6);
+  } finally { await h.harness.lifecycle.dispose(); }
+});
+
+test('unified default profile captures and restores mode, roles, Handoff cycle, and config.yaml, and auto-applies on thread.idle after fresh install', async () => {
+  const customConfig: AifProjectConfigData = {
+    language: { ui: 'ru', artifacts: 'ru', technical_terms: 'keep' },
+    workflow: { ...DEFAULT_AIF_PROJECT_CONFIG.workflow, verify_mode: 'strict', improve_check: true, plan_mode: 'full' },
+    git: { ...DEFAULT_AIF_PROJECT_CONFIG.git, base_branch: 'develop', branch_prefix: 'feat/', skip_push_after_commit: true },
+  };
+  const h = await setup({ configured: true, aifConfig: customConfig });
+  try {
+    h.state.choice = { mode: 'bb', providerId: 'devin', model: 'swe-2-flash', reasoning: 'high', parallel: 4 };
+    await h.harness.behavior.callRpc('setWorkflowMode', { threadId: 'thr_test', mode: 'handoff' });
+    await h.harness.behavior.callRpc('setHandoffSettings', {
+      threadId: 'thr_test',
+      scope: 'project',
+      patch: {
+        planner: { providerId: 'codex', model: 'gpt-6.2-pro', reasoningLevel: 'high', serviceTier: null },
+        runPlanImprove: true,
+        reviewStrategy: 'search_then_close',
+        verifyMaxFixAttempts: 4,
+        fixEscalateAfter: 2,
+      },
+    });
+
+    const saved = await h.harness.behavior.callRpc('setDelegationDefaults', { threadId: 'thr_test', action: 'from-project' }) as any;
+    assert.equal(saved.workflowModeDefault, 'handoff');
+    assert.equal(saved.defaults.implement.parallel, 4);
+    assert.equal(saved.handoffDefaults.planner.model, 'gpt-6.2-pro');
+    assert.equal(saved.handoffDefaults.runPlanImprove, true);
+    assert.equal(saved.handoffDefaults.reviewStrategy, 'search_then_close');
+    assert.equal(saved.handoffDefaults.verifyMaxFixAttempts, 4);
+    assert.equal(saved.handoffDefaults.fixEscalateAfter, 2);
+    assert.deepEqual(saved.aifConfigDefaults, customConfig);
+
+    // Simulate a fresh unconfigured repo (clear project-level settings, mark unconfigured, drop applied marker)
+    await h.bb.storage.kv.delete(APPLIED_KEY);
+    await h.harness.behavior.callRpc('setWorkflowMode', { threadId: 'thr_test', mode: 'off' });
+    await h.harness.behavior.callRpc('setHandoffSettings', {
+      threadId: 'thr_test',
+      scope: 'project',
+      patch: {},
+      inheritKeys: ['planner', 'coder', 'runPlanImprove', 'reviewStrategy', 'verifyMaxFixAttempts', 'fixEscalateAfter'],
+    });
+    h.state.choice = { mode: 'self' };
+    h.state.configured = false;
+    h.setAifConfig(DEFAULT_AIF_PROJECT_CONFIG);
+
+    // Finish an install turn: AI Factory is now configured on disk -> thread.idle auto-applies the full unified profile immediately!
+    h.state.configured = true;
+    await h.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: threadRuntime('idle') }),
+      lastAssistantText: 'AI Factory установлен.',
+    });
+
+    assert.equal(h.state.choice.mode, 'bb');
+    assert.equal((h.state.choice as any).parallel, 4);
+    assert.deepEqual(h.getAifConfig(), customConfig);
+    const wfAfter = await h.harness.behavior.callRpc('workflowMode', { threadId: 'thr_test' }) as any;
+    assert.equal(wfAfter.mode, 'handoff');
+    const hsAfter = await h.harness.behavior.callRpc('handoffSettings', { threadId: 'thr_test', scope: 'project' }) as any;
+    assert.equal(hsAfter.overrides.planner.model, 'gpt-6.2-pro');
+    assert.equal(hsAfter.overrides.runPlanImprove, true);
+    assert.equal(hsAfter.overrides.reviewStrategy, 'search_then_close');
+
+    // Clear removes all 4 unified profile layers
+    const cleared = await h.harness.behavior.callRpc('setDelegationDefaults', { threadId: 'thr_test', action: 'clear' }) as any;
+    assert.equal(cleared.defaults, null);
+    assert.equal(cleared.handoffDefaults, null);
+    assert.equal(cleared.aifConfigDefaults, null);
+    assert.equal(cleared.workflowModeDefault, null);
   } finally { await h.harness.lifecycle.dispose(); }
 });

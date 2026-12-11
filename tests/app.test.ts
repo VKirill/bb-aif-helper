@@ -1536,13 +1536,14 @@ test('«Другие команды» in the tab offers roadmap and archive with
 });
 
 function delegView(patch: {
-  children?: any[]; defaults?: any; handoffDefaults?: any; appliedDefaults?: string | null;
+  configured?: boolean;
+  children?: any[]; defaults?: any; handoffDefaults?: any; aifConfigDefaults?: any; workflowModeDefault?: any; appliedDefaults?: string | null;
   providers?: any[]; verify?: any; review?: any; checkersEnabled?: { verify: boolean; review: boolean };
 } = {}) {
   return { choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' },
     verify: { mode: 'self' }, review: { mode: 'self' }, checkersEnabled: { verify: true, review: true },
     configured: true, foreign: null, error: null, providers: [{ id: 'codex', name: 'Codex' }],
-    children: [], defaults: null, handoffDefaults: null, appliedDefaults: null, ...patch };
+    children: [], defaults: null, handoffDefaults: null, aifConfigDefaults: null, workflowModeDefault: null, appliedDefaults: null, ...patch };
 }
 
 test('the panel tab splits navigation and settings between current work and one-time configuration', async () => {
@@ -2132,7 +2133,7 @@ test('Settings tab shows «Заданы» on populated «По умолчанию
     await slot.findByText('Режим запоминается для проекта или раздела и подставляется в новые треды.');
     slot.getByText('Модель для выполнения задач плана (/aif-implement)');
     slot.getByText('Модели для веб- и код-разведки (/aif-plan, /aif-scout)');
-    slot.getByText('Модели и настройки Handoff для новых проектов');
+    slot.getByText('Единый профиль: режим, исполнители, Handoff и config.yaml');
     slot.getByText('Проценты вероятности на кнопках-подсказках');
 
     fireEvent.click(hintsBtn);
@@ -2223,17 +2224,75 @@ test('threadContextItem banner research button opens «Что исследова
   });
   try {
     await detailsAfterExpand.findByRole('textbox', { name: 'Что исследовать?' });
-    // Close the form, then click banner action while ALREADY expanded -> form opens immediately without toggling
-    fireEvent.click(detailsAfterExpand.getByRole('button', { name: 'Отмена' }));
-    assert.equal(detailsAfterExpand.queryByRole('textbox', { name: 'Что исследовать?' }), null);
+      fireEvent.click(detailsAfterExpand.getByRole('button', { name: 'Отмена' }));
+      assert.equal(detailsAfterExpand.queryByRole('textbox', { name: 'Что исследовать?' }), null);
 
-    const actionExpanded = renderSlot({ component: item.banner!.action! }, { ...baseProps, isExpanded: true }, {
-      rpc: { status: () => exploreSnap },
-    });
-    try {
-      fireEvent.click(await actionExpanded.findByRole('button', { name: 'Исследовать задачу' }));
-      assert.equal(toggled, 1, 'already-expanded banner does not collapse when clicking research');
-      await detailsAfterExpand.findByRole('textbox', { name: 'Что исследовать?' });
-    } finally { actionExpanded.lifecycle.unmount(); }
-  } finally { detailsAfterExpand.lifecycle.unmount(); }
+      const actionExpanded = renderSlot({ component: item.banner!.action! }, { ...baseProps, isExpanded: true }, {
+        rpc: { status: () => exploreSnap },
+      });
+      try {
+        fireEvent.click(await actionExpanded.findByRole('button', { name: 'Исследовать задачу' }));
+        assert.equal(toggled, 1, 'already-expanded banner does not collapse when clicking research');
+        await detailsAfterExpand.findByRole('textbox', { name: 'Что исследовать?' });
+      } finally { actionExpanded.lifecycle.unmount(); }
+    } finally { detailsAfterExpand.lifecycle.unmount(); }
+});
+
+test('UnifiedDefaultsSection renders workflow mode, parallel badge, Handoff cycle, config.yaml summary, and pre-install notice', async () => {
+  const tab = app.tabs.find(t => t.id === 'workflow')!;
+  const unconfigured = snapshot({ configured: false, profile: 'none', target: null, candidates: [], skills: [] });
+  unconfigured.actions = workflowActions(unconfigured);
+  const slot = renderSlot(tab as any, { threadId: 'thr_unified_def', environment: { id: 'env_unified_def' } }, {
+    rpc: {
+      status: () => unconfigured,
+      delegation: () => delegView({
+        configured: false,
+        workflowModeDefault: 'handoff',
+        defaults: {
+          implement: { mode: 'bb', providerId: 'antigravity-pool', model: 'gemini-4-hydrogen', reasoning: 'high', parallel: 4 },
+          research: { mode: 'self' },
+          research2: { mode: 'self' },
+          research3: { mode: 'self' },
+          verify: { mode: 'self' },
+          review: { mode: 'self' },
+        },
+        handoffDefaults: {
+          runPlanImprove: true,
+          reviewStrategy: 'search_then_close',
+          verifyMaxFixAttempts: 3,
+        },
+        aifConfigDefaults: {
+          language: { ui: 'ru', artifacts: 'ru', technical_terms: 'keep' },
+          workflow: {
+            explore_mode: 'regular', plan_mode: 'full', improve_check: true, fix_mode: 'ask', fix_patch: true,
+            auto_create_dirs: true, plan_id_format: 'slug', plan_structure: 'classic',
+            analyze_updates_architecture: true, architecture_updates_roadmap: true, verify_mode: 'strict',
+          },
+          git: { enabled: true, base_branch: 'main', create_branches: true, branch_prefix: 'feature/', skip_push_after_commit: true, strict_base_update: false },
+        },
+        providers: [{ id: 'antigravity-pool', name: 'Antigravity' }],
+      }),
+      workflowMode: () => ({
+        projectId: 'proj_test', mode: 'off', scopeKey: 'project:proj_test',
+        scopeLevel: 'project', scopeLabel: 'demo', inherited: false, projectMode: 'off',
+      }),
+      chipScoring: () => scoringView(),
+    },
+  });
+  try {
+    fireEvent.click(await slot.findByRole('tab', { name: /Настройки/ }));
+    const defaultsRow = await slot.findByRole('button', { name: /По умолчанию.*Заданы/ });
+    fireEvent.click(defaultsRow);
+    await slot.findByText(/AI Factory ещё не установлен в этой папке/);
+    slot.getByText('Режим работы —');
+    slot.getByText('×4');
+    slot.getByText(/Улучшение плана: вкл · Режим ревью: поиск → закрытие · Verify-фиксы до 3/);
+    slot.getByText(/AI Factory \(config\.yaml\)/);
+    slot.getByText(/Язык: UI ru · артефакты ru · термины: оригинал/);
+    slot.getByText(/Проверка: строгая/);
+    slot.getByText(/Без авто-push: да/);
+    assert.equal((slot.getByRole('button', { name: 'Взять из этого проекта' }) as HTMLButtonElement).disabled, true);
+    assert.equal((slot.getByRole('button', { name: 'Применить к этому проекту' }) as HTMLButtonElement).disabled, true);
+    assert.equal((slot.getByRole('button', { name: 'Очистить' }) as HTMLButtonElement).disabled, false);
+  } finally { slot.lifecycle.unmount(); window.sessionStorage.clear(); }
 });
