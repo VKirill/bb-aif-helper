@@ -122,6 +122,17 @@ export function cardDirective(request: { target?: string; phase?: Phase; cardId?
   const attrs = [request.cardId ? `card=${JSON.stringify(request.cardId)}` : '', request.target ? `target=${JSON.stringify(request.target)}` : '', request.phase && request.phase !== 'unknown' ? `phase=${JSON.stringify(request.phase)}` : ''].filter(Boolean).join(' ');
   return `::aif-chat{${attrs}}`;
 }
+export function resolveThreadEnvironmentId(thread: {
+  environmentId?: string | null;
+  environment?: { id?: string | null } | null;
+  workEnvironmentIds?: readonly string[] | null;
+}): string | null {
+  return (
+    thread.environment?.id ??
+    thread.environmentId ??
+    (Array.isArray(thread.workEnvironmentIds) ? thread.workEnvironmentIds[0] ?? null : null)
+  );
+}
 const envListOutputSchema = z.looseObject({ variables: z.array(z.looseObject({ name: z.string() })) });
 const envValueOutputSchema = z.looseObject({ name: z.string(), value: z.string().nullable() });
 const projectFolderEntrySchema = z.looseObject({
@@ -199,11 +210,29 @@ export default async function plugin(bb: BbPluginApi) {
   const threadSectionIds = new Map<string, string | null>();
   const environmentWorktreeFlags = new Map<string, boolean>();
   const threadWorktreeFlags = new Map<string, boolean>();
+  const resolveThreadEnvId = (
+    thread: {
+      id?: string;
+      environmentId?: string | null;
+      environment?: { id?: string | null } | null;
+      workEnvironmentIds?: readonly string[] | null;
+    },
+    site: string,
+  ): string | null => {
+    const resolved = resolveThreadEnvironmentId(thread);
+    if (resolved && !thread.environment?.id && thread.environmentId == null) {
+      bb.log.debug(
+        `aif-chat: ${site} resolved workEnvironmentIds[0]=${resolved} threadId=${thread.id ?? 'unknown'}`,
+      );
+    }
+    return resolved;
+  };
   const rememberWorktreeFromThread = (thread: {
     id: string;
     environmentId?: string | null;
     environmentIsWorktree?: boolean | null;
     environment?: { id?: string | null; isWorktree?: boolean | null; providerId?: string | null } | null;
+    workEnvironmentIds?: readonly string[] | null;
   }) => {
     const isWt = isWorktreeEnvironment({
       environmentIsWorktree: thread.environmentIsWorktree,
@@ -212,7 +241,7 @@ export default async function plugin(bb: BbPluginApi) {
     });
     if (isWt || thread.environmentIsWorktree === false || thread.environment?.isWorktree === false) {
       setBounded(threadWorktreeFlags, thread.id, isWt);
-      const envId = thread.environment?.id ?? thread.environmentId;
+      const envId = resolveThreadEnvId(thread, 'rememberWorktreeFromThread');
       if (envId) setBounded(environmentWorktreeFlags, envId, isWt);
     }
   };
@@ -482,9 +511,10 @@ export default async function plugin(bb: BbPluginApi) {
       projectId = thread.projectId;
       sectionId = thread.sectionId ?? null;
       setBounded(threadSectionIds, input.threadId, sectionId);
-      if (thread.environmentId) {
+      const threadEnvId = resolveThreadEnvId(thread, 'resolveWorkflowScope');
+      if (threadEnvId) {
         let env: Awaited<ReturnType<typeof bb.sdk.environments.get>> | null = null;
-        try { env = await bb.sdk.environments.get({ environmentId: thread.environmentId }); } catch { env = null; }
+        try { env = await bb.sdk.environments.get({ environmentId: threadEnvId }); } catch { env = null; }
         if (env) setBounded(environmentWorktreeFlags, env.id, isWorktreeEnvironment(env));
         if (env && env.projectId === projectId && env.path && !isWorktreeEnvironment(env)) {
           hostId = env.hostId;
@@ -620,8 +650,9 @@ export default async function plugin(bb: BbPluginApi) {
   }
   async function context(threadId: string) {
     const thread = await bb.sdk.threads.get({ threadId });
-    if (!thread.environmentId) throw new Error('У чата нет рабочей среды.');
-    const environment = await bb.sdk.environments.get({ environmentId: thread.environmentId });
+    const threadEnvId = resolveThreadEnvId(thread, 'context');
+    if (!threadEnvId) throw new Error('У чата нет рабочей среды.');
+    const environment = await bb.sdk.environments.get({ environmentId: threadEnvId });
     if (environment.status !== 'ready' || environment.lifecycle.phase !== 'active' || !environment.path) throw new Error('Рабочая среда недоступна.');
     if (environment.projectId !== thread.projectId) throw new Error('Среда не соответствует проекту чата.');
     noteEnvironment(threadId, environment.id);
@@ -3969,6 +4000,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: 'aif_chat_status',
     description: 'Read AI Factory versions, installed extensions, selected plan progress and QA reports in this thread. Returns a previewDirective for a live workflow card. Does not run workflow commands, tests or update installations. phase is agent-declared, not a QA verdict.',
+    experimental_alwaysListed: true,
     parameters: z.object({
       target: z.string().max(1000).describe('Optional project-relative path to an active plan or OpenSpec change (never a scout or research report like .ai-factory/scout/... or RESEARCH.md). Omit when no plan exists.').optional(),
       phase: phaseSchema.describe('Current workflow phase reached (agent-declared).').optional(),
@@ -4002,6 +4034,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: 'handoff_start',
     description: 'Check or advance Handoff intake on this thread after explore/grilling or brief submission.',
+    experimental_alwaysListed: true,
     parameters: z.object({
       reason: z.string().max(500).optional(),
     }).strict(),
@@ -4059,11 +4092,12 @@ export default async function plugin(bb: BbPluginApi) {
     }
     let modeOn = false;
     try {
-      const isWorktree = environmentWorktreeFlags.get(ctx.environment.id) ?? threadWorktreeFlags.get(ctx.thread.id) ?? false;
+      const envId = ctx.environment?.id ?? null;
+      const isWorktree = (envId ? environmentWorktreeFlags.get(envId) : undefined) ?? threadWorktreeFlags.get(ctx.thread.id) ?? false;
       const loc: ScopeLocation = {
         projectId: ctx.project.id,
-        hostId: isWorktree ? null : ctx.host.id,
-        path: isWorktree ? null : ctx.environment.path,
+        hostId: isWorktree ? null : (ctx.host?.id ?? null),
+        path: isWorktree ? null : (ctx.environment?.path ?? null),
         sectionId: threadSectionIds.get(ctx.thread.id) ?? null,
       };
       const lookupKeys = scopeLookupKeys(loc);
@@ -4074,6 +4108,9 @@ export default async function plugin(bb: BbPluginApi) {
       );
       const override = threadAifOverrides.get(ctx.thread.id);
       modeOn = override ?? (resolved.mode === 'aif');
+      if (ctx.environment === null) {
+        bb.log.debug(`aif-chat: agents.configure hostless fallback threadId=${ctx.thread.id} projectId=${ctx.project.id} modeOn=${modeOn}`);
+      }
     } catch (error) { bb.log.warn(`aif-chat: aif-mode read failed projectId=${ctx.project.id}: ${error instanceof Error ? error.message : String(error)}`); }
     if (!shouldContribute({ enabled, modeOn, parentThreadId: ctx.thread.parentThreadId })) {
       if (enabled && !ctx.thread.parentThreadId && threadPanelSkills.has(ctx.thread.id)) {

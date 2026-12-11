@@ -36,9 +36,12 @@ jobs:
           mkdir -p "$dir"
           { echo "TMPDIR=$dir"; echo "TMP=$dir"; echo "TEMP=$dir"; } >> "$GITHUB_ENV"
       - run: npm run typecheck
+      - run: npm run typecheck:unused
       - run: npm test
       # A pinned BB CLI can build a plugin and check SDK pin without starting a server.
-      - run: npm exec --yes --package=bb-app@0.51.0 -- bb plugin types --check .
+      - run: npm exec --yes --package=bb-app@0.52.0 -- bb plugin types --check .
+      - run: npm exec --yes --package=bb-app@0.52.0 -- bb plugin build .
+      # Verify BB 0.51 build compatibility while 0.52.0 validates the current SDK pin.
       - run: npm exec --yes --package=bb-app@0.51.0 -- bb plugin build .
 
   tag:

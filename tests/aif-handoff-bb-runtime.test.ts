@@ -79,9 +79,9 @@ const SILENT_REGISTRY_LOGGER: RuntimeRegistryLogger = {
 function queryMockEvents(
   allEvents: readonly ThreadEventRow[],
   args: {
-    afterSeq?: string;
+    afterSeq?: string | number;
     order?: "asc" | "desc";
-    limit?: string;
+    limit?: string | number;
     types?: readonly string[];
   },
 ): ThreadEventRow[] {

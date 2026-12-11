@@ -64,9 +64,9 @@
     "zod": "^4.6.5"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.216",
-    "@radix-ui/react-dialog": "^1.3.1",
-    "@radix-ui/react-tooltip": "^1.4.1",
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@radix-ui/react-dialog": "^1.3.2",
+    "@radix-ui/react-tooltip": "^1.4.2",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
     "@types/better-sqlite3": "^7.6.12",
@@ -82,8 +82,8 @@
     "cron-parser": "^5.5.0",
     "hono": "^4.11.9",
     "jsdom": "^29.1.1",
-    "sonner": "^1.7.4",
-    "tailwind-merge": "^3.7.0",
+    "sonner": "^2.0.8",
+    "tailwind-merge": "^3.7.3",
     "tsx": "^4.23.15",
     "typescript": "^5.7.0"
   }
