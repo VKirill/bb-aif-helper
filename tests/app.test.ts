@@ -2379,3 +2379,72 @@ test('inline AI Factory card hides 1-click Merge + Push button when a blocking F
     assert.equal(slot.queryByRole('button', { name: 'Слить в main' }), null);
   } finally { slot.lifecycle.unmount(); }
 });
+
+test('inline Finalization offers «Архивировать план» for a complete full plan with clean tracked changes', async () => {
+  const s = snapshot({
+    phase: 'done',
+    worktree: { hasUncommitted: false, hasTrackedUncommitted: false, branch: 'feature/demo', baseBranch: 'main', aheadOfBase: 0 },
+    checks: [{ id: 'verify', label: 'Соответствие плану', state: 'reported-pass', detail: 'ok', path: null, required: true }],
+  });
+  s.skills = [...s.skills, 'aif-archive'];
+  s.target!.tasks = [{ id: '1', title: 'Done', done: true }];
+  s.actions = workflowActions(s);
+  assert.ok(s.actions.some(a => a.id === 'archive-plan' && a.available));
+  const runs: any[] = [];
+  const slot = renderSlot(app.messageDirectives[0], props, {
+    rpc: { status: () => s, delegation: () => delegView(), run: (input: any) => { runs.push(input); return { sent: true, message: 'Отправлено' }; } },
+  });
+  try {
+    const archiveBtn = await slot.findByRole('button', { name: 'Архивировать план' });
+    fireEvent.click(archiveBtn);
+    await waitFor(() => assert.equal(runs.length, 1));
+    assert.equal(runs[0].actionId, 'archive-plan');
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('inline card offers «Следующая веха» when no plan is selected and roadmap milestones are open', async () => {
+  const s = snapshot({ target: null, candidates: [], maintenance: { unprocessedPatches: 0, totalPatches: 0, openRoadmapMilestones: 2 } });
+  s.skills = [...s.skills, 'aif-roadmap-next'];
+  s.actions = workflowActions(s);
+  assert.ok(s.actions.some(a => a.id === 'roadmap-next' && a.available));
+  const runs: any[] = [];
+  const slot = renderSlot(app.messageDirectives[0], props, {
+    rpc: { status: () => s, delegation: () => delegView(), run: (input: any) => { runs.push(input); return { sent: true, message: 'Отправлено' }; } },
+  });
+  try {
+    const nextBtn = await slot.findByRole('button', { name: 'Следующая веха' });
+    fireEvent.click(nextBtn);
+    await waitFor(() => assert.equal(runs.length, 1));
+    assert.equal(runs[0].actionId, 'roadmap-next');
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('evolve banner renders «Обучить навыки · N патчей» at 5+ unprocessed patches and hides below the threshold', async () => {
+  const s = snapshot({ maintenance: { unprocessedPatches: 7, totalPatches: 9, openRoadmapMilestones: 0 } });
+  s.skills = [...s.skills, 'aif-evolve'];
+  s.actions = workflowActions(s);
+  assert.ok(s.actions.some(a => a.id === 'evolve-skills' && a.available));
+  const runs: any[] = [];
+  const slot = renderSlot(app.messageDirectives[0], props, {
+    rpc: { status: () => s, delegation: () => delegView(), run: (input: any) => { runs.push(input); return { sent: true, message: 'Отправлено' }; } },
+  });
+  try {
+    const evolveBtn = await slot.findByRole('button', { name: /Обучить навыки · 7 патчей/ });
+    assert.equal(evolveBtn.getAttribute('data-aif-evolve-banner'), 'true');
+    fireEvent.click(evolveBtn);
+    await waitFor(() => assert.equal(runs.length, 1));
+    assert.equal(runs[0].actionId, 'evolve-skills');
+  } finally { slot.lifecycle.unmount(); }
+
+  const quiet = snapshot({ maintenance: { unprocessedPatches: 4, totalPatches: 9, openRoadmapMilestones: 0 } });
+  quiet.skills = [...quiet.skills, 'aif-evolve'];
+  quiet.actions = workflowActions(quiet);
+  const quietSlot = renderSlot(app.messageDirectives[0], props, {
+    rpc: { status: () => quiet, delegation: () => delegView(), run: () => ({ sent: true, message: 'Отправлено' }) },
+  });
+  try {
+    await quietSlot.findByRole('button', { name: 'Выполнить план' });
+    assert.equal(quietSlot.container.querySelector('[data-aif-evolve-banner="true"]'), null);
+    assert.equal(quietSlot.queryByRole('button', { name: /Обучить навыки/ }), null);
+  } finally { quietSlot.lifecycle.unmount(); }
+});

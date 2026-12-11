@@ -1925,6 +1925,83 @@ test('WorkflowPanel renders EnvironmentStatusBanner for BB 0.52 metadata while k
   }
 });
 
+test('EnvironmentStatusBanner stays hidden when healthy and renders inside the workflow section below the header', async () => {
+  const s = snapshot();
+  s.actions = workflowActions(s);
+  const baseRpc = {
+    status: () => s,
+    delegation: () => ({
+      choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' },
+      verify: { mode: 'self' }, review: { mode: 'self' }, checkersEnabled: { verify: true, review: true },
+      configured: true, foreign: null, error: null, providers: [], children: [],
+      defaults: null, handoffDefaults: null, appliedDefaults: null,
+    }),
+    workflowMode: () => ({
+      projectId: 'proj_test', mode: 'aif', scopeKey: 'project:proj_test',
+      scopeLevel: 'project', scopeLabel: 'demo', inherited: false, projectMode: 'aif',
+    }),
+    handoffSettings: () => makeSettingsView(),
+    chipScoring: () => ({
+      connection: null, enabled: false, suggestFromContext: false, source: 'manual', catalogName: null,
+      catalogAvailable: false, catalogNames: [], manualKeySet: false, lastError: null, lastScoredAt: null, lastRequestAt: null,
+    }),
+  };
+  const makeEnvState = (workspaceTag: string | undefined, unavailableLabel: string | null | undefined) => ({
+    status: 'ready' as const,
+    environment: {
+      id: 'env_banner_pos', projectId: 'proj_test', hostId: 'host_1', kind: 'local' as const,
+      lifecycle: { phase: 'active' as const, retireAt: null, teardown: null },
+      managed: false, mergeBaseBranch: null, name: 'demo', path: '/tmp/demo', status: 'ready' as const,
+      statusMessage: null, updatedAt: 1, workspaceProvisionType: null, label: 'Working locally', host: null,
+      ...(workspaceTag !== undefined ? { workspaceTag } : {}),
+      ...(unavailableLabel !== undefined ? { unavailableLabel } : {}),
+    } as any,
+  });
+
+  // Healthy panel (workspaceTag present, no unavailableLabel): no extra strip, card stays visible.
+  const healthySlot = renderPanelSlot(
+    workflowTab as any,
+    { threadId: 'thr_env_healthy', environment: { id: 'env_banner_pos' } },
+    { environments: { env_banner_pos: makeEnvState('repo/feature-x', null) }, rpc: baseRpc },
+  );
+  try {
+    await healthySlot.findByRole('region', { name: 'AI Factory workflow' });
+    await healthySlot.findByRole('tab', { name: /Навигация/ });
+    assert.equal(healthySlot.container.querySelector('[data-aif-env-status]'), null);
+    assert.equal(healthySlot.container.querySelector('[data-aif-env-tag]'), null);
+    assertAllRpcCallsClean(healthySlot);
+  } finally {
+    healthySlot.lifecycle.unmount();
+    window.sessionStorage.clear();
+  }
+
+  // Unavailable panel: strip renders INSIDE the workflow section AFTER the header,
+  // so the sticky header (-mt-2 sm:-mt-3) can never overlap or clip it.
+  const downSlot = renderPanelSlot(
+    workflowTab as any,
+    { threadId: 'thr_env_down', environment: { id: 'env_banner_pos' } },
+    { environments: { env_banner_pos: makeEnvState('repo/feature-x', 'Offline') }, rpc: baseRpc },
+  );
+  try {
+    const banner = await downSlot.findByRole('status');
+    assert.equal(banner.getAttribute('data-aif-env-status'), 'unavailable');
+    const section = banner.closest('section[aria-label="AI Factory workflow"]');
+    assert.ok(section, 'banner must live inside the AI Factory workflow section');
+    const header = section!.querySelector(':scope > header');
+    assert.ok(header, 'workflow section must keep its header');
+    assert.equal(
+      Boolean(header!.compareDocumentPosition(banner) & Node.DOCUMENT_POSITION_FOLLOWING),
+      true,
+      'banner must come after <header> in document order (never above it where -mt would clip it)',
+    );
+    assert.ok(downSlot.container.querySelector('[data-aif-env-tag="true"]'));
+    assertAllRpcCallsClean(downSlot);
+  } finally {
+    downSlot.lifecycle.unmount();
+    window.sessionStorage.clear();
+  }
+});
+
 test('SidebarThreadStatusBadgeView renders pure non-interactive span badges and HandoffRunCard puts animate-spin on span wrapper', async () => {
   assert.ok(threadRowMeta, 'handoff-status threadRowMetadata registration must exist');
   assert.equal(typeof threadRowMeta.useData, 'function');

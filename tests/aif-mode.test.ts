@@ -5,7 +5,7 @@ import plugin from '../server.ts';
 import { mentionSearchContext, snapshot, threadRuntime } from './fixtures.ts';
 import { workflowActions } from '../workflow.ts';
 import { childModel } from '../child-model.ts';
-import { aifMentionItems, normalizeScopePath, resolveCanonicalScope, resolveEffectiveWorkflowMode } from '../aif-mode.ts';
+import { aifMentionItems, nextWorkflowModeCycle, normalizeScopePath, resolveCanonicalScope, resolveEffectiveWorkflowMode } from '../aif-mode.ts';
 import { preThreadInstallPrompt } from '../basic-workflow.ts';
 
 async function setup() {
@@ -1073,4 +1073,12 @@ test('aifMode probes out-of-root project-folders sections via sections_list, sup
   } finally {
     await h.harness.lifecycle.dispose();
   }
+});
+
+test('nextWorkflowModeCycle walks off to aif to handoff and back to off', () => {
+  assert.equal(nextWorkflowModeCycle('off'), 'aif');
+  assert.equal(nextWorkflowModeCycle('aif'), 'handoff');
+  assert.equal(nextWorkflowModeCycle('aif', { canHandoff: true }), 'handoff');
+  assert.equal(nextWorkflowModeCycle('aif', { canHandoff: false }), 'off');
+  assert.equal(nextWorkflowModeCycle('handoff'), 'off');
 });
