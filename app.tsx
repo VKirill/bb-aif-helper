@@ -616,11 +616,11 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     else if (snapshot?.configured && isBasicPlanPath(target)) setTarget('');
   }, [snapshot, target]);
   // Explicit re-read past the server cache; the shared query then picks the fresh snapshot up.
-  const refresh = useCallback(async (checkUpdates = false, force = false) => {
+  const refresh = useCallback(async (checkUpdates = false, force = false, keepActionError = false) => {
     try {
       if (checkUpdates || force) await rpc.call('status', { ...statusInput, checkUpdates, force });
       await query.refetch();
-      if (mounted.current) { setError(''); setReadFailed(''); }
+      if (mounted.current) { if (!keepActionError) setError(''); setReadFailed(''); }
     } catch (e) { if (mounted.current) setReadFailed(e instanceof Error ? e.message : String(e)); }
   }, [rpc, query, threadId, target, phase, newTask]);
   const preparationComplete = requiredPreparationComplete(snapshot?.preparation);
@@ -716,7 +716,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     mergeBaseBranch &&
     mergeBranch !== mergeBaseBranch &&
     (mergeAheadCount ?? 0) > 0 &&
-    (allPlanTasksDone || snapshot.phase === 'done'),
+    allPlanTasksDone,
   );
   const mergeIsPrimary = Boolean(
     canMergeToBase &&
@@ -732,17 +732,29 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         threadId,
         sourceBranch: mergeBranch,
         baseBranch: mergeBaseBranch,
+        target: snapshot?.target?.path ?? '',
+        phase: snapshot?.phase ?? 'unknown',
+        fingerprint: snapshot?.fingerprint,
         push: true,
       }));
       if (!mounted.current) return;
+      let hadMergeError = false;
       if (!res.ok) {
+        hadMergeError = true;
         setError(res.error || `Не удалось слить ${mergeBranch} в ${mergeBaseBranch}.`);
       } else if (res.alreadyUpToDate) {
-        const msg = res.pushed
-          ? `Ветка ${mergeBaseBranch} уже актуальна и отправлена на origin.`
-          : `Ветка ${mergeBranch} уже слита в ${mergeBaseBranch}.`;
-        setNotice(msg);
-        toast.success(msg);
+        if (res.pushError) {
+          hadMergeError = true;
+          const msg = `Ветка ${mergeBranch} уже слита в ${mergeBaseBranch} локально, но push не удался: ${res.pushError}`;
+          setError(msg);
+          toast.error(msg);
+        } else {
+          const msg = res.pushed
+            ? `Ветка ${mergeBaseBranch} уже актуальна и отправлена на origin.`
+            : `Ветка ${mergeBranch} уже слита в ${mergeBaseBranch}.`;
+          setNotice(msg);
+          toast.success(msg);
+        }
       } else if (res.pushed) {
         const shaPart = res.mergeCommitSha ? ` (${res.mergeCommitSha.slice(0, 7)})` : '';
         const checkoutPart = res.checkedOutBaseBranch ? ` · текущая ветка теперь ${mergeBaseBranch}` : '';
@@ -750,12 +762,13 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         setNotice(msg);
         toast.success(msg);
       } else {
+        hadMergeError = true;
         const checkoutPart = res.checkedOutBaseBranch ? ` (текущая ветка теперь ${mergeBaseBranch})` : '';
         const msg = `Слито локально в ${mergeBaseBranch}${checkoutPart}, но push не удался: ${res.pushError || 'проверьте доступ к origin'}`;
         setError(msg);
         toast.error(msg);
       }
-      await refresh(false, true);
+      await refresh(false, true, hadMergeError);
     } catch (e) {
       if (mounted.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -5609,9 +5622,12 @@ function HandoffRunCard() {
   }, [countdownTarget]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const commitInProgress = Boolean(
-    run?.status === 'done' && (run.commit?.status === 'pending' || run.commit?.status === 'running'),
+    (run?.status === 'done' || run?.status === 'verified') &&
+      (run.commit?.status === 'pending' || run.commit?.status === 'running'),
   );
-  const commitFailed = Boolean(run?.status === 'done' && run.commit?.status === 'failed');
+  const commitFailed = Boolean(
+    (run?.status === 'done' || run?.status === 'verified') && run.commit?.status === 'failed',
+  );
   const isPausedStage = Boolean(
     run?.paused && !run.stopping && run.status !== 'blocked_external' && run.status !== 'verified' && run.status !== 'stopped',
   );
@@ -5730,6 +5746,8 @@ function HandoffRunCard() {
         if (commitFailed) return { label: 'Ошибка коммита', tone: 'warning', pulse: false };
         return { label: 'Готово', tone: 'accent', pulse: false };
       case 'verified':
+        if (commitInProgress) return { label: 'Создаётся коммит…', tone: 'live', pulse: true };
+        if (commitFailed) return { label: 'Ошибка коммита', tone: 'warning', pulse: false };
         return { label: 'Подтверждено', tone: 'muted', pulse: false };
       case 'stopped':
         return { label: 'Остановлен', tone: 'muted', pulse: false };
@@ -5895,7 +5913,10 @@ function HandoffRunCard() {
   const canHandoffMerge = Boolean(
     run &&
     !run.stopping &&
-    (run.status === 'verified' || (run.status === 'done' && !commitInProgress)) &&
+    (run.status === 'verified' || run.status === 'done') &&
+    !commitInProgress &&
+    !commitFailed &&
+    !recoveryFixRunning &&
     run.branchName &&
     run.baseBranch &&
     run.branchName !== run.baseBranch &&
@@ -5903,7 +5924,7 @@ function HandoffRunCard() {
   );
 
   async function triggerHandoffMerge() {
-    if (!run || !run.branchName || !run.baseBranch) return;
+    if (!canHandoffMerge || !run || !run.branchName || !run.baseBranch) return;
     await lock.runLocked('handoff_merge_to_base', async () => {
       setError('');
       setMergeNotice('');
@@ -5917,11 +5938,17 @@ function HandoffRunCard() {
         if (!res.ok) {
           setError(res.error || `Не удалось слить ${run.branchName} в ${run.baseBranch}.`);
         } else if (res.alreadyUpToDate) {
-          const msg = res.pushed
-            ? `Ветка ${run.baseBranch} уже актуальна и отправлена на origin.`
-            : `Ветка ${run.branchName} уже слита в ${run.baseBranch}.`;
-          setMergeNotice(msg);
-          toast.success(msg);
+          if (res.pushError) {
+            const msg = `Ветка ${run.branchName} уже слита в ${run.baseBranch} локально, но push не удался: ${res.pushError}`;
+            setError(msg);
+            toast.error(msg);
+          } else {
+            const msg = res.pushed
+              ? `Ветка ${run.baseBranch} уже актуальна и отправлена на origin.`
+              : `Ветка ${run.branchName} уже слита в ${run.baseBranch}.`;
+            setMergeNotice(msg);
+            toast.success(msg);
+          }
         } else if (res.pushed) {
           const shaPart = res.mergeCommitSha ? ` (${res.mergeCommitSha.slice(0, 7)})` : '';
           const checkoutPart = res.checkedOutBaseBranch ? ` · текущая ветка теперь ${run.baseBranch}` : '';
@@ -6837,6 +6864,7 @@ function HandoffRunCard() {
                                   threadId,
                                   taskId: run.id,
                                   revision: run.revision,
+                                  ...(run.recoveryFix?.id ? { fixId: run.recoveryFix.id } : {}),
                                 }));
                                 await Promise.all([statusQuery.refetch(), modeQuery.refetch()]);
                               } catch (e) {

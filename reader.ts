@@ -575,6 +575,7 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     ? null
     : status.split(/\r?\n/).some(line => line.length >= 2 && !line.startsWith('??') && !line.startsWith('!!'));
   s.worktree.branch = branch || null;
+  s.worktree.headSha = head || null;
   let resolvedBaseBranch = str(obj(config.git).base_branch) ?? null;
   if (!resolvedBaseBranch && branch !== null) {
     const originHead = await git(root, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], signal);

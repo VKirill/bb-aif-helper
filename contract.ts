@@ -29,7 +29,7 @@ import {
   sidebarThreadStatusBadgeSchema,
   systemOneConnectionSchema,
 } from './model.ts';
-import { requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
+import { phaseSchema, requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
 import { SKIPPABLE_STEPS } from './readiness.ts';
 import { WORKFLOW_MODES } from './aif-mode.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './live-updates.ts';
@@ -116,7 +116,15 @@ export const hostContract = defineRpcContract({
   delegation: { input: z.object({ root: z.string().min(1).max(4096), readOnly: z.boolean().optional() }).strict(), output: delegationStateSchema, experimental_retryable: true },
   setDelegation: { input: z.object({ root: z.string().min(1).max(4096), choice: delegationChoiceSchema, role: delegationRoleSchema.optional() }).strict(), output: delegationStateSchema },
   readAifConfig: { input: rootInput, output: aifProjectConfigHostResultSchema, experimental_retryable: true },
-  writeAifConfig: { input: z.object({ root: z.string().min(1).max(4096), patch: aifProjectConfigPatchSchema }).strict(), output: aifProjectConfigHostResultSchema },
+  writeAifConfig: {
+    input: z.object({
+      root: z.string().min(1).max(4096),
+      patch: aifProjectConfigPatchSchema,
+      onlyIfUntouchedDefault: z.boolean().optional(),
+      expectedRawSha256: z.string().nullable().optional(),
+    }).strict(),
+    output: aifProjectConfigHostResultSchema,
+  },
   watch: { input: z.object({ root: z.string().min(1).max(4096) }).strict(), output: z.object({ ok: z.literal(true) }) },
   unwatch: { input: z.object({ root: z.string().min(1).max(4096) }).strict(), output: z.object({ ok: z.literal(true) }) },
   savePlan: { input: z.object({ root: z.string().min(1).max(4096), threadId: z.string().regex(/^[\w-]{1,200}$/),
@@ -155,12 +163,29 @@ export const hostContract = defineRpcContract({
   headCommit: { input: rootInput, output: z.object({ sha: z.string() }), experimental_retryable: true },
   bringBack: { input: z.object({ root: z.string().min(1).max(4096), copy: z.string().min(1).max(4096) }).strict(),
     output: z.object({ applied: z.boolean(), empty: z.boolean().optional(), partial: z.boolean().optional(), files: z.array(z.string()), error: z.string().optional() }), experimental_retryable: false },
+  inspectMergeTargets: {
+    input: z.object({
+      root: z.string().min(1).max(4096),
+      sourceBranch: z.string().min(1).max(250).optional(),
+      baseBranch: z.string().min(1).max(250),
+    }).strict(),
+    output: z.object({
+      ok: z.boolean(),
+      rootTop: z.string().nullable(),
+      baseWorktreePath: z.string().nullable(),
+      sourceSha: z.string().nullable().optional(),
+      error: z.string().nullable(),
+    }),
+    experimental_retryable: true,
+  },
   mergeToBase: {
     input: z.object({
       root: z.string().min(1).max(4096),
       sourceBranch: z.string().min(1).max(250).optional(),
       baseBranch: z.string().min(1).max(250),
       push: z.boolean().default(true),
+      expectedBaseWorktreePath: z.string().min(1).max(4096).nullable().optional(),
+      expectedSourceSha: z.string().regex(/^[0-9a-f]{7,64}$/i).optional(),
     }).strict(),
     output: mergeToBaseResultSchema,
     experimental_retryable: false,
@@ -275,6 +300,7 @@ export const handoffRpcContract = defineRpcContract({
       threadId: z.string().min(1).max(200),
       taskId: z.string().min(1).max(200),
       revision: z.number().int().nonnegative(),
+      fixId: z.string().min(1).max(200).optional(),
     }).strict(),
     output: handoffRunViewSchema,
   },
@@ -416,6 +442,9 @@ export const rpcContract = defineRpcContract({
       threadId: z.string().min(1).max(200),
       sourceBranch: z.string().min(1).max(250).optional(),
       baseBranch: z.string().min(1).max(250).optional(),
+      target: z.string().max(1000).optional(),
+      phase: phaseSchema.optional(),
+      fingerprint: z.string().min(1).max(200).optional(),
       push: z.boolean().default(true),
     }).strict(),
     output: mergeToBaseResultSchema,

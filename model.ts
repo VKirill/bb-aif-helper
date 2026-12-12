@@ -33,6 +33,7 @@ export const snapshotSchema = z.object({
     branch: z.string().nullable().optional(),
     baseBranch: z.string().nullable().optional(),
     aheadOfBase: z.number().int().nonnegative().nullable().optional(),
+    headSha: z.string().nullable().optional(),
   }).default({ hasUncommitted: null }),
   profile: z.enum(['none', 'upstream', 'aifhub-classic', 'aifhub-openspec', 'aifhub-ultra', 'invalid']),
   selectionReset: z.boolean().optional(),
@@ -350,6 +351,7 @@ export const handoffManualReviewInfoSchema = z.object({
 export type HandoffManualReviewInfo = z.infer<typeof handoffManualReviewInfoSchema>;
 
 export const handoffRecoveryFixViewSchema = z.object({
+  id: z.string().optional(),
   threadId: z.string(),
   fixKind: handoffRecoveryFixKindSchema,
   label: z.string(),
