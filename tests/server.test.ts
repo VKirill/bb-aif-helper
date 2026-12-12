@@ -4243,3 +4243,308 @@ test('round-21 regressions (AI Factory): R21-01 /aif-review +check FAIL/PASS in 
     await h.harness.lifecycle.dispose();
   }
 });
+
+test('round-22 regressions (AI Factory): R22-01 empty-text thread.idle sync, R22-02 ambiguous/short-name requests, R22-03 identical FAIL, R22-04 600-event eviction & zero ceiling, R22-05 simulated Linux server with macOS checkout', async () => {
+  const h = await setup();
+  try {
+    const planPath = h.value.target!.path;
+    const planShortName = planPath.slice(planPath.lastIndexOf('/') + 1);
+    h.value.phase = 'done';
+    h.value.target!.tasks = h.value.target!.tasks.map(t => ({ ...t, done: true }));
+    h.value.candidates = [{ path: planPath, kind: 'full', title: 'Selected Plan', updatedAt: new Date().toISOString() }] as any;
+    h.value.worktree = {
+      ...h.value.worktree,
+      branch: 'feature/r22-aif',
+      baseBranch: 'main',
+      aheadOfBase: 2,
+      hasTrackedUncommitted: false,
+    };
+    h.value.checks = [];
+    h.value.actions = workflowActions(h.value);
+
+    const db = h.bb.storage.database();
+    const { normalizeWorkspaceDir } = await import('../workspace-path.ts');
+    const checkoutKeyFor = (root: string) =>
+      `chat-checks-checkout:thr_test:${createHash('sha256').update(JSON.stringify(['host_test', normalizeWorkspaceDir(root)])).digest('hex')}`;
+    const mkGate = (status: 'pass' | 'fail', files: string[], summary = 'r22') =>
+      status === 'fail'
+        ? {
+            schema_version: 1 as const,
+            gate: 'review' as const,
+            status: 'fail' as const,
+            blocking: true,
+            blockers: [{ id: `b22_${summary}`, severity: 'error' as const, summary }],
+            affected_files: files,
+            suggested_next: { command: '/aif-fix', reason: 'fix' },
+          }
+        : {
+            schema_version: 1 as const,
+            gate: 'review' as const,
+            status: 'pass' as const,
+            blocking: false,
+            blockers: [],
+            affected_files: files,
+            suggested_next: { command: '/aif-commit', reason: 'ok' },
+          };
+    const mkEvent = (seq: number, gateObj: ReturnType<typeof mkGate>) => ({
+      seq,
+      createdAt: Date.now(),
+      type: 'item/completed',
+      data: { item: { type: 'agentMessage', text: `\`\`\`aif-gate-result\n${JSON.stringify(gateObj)}\n\`\`\`` } },
+    });
+    const neutralEvents = (startSeq: number, count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        seq: startSeq + i,
+        createdAt: Date.now(),
+        type: 'item/completed',
+        data: { item: { type: 'agentMessage', text: `neutral ${startSeq + i}` } },
+      }));
+
+    let currentEvents: any[] = [];
+    let activeRoot = '/project';
+    let activeEnvId = 'env_test';
+    let activeHostOs: any = null;
+    const reset = async (root = '/project', envId = 'env_test', hostOs: any = null) => {
+      activeRoot = root;
+      activeEnvId = envId;
+      activeHostOs = hostOs;
+      h.value.root = root;
+      h.hostCalls.length = 0;
+      db.prepare('DELETE FROM aif_chat_check_history WHERE thread_id = ?').run('thr_test');
+      for (const key of await h.bb.storage.kv.list('chat-checks')) {
+        await h.bb.storage.kv.delete(key);
+      }
+      currentEvents = [];
+      h.harness.sdk.stub('threads.get', async () => makeThreadResponse({
+        id: 'thr_test',
+        projectId: 'proj_test',
+        environmentId: activeEnvId,
+        status: 'idle',
+        runtime: threadRuntime('idle'),
+      }));
+      h.harness.sdk.stub('environments.get', async () => ({
+        id: activeEnvId,
+        hostId: 'host_test',
+        projectId: 'proj_test',
+        path: activeRoot,
+        status: 'ready',
+        lifecycle: { phase: 'active' },
+      }) as any);
+      h.harness.sdk.stub('hosts.get', async () => ({
+        id: 'host_test',
+        os: activeHostOs,
+      }) as any);
+      h.harness.sdk.stub('threads.events.list', async (args: any) => {
+        const sortedDesc = [...currentEvents].sort((a, b) => b.seq - a.seq);
+        const before = args?.beforeSeq ? Number(args.beforeSeq) : Infinity;
+        return sortedDesc.filter(r => r.seq < before).slice(0, Number(args?.limit ?? 100)) as any;
+      });
+      h.harness.sdk.stub('threads.output', async () => ({ output: 'Готово.' }) as any);
+      h.harness.sdk.stub('threads.interactions.list', async () => [] as any);
+    };
+
+    // 1. R22-01: thread.idle with empty lastAssistantText must persist FAIL #12 before 605 neutral events evict it
+    await reset('/project', 'env_test');
+    await h.bb.storage.kv.set(checkoutKeyFor('/project'), [
+      { seq: 10, at: new Date().toISOString(), target: planPath, result: mkGate('pass', [planPath], 'init') },
+    ]);
+    currentEvents = [
+      { seq: 11, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: '/aif-review +check' }] } },
+      mkEvent(12, mkGate('fail', ['server.ts'], 'r22-01-idle-empty')),
+    ];
+    await h.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: threadRuntime('idle') }),
+      lastAssistantText: '',
+    });
+    currentEvents = neutralEvents(100, 605);
+    const s1 = await h.harness.behavior.callRpc('status', { threadId: 'thr_test', force: true }) as any;
+    const m1 = await h.harness.behavior.callRpc('mergeToBase', {
+      threadId: 'thr_test',
+      sourceBranch: 'feature/r22-aif',
+      baseBranch: 'main',
+      fingerprint: s1.fingerprint,
+      push: false,
+    }) as any;
+    assert.equal(m1.ok, false, 'R22-01: empty-text thread.idle must persist FAIL #12 before 605 neutral events');
+    assert.equal(h.hostCalls.filter(c => c.method === 'mergeToBase').length, 0);
+
+    // 2. R22-02: two-plan ambiguous prompt must NOT clear FAIL #12, while `/aif-review <shortName>` MUST clear it
+    await reset('/project', 'env_test');
+    currentEvents = [
+      { seq: 11, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: `/aif-review "@${planPath}"` }] } },
+      mkEvent(12, mkGate('fail', ['server.ts'], 'r22-02-fail')),
+      { seq: 13, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: `/aif-review "@${planPath}" "@.ai-factory/plans/another.md"` }] } },
+      mkEvent(14, mkGate('pass', ['server.ts'], 'r22-02-ambig-pass')),
+    ];
+    const s2 = await h.harness.behavior.callRpc('status', { threadId: 'thr_test', force: true }) as any;
+    const m2Blocked = await h.harness.behavior.callRpc('mergeToBase', {
+      threadId: 'thr_test',
+      sourceBranch: 'feature/r22-aif',
+      baseBranch: 'main',
+      fingerprint: s2.fingerprint,
+      push: false,
+    }) as any;
+    assert.equal(m2Blocked.ok, false, 'R22-02: ambiguous multi-plan PASS #14 must NOT clear FAIL #12');
+    assert.equal(h.hostCalls.filter(c => c.method === 'mergeToBase').length, 0);
+    currentEvents = [
+      ...currentEvents,
+      { seq: 15, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: `/aif-review ${planShortName}` }] } },
+      mkEvent(16, mkGate('pass', ['server.ts'], 'r22-02-short-pass')),
+    ];
+    const s2Pass = await h.harness.behavior.callRpc('status', { threadId: 'thr_test', force: true }) as any;
+    const m2Pass = await h.harness.behavior.callRpc('mergeToBase', {
+      threadId: 'thr_test',
+      sourceBranch: 'feature/r22-aif',
+      baseBranch: 'main',
+      fingerprint: s2Pass.fingerprint,
+      push: false,
+    }) as any;
+    assert.equal(m2Pass.ok, true, `R22-02: unambiguous /aif-review ${planShortName} PASS #16 must clear FAIL #12`);
+    assert.equal(h.hostCalls.filter(c => c.method === 'mergeToBase').length, 1);
+
+    // 3. R22-03: identical FAIL from threads.output after foreign FAIL #8 + own PASS #10 + own req #11 persists and blocks after 605 events
+    await reset('/project', 'env_test');
+    const identicalFail = mkGate('fail', ['server.ts'], 'same-json-fail');
+    currentEvents = [
+      { seq: 7, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: '/aif-review "@.ai-factory/plans/another.md"' }] } },
+      mkEvent(8, identicalFail),
+      { seq: 9, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: `/aif-review "@${planPath}"` }] } },
+      mkEvent(10, mkGate('pass', ['server.ts'], 'own-pass-10')),
+      { seq: 11, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: `/aif-review "@${planPath}"` }] } },
+    ];
+    const s3 = await h.harness.behavior.callRpc('status', { threadId: 'thr_test', force: true }) as any;
+    h.harness.sdk.stub('threads.output', async () => ({ output: `\`\`\`aif-gate-result\n${JSON.stringify(identicalFail)}\n\`\`\`` }) as any);
+    const m3First = await h.harness.behavior.callRpc('mergeToBase', {
+      threadId: 'thr_test',
+      sourceBranch: 'feature/r22-aif',
+      baseBranch: 'main',
+      fingerprint: s3.fingerprint,
+      push: false,
+    }) as any;
+    assert.equal(m3First.ok, false);
+    h.harness.sdk.stub('threads.output', async () => ({ output: 'Готово.' }) as any);
+    currentEvents = neutralEvents(100, 605);
+    const s3After = await h.harness.behavior.callRpc('status', { threadId: 'thr_test', force: true }) as any;
+    const m3After = await h.harness.behavior.callRpc('mergeToBase', {
+      threadId: 'thr_test',
+      sourceBranch: 'feature/r22-aif',
+      baseBranch: 'main',
+      fingerprint: s3After.fingerprint,
+      push: false,
+    }) as any;
+    assert.equal(m3After.ok, false, 'R22-03: own FAIL identical to old foreign FAIL #8 must persist and stay blocking after 605 events');
+    assert.equal(h.hostCalls.filter(c => c.method === 'mergeToBase').length, 0);
+
+    // 4. R22-04: 600 intermediate events + post-output request must NOT evict originating request or contaminate /project-moved
+    await reset('/project', 'env_test');
+    const r2204Fail = mkGate('fail', ['server.ts'], 'r22-04-eviction');
+    currentEvents = [
+      { seq: 10, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: '/aif-review "@.ai-factory/plans/another.md"' }] } },
+    ];
+    const s4a = await h.harness.behavior.callRpc('status', { threadId: 'thr_test', force: true }) as any;
+    let outRead4a = false;
+    h.harness.sdk.stub('threads.output', async () => {
+      outRead4a = true;
+      return { output: `\`\`\`aif-gate-result\n${JSON.stringify(r2204Fail)}\n\`\`\`` } as any;
+    });
+    h.harness.sdk.stub('threads.events.list', async (args: any) => {
+      const list = outRead4a
+        ? [
+            ...neutralEvents(11, 599),
+            { seq: 610, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: `/aif-review "@${planPath}"` }] } },
+          ]
+        : currentEvents;
+      const sortedDesc = [...list].sort((a, b) => b.seq - a.seq);
+      const before = args?.beforeSeq ? Number(args.beforeSeq) : Infinity;
+      return sortedDesc.filter(r => r.seq < before).slice(0, Number(args?.limit ?? 100)) as any;
+    });
+    await h.harness.behavior.callRpc('mergeToBase', {
+      threadId: 'thr_test',
+      sourceBranch: 'feature/r22-aif',
+      baseBranch: 'main',
+      fingerprint: s4a.fingerprint,
+      push: false,
+    });
+    const row4a = db.prepare(`SELECT record_json FROM aif_chat_check_history WHERE thread_id = 'thr_test' AND target_key = ?`).get(planPath);
+    assert.equal(row4a, undefined, 'R22-04: 599 events + post-output own request must NOT attribute foreign FAIL to demo.md');
+
+    await reset('/project-moved', 'env_moved');
+    currentEvents = [
+      { seq: 10, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: `/aif-review "@${planPath}"` }] } },
+      mkEvent(11, r2204Fail),
+      {
+        seq: 12,
+        createdAt: Date.now(),
+        type: 'client/turn/requested',
+        data: {
+          initiator: 'system',
+          systemMessageKind: 'environment-directory-updated',
+          systemMessageSubject: { kind: 'directory', path: '/project-moved' },
+          input: [{ type: 'text', text: 'Directory updated' }],
+        },
+      },
+    ];
+    const s4b = await h.harness.behavior.callRpc('status', { threadId: 'thr_test', force: true }) as any;
+    let outRead4b = false;
+    h.harness.sdk.stub('threads.output', async () => {
+      outRead4b = true;
+      return { output: `\`\`\`aif-gate-result\n${JSON.stringify(r2204Fail)}\n\`\`\`` } as any;
+    });
+    h.harness.sdk.stub('threads.events.list', async (args: any) => {
+      const list = outRead4b
+        ? [
+            ...currentEvents,
+            { seq: 13, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: `/aif-review "@${planPath}"` }] } },
+          ]
+        : currentEvents;
+      const sortedDesc = [...list].sort((a, b) => b.seq - a.seq);
+      const before = args?.beforeSeq ? Number(args.beforeSeq) : Infinity;
+      return sortedDesc.filter(r => r.seq < before).slice(0, Number(args?.limit ?? 100)) as any;
+    });
+    await h.harness.behavior.callRpc('mergeToBase', {
+      threadId: 'thr_test',
+      sourceBranch: 'feature/r22-aif',
+      baseBranch: 'main',
+      fingerprint: s4b.fingerprint,
+      push: false,
+    });
+    const row4b = db.prepare(`SELECT record_json FROM aif_chat_check_history WHERE thread_id = 'thr_test' AND root_key = '/project-moved'`).get();
+    assert.equal(row4b, undefined, 'R22-04: post-output request #13 after directory switch must NOT contaminate /project-moved');
+
+    // 5. R22-05: simulated Linux server with macOS checkout `/Users/Me/Project` vs `/users/me/project` must still block FAIL #15
+    const origPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      await reset('/users/me/project', 'env_mac', { family: 'macos', id: null, idLike: [], name: 'macOS', version: null });
+      currentEvents = [
+        {
+          seq: 13,
+          createdAt: Date.now(),
+          type: 'client/turn/requested',
+          data: {
+            initiator: 'system',
+            systemMessageKind: 'environment-directory-updated',
+            systemMessageSubject: { kind: 'directory', path: '/Users/Me/Project' },
+            input: [{ type: 'text', text: 'Directory updated' }],
+          },
+        },
+        { seq: 14, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: '/aif-review +check' }] } },
+        mkEvent(15, mkGate('fail', ['server.ts'], 'r22-05-mac-case')),
+      ];
+      const s5 = await h.harness.behavior.callRpc('status', { threadId: 'thr_test', force: true }) as any;
+      const m5 = await h.harness.behavior.callRpc('mergeToBase', {
+        threadId: 'thr_test',
+        sourceBranch: 'feature/r22-aif',
+        baseBranch: 'main',
+        fingerprint: s5.fingerprint,
+        push: false,
+      }) as any;
+      assert.equal(m5.ok, false, 'R22-05: Linux server must still catch FAIL #15 on macOS case-aliased checkout');
+      assert.equal(h.hostCalls.filter(c => c.method === 'mergeToBase').length, 0);
+    } finally {
+      if (origPlatform) Object.defineProperty(process, 'platform', origPlatform);
+    }
+  } finally {
+    await h.harness.lifecycle.dispose();
+  }
+});

@@ -2,7 +2,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { checkCommandGates } from './check-actions.ts';
 import { parseReplyGate } from './gate.ts';
 import type { GateResult, Snapshot } from './model.ts';
-import { normalizeWorkspaceDir } from './workspace-path.ts';
+import { isCaseInsensitivePathHint, normalizeWorkspaceDir } from './workspace-path.ts';
 
 export type ChatCheck = { seq: number; at: string; target: string; result: GateResult; inputFingerprint?: string; observedAt?: string };
 export type HistoryRow = Awaited<ReturnType<BbPluginApi['sdk']['threads']['events']['list']>>[number];
@@ -13,7 +13,7 @@ const EXPLICIT_PLAN_PATH_RE =
 const MARKDOWN_FILE_RE = /\.md$/i;
 const COMMAND_FLAG_RE = /^(?:\+[a-z0-9][\w-]*|--?[a-z0-9][\w-]*)$/i;
 
-function extractEnvSwitchPath(row: HistoryRow): string | null {
+function extractRawEnvSwitchPath(row: HistoryRow): string | null {
   if (row.type !== 'client/turn/requested') return null;
   const data = row.data as {
     systemMessageKind?: string | null;
@@ -21,24 +21,39 @@ function extractEnvSwitchPath(row: HistoryRow): string | null {
   };
   if (data.systemMessageKind !== 'environment-directory-updated') return null;
   const rawPath = data.systemMessageSubject?.kind === 'directory' ? data.systemMessageSubject.path : null;
-  return typeof rawPath === 'string' && rawPath.trim() ? normalizeWorkspaceDir(rawPath.trim()) : '';
+  return typeof rawPath === 'string' && rawPath.trim() ? rawPath.trim() : '';
 }
 
 /**
  * Filters thread history rows to the active checkout directory across `environment-directory-updated`
  * boundaries using canonical `normalizeWorkspaceDir` (handles macOS `/private/tmp` vs `/tmp` and
- * case-insensitive aliases) so gate results from a previous directory never contaminate a new one (R20-05 / R21-03).
+ * host-aware case-insensitive aliases) so gate results from a previous directory never contaminate a new one (R20-05 / R21-03 / R22-05).
  */
-export function scopeRowsToActiveCheckout(rows: HistoryRow[], activeRoot?: string): HistoryRow[] {
+export function scopeRowsToActiveCheckout(
+  rows: HistoryRow[],
+  activeRoot?: string,
+  options?: { caseInsensitive?: boolean },
+): HistoryRow[] {
   const sorted = [...rows].sort((a, b) => a.seq - b.seq);
-  const boundaries: Array<{ index: number; path: string }> = [];
+  const rawBoundaries: Array<{ index: number; rawPath: string }> = [];
   for (let i = 0; i < sorted.length; i++) {
-    const dir = extractEnvSwitchPath(sorted[i]!);
-    if (dir !== null) boundaries.push({ index: i, path: dir });
+    const rawDir = extractRawEnvSwitchPath(sorted[i]!);
+    if (rawDir !== null) rawBoundaries.push({ index: i, rawPath: rawDir });
   }
-  if (boundaries.length === 0) return sorted;
+  if (rawBoundaries.length === 0) return sorted;
+  const effectiveCaseInsensitive =
+    options?.caseInsensitive !== undefined
+      ? options.caseInsensitive
+      : (activeRoot && isCaseInsensitivePathHint(activeRoot)) ||
+          rawBoundaries.some(b => b.rawPath && isCaseInsensitivePathHint(b.rawPath))
+        ? true
+        : undefined;
+  const boundaries = rawBoundaries.map(b => ({
+    index: b.index,
+    path: b.rawPath ? normalizeWorkspaceDir(b.rawPath, effectiveCaseInsensitive) : '',
+  }));
   const last = boundaries[boundaries.length - 1]!;
-  const activeNorm = activeRoot ? normalizeWorkspaceDir(activeRoot) : '';
+  const activeNorm = activeRoot ? normalizeWorkspaceDir(activeRoot, effectiveCaseInsensitive) : '';
   if (!activeNorm || !last.path || last.path === activeNorm) {
     return sorted.slice(last.index + 1);
   }
@@ -97,47 +112,74 @@ function evaluateRequestRow(
     parsedCmd && parsedCmd.positional.length === 1 && /^[\w-]+$/.test(parsedCmd.positional[0]!)
       ? parsedCmd.positional[0]!
       : null;
-  const changeRequest = parsedCmd && singleChange
-    ? {
-        gate: parsedCmd.gate,
-        paths: plans
-          .filter(plan => plan.kind === 'openspec' && plan.path.endsWith(`/${singleChange}/tasks.md`))
-          .map(plan => plan.path),
-      }
-    : undefined;
-  let namesOtherPlan = false;
-  if (requested.length === 0 && !(changeRequest && changeRequest.paths.length > 0)) {
-    const rawTokens = text.match(/(?:\.?[\w.-]+\/)+[\w.-]+|[\w.-]+\.md/gi) ?? [];
-    const candidateBasenames = new Set(paths.map(p => p.slice(p.lastIndexOf('/') + 1).toLowerCase()));
-    for (const raw of rawTokens) {
-      const norm = normalize(raw);
-      if (paths.includes(norm)) continue;
-      if (EXPLICIT_PLAN_PATH_RE.test(norm)) {
-        namesOtherPlan = true;
-        break;
-      }
-      if (MARKDOWN_FILE_RE.test(norm) && !candidateBasenames.has(norm.toLowerCase())) {
-        namesOtherPlan = true;
-        break;
-      }
-    }
-    if (!namesOtherPlan && parsedCmd && parsedCmd.positional.length > 0) {
-      for (const pos of parsedCmd.positional) {
-        const arg = normalize(pos);
-        const matchesAnyCandidate = plans.some(
-          plan =>
-            plan.path === arg ||
-            plan.path.endsWith(`/${arg}`) ||
-            plan.path.endsWith(`/${arg}.md`) ||
-            plan.path.endsWith(`/${arg}/index.md`) ||
-            (plan.kind === 'openspec' && plan.path.endsWith(`/${arg}/tasks.md`)),
-        );
-        if (!matchesAnyCandidate) {
-          namesOtherPlan = true;
-          break;
+  let changeRequest: { gate: GateResult['gate']; paths: string[] } | undefined =
+    parsedCmd && singleChange
+      ? {
+          gate: parsedCmd.gate,
+          paths: plans
+            .filter(plan => plan.kind === 'openspec' && plan.path.endsWith(`/${singleChange}/tasks.md`))
+            .map(plan => plan.path),
         }
-      }
+      : undefined;
+  let namesOtherPlan = false;
+  // R22-02: Always inspect all explicit plan paths and command positional arguments even when
+  // one candidate plan already matched, so a multi-plan prompt (`demo.md another.md`) is treated
+  // as ambiguous instead of binding to the sole available candidate.
+  const rawTokens = text.match(/(?:\.?[\w.-]+\/)+[\w.-]+|[\w.-]+\.md/gi) ?? [];
+  const candidateBasenames = new Set(paths.map(p => p.slice(p.lastIndexOf('/') + 1).toLowerCase()));
+  for (const raw of rawTokens) {
+    const norm = normalize(raw);
+    if (paths.includes(norm)) continue;
+    if (EXPLICIT_PLAN_PATH_RE.test(norm)) {
+      namesOtherPlan = true;
+      break;
     }
+    if (
+      requested.length === 0 &&
+      !(changeRequest && changeRequest.paths.length > 0) &&
+      MARKDOWN_FILE_RE.test(norm) &&
+      !candidateBasenames.has(norm.toLowerCase())
+    ) {
+      namesOtherPlan = true;
+      break;
+    }
+  }
+  const shortMdMatches: string[] = [];
+  if (!namesOtherPlan && parsedCmd && parsedCmd.positional.length > 0) {
+    for (const pos of parsedCmd.positional) {
+      const arg = normalize(pos);
+      const exactOrOpenspec = plans.filter(
+        plan =>
+          plan.path === arg ||
+          (plan.kind === 'openspec' && plan.path.endsWith(`/${arg}/tasks.md`)),
+      );
+      if (exactOrOpenspec.length > 0) continue;
+      // R22-02: Handle an unambiguous short markdown plan filename (e.g. `/aif-review demo.md`)
+      // identically in readChatChecks and resolveObservedReplyGateCheck.
+      if (MARKDOWN_FILE_RE.test(arg) && !arg.includes('/')) {
+        const byBasename = plans.filter(plan => plan.path === arg || plan.path.endsWith(`/${arg}`));
+        if (byBasename.length === 1) {
+          shortMdMatches.push(byBasename[0]!.path);
+          continue;
+        }
+        namesOtherPlan = true;
+        break;
+      }
+      namesOtherPlan = true;
+      break;
+    }
+  }
+  if (namesOtherPlan) {
+    return {
+      requested: [] as string[],
+      changeRequest: undefined,
+      requestedOtherPlan: true,
+      ownNoArgCommandGate: null as GateResult['gate'] | null,
+    };
+  }
+  if (parsedCmd && shortMdMatches.length > 0) {
+    const mergedShort = [...new Set([...(changeRequest?.paths ?? []), ...shortMdMatches])];
+    changeRequest = { gate: parsedCmd.gate, paths: mergedShort };
   }
   // An explicit flag-only/no-arg check command (e.g. `/aif-review +check`) scopes to the sole candidate plan (R21-01).
   const ownNoArgCommandGate: GateResult['gate'] | null =
@@ -148,15 +190,15 @@ function evaluateRequestRow(
     paths.length === 1
       ? parsedCmd.gate
       : null;
-  return { requested, changeRequest, requestedOtherPlan: namesOtherPlan, ownNoArgCommandGate };
+  return { requested, changeRequest, requestedOtherPlan: false, ownNoArgCommandGate };
 }
 
-// Scope comes from a canonical path, an explicit check command naming an OpenSpec change,
+// Scope comes from a canonical path, an explicit check command naming an OpenSpec change or unique short plan name,
 // or an explicit no-arg/flag-only check command (e.g. `/aif-review +check`) when there is a single candidate plan.
 export function readChatChecks(
   rows: HistoryRow[],
   candidates: Pick<Snapshot['candidates'][number], 'path' | 'kind'>[],
-  options?: { activeRoot?: string },
+  options?: { activeRoot?: string; caseInsensitive?: boolean },
 ): ChatCheck[] {
   const plans = candidates.map(candidate => ({ path: normalize(candidate.path), kind: candidate.kind }));
   const paths = plans.map(plan => plan.path);
@@ -164,7 +206,7 @@ export function readChatChecks(
   let changeRequest: { gate: GateResult['gate']; paths: string[] } | undefined;
   let ownNoArgCommandGate: GateResult['gate'] | null = null;
   const results: ChatCheck[] = [];
-  for (const row of scopeRowsToActiveCheckout(rows, options?.activeRoot)) {
+  for (const row of scopeRowsToActiveCheckout(rows, options?.activeRoot, { caseInsensitive: options?.caseInsensitive })) {
     if (row.type === 'client/turn/requested') {
       const text = row.data.input.filter(i => i.type === 'text').map(i => i.text).join('\n');
       const evaluated = evaluateRequestRow(text, plans, paths);
@@ -207,48 +249,84 @@ export function resolveObservedReplyGateCheck(
   candidates: Pick<Snapshot['candidates'][number], 'path' | 'kind'>[],
   observedGate: GateResult,
   maxKnownSeq: number,
-  options?: { allowSingleCandidateFallback?: boolean; activeRoot?: string; maxPreOutputRequestSeq?: number },
+  options?: {
+    allowSingleCandidateFallback?: boolean;
+    activeRoot?: string;
+    caseInsensitive?: boolean;
+    maxPreOutputRequestSeq?: number;
+  },
 ): ChatCheck | null {
   const plans = candidates.map(candidate => ({ path: normalize(candidate.path), kind: candidate.kind }));
   const paths = plans.map(plan => plan.path);
   if (paths.length === 0) return null;
 
   const sortedAll = [...rows].sort((a, b) => a.seq - b.seq);
-  const hasEnvSwitchBoundary = sortedAll.some(row => extractEnvSwitchPath(row) !== null);
-  const scopedRows = scopeRowsToActiveCheckout(sortedAll, options?.activeRoot);
+  const hasEnvSwitchBoundary = sortedAll.some(row => extractRawEnvSwitchPath(row) !== null);
+  const scopedRows = scopeRowsToActiveCheckout(sortedAll, options?.activeRoot, {
+    caseInsensitive: options?.caseInsensitive,
+  });
   const serializedObserved = JSON.stringify(observedGate);
+  const preCap = options?.maxPreOutputRequestSeq;
+  const hasPreCap = typeof preCap === 'number' && Number.isFinite(preCap);
+  const firstPostCapRequestSeq = hasPreCap
+    ? (scopedRows.find(row => row.type === 'client/turn/requested' && row.seq > preCap)?.seq ?? Infinity)
+    : Infinity;
 
-  // R21-04: After an `environment-directory-updated` boundary, stale `threads.output` / `lastAssistantText`
-  // from the previous directory MUST NOT be attributed to the new directory before any turn runs there.
+  // R21-04 + R22-04: After an `environment-directory-updated` boundary, stale `threads.output` / `lastAssistantText`
+  // from the previous directory MUST NOT be attributed to the new directory before any pre-output turn runs there.
   if (hasEnvSwitchBoundary) {
     if (scopedRows.length === 0) return null;
     const hasScopedMatch = scopedRows.some(row => {
+      if (hasPreCap && row.seq >= firstPostCapRequestSeq) return false;
       if (row.type !== 'item/completed' || row.data.item.type !== 'agentMessage' || row.data.item.parentToolCallId) return false;
       const parsed = parseReplyGate(row.data.item.text);
       return Boolean(parsed.gate && !parsed.error && JSON.stringify(parsed.gate) === serializedObserved);
     });
-    const hasScopedRequest = scopedRows.some(row => row.type === 'client/turn/requested');
+    const hasScopedRequest = scopedRows.some(
+      row => row.type === 'client/turn/requested' && (!hasPreCap || row.seq <= preCap),
+    );
     if (!hasScopedMatch && !hasScopedRequest) return null;
   }
 
-  // R21-02: Bind attribution strictly to the request that produced this reply — never to a newer request
-  // that arrived after the reply (or after threads.output was observed).
-  let matchedReplySeq: number | null = null;
+  // R21-02 + R22-03: Bind attribution strictly to the request that produced this reply — never to a
+  // newer post-output request, and never by matching an older historical reply with identical JSON
+  // that was already superseded by a later assistant message or a later pre-output request.
+  let latestEligibleAgentMsg: HistoryRow | null = null;
   for (let i = scopedRows.length - 1; i >= 0; i--) {
     const row = scopedRows[i]!;
+    if (hasPreCap && row.seq >= firstPostCapRequestSeq) continue;
     if (row.type === 'item/completed' && row.data.item.type === 'agentMessage' && !row.data.item.parentToolCallId) {
-      const parsed = parseReplyGate(row.data.item.text);
-      if (parsed.gate && !parsed.error && JSON.stringify(parsed.gate) === serializedObserved) {
-        matchedReplySeq = row.seq;
-        break;
+      latestEligibleAgentMsg = row;
+      break;
+    }
+  }
+  let matchedReplySeq: number | null = null;
+  if (
+    latestEligibleAgentMsg &&
+    latestEligibleAgentMsg.type === 'item/completed' &&
+    latestEligibleAgentMsg.data.item.type === 'agentMessage'
+  ) {
+    const parsed = parseReplyGate(latestEligibleAgentMsg.data.item.text);
+    if (parsed.gate && !parsed.error && JSON.stringify(parsed.gate) === serializedObserved) {
+      const hasNewerPreOutputReq =
+        hasPreCap &&
+        scopedRows.some(
+          row =>
+            row.type === 'client/turn/requested' &&
+            row.seq > latestEligibleAgentMsg!.seq &&
+            row.seq <= preCap,
+        );
+      if (!hasNewerPreOutputReq) {
+        matchedReplySeq = latestEligibleAgentMsg.seq;
       }
     }
   }
+  // R22-04: Never convert a zero `maxPreOutputRequestSeq` into `Infinity`.
   const requestCeiling =
     matchedReplySeq !== null
-      ? matchedReplySeq - 1e-9
-      : options?.maxPreOutputRequestSeq && options.maxPreOutputRequestSeq > 0
-        ? options.maxPreOutputRequestSeq
+      ? Math.min(matchedReplySeq - 1e-9, hasPreCap ? preCap : Infinity)
+      : hasPreCap
+        ? preCap
         : Infinity;
 
   let requested: string[] = [];

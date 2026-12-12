@@ -120,8 +120,8 @@ const chatStorageRootHash = (hostId: string, root: string) =>
   createHash('sha256').update(JSON.stringify([hostId, root])).digest('hex');
 const chatStorageKey = (threadId: string, environmentId: string, hostId: string, root: string) =>
   `chat-checks:${threadId}:${environmentId}:${chatStorageRootHash(hostId, root)}`;
-const chatCheckoutStorageKey = (threadId: string, hostId: string, root: string) =>
-  `chat-checks-checkout:${threadId}:${chatStorageRootHash(hostId, normalizeWorkspaceDir(root))}`;
+const chatCheckoutStorageKey = (threadId: string, hostId: string, root: string, caseInsensitive?: boolean) =>
+  `chat-checks-checkout:${threadId}:${chatStorageRootHash(hostId, normalizeWorkspaceDir(root, caseInsensitive))}`;
 const seenThreadEnvsKey = (threadId: string) => `thread-seen-envs:${threadId}`;
 const normalizeCheckTarget = (target: string): string =>
   target.replace(/\\/g, '/').replace(/^@/, '').replace(/^\.\//, '');
@@ -317,11 +317,37 @@ export default async function plugin(bb: BbPluginApi) {
     nextMergeEpochValue += 1;
     setBoundedProtected(gateHistoryWriteEpochs, threadId, nextMergeEpochValue, activeMergeThreads);
   };
+  // R22-05: Cache target host OS case-sensitivity from `bb.sdk.hosts.get({ hostId })` so a Linux BB server
+  // comparing paths on a remote macOS/Windows host uses the target host's filesystem semantics.
+  const hostCaseInsensitiveCache = new Map<string, boolean>();
+  const getCachedHostCaseInsensitive = (hostId: string): boolean | undefined => hostCaseInsensitiveCache.get(hostId);
+  const resolveHostCaseInsensitive = async (hostId: string): Promise<boolean | undefined> => {
+    if (!hostId) return undefined;
+    const cached = hostCaseInsensitiveCache.get(hostId);
+    if (cached !== undefined) return cached;
+    try {
+      const hostInfo = await bb.sdk.hosts.get({ hostId });
+      const family = hostInfo?.os?.family;
+      if (family === 'macos' || family === 'windows') {
+        if (hostCaseInsensitiveCache.size >= 200) hostCaseInsensitiveCache.clear();
+        hostCaseInsensitiveCache.set(hostId, true);
+        return true;
+      }
+      if (family === 'linux') {
+        if (hostCaseInsensitiveCache.size >= 200) hostCaseInsensitiveCache.clear();
+        hostCaseInsensitiveCache.set(hostId, false);
+        return false;
+      }
+    } catch {
+      // Fall back to path-based hints / local platform when host metadata is unavailable.
+    }
+    return undefined;
+  };
   // Scoped strictly by (threadId, hostId, canonical root) so a SQLite failure in checkout A
   // can never leak into checkout B or be cleared by a write in checkout B (R19-04).
   const unpersistedBlockingGates = new Map<string, ChatCheck[]>();
   const unpersistedGateScopeKey = (threadId: string, hostId: string, root: string) =>
-    JSON.stringify([threadId, hostId, normalizeWorkspaceDir(root)]);
+    JSON.stringify([threadId, hostId, normalizeWorkspaceDir(root, getCachedHostCaseInsensitive(hostId))]);
   const addUnpersistedBlockingGates = (
     threadId: string,
     hostId: string,
@@ -644,13 +670,15 @@ export default async function plugin(bb: BbPluginApi) {
         ].filter((id): id is string => Boolean(id && !id.startsWith('env:'))),
       ),
     ];
+    const hostCaseInsensitive = await resolveHostCaseInsensitive(hostId);
     const cleanRoots = [...new Set(roots.filter((r): r is string => Boolean(r && r.length > 0)))];
     const allowedRootHashes = new Set<string>();
     const canonicalRootKeys = new Set<string>();
     for (const root of cleanRoots) {
+      const normRoot = normalizeWorkspaceDir(root, hostCaseInsensitive);
       allowedRootHashes.add(chatStorageRootHash(hostId, root));
-      allowedRootHashes.add(chatStorageRootHash(hostId, normalizeWorkspaceDir(root)));
-      canonicalRootKeys.add(normalizeWorkspaceDir(root));
+      allowedRootHashes.add(chatStorageRootHash(hostId, normRoot));
+      canonicalRootKeys.add(normRoot);
     }
     const legacyPrefix = `chat-checks:${threadId}:`;
     const listedLegacyKeys = (await bb.storage.kv.list(legacyPrefix)).filter(key => {
@@ -660,7 +688,7 @@ export default async function plugin(bb: BbPluginApi) {
     });
     const keys = [
       ...new Set([
-        ...cleanRoots.map(r => chatCheckoutStorageKey(threadId, hostId, r)),
+        ...cleanRoots.map(r => chatCheckoutStorageKey(threadId, hostId, r, hostCaseInsensitive)),
         ...cleanRoots.flatMap(r => envIds.map(eid => chatStorageKey(threadId, eid, hostId, r))),
         ...listedLegacyKeys,
       ]),
@@ -703,7 +731,14 @@ export default async function plugin(bb: BbPluginApi) {
     hostId: string,
     roots: readonly string[],
   ): ChatCheck[] | null {
-    const canonicalRootKeys = [...new Set(roots.filter((r): r is string => Boolean(r && r.length > 0)).map(r => normalizeWorkspaceDir(r)))];
+    const hostCaseInsensitive = getCachedHostCaseInsensitive(hostId);
+    const canonicalRootKeys = [
+      ...new Set(
+        roots
+          .filter((r): r is string => Boolean(r && r.length > 0))
+          .map(r => normalizeWorkspaceDir(r, hostCaseInsensitive)),
+      ),
+    ];
     const out: ChatCheck[] = [];
     if (canonicalRootKeys.length > 0) {
       const placeholders = canonicalRootKeys.map(() => '?').join(', ');
@@ -736,7 +771,7 @@ export default async function plugin(bb: BbPluginApi) {
     records: readonly ChatCheck[],
   ): void {
     if (records.length === 0) return;
-    const rootKey = normalizeWorkspaceDir(root);
+    const rootKey = normalizeWorkspaceDir(root, getCachedHostCaseInsensitive(hostId));
     const nowIso = new Date().toISOString();
     const upsertStmt = db.prepare(`
       INSERT INTO aif_chat_check_history (thread_id, host_id, root_key, target_key, gate, seq, record_json, updated_at)
@@ -779,7 +814,8 @@ export default async function plugin(bb: BbPluginApi) {
     root: string,
     mergedRecords: readonly ChatCheck[],
   ): Promise<ChatCheck[]> {
-    const checkoutKey = chatCheckoutStorageKey(threadId, hostId, root);
+    const hostCaseInsensitive = await resolveHostCaseInsensitive(hostId);
+    const checkoutKey = chatCheckoutStorageKey(threadId, hostId, root, hostCaseInsensitive);
     const kvKeysToInspect = [
       checkoutKey,
       ...(environmentId && !environmentId.startsWith('env:')
@@ -824,9 +860,21 @@ export default async function plugin(bb: BbPluginApi) {
   }): Promise<void> {
     if (!opts.root || opts.candidates.length === 0) return;
     if (!opts.observedGate.blocking && opts.observedGate.status !== 'fail') return;
-    const latestEvents = await readThreadCheckEvents(opts.threadId).catch(() => [...opts.preOutputEvents]);
-    const scopedLatestEvents = scopeRowsToActiveCheckout(latestEvents, opts.root);
-    const parsedChecks = readChatChecks(scopedLatestEvents, opts.candidates, { activeRoot: opts.root });
+    const hostCaseInsensitive = await resolveHostCaseInsensitive(opts.hostId);
+    const fetchedLatestEvents = await readThreadCheckEvents(opts.threadId).catch(() => [...opts.preOutputEvents]);
+    // R22-04: Merge `preOutputEvents` with `fetchedLatestEvents` (deduped by seq) so an originating
+    // request present before `threads.output` is never evicted by 600 intermediate events.
+    const mergedBySeq = new Map<number, HistoryRow>();
+    for (const ev of opts.preOutputEvents) mergedBySeq.set(ev.seq, ev);
+    for (const ev of fetchedLatestEvents) mergedBySeq.set(ev.seq, ev);
+    const latestEvents = [...mergedBySeq.values()].sort((a, b) => a.seq - b.seq);
+    const scopedLatestEvents = scopeRowsToActiveCheckout(latestEvents, opts.root, {
+      caseInsensitive: hostCaseInsensitive,
+    });
+    const parsedChecks = readChatChecks(scopedLatestEvents, opts.candidates, {
+      activeRoot: opts.root,
+      caseInsensitive: hostCaseInsensitive,
+    });
     const existingSql = (() => {
       try {
         return readSqliteChatChecksSync(opts.threadId, opts.hostId, [opts.root]) ?? [];
@@ -834,15 +882,18 @@ export default async function plugin(bb: BbPluginApi) {
         return [];
       }
     })();
-    const scopedPreOutputEvents = scopeRowsToActiveCheckout([...opts.preOutputEvents], opts.root);
+    const scopedPreOutputEvents = scopeRowsToActiveCheckout([...opts.preOutputEvents], opts.root, {
+      caseInsensitive: hostCaseInsensitive,
+    });
     let maxPreOutputRequestSeq = 0;
     for (const ev of scopedPreOutputEvents) {
       if (ev.type === 'client/turn/requested' && ev.seq > maxPreOutputRequestSeq) {
         maxPreOutputRequestSeq = ev.seq;
       }
     }
-    // Pass full `latestEvents` (not pre-stripped) so resolveObservedReplyGateCheck sees `environment-directory-updated`
-    // boundaries (R21-04) and uses `maxPreOutputRequestSeq` so post-output requests never re-attribute an earlier reply (R21-02).
+    // Pass merged `latestEvents` (not pre-stripped) so resolveObservedReplyGateCheck sees `environment-directory-updated`
+    // boundaries (R21-04) and ALWAYS pass `maxPreOutputRequestSeq` (including `0`, never `Infinity` — R22-04) so
+    // post-output requests never re-attribute an earlier reply or contaminate a freshly switched checkout.
     const attributed = resolveObservedReplyGateCheck(
       latestEvents,
       opts.candidates,
@@ -851,7 +902,8 @@ export default async function plugin(bb: BbPluginApi) {
       {
         allowSingleCandidateFallback: opts.allowSingleCandidateFallback,
         activeRoot: opts.root,
-        ...(maxPreOutputRequestSeq > 0 ? { maxPreOutputRequestSeq } : {}),
+        caseInsensitive: hostCaseInsensitive,
+        maxPreOutputRequestSeq,
       },
     );
     const toPersistRaw: ChatCheck[] = [...parsedChecks];
@@ -1327,9 +1379,10 @@ export default async function plugin(bb: BbPluginApi) {
   }
   async function chatChecks(threadId: string, environmentId: string, hostId: string, snapshot: Snapshot, fresh: boolean) {
     if (!snapshot.candidates.length) return;
+    const hostCaseInsensitive = await resolveHostCaseInsensitive(hostId);
     const epoch = historyEpochs.get(threadId) ?? 0;
     const key = chatHistoryKey(threadId, environmentId, hostId, snapshot);
-    const checkoutKey = chatCheckoutStorageKey(threadId, hostId, snapshot.root);
+    const checkoutKey = chatCheckoutStorageKey(threadId, hostId, snapshot.root, hostCaseInsensitive);
     if (!histories.has(key)) {
       const initialSaved = await readAllSavedChatChecks(threadId, hostId, [snapshot.root], [environmentId]).catch(() => null);
       if (initialSaved === null) {
@@ -1356,7 +1409,13 @@ export default async function plugin(bb: BbPluginApi) {
           if (allSaved === null) {
             throw new Error('Corrupted saved gate check history');
           }
-          const combinedRaw = [...allSaved, ...readChatChecks(rows, snapshot.candidates, { activeRoot: snapshot.root })];
+          const combinedRaw = [
+            ...allSaved,
+            ...readChatChecks(rows, snapshot.candidates, {
+              activeRoot: snapshot.root,
+              caseInsensitive: hostCaseInsensitive,
+            }),
+          ];
           const merged = mergeChatCheckRecords(combinedRaw);
           const persisted = await persistChatCheckHistory(threadId, environmentId, hostId, snapshot.root, merged);
           return {
@@ -4663,12 +4722,12 @@ export default async function plugin(bb: BbPluginApi) {
         });
       };
 
-      const uniqueRoots = (roots: Array<string | null | undefined>): string[] => {
+      const uniqueRoots = (roots: Array<string | null | undefined>, caseInsensitive?: boolean): string[] => {
         const seen = new Set<string>();
         const out: string[] = [];
         for (const r of roots) {
           if (!r) continue;
-          const norm = normalizeWorkspaceDir(r);
+          const norm = normalizeWorkspaceDir(r, caseInsensitive);
           if (!norm || seen.has(norm)) continue;
           seen.add(norm);
           out.push(r);
@@ -4680,10 +4739,11 @@ export default async function plugin(bb: BbPluginApi) {
         roots: string[],
         baseAnchorRoot: string,
         baseBranch: string,
+        caseInsensitive?: boolean,
       ): string[] => [
         ...roots.map(r => aifConfigLockKey(lockHostId, r)),
-        ...roots.map(r => `git-merge:${lockHostId}:${normalizeWorkspaceDir(r)}`),
-        `git-merge-base:${lockHostId}:${normalizeWorkspaceDir(baseAnchorRoot)}:${baseBranch}`,
+        ...roots.map(r => `git-merge:${lockHostId}:${normalizeWorkspaceDir(r, caseInsensitive)}`),
+        `git-merge-base:${lockHostId}:${normalizeWorkspaceDir(baseAnchorRoot, caseInsensitive)}:${baseBranch}`,
       ];
       const inspectTargets = async (
         targetHostId: string,
@@ -4747,6 +4807,7 @@ export default async function plugin(bb: BbPluginApi) {
         // Ordering environments.get BEFORE interactions.list, threads.get, and events ensures any mutation
         // occurring during the final environments.get (queue, bg agent, open question, moved folder, or new FAIL)
         // is observed within the same pass and across passes.
+        const tailCaseInsensitive = await resolveHostCaseInsensitive(opts.hostId);
         let prevSig: string | null = null;
         let prevEnvKey: string | null = null;
         for (let pass = 0; pass < 2; pass++) {
@@ -4801,7 +4862,10 @@ export default async function plugin(bb: BbPluginApi) {
           // busy/queued/bg/open-question/pending-confirmation so simultaneous busy+FAIL is never lost (R20-02).
           const parsedTailChecks =
             opts.hasPlanChecks && opts.candidates.length > 0
-              ? readChatChecks(tailEvents, opts.candidates, { activeRoot: opts.persistRoot ?? liveEnv.path })
+              ? readChatChecks(tailEvents, opts.candidates, {
+                  activeRoot: opts.persistRoot ?? liveEnv.path,
+                  caseInsensitive: tailCaseInsensitive,
+                })
               : [];
           if (
             opts.persistRoot &&
@@ -4871,7 +4935,7 @@ export default async function plugin(bb: BbPluginApi) {
             }
             prevSig = sig;
           }
-          const envKey = `${liveEnv.hostId}:${liveEnv.id}:${normalizeWorkspaceDir(liveEnv.path ?? '')}`;
+          const envKey = `${liveEnv.hostId}:${liveEnv.id}:${normalizeWorkspaceDir(liveEnv.path ?? '', tailCaseInsensitive)}`;
           if (prevEnvKey !== null && envKey !== prevEnvKey) {
             return rejectMerge(
               opts.checkoutChangedMessage,
@@ -4902,20 +4966,25 @@ export default async function plugin(bb: BbPluginApi) {
           );
         }
         const initialHostId = initialBinding.hostId;
+        const handoffCaseInsensitive = await resolveHostCaseInsensitive(initialHostId);
         const initialBindingRoot = initialBinding.rootPath;
         const initialWorktreePath = handoffTask.worktreePath ?? null;
         const initialRoot = initialWorktreePath ?? initialBindingRoot;
-        const initialEnvNorm = normalizeWorkspaceDir(environment.path);
+        const initialEnvNorm = normalizeWorkspaceDir(environment.path, handoffCaseInsensitive);
         const matchesInitialCheckout = (checkHostId: string, checkPath: string | null | undefined): boolean => {
           if (!checkPath || checkHostId !== initialHostId) return false;
-          const norm = normalizeWorkspaceDir(checkPath);
+          const norm = normalizeWorkspaceDir(checkPath, handoffCaseInsensitive);
           return (
-            norm === normalizeWorkspaceDir(initialBindingRoot) ||
-            norm === normalizeWorkspaceDir(initialRoot)
+            norm === normalizeWorkspaceDir(initialBindingRoot, handoffCaseInsensitive) ||
+            norm === normalizeWorkspaceDir(initialRoot, handoffCaseInsensitive)
           );
         };
         const matchesExactEnvCheckout = (checkHostId: string, checkPath: string | null | undefined): boolean =>
-          Boolean(checkPath && checkHostId === initialHostId && normalizeWorkspaceDir(checkPath) === initialEnvNorm);
+          Boolean(
+            checkPath &&
+              checkHostId === initialHostId &&
+              normalizeWorkspaceDir(checkPath, handoffCaseInsensitive) === initialEnvNorm,
+          );
         if (
           (bridgeView.hostId && bridgeView.hostId !== initialHostId) ||
           !matchesInitialCheckout(environment.hostId, environment.path)
@@ -5012,9 +5081,9 @@ export default async function plugin(bb: BbPluginApi) {
           initialBindingRoot,
           inspected.targets.rootTop,
           inspected.targets.baseWorktreePath,
-        ]);
+        ], handoffCaseInsensitive);
         const baseAnchor = inspected.targets.baseWorktreePath ?? initialBindingRoot ?? inspected.targets.rootTop ?? initialRoot;
-        const lockKeys = buildMergeLockKeys(initialHostId, checkedRoots, baseAnchor, authoritativeBase);
+        const lockKeys = buildMergeLockKeys(initialHostId, checkedRoots, baseAnchor, authoritativeBase, handoffCaseInsensitive);
 
         return await serialMany(lockKeys, async () => {
           // Re-verify EXACT live thread environment, idle state, and baseBranch settings AFTER acquiring ALL locks
@@ -5028,92 +5097,17 @@ export default async function plugin(bb: BbPluginApi) {
               'handoff_checkout_changed',
             );
           }
-          if (
-            !['idle', 'error'].includes(lockedThread.status) ||
-            lockedThread.queuedMessageCount > 0 ||
-            lockedThread.activeBackgroundAgentCount > 0
-          ) {
-            return rejectMerge(
-              'В чате выполняется или уже ожидает работа. Дождитесь завершения перед слиянием.',
-              authoritativeSource,
-              authoritativeBase,
-              'thread_busy',
-            );
-          }
-          let lockedBundle: Awaited<ReturnType<typeof readHandoffSettingsBundle>>;
-          try {
-            lockedBundle = await readHandoffSettingsBundle({ threadId: input.threadId, scope: 'task' });
-          } catch {
-            return rejectMerge(
-              'Не удалось повторно проверить настройки базовой ветки Handoff. Повторите слияние позже.',
-              authoritativeSource,
-              authoritativeBase,
-              'handoff_settings_unavailable',
-            );
-          }
-          if (
-            !lockedBundle.workspace ||
-            lockedBundle.projectConfigUnavailable ||
-            !matchesExactEnvCheckout(lockedBundle.workspace.hostId, lockedBundle.workspace.path)
-          ) {
-            return rejectMerge(
-              'Настройки проекта Handoff стали недоступны или изменились во время проверки. Обновите состояние и повторите слияние.',
-              authoritativeSource,
-              authoritativeBase,
-              'handoff_checkout_changed',
-            );
-          }
-          const lockedBase = lockedBundle.effective.baseBranch?.trim() ?? '';
-          if (!lockedBase || lockedBase !== authoritativeBase) {
-            return rejectMerge(
-              `Целевая базовая ветка Handoff изменилась (${authoritativeBase} → ${lockedBase || 'не задана'}). Обновите карточку и повторите слияние.`,
-              authoritativeSource,
-              lockedBase || authoritativeBase,
-              'handoff_stale_branch',
-            );
-          }
-          // Re-verify open questions, confirmation requests, and blocking FAIL gates INSIDE the lock on Handoff path too.
-          let handoffQuestionsCount: number;
-          try {
-            handoffQuestionsCount = (await bb.sdk.threads.interactions.list({ threadId: input.threadId })).length;
-          } catch {
-            return rejectMerge(
-              'Не удалось проверить открытые вопросы перед слиянием Handoff. Обновите карточку.',
-              authoritativeSource,
-              authoritativeBase,
-              'questions_unknown',
-            );
-          }
-          if (handoffQuestionsCount > 0) {
-            return rejectMerge(
-              'В чате есть открытые вопросы. Сначала ответьте на них перед слиянием.',
-              authoritativeSource,
-              authoritativeBase,
-              'pending_questions',
-            );
-          }
-          let handoffEventRows: HistoryRow[];
-          try {
-            handoffEventRows = await readThreadCheckEvents(input.threadId);
-          } catch {
-            return rejectMerge(
-              'Не удалось проверить историю подтверждений и gate-проверок перед слиянием Handoff. Обновите карточку.',
-              authoritativeSource,
-              authoritativeBase,
-              'confirmation_unknown',
-            );
-          }
           const handoffPlanPath = handoffTask.planPath?.trim() ?? '';
           const handoffNormalizedPlan = handoffPlanPath ? normalizeCheckTarget(handoffPlanPath) : '';
-          const handoffKvRoots = uniqueRoots([lockedEnv.path, initialRoot, initialBindingRoot]);
+          const handoffKvRoots = uniqueRoots([lockedEnv.path, initialRoot, initialBindingRoot], handoffCaseInsensitive);
           const handoffExtraEnvIds = [
             lockedEnv.id,
             initialBinding.bbEnvironmentId,
             handoffCore.threadBridge.view(input.threadId).environmentId,
           ];
           const handoffHistoryCheckoutKey = lockedEnv.path
-            ? chatCheckoutStorageKey(input.threadId, initialHostId, lockedEnv.path)
-            : chatCheckoutStorageKey(input.threadId, initialHostId, initialRoot);
+            ? chatCheckoutStorageKey(input.threadId, initialHostId, lockedEnv.path, handoffCaseInsensitive)
+            : chatCheckoutStorageKey(input.threadId, initialHostId, initialRoot, handoffCaseInsensitive);
           const hasBlockingHandoffPlanGate = (records: readonly ChatCheck[]): boolean =>
             hasBlockingGateForTarget(records, handoffNormalizedPlan);
           const syncAndReadHandoffChecks = async (
@@ -5122,6 +5116,7 @@ export default async function plugin(bb: BbPluginApi) {
             if (!handoffNormalizedPlan) return [];
             const parsedChecks = readChatChecks(eventsBatch, [{ path: handoffNormalizedPlan, kind: 'full' }], {
               activeRoot: lockedEnv.path ?? initialRoot,
+              caseInsensitive: handoffCaseInsensitive,
             });
             return serial(`history:${handoffHistoryCheckoutKey}`, async () => {
               const freshSaved = await readAllSavedChatChecks(
@@ -5144,6 +5139,99 @@ export default async function plugin(bb: BbPluginApi) {
               return merged;
             });
           };
+          // R22-01: Persist any parsed FAIL gate from thread history BEFORE early exits on pre-existing
+          // queue, busy status, settings/branch changes, or open questions so a subsequent 600-event window
+          // never evicts an unsaved FAIL.
+          const persistHandoffEventHistoryBestEffort = async (): Promise<void> => {
+            if (!handoffNormalizedPlan) return;
+            try {
+              const earlyEvents = await readThreadCheckEvents(input.threadId);
+              await syncAndReadHandoffChecks(earlyEvents);
+            } catch {
+              // Best-effort prior to returning an early rejection.
+            }
+          };
+          if (
+            !['idle', 'error'].includes(lockedThread.status) ||
+            lockedThread.queuedMessageCount > 0 ||
+            lockedThread.activeBackgroundAgentCount > 0
+          ) {
+            await persistHandoffEventHistoryBestEffort();
+            return rejectMerge(
+              'В чате выполняется или уже ожидает работа. Дождитесь завершения перед слиянием.',
+              authoritativeSource,
+              authoritativeBase,
+              'thread_busy',
+            );
+          }
+          let lockedBundle: Awaited<ReturnType<typeof readHandoffSettingsBundle>>;
+          try {
+            lockedBundle = await readHandoffSettingsBundle({ threadId: input.threadId, scope: 'task' });
+          } catch {
+            await persistHandoffEventHistoryBestEffort();
+            return rejectMerge(
+              'Не удалось повторно проверить настройки базовой ветки Handoff. Повторите слияние позже.',
+              authoritativeSource,
+              authoritativeBase,
+              'handoff_settings_unavailable',
+            );
+          }
+          if (
+            !lockedBundle.workspace ||
+            lockedBundle.projectConfigUnavailable ||
+            !matchesExactEnvCheckout(lockedBundle.workspace.hostId, lockedBundle.workspace.path)
+          ) {
+            await persistHandoffEventHistoryBestEffort();
+            return rejectMerge(
+              'Настройки проекта Handoff стали недоступны или изменились во время проверки. Обновите состояние и повторите слияние.',
+              authoritativeSource,
+              authoritativeBase,
+              'handoff_checkout_changed',
+            );
+          }
+          const lockedBase = lockedBundle.effective.baseBranch?.trim() ?? '';
+          if (!lockedBase || lockedBase !== authoritativeBase) {
+            await persistHandoffEventHistoryBestEffort();
+            return rejectMerge(
+              `Целевая базовая ветка Handoff изменилась (${authoritativeBase} → ${lockedBase || 'не задана'}). Обновите карточку и повторите слияние.`,
+              authoritativeSource,
+              lockedBase || authoritativeBase,
+              'handoff_stale_branch',
+            );
+          }
+          // Re-verify open questions, confirmation requests, and blocking FAIL gates INSIDE the lock on Handoff path too.
+          let handoffQuestionsCount: number;
+          try {
+            handoffQuestionsCount = (await bb.sdk.threads.interactions.list({ threadId: input.threadId })).length;
+          } catch {
+            await persistHandoffEventHistoryBestEffort();
+            return rejectMerge(
+              'Не удалось проверить открытые вопросы перед слиянием Handoff. Обновите карточку.',
+              authoritativeSource,
+              authoritativeBase,
+              'questions_unknown',
+            );
+          }
+          if (handoffQuestionsCount > 0) {
+            await persistHandoffEventHistoryBestEffort();
+            return rejectMerge(
+              'В чате есть открытые вопросы. Сначала ответьте на них перед слиянием.',
+              authoritativeSource,
+              authoritativeBase,
+              'pending_questions',
+            );
+          }
+          let handoffEventRows: HistoryRow[];
+          try {
+            handoffEventRows = await readThreadCheckEvents(input.threadId);
+          } catch {
+            return rejectMerge(
+              'Не удалось проверить историю подтверждений и gate-проверок перед слиянием Handoff. Обновите карточку.',
+              authoritativeSource,
+              authoritativeBase,
+              'confirmation_unknown',
+            );
+          }
           // Persist parsed event gate results BEFORE early exit on pendingConfirmation so a discovered FAIL is never dropped (R16-03).
           let authoritativeHandoffChecks: ChatCheck[] | null = [];
           if (handoffNormalizedPlan) {
@@ -5621,10 +5709,12 @@ export default async function plugin(bb: BbPluginApi) {
           'blocking_gate',
         );
       }
+      const aifCaseInsensitive = await resolveHostCaseInsensitive(effectiveHostId);
       const { thread, environment: liveEnv } = await context(input.threadId);
       if (
         liveEnv.hostId !== effectiveHostId ||
-        normalizeWorkspaceDir(liveEnv.path!) !== normalizeWorkspaceDir(effectiveRoot)
+        normalizeWorkspaceDir(liveEnv.path!, aifCaseInsensitive) !==
+          normalizeWorkspaceDir(effectiveRoot, aifCaseInsensitive)
       ) {
         return rejectMerge(
           'Рабочая папка чата изменилась во время проверки. Обновите карточку и повторите слияние.',
@@ -5671,16 +5761,17 @@ export default async function plugin(bb: BbPluginApi) {
         effectiveRoot,
         inspected.targets.rootTop,
         inspected.targets.baseWorktreePath,
-      ]);
+      ], aifCaseInsensitive);
       const baseAnchor = inspected.targets.baseWorktreePath ?? inspected.targets.rootTop ?? effectiveRoot;
-      const lockKeys = buildMergeLockKeys(effectiveHostId, checkedRoots, baseAnchor, authoritativeBase);
+      const lockKeys = buildMergeLockKeys(effectiveHostId, checkedRoots, baseAnchor, authoritativeBase, aifCaseInsensitive);
 
       return await serialMany(lockKeys, async () => {
         // Re-verify live thread environment and idle status AFTER acquiring ALL locks so moving the thread during inspectMergeTargets cannot slip through.
         const { thread: lockedThread, environment: lockedEnv } = await context(input.threadId);
         if (
           lockedEnv.hostId !== effectiveHostId ||
-          normalizeWorkspaceDir(lockedEnv.path!) !== normalizeWorkspaceDir(effectiveRoot)
+          normalizeWorkspaceDir(lockedEnv.path!, aifCaseInsensitive) !==
+            normalizeWorkspaceDir(effectiveRoot, aifCaseInsensitive)
         ) {
           return rejectMerge(
             'Рабочая папка чата изменилась во время проверки. Обновите карточку и повторите слияние.',
@@ -5694,6 +5785,10 @@ export default async function plugin(bb: BbPluginApi) {
           lockedThread.queuedMessageCount > 0 ||
           lockedThread.activeBackgroundAgentCount > 0
         ) {
+          // R22-01: Persist any newly arrived FAIL gate before rejecting on busy/queued status.
+          if (current.candidates.length > 0 && lockedEnv.id) {
+            await chatChecks(input.threadId, lockedEnv.id, effectiveHostId, current, true).catch(() => undefined);
+          }
           return rejectMerge(
             'В чате выполняется или уже ожидает работа. Дождитесь завершения перед слиянием.',
             authoritativeSource,
@@ -5848,8 +5943,16 @@ export default async function plugin(bb: BbPluginApi) {
           eventsBatch: HistoryRow[],
         ): Promise<ChatCheck[] | null> => {
           if (lockedSnap.candidates.length === 0) return [];
-          const parsedChecks = readChatChecks(eventsBatch, lockedSnap.candidates, { activeRoot: lockedSnap.root });
-          const finalCheckoutKey = chatCheckoutStorageKey(input.threadId, effectiveHostId, lockedSnap.root);
+          const parsedChecks = readChatChecks(eventsBatch, lockedSnap.candidates, {
+            activeRoot: lockedSnap.root,
+            caseInsensitive: aifCaseInsensitive,
+          });
+          const finalCheckoutKey = chatCheckoutStorageKey(
+            input.threadId,
+            effectiveHostId,
+            lockedSnap.root,
+            aifCaseInsensitive,
+          );
           return serial(`history:${finalCheckoutKey}`, async () => {
             const freshSaved = await readAllSavedChatChecks(
               input.threadId,
@@ -8545,6 +8648,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (idleHandoffPlan) {
         const { environment: idleEnv } = await context(thread.id);
         if (idleEnv.path) {
+          const idleCaseInsensitive = await resolveHostCaseInsensitive(idleEnv.hostId);
           const normalizedPlan = normalizeCheckTarget(idleHandoffPlan);
           const handoffCandidates = [{ path: normalizedPlan, kind: 'full' as const }];
           let idleEvents: HistoryRow[] | null = null;
@@ -8553,9 +8657,14 @@ export default async function plugin(bb: BbPluginApi) {
           } catch {
             idleEvents = null;
           }
-          const scopedIdleEvents = idleEvents ? scopeRowsToActiveCheckout(idleEvents, idleEnv.path) : [];
+          const scopedIdleEvents = idleEvents
+            ? scopeRowsToActiveCheckout(idleEvents, idleEnv.path, { caseInsensitive: idleCaseInsensitive })
+            : [];
           const parsedHandoffChecks = idleEvents
-            ? readChatChecks(scopedIdleEvents, handoffCandidates, { activeRoot: idleEnv.path })
+            ? readChatChecks(scopedIdleEvents, handoffCandidates, {
+                activeRoot: idleEnv.path,
+                caseInsensitive: idleCaseInsensitive,
+              })
             : [];
           const existingSql = readSqliteChatChecksSync(thread.id, idleEnv.hostId, [idleEnv.path]) ?? [];
           const toPersist: ChatCheck[] = [...parsedHandoffChecks];
@@ -8573,7 +8682,11 @@ export default async function plugin(bb: BbPluginApi) {
               handoffCandidates,
               reply.gate,
               preMaxSeq,
-              { allowSingleCandidateFallback: idleEvents !== null, activeRoot: idleEnv.path },
+              {
+                allowSingleCandidateFallback: idleEvents !== null,
+                activeRoot: idleEnv.path,
+                caseInsensitive: idleCaseInsensitive,
+              },
             );
             if (
               attributed &&
@@ -8601,12 +8714,22 @@ export default async function plugin(bb: BbPluginApi) {
     } catch {
       // Non-fatal: mergeToBase still reads live events and threads.output fail-closed.
     }
-    if (!enabled || !reply.gate || reply.error || reply.warning) return;
+    if (!enabled) return;
+    // R22-01: Always sync AI Factory gate check history on `thread.idle` even when `lastAssistantText`
+    // is empty or lacks a gate block so a FAIL recorded in thread events is persisted to SQLite before
+    // subsequent events can evict it from the 600-event window.
+    let idleSnapshot: Snapshot | null = null;
+    try {
+      idleSnapshot = await status({ threadId: thread.id, target: '', phase: 'unknown' }, false, true);
+    } catch {
+      // Non-fatal: hostless or non-AIF threads have no snapshot to sync.
+    }
+    if (!reply.gate || reply.error || reply.warning) return;
     // Only a live completion can establish a comparison baseline. Loading an
     // old report must never silently bind it to today's files.
     try {
       const { environment } = await context(thread.id);
-      let snapshot = await status({ threadId: thread.id, target: '', phase: 'unknown' }, false, true);
+      let snapshot = idleSnapshot ?? (await status({ threadId: thread.id, target: '', phase: 'unknown' }, false, true));
       const savedRecords = await readAllSavedChatChecks(thread.id, environment.hostId, [snapshot.root], [environment.id]);
       if (!savedRecords) return;
       const records = mergeChatCheckRecords(savedRecords);

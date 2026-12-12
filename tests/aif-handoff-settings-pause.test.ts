@@ -5813,6 +5813,86 @@ test('round-20 regressions (Handoff): R20-01 turn.failed payload.threadId, R20-0
     });
     const r21SqlRow = db.prepare(`SELECT record_json FROM aif_chat_check_history WHERE thread_id = 'thr_r20_h' AND target_key = ?`).get(planPath);
     assert.equal(r21SqlRow, undefined, 'R21-05 (Handoff): unavailable events.list during thread.idle must NOT persist unattributed FAIL for demo.md');
+
+    // 5. R22-01 (Handoff): pre-existing queuedMessageCount > 0 must STILL persist FAIL #12 before returning thread_busy
+    db.prepare('DELETE FROM aif_chat_check_history WHERE thread_id = ?').run('thr_r20_h');
+    await h.bb.storage.kv.set(checkoutKey, [{ seq: 10, at: new Date().toISOString(), target: planPath, result: mkGate('pass') }]);
+    const r22Fail12 = {
+      schema_version: 1 as const,
+      gate: 'review' as const,
+      status: 'fail' as const,
+      blocking: true,
+      blockers: [{ id: 'b22_q', severity: 'error' as const, summary: 'pre-existing queue fail' }],
+      affected_files: ['server.ts'],
+      suggested_next: { command: '/aif-fix', reason: 'fix' },
+    };
+    let r22Queued = 1;
+    let r22Events: any[] = [
+      { seq: 11, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: '/aif-review +check' }] } },
+      { seq: 12, createdAt: Date.now(), type: 'item/completed', data: { item: { type: 'agentMessage', text: `\`\`\`aif-gate-result\n${JSON.stringify(r22Fail12)}\n\`\`\`` } } },
+    ];
+    h.harness.sdk.stub('threads.get', async () =>
+      makeThreadResponse({
+        id: 'thr_r20_h',
+        projectId: 'proj_1',
+        environmentId: 'env_r20',
+        status: 'idle',
+        queuedMessageCount: r22Queued,
+        activeBackgroundAgentCount: 0,
+        runtime: threadRuntime('idle'),
+      }),
+    );
+    h.harness.sdk.stub('threads.events.list', async (args: any) => {
+      const sortedDesc = [...r22Events].sort((a, b) => b.seq - a.seq);
+      const before = args?.beforeSeq ? Number(args.beforeSeq) : Infinity;
+      return sortedDesc.filter(r => r.seq < before).slice(0, Number(args?.limit ?? 100)) as any;
+    });
+    h.harness.sdk.stub('threads.output', async () => ({ output: 'ready' }) as any);
+    const mR22Busy = await h.rpc<any>('mergeToBase', { threadId: 'thr_r20_h', sourceBranch: 'feature/r20-h', baseBranch: 'main', push: false });
+    assert.equal(mR22Busy.ok, false, 'R22-01 (Handoff): pre-existing queue rejects as thread_busy');
+    r22Queued = 0;
+    r22Events = Array.from({ length: 605 }, (_, i) => ({
+      seq: 100 + i,
+      createdAt: Date.now(),
+      type: 'item/completed',
+      data: { item: { type: 'agentMessage', text: `neutral ${i}` } },
+    }));
+    const mR22After = await h.rpc<any>('mergeToBase', { threadId: 'thr_r20_h', sourceBranch: 'feature/r20-h', baseBranch: 'main', push: false });
+    assert.equal(mR22After.ok, false, 'R22-01 (Handoff): FAIL #12 persisted before pre-existing queue early exit must survive 605 neutral events');
+    assert.equal(hostMergeCalls, 0);
+
+    // 6. R22-05 (Handoff): simulated Linux server with macOS case-aliased directory switch still catches FAIL #15
+    const origPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      db.prepare('DELETE FROM aif_chat_check_history WHERE thread_id = ?').run('thr_r20_h');
+      await h.bb.storage.kv.set(checkoutKey, [{ seq: 10, at: new Date().toISOString(), target: planPath, result: mkGate('pass') }]);
+      h.harness.sdk.stub('hosts.get', async () => ({
+        id: 'host_1',
+        os: { family: 'macos', id: null, idLike: [], name: 'macOS', version: null },
+      }) as any);
+      const upperRoot = ws.root.replace(/^\/private/, '').replace(/\/([^/]+)$/, (_, tail: string) => `/${tail.toUpperCase()}`);
+      r22Events = [
+        {
+          seq: 13,
+          createdAt: Date.now(),
+          type: 'client/turn/requested',
+          data: {
+            initiator: 'system',
+            systemMessageKind: 'environment-directory-updated',
+            systemMessageSubject: { kind: 'directory', path: upperRoot },
+            input: [{ type: 'text', text: 'Directory updated' }],
+          },
+        },
+        { seq: 14, createdAt: Date.now(), type: 'client/turn/requested', data: { input: [{ type: 'text', text: '/aif-review +check' }] } },
+        { seq: 15, createdAt: Date.now(), type: 'item/completed', data: { item: { type: 'agentMessage', text: `\`\`\`aif-gate-result\n${JSON.stringify(r22Fail12)}\n\`\`\`` } } },
+      ];
+      const mR22Mac = await h.rpc<any>('mergeToBase', { threadId: 'thr_r20_h', sourceBranch: 'feature/r20-h', baseBranch: 'main', push: false });
+      assert.equal(mR22Mac.ok, false, 'R22-05 (Handoff): Linux server with macOS host.os must block FAIL #15 despite case-aliased switch path');
+      assert.equal(hostMergeCalls, 0);
+    } finally {
+      if (origPlatform) Object.defineProperty(process, 'platform', origPlatform);
+    }
   } finally {
     try { h.bb.storage.database().exec('DROP TRIGGER IF EXISTS block_r20_spill_delete'); } catch { /* ignore */ }
     await h.cleanup();

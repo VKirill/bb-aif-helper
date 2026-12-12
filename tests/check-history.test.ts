@@ -272,3 +272,153 @@ test('R21-01..R21-04: unified flag-only command scoping, post-reply request isol
   );
   assert.equal(staleAfterSwitch, null, 'R21-04: stale pre-switch FAIL must never contaminate /project-moved');
 });
+
+test('R22-02..R22-05: ambiguous multi-plan prompts, short plan filename, identical historical reply, zero ceiling, and host-aware path casing', async () => {
+  const { normalizeWorkspaceDir, sameWorkspaceDir } = await import('../workspace-path.ts');
+  const mkFail = (files: string[], summary = 'identical-fail') => ({
+    schema_version: 1 as const,
+    gate: 'review' as const,
+    status: 'fail' as const,
+    blocking: true,
+    blockers: [{ id: 'b22', severity: 'error' as const, summary }],
+    affected_files: files,
+    suggested_next: { command: '/aif-fix', reason: 'fix' },
+  });
+  const mkPass = (files: string[]) => ({
+    schema_version: 1 as const,
+    gate: 'review' as const,
+    status: 'pass' as const,
+    blocking: false,
+    blockers: [],
+    affected_files: files,
+    suggested_next: { command: '/aif-commit', reason: 'ok' },
+  });
+  const msg = (seq: number, gateObj: ReturnType<typeof mkFail> | ReturnType<typeof mkPass>): ThreadEventRow =>
+    ({
+      seq,
+      createdAt: 1793627900000,
+      type: 'item/completed',
+      data: { item: { type: 'agentMessage', text: `\`\`\`aif-gate-result\n${JSON.stringify(gateObj)}\n\`\`\`` } },
+    }) as ThreadEventRow;
+
+  const failX = mkFail(['server.ts']);
+  const passX = mkPass(['server.ts']);
+
+  // R22-02: multi-plan command with only 1 candidate present must NOT clear FAIL #12
+  const multiPlanRows = [
+    request(11, `/aif-review "@${target}"`),
+    msg(12, failX),
+    request(13, `/aif-review "@${target}" "@.ai-factory/plans/another.md"`),
+    msg(14, passX),
+  ];
+  const parsedMulti = readChatChecks(multiPlanRows, [plan(target)]);
+  assert.equal(parsedMulti.length, 1, 'R22-02: ambiguous two-plan prompt must NOT bind PASS #14 to demo.md');
+  assert.equal(parsedMulti[0]?.seq, 12);
+  assert.equal(hasBlockingGateForTarget(parsedMulti, target), true);
+  assert.equal(
+    resolveObservedReplyGateCheck(
+      [request(13, `/aif-review "@${target}" "@.ai-factory/plans/another.md"`)],
+      [plan(target)],
+      failX,
+      13,
+      { allowSingleCandidateFallback: true },
+    ),
+    null,
+    'R22-02: resolveObservedReplyGateCheck must also reject ambiguous two-plan prompt',
+  );
+
+  // R22-02: unambiguous short filename `/aif-review demo.md` must work identically in both readChatChecks and resolveObservedReplyGateCheck
+  const shortNameRows = [
+    request(11, `/aif-review "@${target}"`),
+    msg(12, failX),
+    request(13, '/aif-review demo.md'),
+    msg(14, passX),
+  ];
+  const parsedShort = readChatChecks(shortNameRows, [plan(target)]);
+  assert.equal(parsedShort.length, 2, 'R22-02: unambiguous short filename /aif-review demo.md must bind PASS #14');
+  assert.equal(hasBlockingGateForTarget(parsedShort, target), false);
+  const observedShort = resolveObservedReplyGateCheck([request(13, '/aif-review demo.md')], [plan(target)], failX, 13, {
+    allowSingleCandidateFallback: false,
+  });
+  assert.equal(observedShort?.target, target);
+  // Ambiguous short name when 2 candidates share basename `demo.md` must NOT bind
+  assert.deepEqual(
+    readChatChecks([request(13, '/aif-review demo.md'), msg(14, passX)], [plan(target), plan('.bb/aif-helper/plans/demo.md')]),
+    [],
+  );
+
+  // R22-03: identical historical FAIL #8 must NOT hijack attribution of new turn #11 after PASS #10
+  const r2203OwnRows = [
+    request(7, '/aif-review "@.ai-factory/plans/another.md"'),
+    msg(8, failX),
+    request(9, `/aif-review "@${target}"`),
+    msg(10, passX),
+    request(11, `/aif-review "@${target}"`),
+  ];
+  const r2203Own = resolveObservedReplyGateCheck(r2203OwnRows, [plan(target)], failX, 11, {
+    allowSingleCandidateFallback: true,
+    maxPreOutputRequestSeq: 11,
+  });
+  assert.equal(r2203Own?.target, target, 'R22-03: new own FAIL identical to old foreign FAIL #8 must NOT be dropped');
+
+  const r2203ForeignRows = [
+    request(7, `/aif-review "@${target}"`),
+    msg(8, failX),
+    request(9, `/aif-review "@${target}"`),
+    msg(10, passX),
+    request(11, '/aif-review "@.ai-factory/plans/another.md"'),
+  ];
+  const r2203Foreign = resolveObservedReplyGateCheck(r2203ForeignRows, [plan(target)], failX, 11, {
+    allowSingleCandidateFallback: true,
+    maxPreOutputRequestSeq: 11,
+  });
+  assert.equal(r2203Foreign, null, 'R22-03: new foreign FAIL identical to old own FAIL #8 must NOT poison demo.md');
+
+  // R22-04: explicit zero `maxPreOutputRequestSeq: 0` must NOT become Infinity after env switch
+  const switchMoved = {
+    seq: 12,
+    type: 'client/turn/requested',
+    data: {
+      initiator: 'system',
+      systemMessageKind: 'environment-directory-updated',
+      systemMessageSubject: { kind: 'directory', path: '/project-moved' },
+      input: [{ type: 'text', text: 'Directory updated' }],
+    },
+  } as unknown as ThreadEventRow;
+  const zeroCeilingAfterSwitch = resolveObservedReplyGateCheck(
+    [request(10, `/aif-review "@${target}"`), msg(11, failX), switchMoved, request(13, `/aif-review "@${target}"`)],
+    [plan(target)],
+    failX,
+    12,
+    { allowSingleCandidateFallback: true, activeRoot: '/project-moved', maxPreOutputRequestSeq: 0 },
+  );
+  assert.equal(
+    zeroCeilingAfterSwitch,
+    null,
+    'R22-04: post-output request #13 must NOT allow stale pre-switch FAIL to contaminate /project-moved when maxPreOutputRequestSeq === 0',
+  );
+
+  // R22-05: macOS `/Users/...` path hints work even under simulated Linux server platform, and explicit host caseInsensitive overrides
+  const origPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+  try {
+    assert.equal(normalizeWorkspaceDir('/Users/Me/Project'), normalizeWorkspaceDir('/users/me/project'));
+    assert.equal(sameWorkspaceDir('/Users/Me/Project', '/users/me/project'), true);
+    assert.equal(sameWorkspaceDir('/opt/MyRepo', '/opt/myrepo', true), true);
+    assert.equal(sameWorkspaceDir('/home/Me/Project', '/home/me/project', false), false);
+    const switchUsers = {
+      seq: 14,
+      type: 'client/turn/requested',
+      data: {
+        initiator: 'system',
+        systemMessageKind: 'environment-directory-updated',
+        systemMessageSubject: { kind: 'directory', path: '/Users/Me/Project' },
+        input: [{ type: 'text', text: 'Directory updated' }],
+      },
+    } as unknown as ThreadEventRow;
+    const macRows = [switchUsers, request(15, '/aif-review +check'), msg(16, failX)];
+    assert.equal(readChatChecks(macRows, [plan(target)], { activeRoot: '/users/me/project' }).length, 1);
+  } finally {
+    if (origPlatform) Object.defineProperty(process, 'platform', origPlatform);
+  }
+});
