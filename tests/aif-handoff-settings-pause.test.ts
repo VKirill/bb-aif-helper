@@ -5549,7 +5549,7 @@ test('round-19 regressions (Handoff): R19-01 final environments.get mutations, R
     assert.equal(hostMergeCalls, 0);
     db.prepare(`UPDATE tasks SET plan_path = ? WHERE id = ?`).run(planPath, taskA.id);
 
-    // 4. R19-06: 65,000 unrelated cancelled children on Parent B triggers exact SQLite chunk spill (>50,000)
+    // 4. R19-06: 6,500 unrelated cancelled children on Parent B triggers exact SQLite chunk spill (>5,000)
     // with ZERO false positives on thr_rec_b and ZERO leftover rows in aifh_recovery_early_outcomes after cleanup!
     forceTaskState(taskA.id, { status: 'blocked_external', paused: false, blockedReason: 'dirty_worktree: a', blockedFromStatus: 'implementing', branchName: 'feat/r19a', planPath, plan: '# Plan\n- [ ] Task\n', autoQueueCommitStatus: null });
     forceTaskState(taskB.id, { status: 'blocked_external', paused: false, blockedReason: 'dirty_worktree: b', blockedFromStatus: 'implementing', branchName: 'feat/r19b', planPath, plan: '# Plan\n- [ ] Task\n', autoQueueCommitStatus: null });
@@ -5579,14 +5579,16 @@ test('round-19 regressions (Handoff): R19-01 final environments.get mutations, R
       thread: makeThreadResponse({ id: 'thr_rec_r19_a', parentThreadId: 'thr_r19_a', status: 'idle', runtime: threadRuntime('idle') }),
       entry: { id: 'q_r19_a' },
     } as any);
-    // Flood 65,000 unrelated cancelled children on Parent B (exceeds 50,000 spill threshold -> exact SQLite spill!)
-    for (let i = 0; i < 65000; i++) {
+    // Flood 6,500 unrelated cancelled children on Parent B (exceeds 5,000 spill threshold -> exact SQLite spill!)
+    for (let i = 0; i < 6500; i++) {
       await h.harness.behavior.emitThreadEvent('experimental_thread.settled', {
         outcome: 'cancelled',
         thread: makeThreadResponse({ id: `thr_r19_flood_b_${i}`, parentThreadId: 'thr_r19_b', status: 'idle', runtime: threadRuntime('idle') }),
         entry: { id: `q_r19_b_${i}` },
       } as any);
     }
+    const spilledNow = db.prepare(`SELECT COUNT(*) AS cnt FROM aifh_recovery_early_outcomes`).get() as { cnt: number };
+    assert.ok(spilledNow.cnt > 0, 'R19-06: 6,500 events must trigger exact SQLite spill (>5,000)');
     await h.harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_rec_r19_a', parentThreadId: 'thr_r19_a', status: 'idle', runtime: threadRuntime('idle') }),
       lastAssistantText: 'Done A',
@@ -5600,10 +5602,13 @@ test('round-19 regressions (Handoff): R19-01 final environments.get mutations, R
     await Promise.all([fixAP, fixBP]);
     assert.equal((db.prepare(`SELECT state FROM aifh_recovery_fixes WHERE child_thread_id = 'thr_rec_r19_a'`).get() as { state: string }).state, 'cancelled', 'R19-06: Parent A must stay cancelled');
     assert.equal(findTaskById(taskA.id)?.status, 'blocked_external');
-    assert.equal((db.prepare(`SELECT state FROM aifh_recovery_fixes WHERE child_thread_id = 'thr_rec_r19_b'`).get() as { state: string }).state, 'completed', 'R19-06: Parent B must NOT suffer false cancellation after 65,000 unrelated cancellations');
+    assert.equal((db.prepare(`SELECT state FROM aifh_recovery_fixes WHERE child_thread_id = 'thr_rec_r19_b'`).get() as { state: string }).state, 'completed', 'R19-06: Parent B must NOT suffer false cancellation after 6,500 unrelated cancellations');
     assert.equal(findTaskById(taskB.id)?.status, 'implementing');
     const leftoverSpill = db.prepare(`SELECT COUNT(*) AS cnt FROM aifh_recovery_early_outcomes`).get() as { cnt: number };
     assert.equal(leftoverSpill.cnt, 0, 'R19-06: spilled early outcomes must be cleaned up when spawn completes');
+    // Pause taskB before cleanup so no background implementer heartbeat timer fires after unbindDb().
+    forceTaskState(taskB.id, { status: 'done', paused: true });
+    await h.rpc('stopHandoff', { threadId: 'thr_r19_b' }).catch(() => undefined);
   } finally {
     await h.cleanup();
     await wsA.cleanup();
@@ -5759,13 +5764,13 @@ test('round-20 regressions (Handoff): R20-01 turn.failed payload.threadId, R20-0
     });
     const fixP = h.rpc('handoffRecoveryFix', { threadId: 'thr_r20_h', taskId: taskRow.id, fixKind: 'commit_dirty', targetPaths: ['src/a.ts'], revision: readTaskRevision(db, findTaskById(taskRow.id)!) });
     await spawnEnteredP;
-    // Cancel thr_rec_r20 FIRST, then flood 65,000 unrelated cancellations so thr_rec_r20 spills into SQLite!
+    // Cancel thr_rec_r20 FIRST, then flood 6,500 unrelated cancellations so thr_rec_r20 spills into SQLite (>5,000)!
     await h.harness.behavior.emitThreadEvent('experimental_thread.settled', {
       outcome: 'cancelled',
       thread: makeThreadResponse({ id: 'thr_rec_r20', parentThreadId: 'thr_r20_h', status: 'idle', runtime: threadRuntime('idle') }),
       entry: { id: 'q_rec_r20' },
     } as any);
-    for (let i = 0; i < 65000; i++) {
+    for (let i = 0; i < 6500; i++) {
       await h.harness.behavior.emitThreadEvent('experimental_thread.settled', {
         outcome: 'cancelled',
         thread: makeThreadResponse({ id: `thr_r20_flood_${i}`, parentThreadId: 'thr_r20_h', status: 'idle', runtime: threadRuntime('idle') }),

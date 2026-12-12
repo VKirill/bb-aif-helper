@@ -449,9 +449,9 @@ export default async function plugin(bb: BbPluginApi) {
     }
     return false;
   };
-  const RECOVERY_BUCKET_SOFT_LIMIT = 5000;
-  const RECOVERY_BUCKET_SPILL_LIMIT = 50000;
-  const RECOVERY_BUCKET_SPILL_CHUNK = 10000;
+  const RECOVERY_BUCKET_SOFT_LIMIT = 2000;
+  const RECOVERY_BUCKET_SPILL_LIMIT = 5000;
+  const RECOVERY_BUCKET_SPILL_CHUNK = 1000;
   const spillTerminalRecoveryOutcomesToSqlite = (
     parentThreadId: string,
     bucket: Map<string, { outcome: 'idle' | 'failed' | 'cancelled'; error?: string }>,
