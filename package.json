@@ -13,10 +13,8 @@
   "homepage": "https://github.com/ichinya/bb-aif-helper#readme",
   "files": [
     "dist",
+    "src",
     "THIRD_PARTY_NOTICES.txt",
-    "*.ts",
-    "*.tsx",
-    "*.css",
     "skills",
     "tests",
     "docs",
@@ -24,11 +22,9 @@
     "CHANGELOG.md",
     "README.md",
     "PLUGIN_OVERVIEW.md",
-    "VERIFICATION.md",
     "tsconfig.json",
     "components",
     "components.json",
-    "hooks",
     "lib"
   ],
   "engines": {
@@ -41,9 +37,9 @@
     "branding": {
       "icon": "Workflow"
     },
-    "server": "./server.ts",
-    "app": "./app.tsx",
-    "host": "./host.ts",
+    "server": "./src/server.ts",
+    "app": "./src/app.tsx",
+    "host": "./src/host.ts",
     "skills": [
       "skills"
     ]

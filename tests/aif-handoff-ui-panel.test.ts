@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
 import type { PluginSidebarThread } from '@get-bb/plugin-sdk/app';
 import type { WideBlockComponent } from '../lib/bb-sdk-compat.ts';
-import { rpcContract, type HandoffModeView } from '../contract.ts';
+import { rpcContract, type HandoffModeView } from '../src/contract.ts';
 import {
   DEFAULT_HANDOFF_SETTINGS,
   DEFAULT_PROJECT_GIT,
@@ -12,7 +12,7 @@ import {
   handoffSettingsViewSchema,
   humanizeModelId,
   type HandoffSettingsView,
-} from '../handoff-settings.ts';
+} from '../src/handoff/handoff-settings.ts';
 import {
   handoffBlockInfoSchema,
   handoffRunViewSchema,
@@ -20,9 +20,9 @@ import {
   type HandoffRunView,
   type HandoffUiStatus,
   type HandoffWorkerChip,
-} from '../model.ts';
-import { groupWorkerChipsIntoColumns } from '../handoff-recovery-view.ts';
-import { workflowActions } from '../workflow.ts';
+} from '../src/model.ts';
+import { groupWorkerChipsIntoColumns } from '../src/handoff/handoff-recovery-view.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
 import { snapshot, threadScope } from './fixtures.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
@@ -50,8 +50,8 @@ registerHooks({
 const { loadPluginApp, renderSlot: baseRenderSlot } = await import('@get-bb/plugin-sdk/testing/app');
 const { fireEvent, waitFor, within } = await import('@testing-library/react');
 const { createElement } = await import('react');
-const app = await loadPluginApp(() => import('../app.tsx'));
-const { PlanDocument } = await import('../app.tsx');
+const app = await loadPluginApp(() => import('../src/app.tsx'));
+const { PlanDocument } = await import('../src/app.tsx');
 
 const runBanner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
 const workflowTab = app.tabs.find(t => t.id === 'workflow')!;

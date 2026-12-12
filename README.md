@@ -459,6 +459,6 @@ bb plugin reload aif-chat
 
 `bb plugin build` собирает `dist/server.js`, `dist/app.js`, `dist/app.css` и `dist/host.js`. Тестовый набор (`node:test`, `tests/*.test.ts`) проверяет маршруты, gates, параллельные worktree, оркестрацию Handoff, безопасность путей, устаревшие/двойные клики и UI-компоненты через официальный BB test harness без модельных запросов.
 
-Подробности: [CONTRIBUTING.md](CONTRIBUTING.md) · [VERIFICATION.md](VERIFICATION.md) · [GitHub Issues](https://github.com/ichinya/bb-aif-helper/issues).
+Подробности: [CONTRIBUTING.md](CONTRIBUTING.md) · [VERIFICATION.md](docs/VERIFICATION.md) · [GitHub Issues](https://github.com/ichinya/bb-aif-helper/issues).
 
 </details>

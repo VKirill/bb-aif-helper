@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
-import plugin from '../server.ts';
+import plugin from '../src/server.ts';
 import { snapshot, threadRuntime } from './fixtures.ts';
-import { DECISIONS_URL } from '../chip-scoring.ts';
+import { DECISIONS_URL } from '../src/chat/chip-scoring.ts';
 
 async function setup(options: { variables?: string[]; catalogError?: boolean; settings?: Record<string, string | number | boolean> } = {}) {
   const calls: any[] = [];
@@ -87,7 +87,7 @@ test('setChipScoring persists source and catalogName and keeps other fields', as
   } finally { await h.harness.lifecycle.dispose(); }
 });
 
-async function setupScoring(options: { history?: import('../check-history.ts').HistoryRow[]; reply?: string; settings?: Record<string, string | number | boolean>; variables?: string[]; catalogError?: boolean } = {}) {
+async function setupScoring(options: { history?: import('../src/checks/check-history.ts').HistoryRow[]; reply?: string; settings?: Record<string, string | number | boolean>; variables?: string[]; catalogError?: boolean } = {}) {
   const rpcCalls: any[] = [];
   const h = createFakePluginHost({
     pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,

@@ -8,7 +8,7 @@ import {
   parseFindingPresentation,
   resolveWorkerModelDisplay,
 } from '../lib/handoff-timeline.ts';
-import { handoffRunViewSchema, type HandoffRunView, type HandoffWorkerChip } from '../model.ts';
+import { handoffRunViewSchema, type HandoffRunView, type HandoffWorkerChip } from '../src/model.ts';
 
 function chip(patch: Partial<HandoffWorkerChip> = {}): HandoffWorkerChip {
   return {

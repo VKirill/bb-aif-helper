@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makeThreadResponse, makePluginAgentConfigurationContext } from '@get-bb/plugin-sdk/testing';
-import plugin from '../server.ts';
+import plugin from '../src/server.ts';
 import { mentionSearchContext, snapshot, threadRuntime } from './fixtures.ts';
-import { workflowActions } from '../workflow.ts';
-import { childModel } from '../child-model.ts';
-import { aifMentionItems, nextWorkflowModeCycle, normalizeScopePath, resolveCanonicalScope, resolveEffectiveWorkflowMode } from '../aif-mode.ts';
-import { preThreadInstallPrompt } from '../basic-workflow.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
+import { childModel } from '../src/handoff/child-model.ts';
+import { aifMentionItems, nextWorkflowModeCycle, normalizeScopePath, resolveCanonicalScope, resolveEffectiveWorkflowMode } from '../src/workflow/aif-mode.ts';
+import { preThreadInstallPrompt } from '../src/workflow/basic-workflow.ts';
 
 async function setup() {
   const value = snapshot(); value.actions = workflowActions(value);

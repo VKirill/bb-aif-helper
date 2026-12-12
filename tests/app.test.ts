@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
 import { snapshot, threadScope } from './fixtures.ts';
-import { workflowActions } from '../workflow.ts';
-import { lockUnchangedChecks } from '../check-actions.ts';
-import { parseReplyGate } from '../gate.ts';
-import { rpcContract } from '../contract.ts';
-import { DEFAULT_HANDOFF_SETTINGS, DEFAULT_PROJECT_GIT } from '../handoff-settings.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
+import { lockUnchangedChecks } from '../src/checks/check-actions.ts';
+import { parseReplyGate } from '../src/checks/gate.ts';
+import { rpcContract } from '../src/contract.ts';
+import { DEFAULT_HANDOFF_SETTINGS, DEFAULT_PROJECT_GIT } from '../src/handoff/handoff-settings.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
 for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle', 'CustomEvent']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
@@ -23,7 +23,7 @@ const { experimental_makeActionContext, experimental_makePanelController } = awa
 const { fireEvent, waitFor, act, within } = await import('@testing-library/react');
 const { createElement, useLayoutEffect, useState } = await import('react');
 const { useComposer } = await import('@get-bb/plugin-sdk/app');
-const app = await loadPluginApp(() => import('../app.tsx'));
+const app = await loadPluginApp(() => import('../src/app.tsx'));
 const cardId = '11111111-1111-4111-8111-111111111111';
 const props = { attributes: { phase: 'plan', card: cardId }, source: `::aif-chat{phase="plan" card="${cardId}"}`, message: { id: 'msg_1', threadId: 'thr_test', turnId: 'turn_1', projectId: 'proj_test' }, openWorkspaceFile: null };
 function data() { const s = snapshot(); s.actions = workflowActions(s); return s; }
@@ -1427,7 +1427,7 @@ test('non-blocking gate reason and command render independently; dismiss does no
 });
 
 test('readiness block in the tab: one run button on the first todo step, skip RPC, collapsed when ready, absent from chat cards', async () => {
-  const { applyRan, readinessSteps } = await import('../readiness.ts');
+  const { applyRan, readinessSteps } = await import('../src/workflow/readiness.ts');
   const tab = app.tabs.find(t => t.id === 'workflow')!;
   const s = data(); s.readiness = readinessSteps({ configured: true, contextSkill: true, files: {}, paths: {} });
   let runs: string[] = []; const skips: unknown[] = [];
@@ -1473,7 +1473,7 @@ test('readiness block in the tab: one run button on the first todo step, skip RP
 });
 
 test('each check row has a plain help title and expands in the 2x3 optional checks grid without launching', async () => {
-  const { checkHelp } = await import('../check-actions.ts');
+  const { checkHelp } = await import('../src/checks/check-actions.ts');
   const s = data();
   s.checks = [{ id: 'verify', label: 'Соответствие плану', state: 'notrun', detail: 'Отчёт проверки не найден', path: null, required: false }];
   s.actions = workflowActions(s); let runs = 0;
@@ -1487,7 +1487,7 @@ test('each check row has a plain help title and expands in the 2x3 optional chec
 });
 
 test('each readiness step has a «?» button that explains the step without running it', async () => {
-  const { readinessSteps, readinessHelp } = await import('../readiness.ts');
+  const { readinessSteps, readinessHelp } = await import('../src/workflow/readiness.ts');
   const tab = app.tabs.find(t => t.id === 'workflow')!;
   const s = data(); s.readiness = readinessSteps({ configured: true, contextSkill: true, files: {}, paths: {} });
   let runs = 0;
@@ -1506,7 +1506,7 @@ test('each readiness step has a «?» button that explains the step without runn
 });
 
 test('«Другие команды» in the tab offers roadmap and archive with a «?» each', async () => {
-  const { toolHelp } = await import('../check-actions.ts');
+  const { toolHelp } = await import('../src/checks/check-actions.ts');
   const tab = app.tabs.find(t => t.id === 'workflow')!;
   const s = data(); s.skills = [...s.skills, 'aif-docs', 'aif-roadmap', 'aif-rules', 'aif-build-automation', 'aif-dockerize', 'aif-archive'];
   s.actions = workflowActions(s);
@@ -1685,7 +1685,7 @@ function scoringView(patch: Record<string, unknown> = {}) {
 }
 
 test('readiness rows show «Пропустить» and «Запустить» as buttons right in the row', async () => {
-  const { readinessSteps } = await import('../readiness.ts');
+  const { readinessSteps } = await import('../src/workflow/readiness.ts');
   const tab = app.tabs.find(t => t.id === 'workflow')!;
   const s = data(); s.readiness = readinessSteps({ configured: true, contextSkill: true, files: {}, paths: {} });
   const runs: string[] = []; const skips: unknown[] = [];

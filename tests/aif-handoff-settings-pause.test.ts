@@ -5,11 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createFakePluginHost, makePluginAgentConfigurationContext, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
-import plugin, { resolveThreadEnvironmentId } from '../server.ts';
-import { hasActiveHandoffRunOnCheckout, readTaskRevision, recordHandoffThreadLink } from '../handoff-server-bridge.ts';
-import { readDelegation, writeDelegation } from '../delegation.ts';
-import { DEFAULT_AIF_PROJECT_CONFIG } from '../aif-config.ts';
-import { cleanRpcObject } from '../model.ts';
+import plugin, { resolveThreadEnvironmentId } from '../src/server.ts';
+import { hasActiveHandoffRunOnCheckout, readTaskRevision, recordHandoffThreadLink } from '../src/handoff/handoff-server-bridge.ts';
+import { readDelegation, writeDelegation } from '../src/handoff/delegation.ts';
+import { DEFAULT_AIF_PROJECT_CONFIG } from '../src/project/aif-config.ts';
+import { cleanRpcObject } from '../src/model.ts';
 import { threadRuntime } from './fixtures.ts';
 import { findTaskById, handoffTaskExecution, setTaskFields, transitionTaskStatus } from '../lib/handoff-core/data/index.ts';
 import type { TaskStatus } from '../lib/handoff-core/shared/types.ts';
@@ -1821,7 +1821,7 @@ test('mergeToBase blocks active base worktree, rejects checkout/worktree identit
       paused: true,
     });
     const { snapshot: makeSnap } = await import('./fixtures.ts');
-    const { workflowActions: makeActions } = await import('../workflow.ts');
+    const { workflowActions: makeActions } = await import('../src/workflow/workflow.ts');
     collectSnapshotValue = makeSnap({ root: ws.root, phase: 'done' });
     collectSnapshotValue.target!.tasks = collectSnapshotValue.target!.tasks.map((t: any) => ({ ...t, done: true }));
     collectSnapshotValue.worktree = {
@@ -1871,7 +1871,7 @@ test('round-5 regressions: mergeToBase and writeAifConfig serialize with Handoff
   });
   try {
     const { snapshot: makeSnap } = await import('./fixtures.ts');
-    const { workflowActions: makeActions } = await import('../workflow.ts');
+    const { workflowActions: makeActions } = await import('../src/workflow/workflow.ts');
     collectSnapshotValue = makeSnap({ root: ws.root, phase: 'done' });
     collectSnapshotValue.target!.tasks = collectSnapshotValue.target!.tasks.map((t: any) => ({ ...t, done: true }));
     collectSnapshotValue.worktree = {
@@ -2099,7 +2099,7 @@ test('round-6 regressions: mergeToBase re-verifies exact checkout and baseBranch
 
     // 2. Non-Handoff mergeToBase re-verifies baseBranch inside serialMany -> changing base_branch from main to release during inspectMergeTargets MUST reject
     const { snapshot: makeSnap } = await import('./fixtures.ts');
-    const { workflowActions: makeActions } = await import('../workflow.ts');
+    const { workflowActions: makeActions } = await import('../src/workflow/workflow.ts');
     collectSnapshotValue = makeSnap({ root: ws.root, phase: 'done' });
     collectSnapshotValue.target!.tasks = collectSnapshotValue.target!.tasks.map((t: any) => ({ ...t, done: true }));
     collectSnapshotValue.worktree = {
@@ -3609,7 +3609,7 @@ test('round-14 regressions: legacy KV discovery, Handoff parsed-gate persistence
   try {
     const db = h.bb.storage.database();
     const { createHash } = await import('node:crypto');
-    const { normalizeWorkspaceDir } = await import('../workspace-path.ts');
+    const { normalizeWorkspaceDir } = await import('../src/workspace/workspace-path.ts');
     let mainEnvId = 'env_3';
     let stopChildCalls = 0;
     let recStatus: 'active' | 'idle' | 'error' = 'active';
@@ -4058,7 +4058,7 @@ test('round-15 regressions: Handoff concurrent FAIL decision, >256KB KV overflow
   try {
     const db = h.bb.storage.database();
     const { createHash } = await import('node:crypto');
-    const { normalizeWorkspaceDir } = await import('../workspace-path.ts');
+    const { normalizeWorkspaceDir } = await import('../src/workspace/workspace-path.ts');
     const mainEnvId = 'env_3';
     let recStatus: 'active' | 'idle' | 'error' = 'active';
     let recQueued = 0;
@@ -4614,7 +4614,7 @@ test('round-16 regressions (Handoff): stopHandoff during final history read, obs
   try {
     const db = h.bb.storage.database();
     const { createHash } = await import('node:crypto');
-    const { normalizeWorkspaceDir } = await import('../workspace-path.ts');
+    const { normalizeWorkspaceDir } = await import('../src/workspace/workspace-path.ts');
     const mainEnvId = 'env_3';
     let recStatus: 'active' | 'idle' | 'error' = 'active';
     let recQueued = 0;
@@ -4947,7 +4947,7 @@ test('round-17 regressions (Handoff): no-op KV write preserves concurrent FAIL #
   try {
     const db = h.bb.storage.database();
     const { createHash } = await import('node:crypto');
-    const { normalizeWorkspaceDir } = await import('../workspace-path.ts');
+    const { normalizeWorkspaceDir } = await import('../src/workspace/workspace-path.ts');
     let envAPath = wsA.root;
     let questionsA: any[] = [];
     let eventsHookA: (() => Promise<void> | void) | null = null;
@@ -5161,7 +5161,7 @@ test('round-18 regressions (Handoff): R18-01 active->idle during final events, R
   try {
     const db = h.bb.storage.database();
     const { createHash } = await import('node:crypto');
-    const { normalizeWorkspaceDir } = await import('../workspace-path.ts');
+    const { normalizeWorkspaceDir } = await import('../src/workspace/workspace-path.ts');
     const planPath = '.ai-factory/plans/demo.md';
 
     h.harness.sdk.stub('threads.get', async () => makeThreadResponse({
@@ -5410,7 +5410,7 @@ test('round-19 regressions (Handoff): R19-01 final environments.get mutations, R
   try {
     const db = h.bb.storage.database();
     const { createHash } = await import('node:crypto');
-    const { normalizeWorkspaceDir } = await import('../workspace-path.ts');
+    const { normalizeWorkspaceDir } = await import('../src/workspace/workspace-path.ts');
     const planPath = '.ai-factory/plans/demo.md';
 
     h.harness.sdk.stub('threads.get', async (args: any) => {
@@ -5650,7 +5650,7 @@ test('round-20 regressions (Handoff): R20-01 turn.failed payload.threadId, R20-0
   try {
     const db = h.bb.storage.database();
     const { createHash } = await import('node:crypto');
-    const { normalizeWorkspaceDir } = await import('../workspace-path.ts');
+    const { normalizeWorkspaceDir } = await import('../src/workspace/workspace-path.ts');
     const planPath = '.ai-factory/plans/demo.md';
 
     h.harness.sdk.stub('threads.get', async (args: any) => makeThreadResponse({

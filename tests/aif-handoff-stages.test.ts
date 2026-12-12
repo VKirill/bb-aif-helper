@@ -19,7 +19,7 @@ import {
   updateTaskStatus,
 } from "../lib/handoff-core/data/index.ts";
 import { pollAndProcess } from "../lib/handoff-core/agent/coordinator.ts";
-import { computePermittedActionsForTask } from "../handoff-server-bridge.ts";
+import { computePermittedActionsForTask } from "../src/handoff/handoff-server-bridge.ts";
 import { handleAutoReviewGate } from "../lib/handoff-core/agent/autoReviewHandler.ts";
 import {
   computePendingPlanLayers,

@@ -7,14 +7,14 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import { threadRuntime } from './fixtures.ts';
-import plugin from '../server.ts';
+import plugin from '../src/server.ts';
 import {
   applyAifConfigYamlPatch,
   DEFAULT_AIF_PROJECT_CONFIG,
   isUntouchedDefaultAifConfigYaml,
   parseAifProjectConfig,
-} from '../aif-config.ts';
-import { readAifProjectConfigHost, writeAifProjectConfigHost } from '../host-aif-config.ts';
+} from '../src/project/aif-config.ts';
+import { readAifProjectConfigHost, writeAifProjectConfigHost } from '../src/project/host-aif-config.ts';
 import { hwaHostContract } from '../lib/handoff-core/seam/host-contract.ts';
 import { hwaHandlers } from '../lib/handoff-core/seam/host-handlers.ts';
 import { clearProjectConfigCache } from '../lib/handoff-core/shared/projectConfig.ts';
@@ -23,7 +23,7 @@ import {
   DEFAULT_HANDOFF_SETTINGS,
   resolveRoleForStage,
   selectFixModel,
-} from '../handoff-settings.ts';
+} from '../src/handoff/handoff-settings.ts';
 import {
   cancelManualReviewAutoReworkTimer,
   claimManualReviewAutoRework,
@@ -31,7 +31,7 @@ import {
   listDueManualReviewAutoReworks,
   listManualReviewWaitingTasks,
   syncManualReviewAutoReworkTimer,
-} from '../handoff-server-bridge.ts';
+} from '../src/handoff/handoff-server-bridge.ts';
 
 const SAMPLE_CONFIG_YAML = `# AI Factory Configuration
 # Top comment preserved!

@@ -10,9 +10,9 @@ import {
   makeThreadResponse,
 } from '@get-bb/plugin-sdk/testing';
 import { experimental_createHostEntryHarness } from '@get-bb/plugin-sdk/testing/host';
-import hostEntry from '../host.ts';
-import plugin from '../server.ts';
-import { cleanRpcObject } from '../model.ts';
+import hostEntry from '../src/host.ts';
+import plugin from '../src/server.ts';
+import { cleanRpcObject } from '../src/model.ts';
 import { threadRuntime } from './fixtures.ts';
 import { unbindDb } from '../lib/handoff-core/shared/db.ts';
 import { resetHandoffEnv } from '../lib/handoff-core/seam/env-source.ts';

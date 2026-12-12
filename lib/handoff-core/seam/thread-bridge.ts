@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { grillingContainsQuestion } from "../../../confirmation.js";
+import { grillingContainsQuestion } from "../../../src/chat/confirmation.js";
 import grillingText from "../../grilling-text.json" with { type: "json" };
 import { getActiveStageAbortController } from "../agent/stageAbort.js";
 import {

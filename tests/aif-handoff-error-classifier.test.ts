@@ -30,12 +30,12 @@ import { setHandoffHostClient } from "../lib/handoff-core/seam/host-client.ts";
 import { hwaHandlers } from "../lib/handoff-core/seam/host-handlers.ts";
 import { setHandoffLogSink } from "../lib/handoff-core/seam/log-sink.ts";
 import { unbindDb } from "../lib/handoff-core/shared/db.ts";
-import { handoffBlockGuidance } from "../handoff-recovery-view.ts";
+import { handoffBlockGuidance } from "../src/handoff/handoff-recovery-view.ts";
 import {
   handoffErrorCategorySchema,
   type HandoffBlockInfo,
   type HandoffErrorCategory,
-} from "../model.ts";
+} from "../src/model.ts";
 
 const UPSTREAM_SHA = "ef2170dc22ed2b1714ea92132094e80b81b8d0a4";
 

@@ -5,10 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { collectSnapshot, parseYaml, probeWorkspace, safeRelative, taskList, lastGate } from '../reader.ts';
+import { collectSnapshot, parseYaml, probeWorkspace, safeRelative, taskList, lastGate } from '../src/project/reader.ts';
 import { fixture } from './fixtures.ts';
-import { markPlanVerified } from '../plan-document.ts';
-import { planVerification } from '../plan-verification.ts';
+import { markPlanVerified } from '../src/plans/plan-document.ts';
+import { planVerification } from '../src/plans/plan-verification.ts';
 const input = (root: string, target = '') => ({ root, target, phase: 'plan' as const, runtime: 'codex-app', sourceRepo: '', checkUpdates: false, upstreamRepo: 'lee-to/ai-factory', upstreamRef: '' });
 
 test('preparation uses configured artifact paths and offers only installed setup skills', async () => {

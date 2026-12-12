@@ -4,14 +4,14 @@ import { mkdtemp, readFile, writeFile, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
-import plugin from '../server.ts';
+import plugin from '../src/server.ts';
 import { snapshot, threadRuntime } from './fixtures.ts';
-import { workflowActions } from '../workflow.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
 import {
   CONTEXT_PATH, PLAN_CONTEXT_PATH, RESEARCH_PATH, contextBlock, modelSpec, parseResearch, parseSpec, researchBlock,
   readDelegation, serialByRoot, writeDelegation,
-} from '../delegation.ts';
-import type { DelegationChoice, DelegationRole, DelegationState } from '../delegation.ts';
+} from '../src/handoff/delegation.ts';
+import type { DelegationChoice, DelegationRole, DelegationState } from '../src/handoff/delegation.ts';
 
 async function project(config: object | null = { version: '2.23.0', agents: [{ id: 'claude' }] }) {
   const root = await mkdtemp(join(tmpdir(), 'aif-parallel-'));

@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
 import { snapshot, threadScope } from './fixtures.ts';
-import { workflowActions } from '../workflow.ts';
-import { rpcContract } from '../contract.ts';
-import { DEFAULT_HANDOFF_SETTINGS, DEFAULT_PROJECT_GIT } from '../handoff-settings.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
+import { rpcContract } from '../src/contract.ts';
+import { DEFAULT_HANDOFF_SETTINGS, DEFAULT_PROJECT_GIT } from '../src/handoff/handoff-settings.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
 for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle', 'CustomEvent', 'Event', 'NodeFilter', 'HTMLInputElement']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
@@ -13,7 +13,7 @@ for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 
 registerHooks({ load(url, context, next) { return url.endsWith('.css') ? { format: 'module', source: '', shortCircuit: true } : next(url, context); } });
 const { loadPluginApp, renderSlot } = await import('@get-bb/plugin-sdk/testing/app');
 const { act, fireEvent, waitFor, within } = await import('@testing-library/react');
-const app = await loadPluginApp(() => import('../app.tsx'));
+const app = await loadPluginApp(() => import('../src/app.tsx'));
 
 const modeAction = app.composerCustomizations.find(c => c.id === 'aif-mode')!.actions![0];
 const modeView = (on: boolean, configured: boolean | null = true, needsActivation?: boolean) =>

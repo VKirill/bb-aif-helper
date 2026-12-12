@@ -7,8 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
-import hostEntry from "../host.ts";
-import { readDelegation } from "../delegation.ts";
+import hostEntry from "../src/host.ts";
+import { readDelegation } from "../src/handoff/delegation.ts";
 import { unbindDb } from "../lib/handoff-core/shared/db.ts";
 import { bindProject, initHandoffCoreDb } from "../lib/handoff-core/seam/bindings.ts";
 import {

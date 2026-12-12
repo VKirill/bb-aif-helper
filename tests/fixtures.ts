@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { PluginBbSdk, PluginMentionSearchContext } from '@get-bb/plugin-sdk';
-import { snapshotSchema, type Snapshot } from '../model.ts';
+import { snapshotSchema, type Snapshot } from '../src/model.ts';
 
 type ThreadDto = Awaited<ReturnType<PluginBbSdk['threads']['get']>>;
 export type ThreadDisplayStatus = ThreadDto['runtime']['displayStatus'];

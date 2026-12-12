@@ -17,19 +17,6 @@ export type RuntimeCallState =
   | "cancelled"
   | "uncertain";
 
-export const IN_FLIGHT_CALL_STATES: readonly RuntimeCallState[] = [
-  "prepared",
-  "dispatch_unknown",
-  "running",
-  "stop_pending",
-];
-
-export const FINISHED_CALL_STATES: readonly RuntimeCallState[] = [
-  "completed",
-  "failed",
-  "cancelled",
-];
-
 export interface HandoffBlockInfo {
   category: RuntimeErrorCategory;
   adapterCode?: string;

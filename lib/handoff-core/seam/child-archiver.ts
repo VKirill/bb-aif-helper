@@ -7,7 +7,7 @@ import {
   type RuntimeCallRecord,
 } from "./call-journal.js";
 import { writeHandoffLog } from "./log-sink.js";
-import { isManagedWorktreeEnvironment, isWorktreeEnvironment } from "../../../worktree-provider.js";
+import { isManagedWorktreeEnvironment, isWorktreeEnvironment } from "../../../src/workspace/worktree-provider.js";
 
 const LOG_PREFIX = "[handoff:archiver]";
 

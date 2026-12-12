@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
 import { snapshot } from './fixtures.ts';
-import { workflowActions } from '../workflow.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
 for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
@@ -11,7 +11,7 @@ for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 
 registerHooks({ load(url, context, next) { return url.endsWith('.css') ? { format: 'module', source: '', shortCircuit: true } : next(url, context); } });
 const { loadPluginApp, renderSlot } = await import('@get-bb/plugin-sdk/testing/app');
 const { fireEvent, waitFor, within } = await import('@testing-library/react');
-const app = await loadPluginApp(() => import('../app.tsx'));
+const app = await loadPluginApp(() => import('../src/app.tsx'));
 
 function data() { const s = snapshot(); s.actions = workflowActions(s); return s; }
 

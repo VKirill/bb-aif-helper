@@ -7,7 +7,7 @@ import {
   CONTEXT_PATH, RESEARCH_PATH, REVIEW_CONTEXT_PATH, VERIFY_CONTEXT_PATH,
   mergeContextBlock, parseChecker, parseSpec, readDelegation, researchBlock,
   reviewBlock, verifyBlock, withoutManagedBlocks, writeDelegation,
-} from '../delegation.ts';
+} from '../src/handoff/delegation.ts';
 
 const LEGACY_RUNNER = '.ai-factory/bin/bb-aif-run.mjs';
 

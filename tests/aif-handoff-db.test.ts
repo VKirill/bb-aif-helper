@@ -12,7 +12,7 @@ import {
   listCoordinatorActionableProjectIds,
   updateTaskStatus,
 } from "@aif/data";
-import { frozenPluginMigrations } from "../legacy-migrations.ts";
+import { frozenPluginMigrations } from "../src/storage/legacy-migrations.ts";
 import {
   notifyProjectBroadcast,
   notifyProjectRuntimeLimitBroadcast,

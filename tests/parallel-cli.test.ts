@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
-import plugin from '../server.ts';
-import { contextBlock, researchBlock } from '../delegation.ts';
+import plugin from '../src/server.ts';
+import { contextBlock, researchBlock } from '../src/handoff/delegation.ts';
 import { snapshot, threadRuntime } from './fixtures.ts';
-import { workflowActions } from '../workflow.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
 
 // The coordinator works on Windows here: every value reaches BB and the folder's machine as data, never through a shell.
 const ROOT = 'C:\\Users\\Dev User\\репо';

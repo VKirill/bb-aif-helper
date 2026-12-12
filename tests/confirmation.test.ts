@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { asksForConfirmation, pendingConfirmation } from '../confirmation.ts';
-import type { HistoryRow } from '../check-history.ts';
+import { asksForConfirmation, pendingConfirmation } from '../src/chat/confirmation.ts';
+import type { HistoryRow } from '../src/checks/check-history.ts';
 
 const message = (seq: number, text: string, nested = false) => ({ seq, type: 'item/completed',
   data: { item: { type: 'agentMessage', text, ...(nested ? { parentToolCallId: 'child' } : {}) } } }) as HistoryRow;

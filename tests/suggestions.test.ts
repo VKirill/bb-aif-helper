@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractAifCommands, extractAifInvocations, analyzeReply, chipDraft, compactSuggestionLabel, isCommandDraft, nextStepItems, withTopic, rulesSyncCommand, suggestionTooltip } from '../suggestions.ts';
+import { extractAifCommands, extractAifInvocations, analyzeReply, chipDraft, compactSuggestionLabel, isCommandDraft, nextStepItems, withTopic, rulesSyncCommand, suggestionTooltip } from '../src/chat/suggestions.ts';
 
 test('stale generated rules use only an exact, scoped sync invocation in completed code', () => {
   const command = 'ai-factory aifhub-mode sync --change "268-demo" --json';

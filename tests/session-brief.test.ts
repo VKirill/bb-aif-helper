@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readSessionBrief, briefCommands, sessionBriefBlocked } from '../session-brief.ts';
-import { workflowActions } from '../workflow.ts';
+import { readSessionBrief, briefCommands, sessionBriefBlocked } from '../src/plans/session-brief.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
 import { snapshot, fixture } from './fixtures.ts';
-import { collectSnapshot } from '../reader.ts';
-import type { HistoryRow } from '../check-history.ts';
+import { collectSnapshot } from '../src/project/reader.ts';
+import type { HistoryRow } from '../src/checks/check-history.ts';
 
 const s = snapshot({ profile: 'aifhub-openspec' }); s.target!.kind = 'openspec';
 const request = (seq: number, text: string) => ({ seq, type: 'client/turn/requested', data: { input: [{ type: 'text', text }] } }) as HistoryRow;

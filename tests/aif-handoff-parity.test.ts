@@ -580,8 +580,9 @@ test("server.ts and host.ts dependency graphs are CJS-safe (no top-level await o
     return visited;
   };
 
-  const serverReachable = collectReachableRepoFiles("server.ts");
-  const hostReachable = collectReachableRepoFiles("host.ts");
+  const { bb } = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
+  const serverReachable = collectReachableRepoFiles(bb.server);
+  const hostReachable = collectReachableRepoFiles(bb.host);
   assert.ok(serverReachable.size > 10, "server.ts must resolve its local module graph");
   assert.ok(hostReachable.size > 5, "host.ts must resolve its local module graph");
 

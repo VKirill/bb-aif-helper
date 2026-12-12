@@ -25,7 +25,7 @@ import {
   buildHandoffLinkedRunView,
   computePermittedActionsForTask,
   ensureHandoffServerTables,
-} from "../handoff-server-bridge.ts";
+} from "../src/handoff/handoff-server-bridge.ts";
 import { bootstrapRuntimeRegistry } from "../lib/handoff-core/runtime/bootstrap.ts";
 import { RuntimeExecutionError } from "../lib/handoff-core/runtime/errors.ts";
 import type { RuntimeRegistryLogger } from "../lib/handoff-core/runtime/registry.ts";
@@ -62,7 +62,7 @@ import {
   type ThreadBridgeSdk,
 } from "../lib/handoff-core/seam/thread-bridge.ts";
 import { unbindDb } from "../lib/handoff-core/shared/db.ts";
-import { resolveSkillFile } from "../reader.ts";
+import { resolveSkillFile } from "../src/project/reader.ts";
 
 const UPSTREAM_SHA = "ef2170dc22ed2b1714ea92132094e80b81b8d0a4";
 

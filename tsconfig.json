@@ -34,10 +34,8 @@
     "skipLibCheck": true
   },
   "include": [
-    "*.ts",
-    "*.tsx",
+    "src",
     "components",
-    "hooks",
     "lib",
     "tests"
   ]

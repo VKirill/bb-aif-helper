@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyRan, readinessSteps, readinessComplete, readinessCoreComplete, nextReadinessStep, type ReadinessFacts } from '../readiness.ts';
+import { applyRan, readinessSteps, readinessComplete, readinessCoreComplete, nextReadinessStep, type ReadinessFacts } from '../src/workflow/readiness.ts';
 
 const facts = (patch: Partial<ReadinessFacts> = {}): ReadinessFacts => ({ configured: true, contextSkill: true, files: {}, paths: {}, ...patch });
 const byId = (steps: ReturnType<typeof readinessSteps>) => Object.fromEntries(steps.map(s => [s.id, s]));

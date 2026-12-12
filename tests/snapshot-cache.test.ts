@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SnapshotCache, type CachedSnapshot } from '../snapshot-cache.ts';
+import { SnapshotCache, type CachedSnapshot } from '../src/project/snapshot-cache.ts';
 import { snapshot } from './fixtures.ts';
 
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r; }); return { promise, resolve }; }
