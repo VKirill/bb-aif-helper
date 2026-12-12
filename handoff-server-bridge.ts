@@ -71,7 +71,7 @@ export interface RecoveryFixRow {
   fix_kind: HandoffRecoveryFixKind;
   target_paths_json: string;
   child_thread_id: string | null;
-  state: 'running' | 'completed' | 'failed' | 'cancelled';
+  state: 'running' | 'stopping' | 'completed' | 'failed' | 'cancelled';
   error_text: string | null;
   created_at: string;
   updated_at: string;
@@ -114,6 +114,26 @@ export function ensureHandoffServerTables(db: Database.Database): void {
       payload_json TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       PRIMARY KEY (host_id, root_key)
+    );
+    CREATE TABLE IF NOT EXISTS aif_chat_check_history (
+      thread_id TEXT NOT NULL,
+      host_id TEXT NOT NULL,
+      root_key TEXT NOT NULL,
+      target_key TEXT NOT NULL,
+      gate TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      record_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (thread_id, host_id, root_key, target_key, gate)
+    );
+    CREATE INDEX IF NOT EXISTS idx_aif_chat_check_history_lookup
+      ON aif_chat_check_history (thread_id, host_id, root_key);
+    CREATE TABLE IF NOT EXISTS aifh_recovery_early_outcomes (
+      parent_thread_id TEXT NOT NULL,
+      child_thread_id TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      error_text TEXT,
+      PRIMARY KEY (parent_thread_id, child_thread_id)
     );
     CREATE TABLE IF NOT EXISTS aifh_recovery_fixes (
       id TEXT PRIMARY KEY,
@@ -764,26 +784,50 @@ export function hasActiveHandoffRunOnCheckout(
   db: Database.Database,
   hostId: string,
   rootPath: string,
+  excludeTaskId?: string,
 ): boolean {
   if (!hostId || !rootPath) return false;
   if (!tableExists(db, 'tasks') || !tableExists(db, 'aifh_project_bindings')) return false;
 
   const targetKey = canonicalCheckoutKey(rootPath);
   const placeholders = ACTIVE_PIPELINE_STATUSES.map(() => '?').join(', ');
+  const hasRuntimeCallsTable = tableExists(db, 'aifh_runtime_calls');
+  const activeCallClause = hasRuntimeCallsTable
+    ? `OR EXISTS (
+        SELECT 1 FROM aifh_runtime_calls c
+        WHERE c.task_id = t.id
+          AND c.state IN ('prepared', 'dispatch_unknown', 'running', 'stop_pending', 'uncertain')
+      )`
+    : '';
+  const hasRecoveryFixesTable = tableExists(db, 'aifh_recovery_fixes');
+  const activeRecoveryClause = hasRecoveryFixesTable
+    ? `OR EXISTS (
+        SELECT 1 FROM aifh_recovery_fixes rf
+        WHERE rf.task_id = t.id
+          AND rf.state IN ('running', 'stopping')
+      )`
+    : '';
   const rows = db.prepare(`
     SELECT t.id AS task_id, t.worktree_path AS worktree_path, b.root_path AS root_path
     FROM tasks t
     JOIN aifh_project_bindings b ON b.project_id = t.project_id
     WHERE b.host_id = ?
-      AND t.status IN (${placeholders})
-      AND NOT EXISTS (
-        SELECT 1 FROM aifh_thread_intake i
-        WHERE i.task_id = t.id AND i.state = 'stopped'
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM aifh_thread_bridge_state s
-        JOIN aifh_thread_intake i2 ON i2.id = s.active_intake_id
-        WHERE i2.task_id = t.id AND s.state = 'stopped'
+      AND (
+        (
+          t.status IN (${placeholders})
+          AND NOT EXISTS (
+            SELECT 1 FROM aifh_thread_intake i
+            WHERE i.task_id = t.id AND i.state = 'stopped'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM aifh_thread_bridge_state s
+            JOIN aifh_thread_intake i2 ON i2.id = s.active_intake_id
+            WHERE i2.task_id = t.id AND s.state = 'stopped'
+          )
+        )
+        OR t.auto_queue_commit_status IN ('pending', 'running')
+        ${activeCallClause}
+        ${activeRecoveryClause}
       )
   `).all(hostId, ...ACTIVE_PIPELINE_STATUSES) as Array<{
     task_id: string;
@@ -792,8 +836,11 @@ export function hasActiveHandoffRunOnCheckout(
   }>;
 
   return rows.some(row =>
-    canonicalCheckoutKey(row.root_path) === targetKey
-    || (row.worktree_path ? canonicalCheckoutKey(row.worktree_path) === targetKey : false),
+    row.task_id !== excludeTaskId
+    && (
+      canonicalCheckoutKey(row.root_path) === targetKey
+      || (row.worktree_path ? canonicalCheckoutKey(row.worktree_path) === targetKey : false)
+    ),
   );
 }
 
@@ -839,6 +886,73 @@ export function upsertPendingDelegationSync(
   `).run(hostId, rootKey, rootPath, JSON.stringify(merged), nowIso);
 }
 
+export function clearPendingDelegationSyncRoles(
+  db: Database.Database,
+  hostId: string,
+  rootPath: string,
+  roles: readonly DelegationRole[],
+  nowIso = new Date().toISOString(),
+): void {
+  if (roles.length === 0) return;
+  ensureHandoffServerTables(db);
+  const rootKey = canonicalCheckoutKey(rootPath);
+  const existing = readPendingDelegationSync(db, hostId, rootPath);
+  let changed = false;
+  const next: PendingDelegationPayload = { ...existing };
+  for (const role of roles) {
+    if (role in next) {
+      delete next[role];
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  if (Object.keys(next).length === 0) {
+    db.prepare('DELETE FROM aifh_pending_delegation_sync WHERE host_id = ? AND root_key = ?')
+      .run(hostId, rootKey);
+  } else {
+    db.prepare('UPDATE aifh_pending_delegation_sync SET payload_json = ?, updated_at = ? WHERE host_id = ? AND root_key = ?')
+      .run(JSON.stringify(next), nowIso, hostId, rootKey);
+  }
+}
+
+export function clearPendingDelegationSyncRoleCas(
+  db: Database.Database,
+  hostId: string,
+  rootPath: string,
+  role: DelegationRole,
+  expectedUpdatedAt: string,
+): { matched: boolean; nextUpdatedAt: string | null } {
+  ensureHandoffServerTables(db);
+  const rootKey = canonicalCheckoutKey(rootPath);
+  const row = db
+    .prepare('SELECT payload_json, updated_at FROM aifh_pending_delegation_sync WHERE host_id = ? AND root_key = ?')
+    .get(hostId, rootKey) as { payload_json: string; updated_at: string } | undefined;
+  if (!row || row.updated_at !== expectedUpdatedAt) {
+    return { matched: false, nextUpdatedAt: null };
+  }
+  let payload: PendingDelegationPayload = {};
+  try {
+    payload = JSON.parse(row.payload_json) as PendingDelegationPayload;
+  } catch {
+    payload = {};
+  }
+  if (role in payload) {
+    delete payload[role];
+  }
+  if (Object.keys(payload).length === 0) {
+    const res = db
+      .prepare('DELETE FROM aifh_pending_delegation_sync WHERE host_id = ? AND root_key = ? AND updated_at = ?')
+      .run(hostId, rootKey, expectedUpdatedAt);
+    return { matched: res.changes > 0, nextUpdatedAt: null };
+  }
+  const nowIso = new Date().toISOString();
+  const nextUpdatedAt = nowIso === expectedUpdatedAt ? `${nowIso}:${role}` : nowIso;
+  const res = db
+    .prepare('UPDATE aifh_pending_delegation_sync SET payload_json = ?, updated_at = ? WHERE host_id = ? AND root_key = ? AND updated_at = ?')
+    .run(JSON.stringify(payload), nextUpdatedAt, hostId, rootKey, expectedUpdatedAt);
+  return { matched: res.changes > 0, nextUpdatedAt: res.changes > 0 ? nextUpdatedAt : null };
+}
+
 export function overlayDelegationPendingSync(
   state: DelegationState,
   pending: PendingDelegationPayload,
@@ -857,7 +971,30 @@ export function overlayDelegationPendingSync(
 
 export function readTaskRevision(db: Database.Database, task: HydratedTaskRow): number {
   ensureHandoffServerTables(db);
-  const stateSig = `${task.status}:${task.updatedAt}:${task.paused ? 1 : 0}:${task.manualReviewRequired ? 1 : 0}`;
+  const intakeRow = tableExists(db, 'aifh_thread_intake')
+    ? (db
+        .prepare('SELECT state, stop_requested FROM aifh_thread_intake WHERE task_id = ? ORDER BY updated_at DESC LIMIT 1')
+        .get(task.id) as { state: string; stop_requested: number } | undefined)
+    : undefined;
+  const bridgeRow =
+    tableExists(db, 'aifh_thread_bridge_state') && tableExists(db, 'aifh_thread_intake')
+      ? (db
+          .prepare(
+            `SELECT s.state, s.stop_requested
+             FROM aifh_thread_bridge_state s
+             JOIN aifh_thread_intake i ON i.parent_thread_id = s.parent_thread_id
+             WHERE i.task_id = ?
+             ORDER BY i.updated_at DESC
+             LIMIT 1`,
+          )
+          .get(task.id) as { state: string; stop_requested: number } | undefined)
+      : undefined;
+  const recoveryRow = tableExists(db, 'aifh_recovery_fixes')
+    ? (db
+        .prepare('SELECT id, state FROM aifh_recovery_fixes WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+        .get(task.id) as { id: string; state: string } | undefined)
+    : undefined;
+  const stateSig = `${task.status}:${task.updatedAt}:${task.paused ? 1 : 0}:${task.manualReviewRequired ? 1 : 0}:${intakeRow?.state ?? ''}:${intakeRow?.stop_requested ?? 0}:${bridgeRow?.state ?? ''}:${bridgeRow?.stop_requested ?? 0}:${recoveryRow?.id ?? ''}:${recoveryRow?.state ?? ''}`;
   const existing = db
     .prepare('SELECT revision, state_sig FROM aifh_task_revisions WHERE task_id = ?')
     .get(task.id) as { revision: number; state_sig: string } | undefined;
@@ -1348,7 +1485,7 @@ export function getActiveRecoveryFixForTask(
   ensureHandoffServerTables(db);
   const row = db
     .prepare(
-      "SELECT * FROM aifh_recovery_fixes WHERE task_id = ? AND state IN ('running', 'failed') ORDER BY updated_at DESC LIMIT 1",
+      "SELECT * FROM aifh_recovery_fixes WHERE task_id = ? AND state IN ('running', 'stopping', 'failed') ORDER BY updated_at DESC LIMIT 1",
     )
     .get(taskId) as RecoveryFixRow | undefined;
   if (!row) return null;
@@ -1360,6 +1497,7 @@ export function getActiveRecoveryFixForTask(
     repair_git_head: 'Восстановление Git',
   };
   return cleanRpcObject({
+    id: row.id,
     threadId: row.child_thread_id ?? '',
     fixKind: row.fix_kind,
     label: labelMap[row.fix_kind] ?? row.fix_kind,
@@ -1606,13 +1744,31 @@ export async function buildHandoffRunView(input: {
           : findingsCount === 0
             ? 'malformed_review_output_fallback'
             : null;
+    // Re-read live DB state AFTER async child-thread listing so a delayed handoffStatus never re-arms
+    // an auto-rework timer on a task that was stopped or paused in the meantime.
+    const liveTask = findTaskById(task.id);
+    const liveBridgeRow = db
+      .prepare('SELECT state, stop_requested FROM aifh_thread_bridge_state WHERE parent_thread_id = ?')
+      .get(threadId) as { state: string; stop_requested: number } | undefined;
+    const liveIntakeRow = db
+      .prepare('SELECT state FROM aifh_thread_intake WHERE task_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(task.id) as { state: string } | undefined;
+    const liveTimerEligible =
+      Boolean(liveTask) &&
+      liveTask!.status === 'review' &&
+      Boolean(liveTask!.manualReviewRequired) &&
+      !liveTask!.paused &&
+      bridgeView.mode === 'active' &&
+      liveBridgeRow?.state === 'active' &&
+      liveBridgeRow?.stop_requested === 0 &&
+      liveIntakeRow?.state !== 'stopped';
     const timerState = syncManualReviewAutoReworkTimer(db, {
       taskId: task.id,
       parentThreadId: threadId,
-      taskUpdatedAt: task.updatedAt,
+      taskUpdatedAt: liveTask?.updatedAt ?? task.updatedAt,
       delayMinutes: effective.autoReworkDelayMinutes,
       maxRounds: effective.autoReworkMaxRounds,
-      eligible: !task.paused && bridgeView.mode === 'active',
+      eligible: liveTimerEligible,
     });
     manualReview = {
       required: true,
@@ -1692,7 +1848,20 @@ export async function buildHandoffRunView(input: {
     question: questionText,
     grillingStallKind: null,
     summary: task.implementationLog ?? null,
-    permittedActions: uiStatus === 'stopped' ? [] : computePermittedActionsForTask(task),
+    permittedActions:
+      uiStatus === 'stopped'
+        ? []
+        : computePermittedActionsForTask(task).filter(action => {
+            if (
+              action === 'resume_paused' &&
+              bridgeView.hostId &&
+              bridgeView.rootPath &&
+              hasActiveHandoffRunOnCheckout(db, bridgeView.hostId, bridgeView.rootPath, task.id)
+            ) {
+              return false;
+            }
+            return true;
+          }),
     block,
     manualReview,
     recoveryFix: getActiveRecoveryFixForTask(db, task.id),
@@ -1832,11 +2001,18 @@ export async function runNativeFastFix(input: {
   task: HydratedTaskRow;
   projectRoot: string;
   comment: string;
+  beforeExecute?: () => Promise<void> | void;
+  afterExecute?: () => Promise<void> | void;
+  runGuardedPersist?: (persist: () => Promise<void>) => Promise<void>;
 }): Promise<void> {
-  const { task, projectRoot, comment } = input;
+  const { task, projectRoot, comment, beforeExecute, afterExecute, runGuardedPersist } = input;
   const executionRoot = task.worktreePath ?? projectRoot;
   if (task.branchName && !task.isFix) {
     await assertCurrentBranch(executionRoot, task.branchName);
+  }
+
+  if (beforeExecute) {
+    await beforeExecute();
   }
 
   const currentPlan = task.plan ?? '';
@@ -1866,6 +2042,10 @@ export async function runNativeFastFix(input: {
     }),
   });
 
+  if (afterExecute) {
+    await afterExecute();
+  }
+
   if (task.branchName && !task.isFix) {
     await assertCurrentBranch(executionRoot, task.branchName);
   }
@@ -1875,14 +2055,21 @@ export async function runNativeFastFix(input: {
     throw new Error('Fast Fix вернул неполный или некорректный план; текущий план сохранён.');
   }
 
-  await persistTaskPlanForTask({
-    taskId: task.id,
-    planText: normalized,
-    projectRoot: executionRoot,
-    isFix: task.isFix,
-    planPath: task.planPath ?? undefined,
-    updatedAt: new Date().toISOString(),
-  });
+  const doPersist = async () => {
+    await persistTaskPlanForTask({
+      taskId: task.id,
+      planText: normalized,
+      projectRoot: executionRoot,
+      isFix: task.isFix,
+      planPath: task.planPath ?? undefined,
+      updatedAt: new Date().toISOString(),
+    });
+  };
+  if (runGuardedPersist) {
+    await runGuardedPersist(doPersist);
+  } else {
+    await doPersist();
+  }
 }
 
 interface SidebarTaskMetaRow {

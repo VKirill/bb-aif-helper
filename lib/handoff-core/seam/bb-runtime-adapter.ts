@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { getActiveStageAbortController } from "../agent/stageAbort.js";
+import { findTaskById } from "../data/index.js";
 import { getTaskAttempt } from "../data/taskAttempts.js";
+import { normalizeBindingRootKey, type PathFlavor } from "./bindings.js";
 import {
   classifyByHttpStatus,
   RuntimeExecutionError,
@@ -1034,6 +1037,30 @@ export function createBbRuntimeAdapter(
     const explicitServiceTier =
       selection !== null ? readNonEmptyString(selection.serviceTier) : optionTier;
 
+    const detectPathFlavor = (rawPath: string): PathFlavor =>
+      /^[A-Za-z]:([\\/]|$)/.test(rawPath) || /^(\\\\|\/\/)[^\\/]+[\\/]+[^\\/]+/.test(rawPath)
+        ? "win32"
+        : "posix";
+    const matchesTaskCheckout = (
+      envHostId: string | null | undefined,
+      envPath: string | null | undefined,
+    ): boolean => {
+      if (!taskCtx.hostId || !taskCtx.rootPath) return false;
+      if (!envHostId || !envPath || envHostId !== taskCtx.hostId) return false;
+      const envKey = normalizeBindingRootKey(envPath, detectPathFlavor(envPath));
+      if (envKey === normalizeBindingRootKey(taskCtx.rootPath, detectPathFlavor(taskCtx.rootPath))) {
+        return true;
+      }
+      const liveTask = taskId !== "standalone" ? findTaskById(taskId) : undefined;
+      if (
+        liveTask?.worktreePath &&
+        envKey === normalizeBindingRootKey(liveTask.worktreePath, detectPathFlavor(liveTask.worktreePath))
+      ) {
+        return true;
+      }
+      return false;
+    };
+
     const tryHealEnvironmentFromParentThread = async (
       currentEnvironmentId: string,
     ): Promise<string | null> => {
@@ -1044,8 +1071,41 @@ export function createBbRuntimeAdapter(
         if (!realEnvId || isSyntheticEnvironmentId(realEnvId) || realEnvId === currentEnvironmentId) {
           return null;
         }
+        // Fail closed: require verified (hostId, path) match before adopting a healed environmentId
+        // so moving the parent thread to another folder can never redirect child spawns into a foreign checkout.
+        if (!deps.sdk.environments?.get) {
+          writeHandoffLog("warn", LOG_PREFIX, "Refused BB environmentId heal without environments.get verification", {
+            taskId,
+            parentThreadId: taskCtx.parentThreadId,
+            previousEnvironmentId: currentEnvironmentId,
+            candidateEnvironmentId: realEnvId,
+          });
+          return null;
+        }
+        const env = await deps.sdk.environments.get({ environmentId: realEnvId });
+        if (
+          !env ||
+          !env.path ||
+          (env.status && env.status !== "ready") ||
+          !matchesTaskCheckout(env.hostId, env.path)
+        ) {
+          writeHandoffLog("warn", LOG_PREFIX, "Refused cross-checkout BB environmentId heal", {
+            taskId,
+            parentThreadId: taskCtx.parentThreadId,
+            previousEnvironmentId: currentEnvironmentId,
+            candidateEnvironmentId: realEnvId,
+            candidateHostId: env?.hostId ?? null,
+            candidatePath: env?.path ?? null,
+            expectedHostId: taskCtx.hostId ?? null,
+            expectedRootPath: taskCtx.rootPath ?? null,
+          });
+          return null;
+        }
         taskCtx.environmentId = realEnvId;
-        deps.syncTaskEnvironmentId?.(taskCtx.parentThreadId, realEnvId);
+        deps.syncTaskEnvironmentId?.(taskCtx.parentThreadId, realEnvId, {
+          hostId: env.hostId,
+          rootPath: env.path,
+        });
         writeHandoffLog("info", LOG_PREFIX, "Healed BB environmentId from parent thread", {
           taskId,
           parentThreadId: taskCtx.parentThreadId,
@@ -2799,11 +2859,14 @@ export function createBbRuntimeAdapter(
       }
     }
 
-    if (isAbortErrorLike(abortSignal)) {
+    if (isAbortErrorLike(abortSignal) || getActiveStageAbortController(prelimTaskId)?.signal.aborted) {
+      const effectiveSignal = isAbortErrorLike(abortSignal)
+        ? abortSignal
+        : getActiveStageAbortController(prelimTaskId)?.signal;
       throw new RuntimeExecutionError(
         "Stage aborted before BB dispatch",
-        abortSignal?.reason,
-        resolveAbortKind(abortSignal) === "owner_stop" ? "unknown" : "timeout",
+        effectiveSignal?.reason ?? new Error("owner_stop"),
+        effectiveSignal ? (resolveAbortKind(effectiveSignal) === "owner_stop" ? "unknown" : "timeout") : "unknown",
         { adapterCode: "bb_aborted_before_dispatch" },
       );
     }
@@ -2854,8 +2917,8 @@ export function createBbRuntimeAdapter(
             : [];
 
           const isCleanIdle =
-            !thread.deletedAt &&
-            !thread.archivedAt &&
+            thread.deletedAt === null &&
+            thread.archivedAt === null &&
             thread.parentThreadId === ctx.taskCtx.parentThreadId &&
             thread.projectId === ctx.taskCtx.projectId &&
             thread.environmentId === ctx.taskCtx.environmentId &&
@@ -2896,11 +2959,42 @@ export function createBbRuntimeAdapter(
       }
     }
 
-    if (isAbortErrorLike(abortSignal)) {
+    const isTaskBridgeStoppedNow = (): boolean => {
+      if (ctx.taskId === "standalone") return false;
+      const stageAbort = getActiveStageAbortController(ctx.taskId);
+      if (stageAbort?.signal.aborted) return true;
+      try {
+        const bridgeRow = deps.sqlite
+          .prepare("SELECT state, stop_requested FROM aifh_thread_bridge_state WHERE parent_thread_id = ?")
+          .get(ctx.taskCtx.parentThreadId) as { state: string; stop_requested: number } | undefined;
+        if (
+          bridgeRow &&
+          (bridgeRow.stop_requested === 1 ||
+            bridgeRow.state === "stopping" ||
+            bridgeRow.state === "stopped" ||
+            bridgeRow.state === "off")
+        ) {
+          return true;
+        }
+        const intakeRow = deps.sqlite
+          .prepare("SELECT state, stop_requested FROM aifh_thread_intake WHERE task_id = ? ORDER BY updated_at DESC LIMIT 1")
+          .get(ctx.taskId) as { state: string; stop_requested: number } | undefined;
+        if (intakeRow && (intakeRow.stop_requested === 1 || intakeRow.state === "stopped")) {
+          return true;
+        }
+      } catch {
+        // Tables may not exist in standalone BbRuntimeAdapter unit tests.
+      }
+      return false;
+    };
+
+    if (isAbortErrorLike(abortSignal) || isTaskBridgeStoppedNow()) {
+      const activeAbort = getActiveStageAbortController(ctx.taskId);
+      const effectiveSignal = isAbortErrorLike(abortSignal) ? abortSignal : activeAbort?.signal;
       throw new RuntimeExecutionError(
         "Stage aborted before BB dispatch",
-        abortSignal?.reason,
-        resolveAbortKind(abortSignal) === "owner_stop" ? "unknown" : "timeout",
+        effectiveSignal?.reason ?? new Error("owner_stop"),
+        effectiveSignal ? (resolveAbortKind(effectiveSignal) === "owner_stop" ? "unknown" : "timeout") : "unknown",
         { adapterCode: "bb_aborted_before_dispatch" },
       );
     }

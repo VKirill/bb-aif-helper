@@ -6,7 +6,7 @@
  export {
    isTaskAttemptRecoveryEnabled,
    withTaskAttempt,
-@@ -113,7 +113,6 @@
+@@ -113,7 +113,6 @@ import {
  import { transitionTaskStatus as transitionTaskStatusAtomic } from "./taskTransitions.js";
  import { createAuditEventValues } from "./audit.js";
  
@@ -14,7 +14,7 @@
  export * from "./github.js";
  export {
    appendAuditEvent,
-@@ -1195,7 +1195,7 @@
+@@ -1195,7 +1194,7 @@ export function toTaskSummary(
    };
  }
  
@@ -23,7 +23,7 @@
    projectId: string;
    title: string;
    description: string;
-@@ -1225,7 +1225,7 @@
+@@ -1225,7 +1224,7 @@ export function createTask(input: {
    tags?: string[];
    scheduledAt?: string | null;
    position?: number;
@@ -32,7 +32,7 @@
    const db = getDb();
    const id = crypto.randomUUID();
    const now = new Date().toISOString();
-@@ -1241,7 +1241,7 @@
+@@ -1241,7 +1240,7 @@ export function createTask(input: {
    // for the task_defaults fallback. Sourced from `.ai-factory/config.yaml`.
    const project = findProjectById(input.projectId);
    const projectRoot = project?.rootPath ?? process.cwd();
@@ -41,7 +41,7 @@
    const td = cfg.task_defaults;
  
    // Resolve task flags: explicit input → project task_defaults → global default.
-@@ -2143,24 +2143,24 @@
+@@ -2143,24 +2142,24 @@ export function findProjectByTaskId(taskId: string): ProjectRow | undefined {
    return findProjectById(task.projectId);
  }
  
@@ -78,3 +78,27 @@
    });
  }
  
+@@ -2328,7 +2327,9 @@ export function claimCoordinatorTaskIfEligible(
+       stageStartedAt: nowIso,
+       lastHeartbeatAt: nowIso,
+       updatedAt: nowIso,
+-      ...(isTaskAttemptRecoveryEnabled() ? { stageAttemptId: crypto.randomUUID() } : {}),
++      ...(isTaskAttemptRecoveryEnabled()
++        ? { stageAttemptId: sql`COALESCE(${tasks.stageAttemptId}, ${crypto.randomUUID()})` }
++        : {}),
+     })
+     .where(and(...conditions))
+     .returning()
+@@ -2627,7 +2628,11 @@ export function releaseTaskClaim(taskId: string, coordinatorId?: string, attempt
+   }
+   getDb()
+     .update(tasks)
+-    .set({ lockedBy: null, lockedUntil: null })
++    .set({
++      lockedBy: null,
++      lockedUntil: null,
++      ...(isTaskAttemptRecoveryEnabled() ? { stageAttemptId: null } : {}),
++    })
+     .where(and(...conditions))
+     .run();
+ }

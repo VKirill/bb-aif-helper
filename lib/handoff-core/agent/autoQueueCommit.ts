@@ -95,7 +95,16 @@ function reconcileCleanTree(input: {
 export async function ensureAutoQueueTaskCommit(input: {
   taskId: string;
   projectRoot: string;
+  abortSignal?: AbortSignal;
 }): Promise<AutoQueueCommitOutcome> {
+  const throwIfAborted = () => {
+    if (input.abortSignal?.aborted) {
+      const err = new Error("Auto-queue commit aborted because task was stopped.");
+      err.name = "AbortError";
+      throw err;
+    }
+  };
+  throwIfAborted();
   const task = findTaskById(input.taskId);
   if (!task) {
     throw new StageManualBlockError(`Auto-queue commit failed: task ${input.taskId} not found.`);
@@ -126,6 +135,7 @@ export async function ensureAutoQueueTaskCommit(input: {
     taskId: task.id,
     projectRoot: input.projectRoot,
   });
+  throwIfAborted();
   if (gitOverride && !gitOverride.enabled) {
     if (task.autoQueueCommitStatus === "pending" || task.autoQueueCommitStatus === "running") {
       recordCommitOutcome(task.id, { status: "not_applicable", commitSha: null });
@@ -140,9 +150,11 @@ export async function ensureAutoQueueTaskCommit(input: {
 
   const executionRoot = task.worktreePath ?? input.projectRoot;
   if (!(await isGitRepo(executionRoot))) {
+    throwIfAborted();
     recordCommitOutcome(task.id, { status: "not_applicable", commitSha: null });
     return { status: "not_applicable", commitSha: null };
   }
+  throwIfAborted();
 
   if (task.branchName && !task.isFix) {
     await restorePersistedBranch({
@@ -150,9 +162,11 @@ export async function ensureAutoQueueTaskCommit(input: {
       taskId: task.id,
       persistedBranchName: task.branchName,
     });
+    throwIfAborted();
   }
 
   const currentSha = await getHeadCommitSha(executionRoot);
+  throwIfAborted();
   const baseSha = task.autoQueueCommitBaseSha ?? currentSha;
   if (task.autoQueueCommitStatus == null || task.autoQueueCommitBaseSha == null) {
     setTaskFields(task.id, {
@@ -167,6 +181,7 @@ export async function ensureAutoQueueTaskCommit(input: {
   }
 
   const dirtyBefore = await describeDirtyWorkingTree(executionRoot);
+  throwIfAborted();
   log.info(
     {
       taskId: task.id,
@@ -242,11 +257,13 @@ export async function ensureAutoQueueTaskCommit(input: {
   } catch (err) {
     runtimeError = err;
   }
+  throwIfAborted();
 
   if (task.branchName && !task.isFix) {
     try {
       await assertCurrentBranch(executionRoot, task.branchName);
     } catch (err) {
+      throwIfAborted();
       return blockForCommitFailure(
         task.id,
         "Auto-queue commit changed the task branch. Restore the task branch and retry.",
@@ -254,9 +271,11 @@ export async function ensureAutoQueueTaskCommit(input: {
       );
     }
   }
+  throwIfAborted();
 
   const afterSha = await getHeadCommitSha(executionRoot);
   const dirtyAfter = await describeDirtyWorkingTree(executionRoot);
+  throwIfAborted();
   const commitVerified =
     Boolean(afterSha) &&
     !dirtyAfter &&
