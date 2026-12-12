@@ -2489,3 +2489,51 @@ test('evolve banner renders «Обучить навыки · N патчей» at
     assert.equal(quietSlot.queryByRole('button', { name: /Обучить навыки/ }), null);
   } finally { quietSlot.lifecycle.unmount(); }
 });
+
+test('active child workers switch status pill from «Свободен» to «В работе · N агент» and disable launch buttons', async () => {
+  const s = snapshot({
+    threadState: 'idle',
+    phase: 'implement',
+    activeChildren: [{ id: 'thr_child_5', title: 'AIF · services-site · 5', status: 'active' }],
+  });
+  s.target!.tasks = [
+    { id: '1', title: 'Task 1', done: true },
+    { id: '2', title: 'Task 2', done: false },
+  ];
+  s.actions = workflowActions(s);
+  const slot = renderSlot(app.messageDirectives[0], props, {
+    rpc: { status: () => s, delegation: () => delegView() },
+  });
+  try {
+    await slot.findByText('В работе · 1 агент');
+    assert.equal(slot.queryByText('Свободен'), null);
+    const continueBtn = slot.getByRole('button', { name: 'Продолжить выполнение' }) as HTMLButtonElement;
+    assert.equal(continueBtn.disabled, true);
+    const handoffBtn = slot.getByRole('button', { name: 'Запустить в Handoff' }) as HTMLButtonElement;
+    assert.equal(handoffBtn.disabled, true);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('planActiveElsewhere marks plan in dropdown, renders «Открыть чат» banner, and locks plan launch buttons', async () => {
+  const elsewhere = { threadId: 'thr_other_chat', title: 'AIF · services-site · 5', kind: 'worker' as const, workerCount: 1 };
+  const s = snapshot({
+    threadState: 'idle',
+    phase: 'implement',
+    planActiveElsewhere: elsewhere,
+  });
+  s.candidates = [{ ...s.candidates[0]!, activeElsewhere: elsewhere }];
+  s.actions = workflowActions(s);
+  const slot = renderSlot(app.messageDirectives[0], props, {
+    rpc: { status: () => s, delegation: () => delegView() },
+  });
+  try {
+    await slot.findByText(/План уже в работе в другом чате · AIF · services-site · 5/);
+    assert.ok(slot.getByRole('button', { name: 'Открыть чат' }));
+    const option = slot.container.querySelector('select option');
+    assert.match(option?.textContent ?? '', /в работе \(другой чат\)/);
+    const runBtn = slot.getByRole('button', { name: 'Продолжить выполнение' }) as HTMLButtonElement;
+    assert.equal(runBtn.disabled, true);
+    const handoffBtn = slot.getByRole('button', { name: 'Запустить в Handoff' }) as HTMLButtonElement;
+    assert.equal(handoffBtn.disabled, true);
+  } finally { slot.lifecycle.unmount(); }
+});

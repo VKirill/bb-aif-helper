@@ -540,6 +540,19 @@ export function PlanDocument({
   return WideBlock ? <WideBlock fit="content">{section}</WideBlock> : section;
 }
 
+const PLAN_LOCKED_ACTION_IDS = new Set([
+  'implement',
+  'execute-fix',
+  'fix-findings',
+  'improve',
+  'verify',
+  'done',
+  'archive-plan',
+  'commit',
+  'basic-implement',
+  'basic-commit',
+]);
+
 function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFile, compact = false, onOpenDetails, delegation = false, environmentId = null, inline = false, listenBannerForm = false, headerBanner = null }: {
   threadId: string; initialTarget?: string; phase?: Phase; openFile?: ((path: string) => boolean) | null; compact?: boolean; onOpenDetails?: () => void; delegation?: boolean; environmentId?: string | null; inline?: boolean; listenBannerForm?: boolean; headerBanner?: ReactNode;
 }) {
@@ -815,25 +828,71 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     ? null
     : snapshot && (snapshot.actions.find(a => a.group === 'next' && a.available)
       ?? snapshot.actions.find(a => a.group === 'maintenance' && a.available && a.id !== 'update-factory' && a.id !== 'update-extensions' && !contextSetupInDetails(snapshot, a.id) && !(delegation && readinessActionIds.has(a.id))))?.id;
-  const stateText = snapshot ? snapshot.pendingQuestions ? `ожидаю ответы: ${snapshot.pendingQuestions}` : snapshot.pendingConfirmation ? 'ожидается подтверждение пользователя' : snapshot.pendingConfirmation === null ? 'ожидание подтверждения не проверено' : busy ? 'агент занят' : snapshot.threadState === 'error' ? 'ошибка выполнения BB' : 'агент свободен' : '';
+  const activeChildren = snapshot?.activeChildren ?? [];
+  const activeChildBusy = activeChildren.length > 0 && ['idle', 'error'].includes(snapshot?.threadState ?? '');
+  const planActiveElsewhere = snapshot?.planActiveElsewhere ?? null;
+  const stateText = snapshot
+    ? snapshot.pendingQuestions
+      ? `ожидаю ответы: ${snapshot.pendingQuestions}`
+      : snapshot.pendingConfirmation
+        ? 'ожидается подтверждение пользователя'
+        : snapshot.pendingConfirmation === null
+          ? 'ожидание подтверждения не проверено'
+          : activeChildBusy
+            ? activeChildren.length === 1
+              ? `работает агент: ${activeChildren[0]!.title}`
+              : `работают агенты: ${activeChildren.length}`
+            : busy
+              ? 'агент занят'
+              : snapshot.threadState === 'error'
+                ? 'ошибка выполнения BB'
+                : 'агент свободен'
+    : '';
   const handoffLaunchLabel = allPlanTasksDone ? 'Проверить в Handoff' : 'Запустить в Handoff';
-  const handoffLaunchDisabled = launchingHandoff || sending || busy;
+  const handoffLaunchDisabled = launchingHandoff || sending || busy || Boolean(planActiveElsewhere);
   const handoffLaunchHint = [
     allPlanTasksDone
       ? 'Открыть новую сессию Handoff и прогнать верификацию и ревью для выполненного плана'
       : 'Открыть новую сессию Handoff и выполнить выбранный план без повторного планирования',
-    busy && stateText ? `Сейчас: ${stateText}` : '',
+    planActiveElsewhere ? 'План уже выполняется в другом чате' : busy && stateText ? `Сейчас: ${stateText}` : '',
   ].filter(Boolean).join('\n');
+  const planElsewhereBanner = planActiveElsewhere ? (
+    <div
+      aria-label="План занят в другом чате"
+      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/8 px-2.5 py-2 text-xs text-foreground"
+    >
+      <span className="inline-flex min-w-0 items-center gap-1.5">
+        <StatusDot tone="live" />
+        <span className="min-w-0 break-words">
+          План уже в работе в другом чате
+          {planActiveElsewhere.title ? ` · ${planActiveElsewhere.title}` : ''}
+        </span>
+      </span>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className="h-7 shrink-0 px-2 text-xs"
+        onClick={() => navigate.toThread(planActiveElsewhere.threadId, { split: true })}
+      >
+        <Icon name="ExternalLink" className="size-3 shrink-0" aria-hidden="true" />
+        Открыть чат
+      </Button>
+    </div>
+  ) : null;
   const mergeToBaseButton = canMergeToBase && mergeBaseBranch ? (
     <Hint
       key="merge-to-base"
-      text={`Слить ветку ${mergeBranch} в ${mergeBaseBranch} (${mergeAheadCount} ${pluralRu(mergeAheadCount ?? 1, 'коммит', 'коммита', 'коммитов')}), переключиться на ${mergeBaseBranch} (если не открыта в другом worktree) и выполнить git push`}
+      text={[
+        `Слить ветку ${mergeBranch} в ${mergeBaseBranch} (${mergeAheadCount} ${pluralRu(mergeAheadCount ?? 1, 'коммит', 'коммита', 'коммитов')}), переключиться на ${mergeBaseBranch} (если не открыта в другом worktree) и выполнить git push`,
+        planActiveElsewhere ? 'План уже выполняется в другом чате' : busy && stateText ? `Сейчас: ${stateText}` : '',
+      ].filter(Boolean).join('\n')}
     >
       <Button
         type="button"
         size="sm"
         variant={mergeIsPrimary ? 'default' : 'outline'}
-        disabled={mergingToBase || sending || busy}
+        disabled={mergingToBase || sending || busy || Boolean(planActiveElsewhere)}
         onClick={() => void mergeCurrentBranchToBase()}
         className="h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left"
       >
@@ -858,9 +917,16 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     </Hint>
   ) : null;
   const renderAction = (a: Action) => {
-    const disabled = sending || busy || !a.available;
-    const waitReason = sending ? 'Команда отправляется' : busy ? stateText : '';
-    const hint = [onOpenDetails && a.label, a.reason, onOpenDetails && waitReason && `Сейчас: ${waitReason}`, a.command].filter(Boolean).join('\n');
+    const lockedByOtherChat = Boolean(planActiveElsewhere && PLAN_LOCKED_ACTION_IDS.has(a.id));
+    const disabled = sending || busy || lockedByOtherChat || !a.available;
+    const waitReason = sending
+      ? 'Команда отправляется'
+      : lockedByOtherChat
+        ? 'План уже выполняется в другом чате'
+        : busy
+          ? stateText
+          : '';
+    const hint = [onOpenDetails && a.label, a.reason, waitReason && `Сейчас: ${waitReason}`, a.command].filter(Boolean).join('\n');
     return <Hint key={a.id} text={hint} direct={!!onOpenDetails}><Button type="button" size={onOpenDetails ? 'icon' : 'sm'} variant={a.id === primaryId ? 'default' : 'outline'}
       aria-label={onOpenDetails ? a.label : undefined}
       className={onOpenDetails ? 'size-7 aria-disabled:cursor-default aria-disabled:opacity-50' : 'h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left'}
@@ -982,11 +1048,13 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         ? 'ожидается подтверждение пользователя'
         : snapshot.pendingConfirmation === null
           ? 'ожидание подтверждения не проверено'
-          : busy
-            ? 'В работе'
-            : snapshot.threadState === 'error'
-              ? 'Ошибка'
-              : 'Свободен'
+          : activeChildBusy
+            ? `В работе · ${activeChildren.length} ${pluralRu(activeChildren.length, 'агент', 'агента', 'агентов')}`
+            : busy
+              ? 'В работе'
+              : snapshot.threadState === 'error'
+                ? 'Ошибка'
+                : 'Свободен'
     : '';
   const toggleUpdatesDetails = () => {
     setUpdatesOpen(prev => {
@@ -1241,7 +1309,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
             >
               {!snapshot.target && <option value="">Выберите задачу</option>}
               {!showCompleted && snapshot.target && hiddenPlans.some(t => t.path === snapshot.target!.path) && <option value={snapshot.target.path} hidden>{snapshot.target.title} · завершён</option>}
-              {visiblePlans.map(t => <option key={t.path} value={t.path} title={t.path}>{t.title}{t.progress ? ` · ${t.progress.completed}/${t.progress.total}` : ''}{t.closed ? ' · закрыт' : ''} · {t.kind}</option>)}
+              {visiblePlans.map(t => <option key={t.path} value={t.path} title={t.path}>{t.title}{t.progress ? ` · ${t.progress.completed}/${t.progress.total}` : ''}{t.closed ? ' · закрыт' : ''}{t.activeElsewhere ? ' · в работе (другой чат)' : ''} · {t.kind}</option>)}
             </select>
           )}
           {hiddenPlans.length > 0 && <label htmlFor={`aif-show-completed-${threadId}`} className="flex w-fit cursor-pointer items-center gap-2 text-xs text-muted-foreground">
@@ -1280,6 +1348,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
             <strong className="font-medium">{snapshot.chatPlan.title}</strong>
             <p className="m-0 text-xs text-muted-foreground">{snapshot.chatPlan.accepted ? 'Выполнение плана запрошено' : 'План предложен · ожидает запуска'} · сообщение #{snapshot.chatPlan.seq}. Прогресс задач и результаты проверок не подтверждены.</p>
           </div>}
+          {planElsewhereBanner}
           {renderActions(nextActions, <>{mergeToBaseButton}{handoffLaunchButton}</>)}
           {evolveBanner && <div role="group" aria-label="Обучение навыков">{evolveBanner}</div>}
           {newResearch && <div role="group" aria-label="Новая задача">{renderActions([researchAction!])}</div>}
@@ -1343,7 +1412,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
                     )}
                     {visiblePlans.map(t => (
                       <option key={t.path} value={t.path} title={t.path}>
-                        {t.title}{t.progress ? ` · ${t.progress.completed}/${t.progress.total}` : ''}{t.closed ? ' · закрыт' : ''}
+                        {t.title}{t.progress ? ` · ${t.progress.completed}/${t.progress.total}` : ''}{t.closed ? ' · закрыт' : ''}{t.activeElsewhere ? ' · в работе (другой чат)' : ''}
                       </option>
                     ))}
                   </select>
@@ -1368,6 +1437,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
                 <Progress aria-label="Выполнение задач плана" value={tasks.length ? completed / tasks.length * 100 : 0} className="h-1 bg-muted" />
               </div>
             )}
+            {planElsewhereBanner}
             {(snapshot.target || inlineVisibleNext.length > 0 || mergeToBaseButton || handoffLaunchButton || hasOverflowItems) && (
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
@@ -4188,7 +4258,15 @@ function CardVisibility({ cardId, threadId, initialTarget, phase, openFile, onSu
   return state === 'current' ? <WorkflowCard threadId={threadId} initialTarget={initialTarget} phase={phase} openFile={openFile} inline /> : null;
 }
 function isSnapshotBusy(snapshot: Snapshot | null | undefined): boolean {
-  return !!snapshot && (!['idle', 'error'].includes(snapshot.threadState) || !!snapshot.pendingQuestions || snapshot.pendingConfirmation !== false);
+  return (
+    !!snapshot &&
+    (
+      !['idle', 'error'].includes(snapshot.threadState) ||
+      (snapshot.activeChildren?.length ?? 0) > 0 ||
+      !!snapshot.pendingQuestions ||
+      snapshot.pendingConfirmation !== false
+    )
+  );
 }
 function useContextBannerStatus(threadId: string) {
   return experimental_useRpcQuery({

@@ -164,6 +164,19 @@ export function ensureHandoffServerTables(db: Database.Database): void {
       cancelled_for_updated_at TEXT,
       updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS aif_active_plan_workers (
+      worker_thread_id TEXT PRIMARY KEY,
+      parent_thread_id TEXT NOT NULL,
+      host_id TEXT NOT NULL,
+      root_key TEXT NOT NULL,
+      plan_path TEXT NOT NULL,
+      worker_title TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_aif_active_plan_workers_scope
+      ON aif_active_plan_workers (host_id, root_key, plan_path);
+    CREATE INDEX IF NOT EXISTS idx_aif_active_plan_workers_parent
+      ON aif_active_plan_workers (parent_thread_id);
     CREATE INDEX IF NOT EXISTS idx_aifh_manual_review_timers_due
       ON aifh_manual_review_timers (scheduled_for);
     CREATE TABLE IF NOT EXISTS aifh_thread_links (
@@ -842,6 +855,181 @@ export function hasActiveHandoffRunOnCheckout(
       || (row.worktree_path ? canonicalCheckoutKey(row.worktree_path) === targetKey : false)
     ),
   );
+}
+
+export interface ActivePlanWorkerRow {
+  worker_thread_id: string;
+  parent_thread_id: string;
+  host_id: string;
+  root_key: string;
+  plan_path: string;
+  worker_title: string;
+  created_at: string;
+}
+
+export function recordActivePlanWorker(
+  db: Database.Database,
+  entry: {
+    workerThreadId: string;
+    parentThreadId: string;
+    hostId: string;
+    rootKey: string;
+    planPath: string;
+    workerTitle: string;
+  },
+): void {
+  if (!entry.workerThreadId || !entry.parentThreadId || !entry.hostId || !entry.rootKey || !entry.planPath) return;
+  ensureHandoffServerTables(db);
+  db.prepare(`
+    INSERT INTO aif_active_plan_workers (
+      worker_thread_id, parent_thread_id, host_id, root_key, plan_path, worker_title, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(worker_thread_id) DO UPDATE SET
+      parent_thread_id = excluded.parent_thread_id,
+      host_id = excluded.host_id,
+      root_key = excluded.root_key,
+      plan_path = excluded.plan_path,
+      worker_title = excluded.worker_title,
+      created_at = excluded.created_at
+  `).run(
+    entry.workerThreadId,
+    entry.parentThreadId,
+    entry.hostId,
+    entry.rootKey,
+    entry.planPath,
+    entry.workerTitle,
+    new Date().toISOString(),
+  );
+}
+
+export function clearActivePlanWorker(
+  db: Database.Database,
+  workerThreadId: string,
+): Array<{ hostId: string; rootKey: string; parentThreadId: string }> {
+  if (!workerThreadId || !tableExists(db, 'aif_active_plan_workers')) return [];
+  const rows = db
+    .prepare(
+      'SELECT host_id, root_key, parent_thread_id FROM aif_active_plan_workers WHERE worker_thread_id = ? OR parent_thread_id = ?',
+    )
+    .all(workerThreadId, workerThreadId) as Array<{
+      host_id: string;
+      root_key: string;
+      parent_thread_id: string;
+    }>;
+  if (rows.length > 0) {
+    db.prepare('DELETE FROM aif_active_plan_workers WHERE worker_thread_id = ?').run(workerThreadId);
+  }
+  return rows.map(r => ({
+    hostId: r.host_id,
+    rootKey: r.root_key,
+    parentThreadId: r.parent_thread_id,
+  }));
+}
+
+export function listActivePlanWorkersOnCheckout(
+  db: Database.Database,
+  hostId: string,
+  rootKey: string,
+  excludeParentThreadId?: string,
+): ActivePlanWorkerRow[] {
+  if (!hostId || !rootKey || !tableExists(db, 'aif_active_plan_workers')) return [];
+  if (excludeParentThreadId) {
+    return db
+      .prepare(
+        'SELECT * FROM aif_active_plan_workers WHERE host_id = ? AND root_key = ? AND parent_thread_id != ? ORDER BY created_at DESC',
+      )
+      .all(hostId, rootKey, excludeParentThreadId) as ActivePlanWorkerRow[];
+  }
+  return db
+    .prepare(
+      'SELECT * FROM aif_active_plan_workers WHERE host_id = ? AND root_key = ? ORDER BY created_at DESC',
+    )
+    .all(hostId, rootKey) as ActivePlanWorkerRow[];
+}
+
+export function listActiveHandoffPlansOnCheckout(
+  db: Database.Database,
+  hostId: string,
+  rootPath: string,
+  excludeParentThreadId?: string,
+): Array<{ planPath: string; threadId: string; title: string | null }> {
+  if (!hostId || !rootPath) return [];
+  if (!tableExists(db, 'tasks') || !tableExists(db, 'aifh_project_bindings') || !tableExists(db, 'aifh_thread_intake')) {
+    return [];
+  }
+  const targetKey = canonicalCheckoutKey(rootPath);
+  const placeholders = ACTIVE_PIPELINE_STATUSES.map(() => '?').join(', ');
+  const hasRuntimeCallsTable = tableExists(db, 'aifh_runtime_calls');
+  const activeCallClause = hasRuntimeCallsTable
+    ? `OR EXISTS (
+        SELECT 1 FROM aifh_runtime_calls c
+        WHERE c.task_id = t.id
+          AND c.state IN ('prepared', 'dispatch_unknown', 'running', 'stop_pending', 'uncertain')
+      )`
+    : '';
+  const hasRecoveryFixesTable = tableExists(db, 'aifh_recovery_fixes');
+  const activeRecoveryClause = hasRecoveryFixesTable
+    ? `OR EXISTS (
+        SELECT 1 FROM aifh_recovery_fixes rf
+        WHERE rf.task_id = t.id
+          AND rf.state IN ('running', 'stopping')
+      )`
+    : '';
+  const rows = db.prepare(`
+    SELECT
+      t.plan_path AS plan_path,
+      t.title AS task_title,
+      t.worktree_path AS worktree_path,
+      b.root_path AS root_path,
+      (
+        SELECT i.parent_thread_id FROM aifh_thread_intake i
+        WHERE i.task_id = t.id AND i.state != 'stopped'
+        ORDER BY i.updated_at DESC LIMIT 1
+      ) AS parent_thread_id
+    FROM tasks t
+    JOIN aifh_project_bindings b ON b.project_id = t.project_id
+    WHERE b.host_id = ?
+      AND t.plan_path IS NOT NULL
+      AND TRIM(t.plan_path) != ''
+      AND (
+        (
+          t.status IN (${placeholders})
+          AND NOT EXISTS (
+            SELECT 1 FROM aifh_thread_intake i
+            WHERE i.task_id = t.id AND i.state = 'stopped'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM aifh_thread_bridge_state s
+            JOIN aifh_thread_intake i2 ON i2.id = s.active_intake_id
+            WHERE i2.task_id = t.id AND s.state = 'stopped'
+          )
+        )
+        OR t.auto_queue_commit_status IN ('pending', 'running')
+        ${activeCallClause}
+        ${activeRecoveryClause}
+      )
+  `).all(hostId, ...ACTIVE_PIPELINE_STATUSES) as Array<{
+    plan_path: string;
+    task_title: string | null;
+    worktree_path: string | null;
+    root_path: string;
+    parent_thread_id: string | null;
+  }>;
+  const out: Array<{ planPath: string; threadId: string; title: string | null }> = [];
+  for (const row of rows) {
+    if (!row.parent_thread_id || row.parent_thread_id === excludeParentThreadId) continue;
+    if (
+      canonicalCheckoutKey(row.root_path) === targetKey ||
+      (row.worktree_path ? canonicalCheckoutKey(row.worktree_path) === targetKey : false)
+    ) {
+      out.push({
+        planPath: row.plan_path,
+        threadId: row.parent_thread_id,
+        title: row.task_title,
+      });
+    }
+  }
+  return out;
 }
 
 export function readPendingDelegationSync(
