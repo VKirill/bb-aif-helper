@@ -1753,8 +1753,8 @@ export default async function plugin(bb: BbPluginApi) {
     if (snapshot.sessionBrief) snapshot.fingerprint = createHash('sha256').update(JSON.stringify([snapshot.fingerprint, snapshot.sessionBrief])).digest('hex');
     if (snapshot.rulesSync) snapshot.fingerprint = createHash('sha256').update(JSON.stringify([snapshot.fingerprint, snapshot.rulesSync])).digest('hex');
     if (snapshot.chatPlan) snapshot.fingerprint = createHash('sha256').update(JSON.stringify([snapshot.fingerprint, snapshot.chatPlan])).digest('hex');
-    snapshot.actions = workflowActions(snapshot);
     await chatChecks(input.threadId, environment.id, environment.hostId, snapshot, fresh);
+    snapshot.actions = workflowActions(snapshot);
     lockUnchangedChecks(snapshot);
     if (snapshot.preparation?.length) {
       const key = preparationKey(environment);

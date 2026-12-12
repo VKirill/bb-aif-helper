@@ -86,8 +86,12 @@ export function workflowActions(s: Snapshot): Action[] {
   };
   const allDone = !!s.target?.tasks.length && s.target.tasks.every(t => t.done);
   const verify = s.checks.find(c => c.id === 'verify');
-  const failed = s.checks.some(c => c.state === 'fail');
-  const hasFindings = s.checks.some(c => c.state === 'fail');
+  const failed = s.checks.some(c => c.state === 'fail' || c.chat?.result.blocking || c.chat?.result.status === 'fail');
+  const hasFindings = failed;
+  const offerUncommittedCommit = s.worktree.hasUncommitted === true && !commitNavigationDeferred(s);
+  // Keep `commit` first only when there is no active plan or the finished plan is in `done` without blocking FAILs.
+  // During `fix`, active findings, or unfinished plans, the phase/gate owner must stay the primary card button.
+  const commitLeadsWorkflow = offerUncommittedCommit && (!s.target || (allDone && !failed && s.phase === 'done'));
   if (s.rulesSync) {
     result.push({ id: 'rules-sync', label: 'Синхронизировать правила', command: s.rulesSync.command, group: 'next',
       available: !!s.versions.globalCli && s.extensions.some(extension => extension.name === 'aifhub-extension'
@@ -99,7 +103,7 @@ export function workflowActions(s: Snapshot): Action[] {
     result.push({ id: 'context-compile', label: 'Пересобрать SessionBrief', command: compileBriefCommand(s.target.id), group: 'next',
       available: sessionBriefCommandAvailable(s), reason: 'После sync собрать контекст только выбранного change; успешный запуск не означает PASS реализации' });
   }
-  if (s.worktree.hasUncommitted === true && !commitNavigationDeferred(s)) {
+  if (commitLeadsWorkflow) {
     add('commit', 'Подготовить коммит', 'aif-commit', 'next', 'В текущем проекте есть незакоммиченные файлы; сначала проверить diff и состав коммита', '');
   }
   if (!s.target) {
@@ -139,7 +143,10 @@ export function workflowActions(s: Snapshot): Action[] {
   if (s.phase === 'done' && s.profile !== 'aifhub-ultra') {
     // A declared phase is not proof of archive success. These are explicit owner actions.
     if (hub) add('sync', 'Синхронизировать артефакты', 'aif-mode', 'next', 'Синхронизация после подтверждённой финализации', ' sync');
-    if (!commitNavigationDeferred(s)) add('commit', 'Подготовить коммит', 'aif-commit', 'next', 'Коммит выполняется отдельно от done', '');
+    if (!commitNavigationDeferred(s) && !failed) add('commit', 'Подготовить коммит', 'aif-commit', 'next', 'Коммит выполняется отдельно от done', '');
+  }
+  if (offerUncommittedCommit && !commitLeadsWorkflow && !failed) {
+    add('commit', 'Подготовить коммит', 'aif-commit', 'next', 'В текущем проекте есть незакоммиченные файлы; сначала проверить diff и состав коммита', '');
   }
   add('check-verify', 'Соответствие плану', 'aif-verify', 'check', 'Авторитетная проверка реализации');
   add('check-rules', 'Правила проекта', 'aif-rules-check', 'check', 'Rules gate; при необходимости сохранить durable evidence', s.profile === 'aifhub-openspec' ? arg : '');

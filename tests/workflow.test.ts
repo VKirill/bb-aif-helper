@@ -305,3 +305,60 @@ test('action prompts for archive-plan and roadmap-next name owners without leaki
   assert.match(nextPrompt, /aif_chat_status/);
   assert.match(nextPrompt, /Не подставляй текущий выбранный план/);
 });
+
+test('uncommitted files never preempt fix-verify, blocking chat FAIL findings, or unfinished plan execution', () => {
+  const doneTasks = [{ id: '1', title: '1. Implement', done: true }];
+  const blockingChat = {
+    seq: 12,
+    at: '2026-12-12T19:05:00.000Z',
+    target: '.ai-factory/plans/demo.md',
+    freshness: 'unknown' as const,
+    result: {
+      schema_version: 1 as const,
+      gate: 'verify' as const,
+      status: 'fail' as const,
+      blocking: true,
+      blockers: [{ id: 'b1', severity: 'error' as const, summary: 'failed check' }],
+      affected_files: ['src/app.tsx'],
+      suggested_next: { command: '/aif-fix', reason: 'fix' },
+    },
+  };
+  const chatFailChecks = [{
+    id: 'verify', label: 'Соответствие плану', state: 'notrun' as const, detail: '', path: null, required: true, chat: blockingChat,
+  }];
+
+  // 1. After fix with uncommitted edits and blocking verify FAIL, primary next action MUST be verify (`Проверить исправление`)
+  const afterFix = snapshot({
+    phase: 'fix',
+    worktree: { hasUncommitted: true },
+    checks: chatFailChecks,
+    target: { path: '.ai-factory/plans/demo.md', title: 'Demo', id: 'demo', kind: 'full', tasks: doneTasks },
+  });
+  const afterFixNext = workflowActions(afterFix).filter(a => a.group === 'next');
+  assert.equal(afterFixNext[0]?.id, 'verify');
+  assert.equal(afterFixNext[0]?.label, 'Проверить исправление');
+  assert(!afterFixNext.some(a => a.id === 'commit'), 'blocking FAIL must not offer commit as next action');
+
+  // 2. Blocking chat FAIL on verify/done phase with uncommitted edits must prioritize fix-findings + verify, not commit
+  for (const phase of ['verify', 'done'] as const) {
+    const blocked = snapshot({
+      phase,
+      worktree: { hasUncommitted: true },
+      checks: chatFailChecks,
+      target: { path: '.ai-factory/plans/demo.md', title: 'Demo', id: 'demo', kind: 'full', tasks: doneTasks },
+    });
+    const next = workflowActions(blocked).filter(a => a.group === 'next');
+    assert.equal(next[0]?.id, 'fix-findings');
+    assert.equal(next[1]?.id, 'verify');
+    assert(!next.some(a => a.id === 'commit'));
+  }
+
+  // 3. Unfinished plan with uncommitted edits keeps implement first and commit secondary
+  const inProgress = snapshot({
+    phase: 'implement',
+    worktree: { hasUncommitted: true },
+  });
+  const inProgressNext = workflowActions(inProgress).filter(a => a.group === 'next');
+  assert.equal(inProgressNext[0]?.id, 'implement');
+  assert(inProgressNext.some(a => a.id === 'commit'));
+});
