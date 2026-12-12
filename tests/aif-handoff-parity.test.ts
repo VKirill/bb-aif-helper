@@ -281,7 +281,7 @@ test("UPSTREAM.lock.json patches parse cleanly with git apply and round-trip to 
 
       // 1. Validate raw patch file parses cleanly with standard `git apply --numstat`.
       try {
-        execFileSync("git", ["apply", "--numstat", patchPath], {
+        execFileSync("git", ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", "--numstat", patchPath], {
           cwd: REPO_ROOT,
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
@@ -319,7 +319,7 @@ test("UPSTREAM.lock.json patches parse cleanly with git apply and round-trip to 
       fs.writeFileSync(tempPatch, normalizedPatch, "utf8");
 
       try {
-        execFileSync("git", ["apply", "--reverse", "--whitespace=nowarn", tempPatch], {
+        execFileSync("git", ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", "--reverse", "--whitespace=nowarn", tempPatch], {
           cwd: tmpDir,
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
@@ -330,7 +330,7 @@ test("UPSTREAM.lock.json patches parse cleanly with git apply and round-trip to 
         continue;
       }
 
-      const reconstructedSha = createHash("sha256").update(fs.readFileSync(workFile)).digest("hex");
+      const reconstructedSha = sha256File(workFile);
       if (reconstructedSha !== entry.upstreamSha256) {
         failures.push(
           `${entry.patch} (${rel}): reverse-applied sha256 ${reconstructedSha} !== upstreamSha256 ${entry.upstreamSha256}`,
@@ -338,9 +338,9 @@ test("UPSTREAM.lock.json patches parse cleanly with git apply and round-trip to 
         continue;
       }
 
-      // 3. Forward apply must reproduce the vendored file byte-for-byte.
+      // 3. Forward apply must reproduce the vendored file byte-for-byte (LF line endings).
       try {
-        execFileSync("git", ["apply", "--whitespace=nowarn", tempPatch], {
+        execFileSync("git", ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", "--whitespace=nowarn", tempPatch], {
           cwd: tmpDir,
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
@@ -351,7 +351,7 @@ test("UPSTREAM.lock.json patches parse cleanly with git apply and round-trip to 
         continue;
       }
 
-      const forwardBytes = fs.readFileSync(workFile, "utf8");
+      const forwardBytes = fs.readFileSync(workFile, "utf8").replace(/\r\n/g, "\n");
       if (forwardBytes !== localBytes) {
         failures.push(`${entry.patch} (${rel}): forward-applied file differs from vendored file`);
         continue;
