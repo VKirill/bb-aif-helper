@@ -56,7 +56,13 @@ export const snapshotSchema = z.object({
   })).optional(),
   preparationVisible: z.boolean().optional(),
   skills: z.array(z.string()), candidates: z.array(z.object({ path: z.string(), title: z.string(), kind: z.string(), closed: z.boolean().optional(),
-    progress: z.object({ completed: z.number().int().nonnegative(), total: z.number().int().nonnegative(), verified: z.boolean() }).optional() })),
+    progress: z.object({ completed: z.number().int().nonnegative(), total: z.number().int().nonnegative(), verified: z.boolean() }).optional(),
+    activeElsewhere: z.object({
+      threadId: z.string(),
+      title: z.string().nullable(),
+      kind: z.enum(['worker', 'handoff']),
+      workerCount: z.number().int().positive(),
+    }).optional() })),
   target: z.object({ path: z.string(), title: z.string(), id: z.string(), kind: z.enum(['fast', 'full', 'fix', 'ultra', 'classic', 'openspec', 'basic']),
     verification: z.object({ contentHash: z.string().length(64), verified: z.boolean() }).optional(),
     settings: z.object({ commitStrategy: z.enum(['incremental', 'incremental-at-end', 'single-commit']).nullable(),
@@ -73,6 +79,17 @@ export const snapshotSchema = z.object({
     totalPatches: z.number().int().nonnegative(),
     openRoadmapMilestones: z.number().int().nonnegative(),
   }).optional(),
+  activeChildren: z.array(z.object({
+    id: z.string(),
+    title: z.string(),
+    status: z.string(),
+  })).optional(),
+  planActiveElsewhere: z.object({
+    threadId: z.string(),
+    title: z.string().nullable(),
+    kind: z.enum(['worker', 'handoff']),
+    workerCount: z.number().int().positive(),
+  }).nullable().optional(),
 });
 export type Snapshot = z.infer<typeof snapshotSchema>;
 export type Action = z.infer<typeof actionSchema>;

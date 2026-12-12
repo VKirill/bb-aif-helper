@@ -4548,3 +4548,130 @@ test('round-22 regressions (AI Factory): R22-01 empty-text thread.idle sync, R22
     await h.harness.lifecycle.dispose();
   }
 });
+
+test('active child workers mark status busy and block duplicate run/handoff; cross-chat plan lock blocks launching same plan in another thread and clears on idle', async () => {
+  const h = await setup();
+  try {
+    const planPath = h.value.target!.path;
+    h.value.phase = 'implement';
+    h.value.candidates = [{ path: planPath, kind: 'full', title: 'Services Site' }] as any;
+    h.value.actions = workflowActions(h.value);
+
+    // 1. Active child worker under thr_test makes status report activeChildren and rejects run & handoffLaunchPlan
+    let childStatus: 'active' | 'idle' = 'active';
+    h.harness.sdk.stub('threads.list', async (args: any) => {
+      if (args?.parentThreadId === 'thr_test' && childStatus === 'active') {
+        return [
+          makeThreadResponse({
+            id: 'thr_child_5',
+            projectId: 'proj_test',
+            environmentId: 'env_child_5',
+            parentThreadId: 'thr_test',
+            title: 'AIF · services-site · 5',
+            status: 'active',
+            runtime: threadRuntime('active'),
+          }),
+        ] as any;
+      }
+      return [] as any;
+    });
+    const stBusy = await h.harness.behavior.callRpc('status', { threadId: 'thr_test', target: planPath, phase: 'implement', force: true }) as any;
+    assert.equal(stBusy.activeChildren?.length, 1);
+    assert.equal(stBusy.activeChildren?.[0]?.title, 'AIF · services-site · 5');
+    await assert.rejects(
+      () => h.harness.behavior.callRpc('run', {
+        threadId: 'thr_test',
+        target: planPath,
+        phase: 'implement',
+        fingerprint: stBusy.fingerprint,
+        actionId: 'implement',
+        requestId: '11111111-1111-4111-8111-111111111111',
+      }),
+      /ещё работает дочерний агент/,
+    );
+    await assert.rejects(
+      () => h.harness.behavior.callRpc('handoffLaunchPlan', {
+        threadId: 'thr_test',
+        planPath,
+      }),
+      /ещё работает дочерний агент/,
+    );
+
+    // 2. Cross-chat plan lock: thr_other_parent owns active worker on same plan/checkout -> thr_test sees planActiveElsewhere and is blocked
+    childStatus = 'idle';
+    const { recordActivePlanWorker } = await import('../handoff-server-bridge.ts');
+    const { normalizeWorkspaceDir } = await import('../workspace-path.ts');
+    const db = h.bb.storage.database();
+    recordActivePlanWorker(db, {
+      workerThreadId: 'thr_other_worker',
+      parentThreadId: 'thr_other_parent',
+      hostId: 'host_test',
+      rootKey: normalizeWorkspaceDir('/project'),
+      planPath,
+      workerTitle: 'AIF · services-site · 5',
+    });
+    let otherWorkerStatus: 'active' | 'idle' = 'active';
+    h.harness.sdk.stub('threads.get', async (args: any) => {
+      if (args?.threadId === 'thr_other_worker') {
+        return makeThreadResponse({
+          id: 'thr_other_worker',
+          projectId: 'proj_test',
+          environmentId: 'env_other',
+          parentThreadId: 'thr_other_parent',
+          title: 'AIF · services-site · 5',
+          status: otherWorkerStatus,
+          runtime: threadRuntime(otherWorkerStatus),
+        });
+      }
+      return makeThreadResponse({
+        id: args?.threadId ?? 'thr_test',
+        projectId: 'proj_test',
+        environmentId: 'env_test',
+        status: 'idle',
+        runtime: threadRuntime('idle'),
+      });
+    });
+
+    const stLocked = await h.harness.behavior.callRpc('status', { threadId: 'thr_test', target: planPath, phase: 'implement', force: true }) as any;
+    assert.equal(stLocked.activeChildren, undefined);
+    assert.equal(stLocked.planActiveElsewhere?.threadId, 'thr_other_parent');
+    assert.equal(stLocked.candidates?.[0]?.activeElsewhere?.threadId, 'thr_other_parent');
+    await assert.rejects(
+      () => h.harness.behavior.callRpc('run', {
+        threadId: 'thr_test',
+        target: planPath,
+        phase: 'implement',
+        fingerprint: stLocked.fingerprint,
+        actionId: 'implement',
+        requestId: '22222222-2222-4222-8222-222222222222',
+      }),
+      /план уже выполняется в другом чате/,
+    );
+    await assert.rejects(
+      () => h.harness.behavior.callRpc('handoffLaunchPlan', {
+        threadId: 'thr_test',
+        planPath,
+      }),
+      /план уже выполняется в другом чате/,
+    );
+
+    // 3. Once thr_other_worker finishes (idle), stale lock auto-clears and thr_test is unlocked
+    otherWorkerStatus = 'idle';
+    await h.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({
+        id: 'thr_other_worker',
+        projectId: 'proj_test',
+        environmentId: 'env_other',
+        parentThreadId: 'thr_other_parent',
+        status: 'idle',
+        runtime: threadRuntime('idle'),
+      }),
+      lastAssistantText: 'Done',
+    });
+    const stUnlocked = await h.harness.behavior.callRpc('status', { threadId: 'thr_test', force: true }) as any;
+    assert.equal(stUnlocked.planActiveElsewhere, undefined);
+    assert.equal(stUnlocked.candidates?.[0]?.activeElsewhere, undefined);
+  } finally {
+    await h.harness.lifecycle.dispose();
+  }
+});

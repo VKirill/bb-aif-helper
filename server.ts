@@ -56,6 +56,7 @@ import {
   cancelManualReviewAutoReworkTimer,
   canonicalCheckoutKey,
   claimManualReviewAutoRework,
+  clearActivePlanWorker,
   clearManualReviewAutoReworkSchedule,
   clearPausedTaskRoleOverridesForProject,
   clearPendingDelegationSyncRoleCas,
@@ -68,6 +69,8 @@ import {
   getOriginThreadIdForHandoff,
   getOriginThreadIdForTask,
   hasActiveHandoffRunOnCheckout,
+  listActiveHandoffPlansOnCheckout,
+  listActivePlanWorkersOnCheckout,
   listDueManualReviewAutoReworks,
   listManualReviewWaitingTasks,
   markHandoffLinkImported,
@@ -78,6 +81,7 @@ import {
   readPendingDelegationSync,
   readStoredProfile,
   readTaskRevision,
+  recordActivePlanWorker,
   recordHandoffThreadLink,
   runNativeFastFix,
   syncManualReviewAutoReworkTimer,
@@ -1005,6 +1009,19 @@ export default async function plugin(bb: BbPluginApi) {
   };
   const THREAD_LIST_PAGE_SIZE = 100;
   const THREAD_LIST_MAX_PAGES = 20;
+  const ACTIVE_CHILD_THREAD_STATUSES = new Set(['pending', 'starting', 'active', 'stopping']);
+  const PLAN_LOCKED_ACTIONS = new Set([
+    'implement',
+    'execute-fix',
+    'fix-findings',
+    'improve',
+    'verify',
+    'done',
+    'archive-plan',
+    'commit',
+    'basic-implement',
+    'basic-commit',
+  ]);
   const listAllThreads = async (
     args: Omit<Parameters<typeof bb.sdk.threads.list>[0], 'limit' | 'offset'>,
     options: { pageSize?: number; maxPages?: number; label?: string; requireComplete?: boolean } = {},
@@ -1041,6 +1058,102 @@ export default async function plugin(bb: BbPluginApi) {
       throw new Error(`Не удалось получить полный список тредов (label=${label}): достигнут предел страниц`);
     }
     return rows;
+  };
+  const listActiveChildWorkers = async (
+    parentThreadId: string,
+  ): Promise<Array<{ id: string; title: string; status: string }>> => {
+    if (!parentThreadId) return [];
+    const children = await listAllThreads(
+      { parentThreadId, archived: false, includeHidden: true },
+      { label: 'activeChildWorkers' },
+    ).catch(() => []);
+    const active: Array<{ id: string; title: string; status: string }> = [];
+    for (const child of children) {
+      if (isThreadArchived(child)) continue;
+      if (!ACTIVE_CHILD_THREAD_STATUSES.has(child.status)) continue;
+      active.push({
+        id: child.id,
+        title: (child.title ?? '').trim() || 'Дочерний агент',
+        status: child.status,
+      });
+    }
+    return active;
+  };
+  const invalidateCheckoutWatchers = (hostId: string, rootKey: string) => {
+    const tags = new Set<string>();
+    const prefix = `${hostId}:`;
+    for (const [watchKey, listeners] of watchers.entries()) {
+      if (!watchKey.startsWith(prefix)) continue;
+      const watchedRoot = watchKey.slice(prefix.length);
+      if (normalizeWorkspaceDir(watchedRoot, getCachedHostCaseInsensitive(hostId)) === rootKey) {
+        for (const tid of listeners) tags.add(threadTag(tid));
+      }
+    }
+    if (tags.size > 0) bb.rpc.experimental_invalidate([...tags]);
+  };
+  const resolveActivePlansElsewhere = async (
+    currentThreadId: string,
+    hostId: string,
+    rootPath: string,
+  ): Promise<Map<string, { threadId: string; title: string | null; kind: 'worker' | 'handoff'; workerCount: number }>> => {
+    const map = new Map<string, { threadId: string; title: string | null; kind: 'worker' | 'handoff'; workerCount: number }>();
+    if (!hostId || !rootPath) return map;
+    const caseInsensitive = await resolveHostCaseInsensitive(hostId);
+    const rootKey = normalizeWorkspaceDir(rootPath, caseInsensitive);
+    // 1. Active Handoff runs on the same checkout owned by another chat
+    try {
+      for (const hPlan of listActiveHandoffPlansOnCheckout(db, hostId, rootPath, currentThreadId)) {
+        const key = normalizeCheckTarget(hPlan.planPath);
+        if (!key) continue;
+        map.set(key, {
+          threadId: hPlan.threadId,
+          title: hPlan.title,
+          kind: 'handoff',
+          workerCount: 1,
+        });
+      }
+    } catch {
+      // Best-effort Handoff lookup
+    }
+    // 2. Active AI Factory workers / executions on the same checkout owned by another chat (live-verified)
+    const workerRows = (() => {
+      try {
+        return listActivePlanWorkersOnCheckout(db, hostId, rootKey, currentThreadId);
+      } catch {
+        return [];
+      }
+    })();
+    for (const row of workerRows) {
+      let isLive = false;
+      try {
+        const live = await bb.sdk.threads.get({ threadId: row.worker_thread_id });
+        isLive = !isThreadArchived(live) && ACTIVE_CHILD_THREAD_STATUSES.has(live.status);
+      } catch {
+        isLive = false;
+      }
+      if (!isLive) {
+        try {
+          db.prepare('DELETE FROM aif_active_plan_workers WHERE worker_thread_id = ?').run(row.worker_thread_id);
+        } catch {
+          // Ignore DB close during shutdown
+        }
+        continue;
+      }
+      const key = normalizeCheckTarget(row.plan_path);
+      if (!key) continue;
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, {
+          threadId: row.parent_thread_id,
+          title: row.worker_title || null,
+          kind: 'worker',
+          workerCount: 1,
+        });
+      } else if (existing.kind === 'worker') {
+        existing.workerCount += 1;
+      }
+    }
+    return map;
   };
   const threadAifOverrides = new Map<string, boolean>();
   const threadHasAifContext = new Set<string>();
@@ -1756,6 +1869,23 @@ export default async function plugin(bb: BbPluginApi) {
     await chatChecks(input.threadId, environment.id, environment.hostId, snapshot, fresh);
     snapshot.actions = workflowActions(snapshot);
     lockUnchangedChecks(snapshot);
+    const activeChildren = await listActiveChildWorkers(input.threadId);
+    if (activeChildren.length > 0) {
+      snapshot.activeChildren = activeChildren;
+    }
+    if (snapshot.root && (snapshot.target || snapshot.candidates.length > 0)) {
+      const activePlansMap = await resolveActivePlansElsewhere(input.threadId, environment.hostId, snapshot.root);
+      if (activePlansMap.size > 0) {
+        for (const cand of snapshot.candidates) {
+          const hit = activePlansMap.get(normalizeCheckTarget(cand.path));
+          if (hit) cand.activeElsewhere = hit;
+        }
+        if (snapshot.target?.path) {
+          const targetHit = activePlansMap.get(normalizeCheckTarget(snapshot.target.path));
+          if (targetHit) snapshot.planActiveElsewhere = targetHit;
+        }
+      }
+    }
     if (snapshot.preparation?.length) {
       const key = preparationKey(environment);
       if (requiredPreparationComplete(snapshot.preparation)) {
@@ -4470,6 +4600,17 @@ export default async function plugin(bb: BbPluginApi) {
       if (action.id === 'basic-plan' && current.pendingQuestions === null) throw new Error('Не удалось проверить открытые вопросы. Обновите карточку.');
       const { thread, environment } = await context(input.threadId);
       if (!['idle', 'error'].includes(thread.status) || thread.queuedMessageCount > 0 || thread.activeBackgroundAgentCount > 0) throw new Error('В чате выполняется или уже ожидает работа. Дождитесь завершения.');
+      const liveActiveChildren = await listActiveChildWorkers(input.threadId);
+      if (liveActiveChildren.length > 0) {
+        throw new Error(`В этом чате ещё работает дочерний агент (${liveActiveChildren[0]!.title}). Дождитесь завершения перед новым запуском.`);
+      }
+      if (PLAN_LOCKED_ACTIONS.has(action.id) && current.target?.path && environment.path) {
+        const elsewhereMap = await resolveActivePlansElsewhere(input.threadId, environment.hostId, environment.path);
+        const elsewhereHit = elsewhereMap.get(normalizeCheckTarget(current.target.path));
+        if (elsewhereHit) {
+          throw new Error(`Этот план уже выполняется в другом чате (${elsewhereHit.title ?? elsewhereHit.threadId}). Дождитесь завершения или откройте тот чат.`);
+        }
+      }
       if (action.id === 'basic-plan') {
         const providers = await bb.sdk.providers.list({ environmentId: environment.id });
         const provider = providers.find(provider => provider.id === thread.providerId);
@@ -4562,6 +4703,19 @@ export default async function plugin(bb: BbPluginApi) {
         addBounded(threadPanelSkills, input.threadId);
         await bb.sdk.threads.send({ threadId: input.threadId,
           input: action.id === 'basic-plan' ? [nativePlanInput(action.label), message[1]] : message, mode: 'queue-if-active' });
+        if (PLAN_LOCKED_ACTIONS.has(action.id) && current.target?.path && environment.path) {
+          const runCaseInsensitive = await resolveHostCaseInsensitive(environment.hostId);
+          const runRootKey = normalizeWorkspaceDir(environment.path, runCaseInsensitive);
+          recordActivePlanWorker(db, {
+            workerThreadId: input.threadId,
+            parentThreadId: input.threadId,
+            hostId: environment.hostId,
+            rootKey: runRootKey,
+            planPath: normalizeCheckTarget(current.target.path),
+            workerTitle: (thread.title ?? '').trim() || current.target.title || action.label,
+          });
+          invalidateCheckoutWatchers(environment.hostId, runRootKey);
+        }
         record.state = 'sent';
         await bb.storage.kv.set(`deliveries:${input.threadId}`, next);
         const ranStep = current.readiness.find(r => r.actionId === action.id && (RUN_CONFIRMED_STEPS as readonly string[]).includes(r.id));
@@ -7253,8 +7407,17 @@ export default async function plugin(bb: BbPluginApi) {
       const rootPath = environment.path!;
       const lockKey = `aif-launch-plan:${environment.hostId}:${normalizeWorkspaceDir(rootPath)}`;
       return serial(lockKey, async () => {
+        const liveActiveChildren = await listActiveChildWorkers(input.threadId);
+        if (liveActiveChildren.length > 0) {
+          throw new Error(`В этом чате ещё работает дочерний агент (${liveActiveChildren[0]!.title}). Дождитесь завершения перед запуском Handoff.`);
+        }
         if (hasActiveHandoffRunOnCheckout(db, environment.hostId, rootPath)) {
           throw new Error('На этой рабочей папке уже запущен активный цикл Handoff. Дождитесь завершения или остановите текущий запуск.');
+        }
+        const elsewhereMap = await resolveActivePlansElsewhere(input.threadId, environment.hostId, rootPath);
+        const elsewhereHit = elsewhereMap.get(normalizeCheckTarget(cleanPlanPath));
+        if (elsewhereHit) {
+          throw new Error(`Этот план уже выполняется в другом чате (${elsewhereHit.title ?? elsewhereHit.threadId}). Дождитесь завершения или откройте тот чат.`);
         }
 
         const readRes = await host.call(
@@ -8133,6 +8296,17 @@ export default async function plugin(bb: BbPluginApi) {
           ...(choice.reasoning ? { reasoningLevel: 'explicit' as const } : {}), serviceTier: 'explicit' },
       });
       bb.log.info(`aif-chat: worker spawned threadId=${threadId} worker=${spawned.id} task=${task} sha=${sha.slice(0, 12)} running=${running.length + 1}/${choice.parallel}`);
+      const workerCaseInsensitive = await resolveHostCaseInsensitive(hostId);
+      const workerRootKey = normalizeWorkspaceDir(root, workerCaseInsensitive);
+      recordActivePlanWorker(db, {
+        workerThreadId: spawned.id,
+        parentThreadId: threadId,
+        hostId,
+        rootKey: workerRootKey,
+        planPath: normalizeCheckTarget(target),
+        workerTitle: `AIF · ${planName} · ${task}`,
+      });
+      invalidateCheckoutWatchers(hostId, workerRootKey);
       const data = { id: spawned.id, task, name, sha };
       return { ok: true, data, text: `Исполнитель задачи ${task}: ${spawned.id}` };
     }
@@ -8206,6 +8380,19 @@ export default async function plugin(bb: BbPluginApi) {
       },
     });
     bb.log.info(`aif-chat: checker spawned threadId=${threadId} checker=${spawned.id} role=${role}`);
+    if (target.trim().endsWith('.md')) {
+      const checkerCaseInsensitive = await resolveHostCaseInsensitive(hostId);
+      const checkerRootKey = normalizeWorkspaceDir(root, checkerCaseInsensitive);
+      recordActivePlanWorker(db, {
+        workerThreadId: spawned.id,
+        parentThreadId: threadId,
+        hostId,
+        rootKey: checkerRootKey,
+        planPath: normalizeCheckTarget(target),
+        workerTitle: title,
+      });
+      invalidateCheckoutWatchers(hostId, checkerRootKey);
+    }
     return { exitCode: 0, data: { delegated: true as const, id: spawned.id, role, title }, text: `Проверяющий (${role}): ${spawned.id}` };
   }
   bb.cli.register({
@@ -8306,6 +8493,13 @@ export default async function plugin(bb: BbPluginApi) {
       historyEpochs.set(thread.id, (historyEpochs.get(thread.id) ?? 0) + 1);
       for (const key of histories.keys()) if (key.includes(thread.id)) histories.delete(key);
       cache.invalidate(key => !!watchers.get(key)?.has(thread.id) || !!thread.environmentId && key.includes(thread.environmentId));
+      try {
+        for (const cleared of clearActivePlanWorker(db, thread.id)) {
+          invalidateCheckoutWatchers(cleared.hostId, cleared.rootKey);
+        }
+      } catch {
+        // Ignore if DB already closed during dispose.
+      }
     }
     const extraTags: string[] = [threadTag(thread.id)];
     let handoffRoot: string | null = null;
@@ -8324,7 +8518,24 @@ export default async function plugin(bb: BbPluginApi) {
   for (const event of ['interaction.pending', 'thread.archived', 'thread.unarchived', 'experimental_thread.events', 'experimental_thread.settled'] as const) {
     bb.events.on(event, payload => {
       const tid = (payload as { thread?: { id?: string } })?.thread?.id;
-      if (tid) bumpThreadMergeEpoch(tid);
+      if (tid) {
+        bumpThreadMergeEpoch(tid);
+        if (event === 'thread.archived' || event === 'experimental_thread.settled') {
+          try {
+            const pThread = (payload as { thread?: { parentThreadId?: string | null; status?: string; archivedAt?: number | null } }).thread;
+            if (event === 'thread.archived' || !pThread?.status || !ACTIVE_CHILD_THREAD_STATUSES.has(pThread.status) || isThreadArchived(pThread)) {
+              for (const cleared of clearActivePlanWorker(db, tid)) {
+                invalidateCheckoutWatchers(cleared.hostId, cleared.rootKey);
+              }
+              if (pThread?.parentThreadId) {
+                bb.rpc.experimental_invalidate([threadTag(pThread.parentThreadId)]);
+              }
+            }
+          } catch {
+            // Ignore if DB already closed during dispose.
+          }
+        }
+      }
     });
   }
   bb.events.on('turn.failed', payload => {
@@ -8774,6 +8985,12 @@ export default async function plugin(bb: BbPluginApi) {
     }
     try {
       db.prepare('DELETE FROM aif_chat_check_history WHERE thread_id = ?').run(thread.id);
+      for (const cleared of clearActivePlanWorker(db, thread.id)) {
+        invalidateCheckoutWatchers(cleared.hostId, cleared.rootKey);
+      }
+      if (thread.parentThreadId) {
+        bb.rpc.experimental_invalidate([threadTag(thread.parentThreadId)]);
+      }
     } catch {
       // Ignore if database already closed during dispose.
     }
