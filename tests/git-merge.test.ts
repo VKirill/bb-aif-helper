@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { mergeBranchToBase } from '../git-merge.ts';
+import { inspectMergeTargets, mergeBranchToBase } from '../git-merge.ts';
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], {
@@ -170,4 +170,263 @@ test('mergeBranchToBase preserves local merge and reports pushError when non-for
   assert.ok(res.pushError && res.pushError.length > 0, 'expected non-empty pushError on rejected non-force push');
   assert.equal(git(repoDir, ['branch', '--show-current']), 'main');
   assert.equal(existsSync(path.join(repoDir, 'diverged.txt')), true);
+});
+
+test('mergeBranchToBase merges branch commit (not same-named tag) and pushes full refspec in regular checkout', async t => {
+  const { repoDir, originDir } = makeRepoWithOrigin(t);
+  // Create a decoy branch commit and tag it with the exact name of the feature branch AND base branch.
+  git(repoDir, ['checkout', '-b', 'decoy']);
+  writeFileSync(path.join(repoDir, 'decoy.txt'), 'wrong tag commit\n', 'utf8');
+  git(repoDir, ['add', 'decoy.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'chore: decoy commit']);
+  const decoySha = git(repoDir, ['rev-parse', 'HEAD']);
+  git(repoDir, ['tag', 'feature/tagged', decoySha]);
+  git(repoDir, ['tag', 'main', decoySha]);
+
+  // Now create the real feature branch off main with a different commit.
+  git(repoDir, ['checkout', 'main']);
+  git(repoDir, ['checkout', '-b', 'feature/tagged']);
+  writeFileSync(path.join(repoDir, 'real-feature.txt'), 'real branch commit\n', 'utf8');
+  git(repoDir, ['add', 'real-feature.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'feat: real branch work']);
+  const realBranchSha = git(repoDir, ['rev-parse', 'refs/heads/feature/tagged']);
+
+  const res = await mergeBranchToBase({ root: repoDir, baseBranch: 'main', push: true });
+  assert.equal(res.ok, true, res.error ?? undefined);
+  assert.equal(res.merged, true);
+  assert.equal(res.pushed, true, res.pushError ?? undefined);
+  assert.equal(res.checkedOutBaseBranch, true);
+  assert.equal(existsSync(path.join(repoDir, 'real-feature.txt')), true);
+  assert.equal(existsSync(path.join(repoDir, 'decoy.txt')), false);
+  assert.equal(git(repoDir, ['rev-parse', 'refs/heads/main']), realBranchSha);
+  assert.equal(git(originDir, ['rev-parse', 'refs/heads/main']), realBranchSha);
+});
+
+test('mergeBranchToBase merges branch commit (not same-named tag) and pushes full refspec from linked worktree', async t => {
+  const { repoDir, originDir, baseTmp } = makeRepoWithOrigin(t);
+  // Create a decoy commit and tag it with the exact worktree branch name AND base branch name.
+  git(repoDir, ['checkout', '-b', 'decoy-wt']);
+  writeFileSync(path.join(repoDir, 'decoy-wt.txt'), 'wrong tag commit\n', 'utf8');
+  git(repoDir, ['add', 'decoy-wt.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'chore: decoy wt']);
+  const decoySha = git(repoDir, ['rev-parse', 'HEAD']);
+  git(repoDir, ['tag', 'feature/wt-tagged', decoySha]);
+  git(repoDir, ['tag', 'main', decoySha]);
+  git(repoDir, ['checkout', 'main']);
+
+  const wtDir = path.join(baseTmp, 'wt-tagged');
+  git(repoDir, ['worktree', 'add', '-b', 'feature/wt-tagged', wtDir, 'refs/heads/main']);
+  writeFileSync(path.join(wtDir, 'real-wt.txt'), 'real wt commit\n', 'utf8');
+  git(wtDir, ['add', 'real-wt.txt']);
+  git(wtDir, ['commit', '--no-verify', '-m', 'feat: real wt work']);
+  const realBranchSha = git(wtDir, ['rev-parse', 'refs/heads/feature/wt-tagged']);
+
+  const res = await mergeBranchToBase({ root: wtDir, baseBranch: 'main', push: true });
+  assert.equal(res.ok, true, res.error ?? undefined);
+  assert.equal(res.merged, true);
+  assert.equal(res.pushed, true, res.pushError ?? undefined);
+  assert.equal(res.checkedOutBaseBranch, false);
+  assert.equal(existsSync(path.join(repoDir, 'real-wt.txt')), true);
+  assert.equal(existsSync(path.join(repoDir, 'decoy-wt.txt')), false);
+  assert.equal(git(repoDir, ['rev-parse', 'refs/heads/main']), realBranchSha);
+  assert.equal(git(originDir, ['rev-parse', 'refs/heads/main']), realBranchSha);
+});
+
+test('mergeBranchToBase fails closed without pushing when git rev-list --count fails', async t => {
+  const { repoDir, originDir } = makeRepoWithOrigin(t);
+  // Advance local main by 1 unpushed commit so a mistaken alreadyUpToDate fallback would push main.
+  writeFileSync(path.join(repoDir, 'unpushed-main.txt'), 'local main commit\n', 'utf8');
+  git(repoDir, ['add', 'unpushed-main.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'main: unpushed local commit']);
+  const originMainBefore = git(originDir, ['rev-parse', 'refs/heads/main']);
+
+  git(repoDir, ['checkout', '-b', 'feature/corrupt-history']);
+  writeFileSync(path.join(repoDir, 'c2.txt'), 'commit 2\n', 'utf8');
+  git(repoDir, ['add', 'c2.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'feat: commit 2']);
+  const c2Sha = git(repoDir, ['rev-parse', 'HEAD']);
+
+  writeFileSync(path.join(repoDir, 'c3.txt'), 'commit 3\n', 'utf8');
+  git(repoDir, ['add', 'c3.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'feat: commit 3']);
+
+  // Remove the loose object for c2 so rev-parse on c3 still succeeds, while rev-list main..feature fails.
+  const c2ObjectPath = path.join(repoDir, '.git', 'objects', c2Sha.slice(0, 2), c2Sha.slice(2));
+  rmSync(c2ObjectPath, { force: true });
+
+  const res = await mergeBranchToBase({ root: repoDir, baseBranch: 'main', push: true });
+  assert.equal(res.ok, false);
+  assert.equal(res.merged, false);
+  assert.equal(res.pushed, false);
+  assert.match(res.error ?? '', /rev-list/i);
+  assert.equal(git(originDir, ['rev-parse', 'refs/heads/main']), originMainBefore);
+});
+
+test('inspectMergeTargets identifies separate base worktree and mergeBranchToBase rejects topology drift', async t => {
+  const { repoDir } = makeRepoWithOrigin(t);
+  const wtDir = path.join(path.dirname(repoDir), 'wt-target-check');
+  git(repoDir, ['worktree', 'add', '-b', 'feature/wt-check', wtDir, 'main']);
+  writeFileSync(path.join(wtDir, 'wt.txt'), 'change\n', 'utf8');
+  git(wtDir, ['add', 'wt.txt']);
+  git(wtDir, ['commit', '--no-verify', '-m', 'feat: wt change']);
+
+  const inspected = await inspectMergeTargets({ root: wtDir, baseBranch: 'main' });
+  assert.equal(inspected.ok, true, inspected.error ?? undefined);
+  assert.equal(inspected.rootTop, realpathSync(wtDir));
+  assert.equal(inspected.baseWorktreePath, realpathSync(repoDir));
+
+  // If expectedBaseWorktreePath disagrees with actual base worktree, mergeBranchToBase must fail closed.
+  const mismatch = await mergeBranchToBase({
+    root: wtDir,
+    sourceBranch: 'feature/wt-check',
+    baseBranch: 'main',
+    push: false,
+    expectedBaseWorktreePath: null,
+  });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.merged, false);
+  assert.equal(mismatch.pushed, false);
+  assert.match(mismatch.error ?? '', /изменился/i);
+});
+
+test('mergeBranchToBase checks worktree topology BEFORE re-pushing on aheadCount=0 and BEFORE creating a missing local base branch', async t => {
+  // Case A: aheadCount === 0 (feature already merged into local main, local main ahead of origin/main by 1 commit)
+  const { repoDir, originDir } = makeRepoWithOrigin(t);
+  writeFileSync(path.join(repoDir, 'unpushed.txt'), 'unpushed main\n', 'utf8');
+  git(repoDir, ['add', 'unpushed.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'main: unpushed']);
+  const originMainBefore = git(originDir, ['rev-parse', 'refs/heads/main']);
+  git(repoDir, ['checkout', '-b', 'feature/already-merged']);
+
+  const repushMismatch = await mergeBranchToBase({
+    root: repoDir,
+    sourceBranch: 'feature/already-merged',
+    baseBranch: 'main',
+    push: true,
+    expectedBaseWorktreePath: '/non-matching/worktree',
+  });
+  assert.equal(repushMismatch.ok, false);
+  assert.equal(repushMismatch.merged, false);
+  assert.equal(repushMismatch.pushed, false);
+  assert.equal(git(originDir, ['rev-parse', 'refs/heads/main']), originMainBefore);
+
+  // Case B: local base branch does not exist yet (only origin/main exists); mismatch must abort BEFORE creating refs/heads/main
+  git(repoDir, ['branch', '-D', 'main']);
+  const createMismatch = await mergeBranchToBase({
+    root: repoDir,
+    sourceBranch: 'feature/already-merged',
+    baseBranch: 'main',
+    push: false,
+    expectedBaseWorktreePath: '/non-matching/worktree',
+  });
+  assert.equal(createMismatch.ok, false);
+  assert.equal(createMismatch.merged, false);
+  assert.equal(createMismatch.pushed, false);
+  assert.throws(() => git(repoDir, ['rev-parse', '--verify', 'refs/heads/main']), 'local main branch must not be created before topology check');
+});
+
+test('mergeBranchToBase refuses pre-existing in-progress git merge without calling merge --abort', async t => {
+  const { repoDir } = makeRepoWithOrigin(t);
+  writeFileSync(path.join(repoDir, 'conflict.txt'), 'base line\n', 'utf8');
+  git(repoDir, ['add', 'conflict.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'main: base conflict file']);
+
+  git(repoDir, ['checkout', '-b', 'feature/user-wip']);
+  writeFileSync(path.join(repoDir, 'conflict.txt'), 'wip line\n', 'utf8');
+  git(repoDir, ['add', 'conflict.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'wip: conflict line']);
+
+  git(repoDir, ['checkout', '-b', 'feature/to-merge', 'main']);
+  writeFileSync(path.join(repoDir, 'other.txt'), 'other change\n', 'utf8');
+  git(repoDir, ['add', 'other.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'feat: other change']);
+
+  // Create a real MERGE_HEAD in main worktree (simulating user's own in-progress merge with clean tracked tree)
+  git(repoDir, ['checkout', 'main']);
+  const wipSha = git(repoDir, ['rev-parse', 'refs/heads/feature/user-wip']);
+  const gitDir = git(repoDir, ['rev-parse', '--git-dir']);
+  const mergeHeadPath = path.resolve(repoDir, gitDir, 'MERGE_HEAD');
+  writeFileSync(mergeHeadPath, `${wipSha}\n`, 'utf8');
+
+  const wtDir = path.join(path.dirname(repoDir), 'wt-preexisting-merge');
+  git(repoDir, ['worktree', 'add', wtDir, 'feature/to-merge']);
+
+  const res = await mergeBranchToBase({
+    root: wtDir,
+    sourceBranch: 'feature/to-merge',
+    baseBranch: 'main',
+    push: false,
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.merged, false);
+  assert.equal(res.pushed, false);
+  assert.match(res.error ?? '', /MERGE_HEAD/i);
+  assert.equal(existsSync(mergeHeadPath), true, 'pre-existing user MERGE_HEAD must NOT be aborted');
+});
+
+test('round-8 regressions: preflight blocks MERGE_HEAD before branch creation and aheadCount=0 push, and expectedSourceSha rejects drift', async t => {
+  // 1. Pre-existing MERGE_HEAD must block BEFORE re-pushing on aheadCount === 0
+  const { repoDir, originDir } = makeRepoWithOrigin(t);
+  writeFileSync(path.join(repoDir, 'unpushed.txt'), 'unpushed main\n', 'utf8');
+  git(repoDir, ['add', 'unpushed.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'main: unpushed']);
+  const originBefore = git(originDir, ['rev-parse', 'refs/heads/main']);
+  git(repoDir, ['checkout', '-b', 'feature/preflight-zero']);
+  const headSha = git(repoDir, ['rev-parse', 'refs/heads/feature/preflight-zero']);
+  const gitDir = git(repoDir, ['rev-parse', '--git-dir']);
+  const mergeHeadPath = path.resolve(repoDir, gitDir, 'MERGE_HEAD');
+  writeFileSync(mergeHeadPath, `${headSha}\n`, 'utf8');
+
+  const zeroRes = await mergeBranchToBase({
+    root: repoDir,
+    sourceBranch: 'feature/preflight-zero',
+    baseBranch: 'main',
+    push: true,
+  });
+  assert.equal(zeroRes.ok, false);
+  assert.equal(zeroRes.pushed, false);
+  assert.match(zeroRes.error ?? '', /MERGE_HEAD/i);
+  assert.equal(git(originDir, ['rev-parse', 'refs/heads/main']), originBefore, 'must NOT push origin/main while MERGE_HEAD exists');
+
+  // 2. Pre-existing MERGE_HEAD must block BEFORE creating missing local base branch via branch --track
+  git(repoDir, ['branch', '-D', 'main']);
+  const trackRes = await mergeBranchToBase({
+    root: repoDir,
+    sourceBranch: 'feature/preflight-zero',
+    baseBranch: 'main',
+    push: false,
+  });
+  assert.equal(trackRes.ok, false);
+  assert.match(trackRes.error ?? '', /MERGE_HEAD/i);
+  assert.throws(() => git(repoDir, ['rev-parse', '--verify', 'refs/heads/main']), 'must NOT create local main while MERGE_HEAD exists');
+
+  // 3. inspectMergeTargets reports exact sourceSha and mergeBranchToBase rejects mismatched expectedSourceSha
+  rmSync(mergeHeadPath, { force: true });
+  git(repoDir, ['branch', '--track', 'main', 'refs/remotes/origin/main']);
+  const inspected = await inspectMergeTargets({
+    root: repoDir,
+    sourceBranch: 'feature/preflight-zero',
+    baseBranch: 'main',
+  });
+  assert.equal(inspected.ok, true);
+  assert.equal(inspected.sourceSha, headSha);
+
+  const wrongSha = await mergeBranchToBase({
+    root: repoDir,
+    sourceBranch: 'feature/preflight-zero',
+    baseBranch: 'main',
+    push: false,
+    expectedSourceSha: '0'.repeat(40),
+  });
+  assert.equal(wrongSha.ok, false);
+  assert.match(wrongSha.error ?? '', /изменилась/i);
+
+  // 4. Round-9 Blocker 3: inspectMergeTargets fails closed when sourceBranch does not exist locally
+  const missingSource = await inspectMergeTargets({
+    root: repoDir,
+    sourceBranch: 'feature/does-not-exist',
+    baseBranch: 'main',
+  });
+  assert.equal(missingSource.ok, false);
+  assert.equal(missingSource.sourceSha, null);
 });

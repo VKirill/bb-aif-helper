@@ -2339,9 +2339,50 @@ test('inline AI Factory card offers 1-click Merge + Push to baseBranch on finali
       threadId: 'thr_test',
       sourceBranch: 'feature/redesign',
       baseBranch: 'main',
+      target: s.target!.path,
+      phase: s.phase,
+      fingerprint: s.fingerprint,
       push: true,
     });
     await slot.findByText(/слита в main \(1234567\) и отправлена на origin · текущая ветка теперь main/i);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test('inline AI Factory card surfaces pushError when alreadyUpToDate=true and re-push fails', async () => {
+  const s = snapshot({
+    phase: 'done',
+    worktree: {
+      hasUncommitted: false,
+      hasTrackedUncommitted: false,
+      branch: 'feature/repush-fail',
+      baseBranch: 'main',
+      aheadOfBase: 1,
+    },
+    checks: [],
+  });
+  s.target!.tasks = [{ id: '1', title: 'Done', done: true }];
+  s.actions = workflowActions(s);
+  const slot = renderSlot(app.messageDirectives[0], props, {
+    rpc: {
+      status: () => s,
+      delegation: () => delegView(),
+      mergeToBase: () => ({
+        ok: true,
+        merged: false,
+        pushed: false,
+        alreadyUpToDate: true,
+        sourceBranch: 'feature/repush-fail',
+        baseBranch: 'main',
+        mergeCommitSha: 'abcdef1234567',
+        pushError: 'non-fast-forward',
+        error: null,
+      }),
+    },
+  });
+  try {
+    const mergeBtn = await slot.findByRole('button', { name: 'Слить в main' });
+    fireEvent.click(mergeBtn);
+    await slot.findByText(/push не удался: non-fast-forward/i);
   } finally { slot.lifecycle.unmount(); }
 });
 

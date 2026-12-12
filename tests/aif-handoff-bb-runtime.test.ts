@@ -4154,8 +4154,20 @@ test("BbRuntimeAdapter self-heals synthetic env: and stale 404 environment IDs v
   const synced: Array<{ parentThreadId: string; environmentId: string }> = [];
   let childSeq = 0;
   let childEvents: ThreadEventRow[] = [];
+  let envPathForHeal = tmpRoot;
 
   const sdk: BbRuntimeSdk = {
+    environments: {
+      get: async ({ environmentId }) =>
+        ({
+          id: environmentId,
+          projectId: "proj_heal",
+          hostId: "host_1",
+          path: environmentId === "env_other_checkout" ? `${tmpRoot}-other` : envPathForHeal,
+          status: "ready",
+          lifecycle: { phase: "active" },
+        }) as any,
+    },
     providers: {
       list: async (args) => {
         const environmentId = args && "environmentId" in args ? args.environmentId : "";
@@ -4282,6 +4294,38 @@ test("BbRuntimeAdapter self-heals synthetic env: and stale 404 environment IDs v
   assert.deepEqual(listedEnvIds, ["env_deleted_old", "env_real_123"]);
   assert.deepEqual(spawnedEnvIds, ["env_real_123"]);
   assert.deepEqual(synced, [{ parentThreadId: "thr_parent_heal", environmentId: "env_real_123" }]);
+
+  // Case 3 (Round-12 B1): 404 heal must refuse an environment belonging to a different checkout (never spawn in env_other_checkout)
+  listedEnvIds.length = 0;
+  spawnedEnvIds.length = 0;
+  synced.length = 0;
+  currentEnvId = "env_deleted_old";
+  envPathForHeal = `${tmpRoot}-foreign`;
+  sdk.threads.get = async ({ threadId }) =>
+    makeThreadResponse({
+      id: threadId,
+      projectId: "proj_heal",
+      parentThreadId: threadId.startsWith("thr_child_heal_") ? "thr_parent_heal" : null,
+      environmentId: "env_other_checkout",
+      status: "idle",
+      runtime: threadRuntime("idle"),
+    });
+  await assert.rejects(
+    () =>
+      adapter.run({
+        runtimeId: "codex",
+        providerId: "codex",
+        transport: RuntimeTransport.SDK,
+        cwd: tmpRoot,
+        projectRoot: tmpRoot,
+        prompt: "plan cross-checkout",
+        workflowKind: "planner",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "task_heal_3" },
+      }),
+    /404|Environment not found|Failed to list BB providers/i,
+  );
+  assert.deepEqual(spawnedEnvIds, [], "cross-checkout 404 heal must never spawn into foreign env_other_checkout");
+  assert.deepEqual(synced, [], "cross-checkout 404 heal must never call syncTaskEnvironmentId");
 });
 
 test("threadBridge preserves real binding environmentId against synthetic drafts and heals synthetic env: on ensureIntake", async (t) => {

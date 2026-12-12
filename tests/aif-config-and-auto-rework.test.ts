@@ -11,6 +11,7 @@ import plugin from '../server.ts';
 import {
   applyAifConfigYamlPatch,
   DEFAULT_AIF_PROJECT_CONFIG,
+  isUntouchedDefaultAifConfigYaml,
   parseAifProjectConfig,
 } from '../aif-config.ts';
 import { readAifProjectConfigHost, writeAifProjectConfigHost } from '../host-aif-config.ts';
@@ -114,6 +115,46 @@ test('parseAifProjectConfig and applyAifConfigYamlPatch preserve comments and un
   assert.equal(reparsed.config.git.base_branch, 'main');
 });
 
+test('isUntouchedDefaultAifConfigYaml rejects invalid raw values that normalize to defaults', () => {
+  assert.equal(isUntouchedDefaultAifConfigYaml(''), true);
+  assert.equal(isUntouchedDefaultAifConfigYaml('git:\n  base_branch: main\n'), true);
+  assert.equal(isUntouchedDefaultAifConfigYaml('git:\n  base_branch: bad..branch\n'), false);
+  assert.equal(isUntouchedDefaultAifConfigYaml('git:\n  base_branch: develop\n'), false);
+  assert.equal(isUntouchedDefaultAifConfigYaml('workflow:\n  verify_mode: bogus\n'), false);
+});
+
+test('settings resolve valid YAML aliases and report invalid or excessive aliases', () => {
+  const valid = 'mode: &mode ultra\nworkflow:\n  plan_mode: *mode\n';
+  const parsed = parseAifProjectConfig(valid);
+  assert.equal(parsed.error, null);
+  assert.equal(parsed.config.workflow.plan_mode, 'ultra');
+  const patched = applyAifConfigYamlPatch(valid, { workflow: { fix_patch: false } });
+  assert.match(patched, /plan_mode: \*mode/);
+  assert.equal(parseAifProjectConfig(patched).config.workflow.plan_mode, 'ultra');
+
+  for (const invalid of ['workflow: *missing', `mode: &mode ultra\nrefs: [${Array(30).fill('*mode').join(', ')}]`]) {
+    const result = parseAifProjectConfig(invalid);
+    assert.match(result.error ?? '', /Некорректный YAML/);
+    assert.deepEqual(result.config, DEFAULT_AIF_PROJECT_CONFIG);
+    assert.throws(() => applyAifConfigYamlPatch(invalid, { git: { enabled: false } }));
+  }
+});
+
+test('host leaves config with a broken alias intact when settings are saved', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'aif-config-alias-'));
+  const configPath = path.join(tmp, '.ai-factory/config.yaml');
+  try {
+    mkdirSync(path.dirname(configPath));
+    const original = 'workflow: *missing\n';
+    writeFileSync(configPath, original);
+    assert.match((await readAifProjectConfigHost(tmp)).error ?? '', /Некорректный YAML/);
+    await assert.rejects(writeAifProjectConfigHost(tmp, { git: { enabled: false } }));
+    assert.equal(readFileSync(configPath, 'utf8'), original);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('readAifProjectConfigHost and writeAifProjectConfigHost detect git tracking vs gitignore and write atomically', async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'aif-config-host-'));
   try {
@@ -143,6 +184,37 @@ test('readAifProjectConfigHost and writeAifProjectConfigHost detect git tracking
     const trackedRead = await readAifProjectConfigHost(tmp);
     assert.equal(trackedRead.trackedInGit, true);
     assert.equal(trackedRead.gitIgnored, false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('writeAifProjectConfigHost with onlyIfUntouchedDefault refuses to overwrite external edit made after readAifProjectConfigHost', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'aif-config-toctou-'));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: tmp });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmp });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmp });
+    mkdirSync(path.join(tmp, '.ai-factory'), { recursive: true });
+    writeFileSync(path.join(tmp, '.ai-factory/config.yaml'), 'git:\n  base_branch: main\n', 'utf8');
+
+    const firstRead = await readAifProjectConfigHost(tmp);
+    assert.equal(firstRead.exists, true);
+    assert.equal(firstRead.trackedInGit, false);
+    assert.equal(firstRead.untouchedDefault, true);
+    assert.ok(firstRead.rawSha256);
+
+    // External user edit between read and auto-write
+    writeFileSync(path.join(tmp, '.ai-factory/config.yaml'), 'git:\n  base_branch: release\n', 'utf8');
+
+    const autoWrite = await writeAifProjectConfigHost(
+      tmp,
+      { git: { base_branch: 'develop' } },
+      { onlyIfUntouchedDefault: true, expectedRawSha256: firstRead.rawSha256 },
+    );
+    assert.equal(autoWrite.skippedProtected, true);
+    assert.equal(autoWrite.config.git.base_branch, 'release');
+    assert.match(readFileSync(path.join(tmp, '.ai-factory/config.yaml'), 'utf8'), /base_branch:\s*release/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

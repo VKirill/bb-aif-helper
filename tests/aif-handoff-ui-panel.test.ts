@@ -2236,4 +2236,82 @@ test('HandoffRunCard offers 1-click Merge + Push to baseBranch on done and verif
       noAheadSlot.lifecycle.unmount();
     }
   }
+
+  // Verified runs with commit in progress (`pending` or `running`) must hide the merge button and never invoke mergeToBase
+  for (const commitStatus of ['pending', 'running'] as const) {
+    const verifiedMergeCalls: any[] = [];
+    const committingRun = makeRun({
+      status: 'verified',
+      branchName: 'feature/redesign',
+      baseBranch: 'main',
+      aheadOfBase: 2,
+      summary: 'Идёт сохранение коммита.',
+      commit: { status: commitStatus, sha: null, error: null, defaultOnApprove: true },
+    });
+    const committingSlot = renderPanelSlot(runBanner, {}, {
+      pluginId: 'aif-chat',
+      composer: { scope: threadScope(`thr_merge_hoff_${commitStatus}`) },
+      rpc: baseComposerRpc(() => committingRun, () => makeMode({ mode: 'active' }), {
+        mergeToBase: (input: any) => {
+          verifiedMergeCalls.push(input);
+          return {
+            ok: true,
+            merged: true,
+            pushed: true,
+            sourceBranch: 'feature/redesign',
+            baseBranch: 'main',
+            mergeCommitSha: 'abcdef1',
+            pushError: null,
+            error: null,
+          };
+        },
+      }),
+    });
+    try {
+      await committingSlot.findByText(/Создаётся коммит…/);
+      assert.equal(
+        committingSlot.queryByRole('button', { name: 'Слить в main' }),
+        null,
+        `merge button must be hidden for verified + ${commitStatus}`,
+      );
+      assert.equal(verifiedMergeCalls.length, 0);
+      assertAllRpcCallsClean(committingSlot);
+    } finally {
+      committingSlot.lifecycle.unmount();
+    }
+  }
+
+  // When alreadyUpToDate=true and pushError is non-empty, HandoffRunCard must display the push error instead of success
+  const repushFailRun = makeRun({
+    status: 'verified',
+    branchName: 'feature/repush-fail',
+    baseBranch: 'main',
+    aheadOfBase: 1,
+    summary: 'Готово к слиянию.',
+  });
+  const repushSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_merge_hoff_repush_fail') },
+    rpc: baseComposerRpc(() => repushFailRun, () => makeMode({ mode: 'active' }), {
+      mergeToBase: () => ({
+        ok: true,
+        merged: false,
+        pushed: false,
+        alreadyUpToDate: true,
+        sourceBranch: 'feature/repush-fail',
+        baseBranch: 'main',
+        mergeCommitSha: 'abcdef1',
+        pushError: 'non-fast-forward',
+        error: null,
+      }),
+    }),
+  });
+  try {
+    const mergeBtn = await repushSlot.findByRole('button', { name: 'Слить в main' });
+    fireEvent.click(mergeBtn);
+    await repushSlot.findByText(/push не удался: non-fast-forward/i);
+    assertAllRpcCallsClean(repushSlot);
+  } finally {
+    repushSlot.lifecycle.unmount();
+  }
 });
