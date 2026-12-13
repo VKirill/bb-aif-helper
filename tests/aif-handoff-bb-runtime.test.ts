@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
+import { eq } from "drizzle-orm";
 import {
   createFakePluginHost,
   makeQueueEntry,
@@ -11,6 +12,7 @@ import {
 } from "@get-bb/plugin-sdk/testing";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
 import { COORDINATOR_ID } from "../lib/handoff-core/agent/coordinator.ts";
+import { setActiveStageAbortController } from "../lib/handoff-core/agent/stageAbort.ts";
 import { createProject, findTaskById } from "../lib/handoff-core/data/index.ts";
 import { bootstrapRuntimeRegistry } from "../lib/handoff-core/runtime/bootstrap.ts";
 import { RuntimeExecutionError } from "../lib/handoff-core/runtime/errors.ts";
@@ -29,6 +31,7 @@ import {
   getRuntimeCallById,
   listThreadIntakesByParent,
   reduceCallEvents,
+  updateRuntimeCall,
   type ThreadEventRow,
 } from "../lib/handoff-core/seam/call-journal.ts";
 import {
@@ -36,7 +39,7 @@ import {
   type ChildArchiverSdk,
 } from "../lib/handoff-core/seam/child-archiver.ts";
 import { startHandoffCore } from "../lib/handoff-core/seam/engine.ts";
-import { resetHandoffEnv } from "../lib/handoff-core/seam/env-source.ts";
+import { configureHandoffEnv, resetHandoffEnv } from "../lib/handoff-core/seam/env-source.ts";
 import { setHandoffHostClient } from "../lib/handoff-core/seam/host-client.ts";
 import { hwaHandlers } from "../lib/handoff-core/seam/host-handlers.ts";
 import { setHandoffLogSink } from "../lib/handoff-core/seam/log-sink.ts";
@@ -45,7 +48,8 @@ import {
   createHandoffThreadBridge,
   type ThreadBridgeSdk,
 } from "../lib/handoff-core/seam/thread-bridge.ts";
-import { unbindDb } from "../lib/handoff-core/shared/db.ts";
+import { getDb, unbindDb } from "../lib/handoff-core/shared/db.ts";
+import { tasks } from "../lib/handoff-core/shared/schema.ts";
 
 const UPSTREAM_SHA = "ef2170dc22ed2b1714ea92132094e80b81b8d0a4";
 
@@ -2467,4 +2471,227 @@ test("formatHandoffChildTitle uses HOFF prefix, artifacts language (ru/en), iter
     formatHandoffChildTitle({ workflowKind: "implementer", iteration: 1, model: null, artifactsLanguage: "ru" }),
     "HOFF · Код",
   );
+});
+
+test("reconcileNow fences task barrier against newer stageAttemptId across delayed events.list", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  const bootstrapEvents = new Map<string, ThreadEventRow[]>();
+  const bootstrapSdk: ThreadBridgeSdk = {
+    threads: {
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          environmentId: "env_1",
+          status: "idle",
+          runtime: { displayStatus: "idle" },
+        }),
+      list: async () => [],
+      stop: async () => ({ ok: true as const }),
+      events: {
+        list: async ({ threadId, afterSeq, order, limit, types }) =>
+          queryMockEvents(bootstrapEvents.get(threadId) ?? [], { afterSeq, order, limit, types }),
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const bootstrapBridge = createHandoffThreadBridge({ sqlite, sdk: bootstrapSdk });
+  await bootstrapBridge.enable({
+    threadId: "thr_parent_fence",
+    projectId: "bb_proj_1",
+    environmentId: "env_1",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: false,
+  });
+  bootstrapEvents.set("thr_parent_fence", [
+    evRequested("thr_parent_fence", 1, {
+      requestId: "req_fence_1",
+      initiator: "user",
+      senderThreadId: null,
+      text: "Task for attempt fencing",
+    }),
+    evAccepted("thr_parent_fence", 2, "req_fence_1", "turn_fence_1"),
+  ]);
+  const intake = await bootstrapBridge.ensureIntake("thr_parent_fence");
+  assert.ok(intake.taskId);
+
+  // Stage attempt A is initially running with a live local abort controller
+  getDb()
+    .update(tasks)
+    .set({
+      lockedBy: COORDINATOR_ID,
+      lockedUntil: new Date(Date.now() + 60_000).toISOString(),
+      stageAttemptId: "attempt_A",
+    })
+    .where(eq(tasks.id, intake.taskId))
+    .run();
+
+  createRuntimeCall(sqlite, {
+    callId: "call_attempt_A",
+    taskId: intake.taskId,
+    stageAttemptId: "attempt_A",
+    workflowKind: "planner",
+    logicalSlot: "planner",
+    iteration: 1,
+    bbThreadId: "thr_child_attempt_A",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "aifh_fence_A",
+    state: "running",
+  });
+
+  setActiveStageAbortController(intake.taskId, new AbortController());
+  t.after(() => {
+    setActiveStageAbortController(intake.taskId!, null);
+  });
+
+  let releaseEventsList!: () => void;
+  const eventsListEntered = new Promise<void>((resolve) => {
+    releaseEventsList = resolve;
+  });
+  let continueEventsList!: () => void;
+  const eventsListGate = new Promise<void>((resolve) => {
+    continueEventsList = resolve;
+  });
+
+  const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => {
+        throw new Error("unexpected spawn");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      archive: async () => ({ archivedCount: 0, threadIds: [] } as never),
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_fence",
+          environmentId: "env_1",
+          status: "active",
+          runtime: { displayStatus: "active" },
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => ({ ok: true as const }),
+      events: {
+        list: async ({ threadId }) => {
+          if (threadId === "thr_child_attempt_A") {
+            releaseEventsList();
+            await eventsListGate;
+          }
+          return [];
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk,
+    autoStart: false,
+    pollIntervalMs: 10,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  const reconcilePromise = engine.reconcileNow();
+  await eventsListEntered;
+
+  // Simulate concurrent pollAndProcess finishing attempt A and claiming attempt B
+  updateRuntimeCall(sqlite, "call_attempt_A", {
+    state: "completed",
+    resultText: "Attempt A done",
+    now: new Date().toISOString(),
+  });
+  getDb()
+    .update(tasks)
+    .set({
+      lockedBy: COORDINATOR_ID,
+      lockedUntil: new Date(Date.now() + 60_000).toISOString(),
+      stageAttemptId: "attempt_B",
+    })
+    .where(eq(tasks.id, intake.taskId))
+    .run();
+
+  continueEventsList();
+  const summary = await reconcilePromise;
+
+  assert.equal(summary.heldBarriers, 0);
+  const taskAfter = findTaskById(intake.taskId)!;
+  assert.equal(taskAfter.stageAttemptId, "attempt_B");
+  assert.equal(getRuntimeCallById(sqlite, "call_attempt_A")?.state, "completed");
+});
+
+test("pollOnce does not deadlock when AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED is false", async (t) => {
+  const { sqlite } = setupTestEnv(t);
+  configureHandoffEnv({ AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED: false });
+  t.after(() => {
+    resetHandoffEnv();
+  });
+
+  const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => {
+        throw new Error("unexpected spawn");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      archive: async () => ({ archivedCount: 0, threadIds: [] } as never),
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          environmentId: "env_1",
+          status: "idle",
+          runtime: { displayStatus: "idle" },
+        }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      stop: async () => ({ ok: true as const }),
+      events: { list: async () => [] },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk,
+    autoStart: false,
+    pollIntervalMs: 10,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  const withTimeout = <T>(p: Promise<T>, label: string): Promise<T> =>
+    Promise.race([
+      p,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`${label} timed out (possible deadlock)`)), 2000),
+      ),
+    ]);
+
+  const pollSummary = await withTimeout(engine.pollOnce(), "pollOnce");
+  assert.equal(pollSummary.checked, 0);
+
+  const reconcileSummary = await withTimeout(engine.reconcileNow(), "reconcileNow");
+  assert.equal(reconcileSummary.checked, 0);
 });
