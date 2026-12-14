@@ -4,7 +4,7 @@ import * as sdkAppNamespace from '@get-bb/plugin-sdk/app';
 import { definePluginApp, useRpc, experimental_useRpcQuery, experimental_useEnvironment, experimental_InfoSection as InfoSection, Markdown, experimental_FileLink as FileLink, useComposer, useBbNavigate, experimental_useAppPanel, experimental_ProviderIcon as ProviderIcon, experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerValue as PickerValue, type PluginMessageDirectiveProps, type ExperimentalThreadContextCardProps, type ExperimentalThreadContextSegmentInput, type ExperimentalThreadContextSegmentProps, type ExperimentalThreadRowMetadataProps, type ExperimentalThreadTabProps, type ExperimentalCodeFenceRendererProps, type PluginComposerApi, type PluginNewThreadPanelProps } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type ChipScoringInput, type ChipScoringView, type DelegationView, type HandoffDraft, type WorkflowModeView } from './contract.ts';
 import type { AifProjectConfigData, AifProjectConfigPatch, AifProjectConfigView } from './aif-config.ts';
-import { CHECKER_ROLES, cleanRpcObject, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type HandoffBlockInfo, type HandoffLinkedRunView, type HandoffRunView, type HandoffUiStatus, type HandoffWorkerChip, type SidebarThreadStatusBadge, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
+import { CHECKER_ROLES, cleanRpcObject, phaseSchema, cardIdSchema, RESEARCH_TASK_MAX_LENGTH, type CheckerRole, type DelegationChoice, type DelegationRole, type HandoffBlockInfo, type HandoffCheckoutBlocker, type HandoffCheckoutReleaseResult, type HandoffLinkedRunView, type HandoffRunView, type HandoffUiStatus, type HandoffWorkerChip, type SidebarThreadStatusBadge, type Snapshot, type Phase, type Action, type ReadinessStep, type Suggestions } from './model.ts';
 import { canRegisterThreadRowMetadata, extractEnvironmentStatusMeta, hasThreadRowMetadataRuntime, resolveWideBlockComponent, selectSidebarThreadIds, type WideBlockComponent } from './lib/bb-sdk-compat.ts';
 import {
   buildCompactCompletedPreview,
@@ -16,7 +16,7 @@ import {
   resolveWorkerModelDisplay,
 } from './lib/handoff-timeline.ts';
 import { GIT_SETTING_KEYS, HANDOFF_ROLE_KEYS, describeModelSelection, profileSchema, roleHelp, roleNames, type HandoffProfile, type HandoffRoleKey, type HandoffSelection, type HandoffSettings, type ProviderDisplayCatalog, type Research, type Scope } from './handoff-settings.ts';
-import { handoffBlockGuidance, handoffGrillingGuidance, type HandoffRecoveryAction } from './handoff-recovery-view.ts';
+import { checkoutBlockerStatusLabel, handoffBlockGuidance, handoffGrillingGuidance, type HandoffRecoveryAction } from './handoff-recovery-view.ts';
 import { readinessComplete, readinessCoreComplete, nextReadinessStep, readinessHelp, type SkippableStepId } from './readiness.ts';
 import { parseReplyGate } from './gate.ts';
 import { checkHelp, rowActions, toolHelp } from './check-actions.ts';
@@ -553,6 +553,127 @@ const PLAN_LOCKED_ACTION_IDS = new Set([
   'basic-commit',
 ]);
 
+function formatCheckoutBlockerTime(iso: string): string | null {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  try {
+    return new Date(ms).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return null;
+  }
+}
+
+function HandoffCheckoutBlockerBanner({ threadId, blockers, compact = false, onReleased }: {
+  threadId: string;
+  blockers: readonly HandoffCheckoutBlocker[];
+  compact?: boolean;
+  onReleased?: (result: HandoffCheckoutReleaseResult) => void | Promise<void>;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
+  const lock = useActionLock();
+  const [confirmTaskId, setConfirmTaskId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
+  useEffect(() => { setConfirmTaskId(null); setFeedback(null); }, [threadId]);
+  useEffect(() => {
+    if (confirmTaskId && !blockers.some(b => b.taskId === confirmTaskId)) setConfirmTaskId(null);
+  }, [blockers, confirmTaskId]);
+  if (blockers.length === 0) return null;
+  const title = blockers.length > 1
+    ? `Рабочая папка занята запусками Handoff (${blockers.length})`
+    : 'Рабочая папка занята запуском Handoff';
+  async function releaseBlocker(blocker: HandoffCheckoutBlocker) {
+    await lock.runLocked(`release:${blocker.taskId}`, async () => {
+      setFeedback(null);
+      try {
+        const res = await rpc.call('handoffReleaseCheckoutLock', cleanRpcObject({
+          threadId,
+          taskId: blocker.taskId,
+          expectedParentThreadId: blocker.parentThreadId,
+          expectedRevision: blocker.revision,
+        }));
+        setConfirmTaskId(null);
+        const outcomeText = res.outcome === 'released'
+          ? 'Готово: замок освобождён, папка свободна.'
+          : res.outcome === 'stopping'
+            ? 'Остановка запущена: дождитесь завершения фоновых шагов.'
+            : res.outcome === 'already_clear'
+              ? 'Папка уже свободна.'
+              : 'Папка всё ещё занята фоновой работой.';
+        setFeedback({ tone: res.outcome === 'still_blocked' ? 'error' : 'info', text: res.message ? `${outcomeText} ${res.message}` : outcomeText });
+        await onReleased?.(res);
+      } catch (e) {
+        setFeedback({ tone: 'error', text: e instanceof Error ? e.message : String(e) });
+      }
+    });
+  }
+  return (
+    <div
+      role="alert"
+      aria-live="polite"
+      aria-label={title}
+      className={compact
+        ? 'flex min-w-0 flex-col gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/8 px-2 py-1.5 text-xs text-foreground'
+        : 'flex min-w-0 flex-col gap-2 rounded-lg border border-amber-500/35 bg-amber-500/8 px-2.5 py-2 text-xs text-foreground'}
+    >
+      <span className="inline-flex min-w-0 items-center gap-1.5">
+        <StatusDot tone="live" />
+        <strong className="min-w-0 break-words text-xs font-semibold">{title}</strong>
+      </span>
+      <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+        {blockers.map(blocker => {
+          const displayTitle = blocker.title?.trim() ? blocker.title.trim() : `Задача ${blocker.taskId.slice(0, 8)}`;
+          const statusLabel = checkoutBlockerStatusLabel(blocker);
+          const timeLabel = formatCheckoutBlockerTime(blocker.updatedAt);
+          const showOpenChat = Boolean(blocker.parentThreadId) && blocker.parentState !== 'deleted';
+          const confirming = confirmTaskId === blocker.taskId;
+          return (
+            <li key={blocker.taskId} className="flex min-w-0 flex-col gap-1.5 rounded-md border border-amber-500/25 bg-background/60 px-2 py-1.5">
+              <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                <span className="min-w-0 break-words font-medium text-foreground">{displayTitle}</span>
+                <span className="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400">{statusLabel}</span>
+                {timeLabel && <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">{timeLabel}</span>}
+              </span>
+              <span className="flex flex-wrap items-center gap-1.5">
+                {showOpenChat && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 shrink-0 px-2 text-xs"
+                    onClick={() => navigate.toThread(blocker.parentThreadId!, { split: true })}
+                  >
+                    <Icon name="ExternalLink" className="size-3.5 shrink-0" aria-hidden="true" />
+                    Открыть чат
+                  </Button>
+                )}
+                {blocker.canRelease && !confirming && (
+                  <Button type="button" size="sm" variant="outline" disabled={lock.busy} onClick={() => setConfirmTaskId(blocker.taskId)}>
+                    Остановить и освободить
+                  </Button>
+                )}
+                {blocker.canRelease && confirming && (
+                  <>
+                    <Button type="button" size="sm" variant="destructive" disabled={lock.busy} onClick={() => void releaseBlocker(blocker)}>
+                      {lock.activeActionId === `release:${blocker.taskId}` ? 'Останавливаю…' : 'Подтвердить остановку'}
+                    </Button>
+                    <Button type="button" size="sm" variant="ghost" disabled={lock.busy} onClick={() => setConfirmTaskId(null)}>
+                      Отмена
+                    </Button>
+                  </>
+                )}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+      {feedback && (feedback.tone === 'error'
+        ? <Callout tone="error" role="alert">{feedback.text}</Callout>
+        : <Callout tone="info" role="status">{feedback.text}</Callout>)}
+    </div>
+  );
+}
+
 function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFile, compact = false, onOpenDetails, delegation = false, environmentId = null, inline = false, listenBannerForm = false, headerBanner = null }: {
   threadId: string; initialTarget?: string; phase?: Phase; openFile?: ((path: string) => boolean) | null; compact?: boolean; onOpenDetails?: () => void; delegation?: boolean; environmentId?: string | null; inline?: boolean; listenBannerForm?: boolean; headerBanner?: ReactNode;
 }) {
@@ -616,6 +737,13 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     input: { threadId },
     enabled: delegation && view === 'settings' && !!threadId,
   });
+  const checkoutBlockersQuery = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: 'handoffCheckoutBlockers',
+    input: cleanRpcObject({ threadId }),
+    enabled: !!threadId,
+  });
+  const checkoutBlockers = checkoutBlockersQuery.data?.blockers ?? [];
   const activeMode: WorkflowMode = workflowModeQuery.data?.mode ?? 'off';
   // A failed read must not leave stale, still-clickable actions on screen.
   const [readFailed, setReadFailed] = useState('');
@@ -805,6 +933,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       navigate.toThread(res.threadId);
     } catch (e) {
       if (mounted.current) setError(e instanceof Error ? e.message : String(e));
+      void checkoutBlockersQuery.refetch();
     } finally {
       if (mounted.current) setLaunchingHandoff(false);
     }
@@ -1349,6 +1478,14 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
             <p className="m-0 text-xs text-muted-foreground">{snapshot.chatPlan.accepted ? 'Выполнение плана запрошено' : 'План предложен · ожидает запуска'} · сообщение #{snapshot.chatPlan.seq}. Прогресс задач и результаты проверок не подтверждены.</p>
           </div>}
           {planElsewhereBanner}
+          {checkoutBlockers.length > 0 && (
+            <HandoffCheckoutBlockerBanner
+              threadId={threadId}
+              blockers={checkoutBlockers}
+              compact={compact}
+              onReleased={async () => { await Promise.all([checkoutBlockersQuery.refetch(), query.refetch()]); }}
+            />
+          )}
           {renderActions(nextActions, <>{mergeToBaseButton}{handoffLaunchButton}</>)}
           {evolveBanner && <div role="group" aria-label="Обучение навыков">{evolveBanner}</div>}
           {newResearch && <div role="group" aria-label="Новая задача">{renderActions([researchAction!])}</div>}
@@ -1438,6 +1575,14 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
               </div>
             )}
             {planElsewhereBanner}
+            {checkoutBlockers.length > 0 && (
+              <HandoffCheckoutBlockerBanner
+                threadId={threadId}
+                blockers={checkoutBlockers}
+                compact
+                onReleased={async () => { await Promise.all([checkoutBlockersQuery.refetch(), query.refetch()]); }}
+              />
+            )}
             {(snapshot.target || inlineVisibleNext.length > 0 || mergeToBaseButton || handoffLaunchButton || hasOverflowItems) && (
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
@@ -2962,6 +3107,14 @@ function AifProjectConfigSection({
   });
   const [baseBranchDraft, setBaseBranchDraft] = useState<string | null>(null);
   const [branchPrefixDraft, setBranchPrefixDraft] = useState<string | null>(null);
+  const activeHandoffLockForBlockers = Boolean(query.data?.activeHandoffLock ?? written?.activeHandoffLock);
+  const checkoutBlockersQuery = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: 'handoffCheckoutBlockers',
+    input: cleanRpcObject({ threadId: threadId ?? '' }),
+    enabled: !!threadId && activeHandoffLockForBlockers,
+  });
+  const checkoutBlockers = checkoutBlockersQuery.data?.blockers ?? [];
 
   useEffect(() => {
     setWritten(null);
@@ -3031,9 +3184,19 @@ function AifProjectConfigSection({
           </p>
         )}
         {data.activeHandoffLock && (
-          <Callout tone="info" role="status">
-            Пока идёт цикл Handoff, правка `.ai-factory/config.yaml` заблокирована, чтобы не создавать незакоммиченные изменения.
-          </Callout>
+          <>
+            <Callout tone="info" role="status">
+              Пока идёт цикл Handoff, правка `.ai-factory/config.yaml` заблокирована, чтобы не создавать незакоммиченные изменения.
+            </Callout>
+            {threadId && checkoutBlockers.length > 0 && (
+              <HandoffCheckoutBlockerBanner
+                threadId={threadId}
+                blockers={checkoutBlockers}
+                compact
+                onReleased={async () => { await Promise.all([query.refetch(), checkoutBlockersQuery.refetch()]); }}
+              />
+            )}
+          </>
         )}
         {data.error && <Callout tone="error" role="alert">{data.error}</Callout>}
         {error && <Callout tone="error" role="alert">{error}</Callout>}
@@ -5643,6 +5806,15 @@ function HandoffRunCard() {
     input: cleanRpcObject({ threadId, scope: 'task' as const }),
     enabled: !!threadId && run?.status === 'blocked_external' && Boolean(run.block?.canSwitchModel),
   });
+  const shouldProbeCheckoutBlockers = !run && !!threadId && (mode?.mode === 'error' || (mode?.mode === 'off' && Boolean(mode.reason)));
+  const checkoutBlockersQuery = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: 'handoffCheckoutBlockers',
+    input: cleanRpcObject({ threadId }),
+    enabled: shouldProbeCheckoutBlockers,
+  });
+  const liveCheckoutBlockers = checkoutBlockersQuery.data?.blockers;
+  const mergedCheckoutBlockers = liveCheckoutBlockers && liveCheckoutBlockers.length > 0 ? liveCheckoutBlockers : (mode?.checkoutBlockers ?? []);
 
   useEffect(() => {
     setExpandedOverride(null);
@@ -5776,7 +5948,45 @@ function HandoffRunCard() {
     );
   }
   if (mode?.mode === 'off' && mode.reason && !run) {
+    if (mergedCheckoutBlockers.length > 0) {
+      return (
+        <div className="flex min-w-0 flex-col gap-2">
+          <Callout tone="error" role="alert">{mode.reason}</Callout>
+          <HandoffCheckoutBlockerBanner
+            threadId={threadId}
+            blockers={mergedCheckoutBlockers}
+            compact={compact}
+            onReleased={async () => { await Promise.all([modeQuery.refetch(), statusQuery.refetch(), checkoutBlockersQuery.refetch()]); }}
+          />
+        </div>
+      );
+    }
     return <Callout tone="error" role="alert">{mode.reason}</Callout>;
+  }
+  if (mode?.mode === 'error' && !run) {
+    if (mergedCheckoutBlockers.length > 0) {
+      return (
+        <div className="flex min-w-0 flex-col gap-2">
+          {mode.reason && <Callout tone="error" role="alert">{mode.reason}</Callout>}
+          <HandoffCheckoutBlockerBanner
+            threadId={threadId}
+            blockers={mergedCheckoutBlockers}
+            compact={compact}
+            onReleased={async () => { await Promise.all([modeQuery.refetch(), statusQuery.refetch(), checkoutBlockersQuery.refetch()]); }}
+          />
+        </div>
+      );
+    }
+    return (
+      <Callout tone="error" role="alert">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span>{mode.reason || 'Ошибка Handoff'}</span>
+          <Button type="button" size="sm" variant="outline" onClick={() => void Promise.all([statusQuery.refetch(), modeQuery.refetch(), checkoutBlockersQuery.refetch()])}>
+            Повторить
+          </Button>
+        </div>
+      </Callout>
+    );
   }
   if (!run && (!mode || mode.mode === 'off' || mode.mode === 'stopped')) {
     return queryError ? (
