@@ -8,7 +8,7 @@ import { CHECKER_ROLES, DELEGATION_ROLES, checkerToggleSchema, delegationDefault
 import { normalizeWorkspaceDir, sameWorkspaceDir } from './workspace-path.ts';
 import { childModel, type ChildModel } from './child-model.ts';
 import type { CheckerRole, CheckerToggle, DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from './delegation.ts';
-import { PLUGIN_SKILLS, cleanRpcObject, gateResultSchema, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, type CardRequest, type ChipScoringState, type HandoffRunView, type Snapshot, type Phase, type Suggestions } from './model.ts';
+import { PLUGIN_SKILLS, cleanRpcObject, gateResultSchema, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, type CardRequest, type ChipScoringState, type HandoffCheckoutBlocker, type HandoffCheckoutBlockerParentState, type HandoffCheckoutReleaseResult, type HandoffRunView, type Snapshot, type Phase, type Suggestions } from './model.ts';
 import { actionPrompt, workflowActions, commitNavigationDeferred } from './workflow.ts';
 import { applyRan, applySkipped, RUN_CONFIRMED_STEPS } from './readiness.ts';
 import { analyzeReply, contextCandidates, nextStepItems, withTopic, rulesSyncCommand } from './suggestions.ts';
@@ -58,6 +58,7 @@ import {
   claimManualReviewAutoRework,
   clearActivePlanWorker,
   clearManualReviewAutoReworkSchedule,
+  clearOrphanedCommitStatusForTask,
   clearPausedTaskRoleOverridesForProject,
   clearPendingDelegationSyncRoleCas,
   clearPendingDelegationSyncRoles,
@@ -69,7 +70,9 @@ import {
   getOriginThreadIdForHandoff,
   getOriginThreadIdForTask,
   hasActiveHandoffRunOnCheckout,
+  listActiveHandoffRunsOnCheckout,
   listActiveHandoffPlansOnCheckout,
+  listAllActiveHandoffRuns,
   listActivePlanWorkersOnCheckout,
   listDueManualReviewAutoReworks,
   listManualReviewWaitingTasks,
@@ -87,12 +90,13 @@ import {
   syncManualReviewAutoReworkTimer,
   upsertPendingDelegationSync,
   writeStoredProfile,
+  type ActiveCheckoutHandoffRun,
   type PendingDelegationPayload,
   type SubWorkerThreadInfo,
   type RecoveryFixRow,
 } from './handoff-server-bridge.ts';
 import { ensureAutoQueueTaskCommit } from './lib/handoff-core/agent/autoQueueCommit.ts';
-import { setActiveStageAbortController } from './lib/handoff-core/agent/stageAbort.ts';
+import { getActiveStageAbortController, setActiveStageAbortController } from './lib/handoff-core/agent/stageAbort.ts';
 import {
   clearTaskActiveRuntimeSelection,
   clearTaskRuntimeLimitSnapshot,
@@ -103,6 +107,7 @@ import {
   updateTaskStatus as updateHandoffTaskStatus,
 } from './lib/handoff-core/data/index.ts';
 import { applyTaskAction } from './lib/handoff-core/data/taskTransitions.ts';
+import { formatCheckoutBusyError } from './handoff-recovery-view.ts';
 import { clearProjectConfigCache } from './lib/handoff-core/seam/host-config.ts';
 import { getProjectBinding } from './lib/handoff-core/seam/bindings.ts';
 import { listCallsForTask } from './lib/handoff-core/seam/call-journal.ts';
@@ -3916,6 +3921,11 @@ export default async function plugin(bb: BbPluginApi) {
       serial(aifConfigLockKey(lockHostId, lockRootPath), fn),
     hasActiveCheckoutRun: (lockHostId, lockRootPath, excludeTaskId) =>
       hasActiveHandoffRunOnCheckout(db, lockHostId, lockRootPath, excludeTaskId),
+    describeCheckoutBusyMessage: (lockHostId, lockRootPath, excludeTaskId, ctx) => {
+      const blockers = listActiveHandoffRunsOnCheckout(db, lockHostId, lockRootPath, excludeTaskId)
+        .map((run) => toCheckoutBlockerDto(run, 'live'));
+      return blockers.length > 0 ? formatCheckoutBusyError(blockers, ctx ?? undefined) : null;
+    },
     confirmExtraTaskWorkStopped: async (taskId) => {
       const runningFixes = db
         .prepare("SELECT * FROM aifh_recovery_fixes WHERE task_id = ? AND state IN ('running', 'stopping')")
@@ -4361,6 +4371,12 @@ export default async function plugin(bb: BbPluginApi) {
     const bundle = await readHandoffSettingsBundle({ threadId, scope: 'task' }).catch(() => null);
     assertBridgeGenerationUnchanged();
     const effective = bundle?.effective ?? resolveEffectiveSettings({});
+    if (environment.path) {
+      await probeAndEnrichCheckoutBlockers(environment.hostId, environment.path, { autoStopGhosts: true }).catch((err) => {
+        bb.log.warn(`aif-chat: checkout blocker probe failed before enableHandoff threadId=${threadId}: ${err instanceof Error ? err.message : String(err)}`);
+      });
+      assertBridgeGenerationUnchanged();
+    }
     await serialMany(collectHandoffEnableLockKeys(threadId, environment.hostId, environment.path!), () =>
       handoffCore.threadBridge.enable({
         threadId,
@@ -4380,6 +4396,206 @@ export default async function plugin(bb: BbPluginApi) {
     return { thread, environment };
   }
 
+  const parentHandoffStopInFlight = new Map<string, Promise<void>>();
+
+  async function stopParentHandoffForArchivedOrDeletedThread(threadId: string, trigger: 'archived' | 'deleted'): Promise<void> {
+    if (!threadId) return;
+    const inFlight = parentHandoffStopInFlight.get(threadId);
+    if (inFlight) {
+      await inFlight.catch(() => undefined);
+      return;
+    }
+    const run = (async () => {
+      const bridge = handoffCore.threadBridge.findExactBridgeByParentThreadId(threadId);
+      if (!bridge || bridge.state === 'off' || bridge.state === 'stopped') {
+        if (bridge?.taskId) {
+          bb.log.debug(`aif-chat: parent Handoff already ${bridge.state}; no auto-stop threadId=${threadId} taskId=${bridge.taskId}`);
+        }
+        return;
+      }
+      bb.log.info(`aif-chat: auto-stopping parent Handoff on thread.${trigger} threadId=${threadId} taskId=${bridge.taskId ?? 'none'} state=${bridge.state}`);
+      const stoppedBridge = await handoffCore.threadBridge.stop(threadId);
+      if (stoppedBridge.taskId) {
+        clearManualReviewAutoReworkSchedule(db, stoppedBridge.taskId);
+      }
+      const originThreadId = getOriginThreadIdForHandoff(db, threadId);
+      bb.rpc.experimental_invalidate([
+        threadTag(threadId),
+        ...(originThreadId && originThreadId !== threadId ? [threadTag(originThreadId)] : []),
+      ]);
+      if (stoppedBridge.hostId && stoppedBridge.rootPath) {
+        try {
+          const caseInsensitive = await resolveHostCaseInsensitive(stoppedBridge.hostId).catch(() => undefined);
+          invalidateCheckoutWatchers(stoppedBridge.hostId, normalizeWorkspaceDir(stoppedBridge.rootPath, caseInsensitive));
+        } catch {
+        }
+        void flushPendingDelegationSyncForCheckout(stoppedBridge.hostId, stoppedBridge.rootPath).catch(() => undefined);
+      }
+    })();
+    parentHandoffStopInFlight.set(threadId, run);
+    try {
+      await run;
+    } finally {
+      if (parentHandoffStopInFlight.get(threadId) === run) parentHandoffStopInFlight.delete(threadId);
+    }
+  }
+
+  async function probeParentThreadState(parentThreadId: string | null): Promise<HandoffCheckoutBlockerParentState> {
+    if (!parentThreadId) return 'unknown';
+    try {
+      const thread = await bb.sdk.threads.get({ threadId: parentThreadId });
+      const rec = thread as { archivedAt?: number | null; deletedAt?: number | null };
+      if (rec.deletedAt != null) return 'deleted';
+      if (rec.archivedAt != null) return 'archived';
+      return 'live';
+    } catch (err) {
+      const details = readSdkErrorDetails(err);
+      const haystack = `${details.code ?? ''} ${details.message ?? ''}`.toLowerCase();
+      if (details.httpStatus === 404 || haystack.includes('not found') || haystack.includes('thread_not_found')) {
+        return 'deleted';
+      }
+      bb.log.warn(`aif-chat: parent thread probe failed; keeping checkout lock parentThreadId=${parentThreadId} status=${details.httpStatus ?? 'unknown'} error=${details.message.slice(0, 200)}`);
+      return 'unknown';
+    }
+  }
+
+  function toCheckoutBlockerDto(run: ActiveCheckoutHandoffRun, parentState: HandoffCheckoutBlockerParentState): HandoffCheckoutBlocker {
+    let canRelease = false;
+    try {
+      const owner = handoffCore.threadBridge.findExactActiveTaskOwner(run.taskId);
+      if (run.parentThreadId !== null && owner?.parentThreadId === run.parentThreadId) {
+        canRelease = true;
+      } else if (run.reasons.length === 1 && run.reasons[0] === 'commit' && !run.hasLiveCommitCall && getActiveStageAbortController(run.taskId) === null) {
+        canRelease = true;
+      }
+    } catch {
+      canRelease = false;
+    }
+    return {
+      taskId: run.taskId,
+      parentThreadId: run.parentThreadId,
+      title: run.title,
+      status: run.status,
+      paused: run.paused,
+      commitStatus: run.commitStatus,
+      reasons: [...run.reasons],
+      parentState,
+      updatedAt: run.updatedAt,
+      worktreePath: run.worktreePath,
+      bridgeState: run.bridgeState,
+      intakeState: run.intakeState,
+      revision: run.revision,
+      canRelease,
+    };
+  }
+
+  async function probeAndEnrichCheckoutBlockers(hostId: string, rootPath: string, options?: { excludeTaskId?: string; autoStopGhosts?: boolean }): Promise<HandoffCheckoutBlocker[]> {
+    const runs = listActiveHandoffRunsOnCheckout(db, hostId, rootPath, options?.excludeTaskId);
+    const enriched: HandoffCheckoutBlocker[] = [];
+    for (const run of runs) {
+      enriched.push(toCheckoutBlockerDto(run, await probeParentThreadState(run.parentThreadId)));
+    }
+    bb.log.debug(`aif-chat: checkout blockers probed hostId=${hostId} rootPath=${rootPath} count=${enriched.length} states=${enriched.map((b) => b.parentState).join(',') || 'none'}`);
+    if (options?.autoStopGhosts === true) {
+      let stoppedAny = false;
+      for (let index = 0; index < runs.length; index++) {
+        const run = runs[index];
+        if (!run) continue;
+        const state = enriched[index]?.parentState;
+        if (!run.parentThreadId || (state !== 'archived' && state !== 'deleted')) continue;
+        const owner = handoffCore.threadBridge.findExactActiveTaskOwner(run.taskId);
+        if (owner?.parentThreadId !== run.parentThreadId) continue;
+        bb.log.info(`aif-chat: ghost-parent auto-stop triggered taskId=${run.taskId} parentThreadId=${run.parentThreadId} parentState=${state}`);
+        await stopParentHandoffForArchivedOrDeletedThread(run.parentThreadId, state);
+        stoppedAny = true;
+      }
+      if (stoppedAny) {
+        const relisted = listActiveHandoffRunsOnCheckout(db, hostId, rootPath, options?.excludeTaskId);
+        const out: HandoffCheckoutBlocker[] = [];
+        for (const run of relisted) {
+          out.push(toCheckoutBlockerDto(run, await probeParentThreadState(run.parentThreadId)));
+        }
+        bb.log.debug(`aif-chat: checkout blockers re-listed after ghost auto-stop count=${out.length}`);
+        return out;
+      }
+    }
+    return enriched;
+  }
+
+  async function releaseCheckoutLock(input: { hostId: string; rootPath: string; taskId: string; expectedParentThreadId?: string | null; expectedRevision?: string | null }): Promise<HandoffCheckoutReleaseResult> {
+    const { hostId, rootPath, taskId } = input;
+    const current = listActiveHandoffRunsOnCheckout(db, hostId, rootPath);
+    const target = current.find((run) => run.taskId === taskId) ?? null;
+    const readRemaining = async (): Promise<HandoffCheckoutBlocker[]> => {
+      const runs = listActiveHandoffRunsOnCheckout(db, hostId, rootPath);
+      const out: HandoffCheckoutBlocker[] = [];
+      for (const run of runs) {
+        out.push(toCheckoutBlockerDto(run, await probeParentThreadState(run.parentThreadId)));
+      }
+      return out;
+    };
+    if (!target) {
+      return { outcome: 'already_clear', taskId, message: 'Блокировка уже снята.', remainingBlockers: await readRemaining() };
+    }
+    if (input.expectedParentThreadId !== undefined && target.parentThreadId !== input.expectedParentThreadId) {
+      bb.log.warn(`aif-chat: checkout lock release rejected (stale owner) taskId=${taskId} expected=${input.expectedParentThreadId ?? 'none'} actual=${target.parentThreadId ?? 'none'}`);
+      throw new Error('Состояние блокировки устарело: изменился владелец задачи. Обновите список и повторите.');
+    }
+    if (input.expectedRevision && target.revision && target.revision !== input.expectedRevision) {
+      bb.log.warn(`aif-chat: checkout lock release rejected (stale revision) taskId=${taskId}`);
+      throw new Error('Состояние блокировки устарело. Обновите список и повторите.');
+    }
+    const owner = handoffCore.threadBridge.findExactActiveTaskOwner(taskId);
+    if (owner) {
+      bb.log.info(`aif-chat: checkout lock release stopping owner taskId=${taskId} parentThreadId=${owner.parentThreadId}`);
+      const stoppedBridge = await handoffCore.threadBridge.stop(owner.parentThreadId);
+      if (stoppedBridge.taskId) {
+        clearManualReviewAutoReworkSchedule(db, stoppedBridge.taskId);
+      }
+      const originThreadId = getOriginThreadIdForHandoff(db, owner.parentThreadId);
+      bb.rpc.experimental_invalidate([
+        threadTag(owner.parentThreadId),
+        ...(originThreadId && originThreadId !== owner.parentThreadId ? [threadTag(originThreadId)] : []),
+      ]);
+      if (stoppedBridge.hostId && stoppedBridge.rootPath) {
+        const caseInsensitive = await resolveHostCaseInsensitive(stoppedBridge.hostId).catch(() => undefined);
+        invalidateCheckoutWatchers(stoppedBridge.hostId, normalizeWorkspaceDir(stoppedBridge.rootPath, caseInsensitive));
+        await flushPendingDelegationSyncForCheckout(stoppedBridge.hostId, stoppedBridge.rootPath).catch(() => undefined);
+      }
+    } else if (target.reasons.includes('commit')) {
+      const cleared = await serial(aifConfigLockKey(hostId, rootPath), async () =>
+        clearOrphanedCommitStatusForTask(db, taskId, { hasLiveAbortController: getActiveStageAbortController(taskId) !== null }),
+      );
+      if (!cleared.cleared) {
+        bb.log.warn(`aif-chat: checkout lock release refused (commit still live) taskId=${taskId} outcome=${cleared.outcome}`);
+      }
+    } else {
+      bb.log.warn(`aif-chat: checkout lock release refused (uncertain live work) taskId=${taskId} reasons=${target.reasons.join(',') || 'none'}`);
+    }
+    const remainingBlockers = await readRemaining();
+    try {
+      const caseInsensitive = await resolveHostCaseInsensitive(hostId).catch(() => undefined);
+      invalidateCheckoutWatchers(hostId, normalizeWorkspaceDir(rootPath, caseInsensitive));
+    } catch {
+    }
+    if (target.parentThreadId) bb.rpc.experimental_invalidate([threadTag(target.parentThreadId)]);
+    const still = remainingBlockers.find((b) => b.taskId === taskId) ?? null;
+    let outcome: HandoffCheckoutReleaseResult['outcome'];
+    let message: string;
+    if (!still) {
+      outcome = 'released';
+      message = 'Запуск остановлен, рабочая папка освобождена.';
+    } else if (still.bridgeState === 'stopping' || still.reasons.includes('call') || still.reasons.includes('recovery')) {
+      outcome = 'stopping';
+      message = 'Запрошена остановка. Дождитесь завершения дочерних агентов.';
+    } else {
+      outcome = 'still_blocked';
+      message = 'Блокировку не удалось снять безопасно: задача всё ещё активна. Остановите запуск из владеющего чата.';
+    }
+    bb.log.info(`aif-chat: checkout lock release taskId=${taskId} parentThreadId=${target.parentThreadId ?? 'none'} outcome=${outcome}`);
+    return { outcome, taskId, message, remainingBlockers };
+  }
+
   async function buildHandoffModeView(threadId: string): Promise<HandoffModeView> {
     const bridgeView = handoffCore.threadBridge.view(threadId);
     const bundle = await readHandoffSettingsBundle({ threadId, scope: 'task' }).catch(() => null);
@@ -4395,8 +4611,19 @@ export default async function plugin(bb: BbPluginApi) {
       stopped: 'stopped',
       error: 'error',
     };
+    const resolvedMode = modeMap[bridgeView.mode];
+    let checkoutBlockers: HandoffCheckoutBlocker[] | undefined;
+    if (
+      resolvedMode === 'error' ||
+      (resolvedMode === 'off' && (bridgeView.errorText ?? '').includes('активный цикл Handoff'))
+    ) {
+      checkoutBlockers = bridgeView.hostId && bridgeView.rootPath
+        ? listActiveHandoffRunsOnCheckout(db, bridgeView.hostId, bridgeView.rootPath, bridgeView.taskId ?? undefined)
+          .map((run) => toCheckoutBlockerDto(run, 'live'))
+        : [];
+    }
     return cleanRpcObject({
-      mode: modeMap[bridgeView.mode],
+      mode: resolvedMode,
       activation: bridgeView.activation,
       interview: bridgeView.grilling,
       research: envId
@@ -4416,6 +4643,7 @@ export default async function plugin(bb: BbPluginApi) {
         bridgeView.mode === 'armed' || bridgeView.mode === 'stopped'
           ? handoffCore.threadBridge.findResumableTask(threadId)
           : null,
+      checkoutBlockers,
     });
   }
 
@@ -6552,7 +6780,9 @@ export default async function plugin(bb: BbPluginApi) {
           binding.rootPath &&
           hasActiveHandoffRunOnCheckout(db, binding.hostId, binding.rootPath, liveTask.id)
         ) {
-          throw new Error('На этой рабочей папке уже запущен другой активный цикл Handoff. Дождитесь его завершения или остановите перед запуском этого действия.');
+          const busyBlockers = listActiveHandoffRunsOnCheckout(db, binding.hostId, binding.rootPath, liveTask.id)
+            .map((run) => toCheckoutBlockerDto(run, 'live'));
+          throw new Error(formatCheckoutBusyError(busyBlockers, 'resume'));
         }
         return liveTask;
       };
@@ -6561,6 +6791,11 @@ export default async function plugin(bb: BbPluginApi) {
           ? serial(aifConfigLockKey(binding.hostId, binding.rootPath), async () => fn())
           : Promise.resolve().then(fn);
 
+      if (binding?.hostId && binding.rootPath) {
+        await probeAndEnrichCheckoutBlockers(binding.hostId, binding.rootPath, { excludeTaskId: task.id, autoStopGhosts: true }).catch((err) => {
+          bb.log.warn(`aif-chat: checkout blocker probe failed before handoffTaskEvent taskId=${task.id}: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
       // Validate active bridge / non-stopped intake / checkout occupancy BEFORE writing comments or spawning Fast Fix workers.
       await runWithCheckoutLock(() => {
         assertTaskActiveAndCheckoutFree({ allowBusyCheckout: input.event === 'approve_done' });
@@ -6859,6 +7094,9 @@ export default async function plugin(bb: BbPluginApi) {
             });
           } finally {
             setActiveStageAbortController(task.id, null);
+            if (handoffCore.threadBridge.findExactBridgeByParentThreadId(input.threadId)?.state === 'stopping') {
+              await handoffCore.threadBridge.finalizeStopForThread(input.threadId).catch(() => undefined);
+            }
             invalidateHandoffScope(input.threadId, binding?.bbProjectId ?? null);
           }
         })();
@@ -6968,6 +7206,14 @@ export default async function plugin(bb: BbPluginApi) {
       const attempt: InFlightRecoveryAttempt = { startRevision: input.revision, fixId, cancelled: false };
       registerInFlightRecoveryAttempt(input.taskId, attempt);
       const initialEntryBridgeGeneration = handoffCore.threadBridge.getBridgeGeneration(input.threadId);
+      {
+        const preBinding = getProjectBinding(preTask.projectId);
+        if (preBinding?.hostId && preBinding.rootPath) {
+          await probeAndEnrichCheckoutBlockers(preBinding.hostId, preBinding.rootPath, { excludeTaskId: preTask.id, autoStopGhosts: true }).catch((err) => {
+            bb.log.warn(`aif-chat: checkout blocker probe failed before handoffRecoveryFix taskId=${preTask.id}: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }
+      }
       return serial(`handoff-task:${input.threadId}`, async () => {
       try {
       const task = findTaskById(input.taskId);
@@ -7038,7 +7284,9 @@ export default async function plugin(bb: BbPluginApi) {
             throw new Error('Рабочая среда чата не совпадает с рабочей папкой задачи Handoff. Верните чат в исходную папку.');
           }
           if (hasActiveHandoffRunOnCheckout(db, binding.hostId, binding.rootPath, liveTask.id)) {
-            throw new Error('На этой рабочей папке уже запущен другой активный цикл Handoff. Дождитесь его завершения или остановите перед запуском ремонта.');
+            const busyBlockers = listActiveHandoffRunsOnCheckout(db, binding.hostId, binding.rootPath, liveTask.id)
+              .map((run) => toCheckoutBlockerDto(run, 'live'));
+            throw new Error(formatCheckoutBusyError(busyBlockers, 'recovery'));
           }
         }
         if (
@@ -7406,13 +7654,18 @@ export default async function plugin(bb: BbPluginApi) {
       const { thread, environment } = await context(input.threadId);
       const rootPath = environment.path!;
       const lockKey = `aif-launch-plan:${environment.hostId}:${normalizeWorkspaceDir(rootPath)}`;
+      await probeAndEnrichCheckoutBlockers(environment.hostId, rootPath, { autoStopGhosts: true }).catch((err) => {
+        bb.log.warn(`aif-chat: checkout blocker probe failed before handoffLaunchPlan threadId=${input.threadId}: ${err instanceof Error ? err.message : String(err)}`);
+      });
       return serial(lockKey, async () => {
         const liveActiveChildren = await listActiveChildWorkers(input.threadId);
         if (liveActiveChildren.length > 0) {
           throw new Error(`В этом чате ещё работает дочерний агент (${liveActiveChildren[0]!.title}). Дождитесь завершения перед запуском Handoff.`);
         }
         if (hasActiveHandoffRunOnCheckout(db, environment.hostId, rootPath)) {
-          throw new Error('На этой рабочей папке уже запущен активный цикл Handoff. Дождитесь завершения или остановите текущий запуск.');
+          const busyBlockers = listActiveHandoffRunsOnCheckout(db, environment.hostId, rootPath)
+            .map((run) => toCheckoutBlockerDto(run, 'live'));
+          throw new Error(formatCheckoutBusyError(busyBlockers, 'launch'));
         }
         const elsewhereMap = await resolveActivePlansElsewhere(input.threadId, environment.hostId, rootPath);
         const elsewhereHit = elsewhereMap.get(normalizeCheckTarget(cleanPlanPath));
@@ -7560,7 +7813,9 @@ export default async function plugin(bb: BbPluginApi) {
         const promptText = `@Handoff ${actionText}`;
         let spawnedThreadId = '';
         if (hasActiveHandoffRunOnCheckout(db, environment.hostId, rootPath)) {
-          throw new Error('На этой рабочей папке уже запущен активный цикл Handoff. Дождитесь завершения или остановите текущий запуск.');
+          const busyBlockers = listActiveHandoffRunsOnCheckout(db, environment.hostId, rootPath)
+            .map((run) => toCheckoutBlockerDto(run, 'live'));
+          throw new Error(formatCheckoutBusyError(busyBlockers, 'launch'));
         }
         try {
           const spawned = await bb.sdk.threads.spawn({
@@ -7687,6 +7942,39 @@ export default async function plugin(bb: BbPluginApi) {
       }
       bb.rpc.experimental_invalidate(invalidationTags);
       return buildHandoffModeView(input.threadId);
+    },
+    handoffCheckoutBlockers: async input => {
+      let hostId: string | null = null;
+      let rootPath: string | null = null;
+      try {
+        const { environment } = await context(input.threadId);
+        hostId = environment.hostId ?? null;
+        rootPath = environment.path ?? null;
+      } catch {
+        hostId = null;
+        rootPath = null;
+      }
+      if (!hostId || !rootPath) {
+        bb.log.debug(`aif-chat: handoffCheckoutBlockers no environment threadId=${input.threadId}`);
+        return { hostId: null, rootPath: null, blockers: [] };
+      }
+      const ownTaskId = handoffCore.threadBridge.view(input.threadId).taskId ?? undefined;
+      const blockers = await probeAndEnrichCheckoutBlockers(hostId, rootPath, { excludeTaskId: ownTaskId, autoStopGhosts: false });
+      bb.log.debug(`aif-chat: handoffCheckoutBlockers threadId=${input.threadId} count=${blockers.length}`);
+      return { hostId, rootPath, blockers };
+    },
+    handoffReleaseCheckoutLock: async input => {
+      const { environment } = await context(input.threadId);
+      if (!environment.hostId || !environment.path) throw new Error('У чата нет рабочей среды.');
+      const result = await releaseCheckoutLock({
+        hostId: environment.hostId,
+        rootPath: environment.path,
+        taskId: input.taskId,
+        expectedParentThreadId: input.expectedParentThreadId,
+        expectedRevision: input.expectedRevision,
+      });
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return cleanRpcObject(result);
     },
     setThreadResearch: async input => {
       await handoffCore.threadBridge.setResearch(
@@ -8398,6 +8686,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.cli.register({
     name: 'aif-chat', summary: 'AI Factory versions, live workflow card and read-only plan/check progress',
     commands: [...['status', 'show', 'save-plan', 'mark-verified', 'check-updates', 'reset', 'reset-dispatch'].map(name => ({ name, summary: name === 'show' ? 'Show a live chat card' : name, usage: `bb plugin run aif-chat ${name} [--thread <id>] [--target <path>] [--phase <phase>] [--json]` })),
+      { name: 'handoff-locks', summary: 'Inspect or release Handoff checkout locks', usage: 'bb plugin run aif-chat handoff-locks [--thread <id>] [--all] [--release <taskId>] [--json]' },
       { name: 'spawn-worker', summary: 'Start a parallel worker on its own copy of the project', usage: 'bb plugin run aif-chat spawn-worker --target <plan> --task <id> --brief <file> [--json]' },
       { name: 'spawn-checker', summary: 'Start an independent read-only verify or review subthread in this workspace', usage: 'bb plugin run aif-chat spawn-checker --role verify|review --brief <file> [--target <label>] [--json]' },
       { name: 'bring-back', summary: 'Apply a parallel worker\'s changes to this workspace', usage: 'bb plugin run aif-chat bring-back --worker <thread id> [--json]' },
@@ -8405,13 +8694,44 @@ export default async function plugin(bb: BbPluginApi) {
     async run(argv, ctx) {
       try {
         const [command = 'help', ...args] = argv;
-        if (command === 'help' || command === '--help') return { exitCode: 0, stdout: 'bb plugin run aif-chat status|show|save-plan|mark-verified|check-updates|reset|reset-dispatch|spawn-worker|spawn-checker|bring-back|wait-worker [--thread ID] [--target PATH] [--phase explore|plan|improve|implement|verify|fix|done] [--json]' };
+        if (command === 'help' || command === '--help') return { exitCode: 0, stdout: 'bb plugin run aif-chat status|show|save-plan|mark-verified|check-updates|reset|reset-dispatch|spawn-worker|spawn-checker|bring-back|wait-worker|handoff-locks [--thread ID] [--target PATH] [--phase explore|plan|improve|implement|verify|fix|done] [--all] [--release <taskId>] [--json]' };
         const options: Record<string, string> = {}; let json = false;
         for (let i = 0; i < args.length; i++) {
           if (args[i] === '--json') { json = true; continue; }
-          if (!['--thread', '--target', '--phase', '--max', '--group', '--token', '--task', '--brief', '--worker', '--after', '--role'].includes(args[i]) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error('Неизвестный аргумент или отсутствует значение.');
+          if (args[i] === '--all') { options['--all'] = '1'; continue; }
+          if (!['--thread', '--target', '--phase', '--max', '--group', '--token', '--task', '--brief', '--worker', '--after', '--role', '--release'].includes(args[i]) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error('Неизвестный аргумент или отсутствует значение.');
           if (args[i] in options) throw new Error('Повторяющийся аргумент.');
           const name = args[i]; options[name] = args[++i];
+        }
+        if (command === 'handoff-locks') {
+          const showAll = options['--all'] !== undefined;
+          const releaseTaskId = options['--release'];
+          if (showAll && releaseTaskId) throw new Error('--all и --release нельзя использовать вместе: для освобождения укажите чат рабочей папки через --thread.');
+          if (showAll) {
+            const blockers: HandoffCheckoutBlocker[] = [];
+            for (const run of listAllActiveHandoffRuns(db)) {
+              blockers.push(toCheckoutBlockerDto(run, await probeParentThreadState(run.parentThreadId)));
+            }
+            bb.log.debug(`aif-chat: cli handoff-locks --all count=${blockers.length}`);
+            if (json) return { exitCode: 0, stdout: JSON.stringify(blockers) };
+            if (blockers.length === 0) return { exitCode: 0, stdout: 'Активных блокировок Handoff нет.' };
+            return { exitCode: 0, stdout: blockers.map((b) => `${b.taskId} · ${b.status}${b.parentThreadId ? ` · чат ${b.parentThreadId}` : ''}${b.title ? ` · «${b.title}»` : ''}`).join('\n') };
+          }
+          const locksThreadId = options['--thread'] ?? ctx.threadId;
+          if (!locksThreadId) throw new Error('Укажите --thread или запустите команду из чата.');
+          const { environment: locksEnv } = await context(locksThreadId);
+          if (!locksEnv.hostId || !locksEnv.path) throw new Error('У чата нет рабочей среды.');
+          if (releaseTaskId) {
+            const result = await releaseCheckoutLock({ hostId: locksEnv.hostId, rootPath: locksEnv.path, taskId: releaseTaskId });
+            bb.log.info(`aif-chat: cli handoff-locks --release taskId=${releaseTaskId} outcome=${result.outcome}`);
+            bb.rpc.experimental_invalidate([threadTag(locksThreadId)]);
+            return { exitCode: 0, stdout: json ? JSON.stringify(result) : `${result.message} (задача ${result.taskId})` };
+          }
+          const ownTaskId = handoffCore.threadBridge.view(locksThreadId).taskId ?? undefined;
+          const blockers = await probeAndEnrichCheckoutBlockers(locksEnv.hostId, locksEnv.path, { excludeTaskId: ownTaskId, autoStopGhosts: false });
+          if (json) return { exitCode: 0, stdout: JSON.stringify({ hostId: locksEnv.hostId, rootPath: locksEnv.path, blockers }) };
+          if (blockers.length === 0) return { exitCode: 0, stdout: 'Рабочая папка свободна: активных блокировок Handoff нет.' };
+          return { exitCode: 0, stdout: blockers.map((b) => `${b.taskId} · ${b.status}${b.parentThreadId ? ` · чат ${b.parentThreadId}` : ''}${b.title ? ` · «${b.title}»` : ''}`).join('\n') };
         }
         const input = requestSchema.parse({ threadId: options['--thread'] ?? ctx.threadId, target: options['--target'] ?? '', phase: options['--phase'] ?? 'unknown' });
         if (command === 'mark-verified') return serial(`plan-verification:${input.threadId}`, async () => {
@@ -8520,6 +8840,22 @@ export default async function plugin(bb: BbPluginApi) {
       const tid = (payload as { thread?: { id?: string } })?.thread?.id;
       if (tid) {
         bumpThreadMergeEpoch(tid);
+        if (event === 'thread.archived') {
+          void stopParentHandoffForArchivedOrDeletedThread(tid, 'archived');
+        }
+        if (event === 'thread.unarchived') {
+          bb.rpc.experimental_invalidate([threadTag(tid)]);
+          void (async () => {
+            try {
+              const bridge = handoffCore.threadBridge.findExactBridgeByParentThreadId(tid);
+              if (bridge?.hostId && bridge.rootPath) {
+                const caseInsensitive = await resolveHostCaseInsensitive(bridge.hostId).catch(() => undefined);
+                invalidateCheckoutWatchers(bridge.hostId, normalizeWorkspaceDir(bridge.rootPath, caseInsensitive));
+              }
+            } catch {
+            }
+          })();
+        }
         if (event === 'thread.archived' || event === 'experimental_thread.settled') {
           try {
             const pThread = (payload as { thread?: { parentThreadId?: string | null; status?: string; archivedAt?: number | null } }).thread;
@@ -8970,6 +9306,9 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.events.on('thread.deleted', async ({ thread }) => {
     bumpThreadMergeEpoch(thread.id);
+    await stopParentHandoffForArchivedOrDeletedThread(thread.id, 'deleted').catch((err) => {
+      bb.log.warn(`aif-chat: parent Handoff auto-stop on thread.deleted failed threadId=${thread.id}: ${err instanceof Error ? err.message : String(err)}`);
+    });
     clearUnpersistedBlockingGatesForThread(thread.id);
     if (pendingRecoveryLiveRechecks.has(thread.id)) {
       recordEarlyRecoveryOutcome(thread.id, thread.parentThreadId, { outcome: 'cancelled' });
