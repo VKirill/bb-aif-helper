@@ -234,6 +234,12 @@ export interface ThreadBridgeDeps {
     excludeTaskId?: string,
   ) => boolean;
   confirmExtraTaskWorkStopped?: (taskId: string) => Promise<boolean>;
+  describeCheckoutBusyMessage?: (
+    hostId: string,
+    rootPath: string,
+    excludeTaskId?: string,
+    context?: "launch" | "resume",
+  ) => string | null;
   now?: () => number;
 }
 
@@ -993,6 +999,22 @@ export interface HandoffThreadBridge {
   ): boolean;
   resolveTaskThreadContext(taskId: string): TaskThreadContext | null;
   getParentThreadId(taskId: string): string | null;
+  findExactBridgeByParentThreadId(parentThreadId: string): {
+    parentThreadId: string;
+    state: string;
+    activeIntakeId: string | null;
+    taskId: string | null;
+    hostId: string | null;
+    rootPath: string | null;
+    activation: string | null;
+  } | null;
+  findExactActiveTaskOwner(taskId: string): {
+    parentThreadId: string;
+    intakeId: string;
+    bridgeState: string;
+    intakeState: string;
+    activation: string | null;
+  } | null;
   findResumableTask(threadId: string): { id: string; status: TaskStatus; title: string } | null;
   listActiveParentThreadIds(): string[];
   getBridgeGeneration(threadId: string): number;
@@ -1494,9 +1516,15 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
           resumeRootPath &&
           deps.hasActiveCheckoutRun?.(resumeHostId, resumeRootPath, resumable.task.id)
         ) {
-          throw new Error(
-            "На этой рабочей папке уже запущен другой активный цикл Handoff. Дождитесь его завершения или остановите перед возобновлением.",
-          );
+          const resumeBusyMsg =
+            deps.describeCheckoutBusyMessage?.(
+              resumeHostId,
+              resumeRootPath,
+              resumable.task.id,
+              "resume",
+            ) ??
+            "На этой рабочей папке уже запущен другой активный цикл Handoff. Дождитесь его завершения или остановите перед возобновлением.";
+          throw new Error(resumeBusyMsg);
         }
         const keepPaused = !["done", "blocked_external"].includes(resumable.task.status);
         setTaskFields(resumable.task.id, {
@@ -2028,7 +2056,50 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       }
     }
 
-    if (allCallsSettled && grillingSettled && extraWorkSettled) {
+    // A live running commit must keep the bridge in `stopping`; a stale
+    // `pending` (or `running` with no live runner) flag is cleared instead.
+    let commitSettled = true;
+    if (intake?.taskId) {
+      const commitTask = findTaskById(intake.taskId);
+      if (commitTask) {
+        const commitStatus = commitTask.autoQueueCommitStatus;
+        if (commitStatus === "running") {
+          const hasLiveCommitAbort = getActiveStageAbortController(commitTask.id) !== null;
+          let hasActiveCommitCall = false;
+          try {
+            hasActiveCommitCall = listActiveCallsForTask(sqlite, commitTask.id).some(
+              (c) => c.workflowKind === "commit",
+            );
+          } catch {
+            hasActiveCommitCall = false;
+          }
+          if (hasLiveCommitAbort || hasActiveCommitCall) {
+            commitSettled = false;
+          }
+        }
+        if (
+          commitSettled &&
+          (commitStatus === "pending" || commitStatus === "running") &&
+          allCallsSettled &&
+          grillingSettled &&
+          extraWorkSettled
+        ) {
+          const nowIso = new Date(nowFn()).toISOString();
+          setTaskFields(commitTask.id, {
+            autoQueueCommitStatus: null,
+            autoQueueCommitError: null,
+            updatedAt: nowIso,
+          });
+          writeHandoffLog("info", LOG_PREFIX, "Cleared stale commit status during Handoff stop", {
+            threadId,
+            taskId: commitTask.id,
+            previousCommitStatus: commitStatus,
+          });
+        }
+      }
+    }
+
+    if (allCallsSettled && grillingSettled && extraWorkSettled && commitSettled) {
       const nowIso = new Date(nowFn()).toISOString();
       if (intake) {
         sqlite
@@ -2194,8 +2265,16 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
           input.row.root_path &&
           deps.hasActiveCheckoutRun?.(input.row.host_id, input.row.root_path, excludeTaskId),
       );
-    const markCheckoutBusy = (): null => {
+    const markCheckoutBusy = (excludeTaskId?: string): null => {
       const busyMsg =
+        (input.row.host_id && input.row.root_path
+          ? deps.describeCheckoutBusyMessage?.(
+              input.row.host_id,
+              input.row.root_path,
+              excludeTaskId,
+              "launch",
+            )
+          : null) ??
         "На этой рабочей папке уже запущен активный цикл Handoff. Дождитесь завершения или остановите текущий запуск.";
       updateBridgeState(input.row.parent_thread_id, {
         state: "error",
@@ -2309,7 +2388,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     }
     if (isCheckoutBusy(created.id)) {
       deleteTask(created.id);
-      return markCheckoutBusy();
+      return markCheckoutBusy(created.id);
     }
 
     if (input.route === "adopt" && input.planPath) {
@@ -3342,6 +3421,79 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     return resolveTaskThreadContext(taskId)?.parentThreadId ?? null;
   };
 
+  // Exact-ownership reads: never fall back to newest-parent-in-project.
+  const findExactBridgeByParentThreadId = (
+    parentThreadId: string,
+  ): {
+    parentThreadId: string;
+    state: string;
+    activeIntakeId: string | null;
+    taskId: string | null;
+    hostId: string | null;
+    rootPath: string | null;
+    activation: string | null;
+  } | null => {
+    const bridgeRow = getBridgeStateRow(sqlite, parentThreadId);
+    if (!bridgeRow) return null;
+    const intake = getActiveIntake(bridgeRow);
+    return {
+      parentThreadId: bridgeRow.parent_thread_id,
+      state: bridgeRow.state,
+      activeIntakeId: bridgeRow.active_intake_id,
+      taskId: intake?.taskId ?? null,
+      hostId: bridgeRow.host_id,
+      rootPath: bridgeRow.root_path,
+      activation: bridgeRow.activation,
+    };
+  };
+
+  // Returns the bridge that actively points at this task's intake, or null
+  // when no bridge owns the task (never guesses another thread in the project).
+  const findExactActiveTaskOwner = (
+    taskId: string,
+  ): {
+    parentThreadId: string;
+    intakeId: string;
+    bridgeState: string;
+    intakeState: string;
+    activation: string | null;
+  } | null => {
+    let ownerRow: {
+      parent_thread_id: string;
+      bridge_state: string;
+      intake_id: string;
+      intake_state: string;
+      activation: string | null;
+    } | undefined;
+    try {
+      ownerRow = sqlite
+        .prepare(
+          `
+          SELECT s.parent_thread_id AS parent_thread_id,
+                 s.state AS bridge_state,
+                 i.id AS intake_id,
+                 i.state AS intake_state,
+                 i.activation AS activation
+          FROM aifh_thread_intake i
+          JOIN aifh_thread_bridge_state s ON s.active_intake_id = i.id
+          WHERE i.task_id = ?
+          ORDER BY i.updated_at DESC LIMIT 1
+          `,
+        )
+        .get(taskId) as typeof ownerRow;
+    } catch {
+      return null;
+    }
+    if (!ownerRow) return null;
+    return {
+      parentThreadId: ownerRow.parent_thread_id,
+      intakeId: ownerRow.intake_id,
+      bridgeState: ownerRow.bridge_state,
+      intakeState: ownerRow.intake_state,
+      activation: ownerRow.activation,
+    };
+  };
+
   const listActiveParentThreadIds = (): string[] => {
     const rows = sqlite
       .prepare(
@@ -3372,6 +3524,8 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     syncEnvironmentId,
     resolveTaskThreadContext,
     getParentThreadId,
+    findExactBridgeByParentThreadId,
+    findExactActiveTaskOwner,
     findResumableTask,
     listActiveParentThreadIds,
     getBridgeGeneration,
