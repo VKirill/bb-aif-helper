@@ -312,6 +312,41 @@ export const handoffBlockInfoSchema = z.object({
 });
 export type HandoffBlockInfo = z.infer<typeof handoffBlockInfoSchema>;
 
+export const handoffCheckoutBlockerReasonSchema = z.enum(['pipeline', 'commit', 'call', 'recovery']);
+export type HandoffCheckoutBlockerReason = z.infer<typeof handoffCheckoutBlockerReasonSchema>;
+
+export const handoffCheckoutBlockerParentStateSchema = z.enum(['live', 'archived', 'deleted', 'unknown']);
+export type HandoffCheckoutBlockerParentState = z.infer<typeof handoffCheckoutBlockerParentStateSchema>;
+
+export const handoffCheckoutBlockerSchema = z.object({
+  taskId: z.string(),
+  parentThreadId: z.string().nullable(),
+  title: z.string().nullable(),
+  status: z.string(),
+  paused: z.boolean(),
+  commitStatus: z.string().nullable(),
+  reasons: z.array(handoffCheckoutBlockerReasonSchema),
+  parentState: handoffCheckoutBlockerParentStateSchema,
+  updatedAt: z.string(),
+  worktreePath: z.string().nullable(),
+  bridgeState: z.string().nullable(),
+  intakeState: z.string().nullable(),
+  revision: z.string().nullable(),
+  canRelease: z.boolean(),
+});
+export type HandoffCheckoutBlocker = z.infer<typeof handoffCheckoutBlockerSchema>;
+
+export const handoffCheckoutReleaseOutcomeSchema = z.enum(['released', 'stopping', 'still_blocked', 'already_clear']);
+export type HandoffCheckoutReleaseOutcome = z.infer<typeof handoffCheckoutReleaseOutcomeSchema>;
+
+export const handoffCheckoutReleaseResultSchema = z.object({
+  outcome: handoffCheckoutReleaseOutcomeSchema,
+  taskId: z.string(),
+  message: z.string(),
+  remainingBlockers: z.array(handoffCheckoutBlockerSchema),
+});
+export type HandoffCheckoutReleaseResult = z.infer<typeof handoffCheckoutReleaseResultSchema>;
+
 export const mergeToBaseResultSchema = z.object({
   ok: z.boolean(),
   merged: z.boolean(),

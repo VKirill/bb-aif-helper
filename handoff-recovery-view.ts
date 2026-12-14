@@ -3,6 +3,7 @@ import type {
   DirtyFileEntry,
   HandoffBlockGateBlocker,
   HandoffBlockInfo,
+  HandoffCheckoutBlocker,
   HandoffErrorCategory,
   HandoffGrillingStallKind,
   HandoffRecoveryFixKind,
@@ -546,4 +547,80 @@ export function groupWorkerChipsIntoColumns(
   }
 
   return columns.map(col => col.items);
+}
+
+export type CheckoutBlockerStatusInput = Pick<
+  HandoffCheckoutBlocker,
+  'status' | 'paused' | 'commitStatus' | 'reasons' | 'parentState' | 'bridgeState' | 'intakeState'
+>;
+
+export function checkoutBlockerStatusLabel(blocker: CheckoutBlockerStatusInput): string {
+  if (blocker.parentState === 'deleted') return 'Чат удалён';
+  if (blocker.parentState === 'archived') return 'Чат в архиве';
+  if (blocker.bridgeState === 'stopping') return 'Останавливается…';
+  const reasons = blocker.reasons;
+  if (reasons.includes('commit') && !reasons.includes('pipeline')) {
+    if (blocker.commitStatus === 'running') return 'Создаётся коммит…';
+    if (blocker.bridgeState === 'stopped' || blocker.intakeState === 'stopped') return 'Зависший флаг коммита';
+    return 'Ожидает коммит';
+  }
+  if (reasons.includes('recovery') && !reasons.includes('pipeline')) return 'Исправляет в фоне';
+  if (reasons.includes('call') && !reasons.includes('pipeline')) return 'Активный шаг агента';
+  if (blocker.status === 'done') return 'Ждёт подтверждения (done)';
+  if (blocker.status === 'blocked_external') return 'Пауза · нужно решение';
+  if (blocker.paused) return 'На паузе';
+  if (blocker.status === 'plan_ready') return 'План готов · ждёт решения';
+  if (blocker.status === 'review') return 'Ревью';
+  if (blocker.status === 'verify') return 'Проверка';
+  if (blocker.status === 'implementing') return 'Выполнение';
+  if (blocker.status === 'planning' || blocker.status === 'improve' || blocker.status === 'backlog') {
+    return 'Планирование';
+  }
+  return blocker.status || 'Активный запуск';
+}
+
+const CHECKOUT_BLOCKER_TITLE_MAX = 80;
+
+function shortenCheckoutBlockerTitle(value: string): string {
+  const flat = value.trim().replace(/\s+/g, ' ');
+  if (flat.length <= CHECKOUT_BLOCKER_TITLE_MAX) return flat;
+  return `${flat.slice(0, CHECKOUT_BLOCKER_TITLE_MAX - 1).trimEnd()}…`;
+}
+
+export function formatCheckoutBlockerSummary(blocker: HandoffCheckoutBlocker): string {
+  const label = checkoutBlockerStatusLabel(blocker);
+  const rawTitle = blocker.title?.trim() ?? '';
+  const head = rawTitle ? `«${shortenCheckoutBlockerTitle(rawTitle)}»` : `задача ${blocker.taskId}`;
+  const parts = [head, label];
+  if (blocker.parentThreadId) {
+    let ref = `чат ${blocker.parentThreadId}`;
+    if (blocker.parentState === 'deleted') ref += ' (чат удалён)';
+    else if (blocker.parentState === 'archived') ref += ' (чат в архиве)';
+    else if (blocker.parentState === 'unknown') ref += ' (статус чата неизвестен)';
+    parts.push(ref);
+  } else {
+    if (blocker.parentState === 'deleted') parts.push('(чат удалён)');
+    else if (blocker.parentState === 'archived') parts.push('(чат в архиве)');
+    else if (blocker.parentState === 'unknown') parts.push('(статус чата неизвестен)');
+  }
+  return parts.join(' · ');
+}
+
+export type CheckoutBusyContext = 'launch' | 'resume' | 'recovery' | 'config';
+
+export function formatCheckoutBusyError(
+  blockers: readonly HandoffCheckoutBlocker[],
+  context?: CheckoutBusyContext,
+): string {
+  let prefix = 'На этой рабочей папке уже запущен активный цикл Handoff';
+  if (context === 'resume' || context === 'recovery') {
+    prefix = 'На этой рабочей папке уже запущен другой активный цикл Handoff';
+  }
+  const guidance = 'Откройте этот чат или освободите папку в панели Handoff.';
+  if (blockers.length === 0) return `${prefix}. ${guidance}`;
+  const first = blockers[0];
+  if (!first) return `${prefix}. ${guidance}`;
+  let detail = formatCheckoutBlockerSummary(first);
+  if (blockers.length > 1) detail += ` (+ ещё ${blockers.length - 1})`;
+  return `${prefix}: ${detail}. ${guidance}`;
 }
