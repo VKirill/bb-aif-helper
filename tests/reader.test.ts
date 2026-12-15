@@ -6,6 +6,8 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { collectSnapshot, parseYaml, probeWorkspace, safeRelative, taskList, lastGate } from '../reader.ts';
+import { createCommitReceiptStripper } from '../markdown-fences.ts';
+import { hwaHandlers } from '../lib/handoff-core/seam/host-handlers.ts';
 import { fixture } from './fixtures.ts';
 import { markPlanVerified } from '../plan-document.ts';
 import { planVerification } from '../plan-verification.ts';
@@ -588,6 +590,88 @@ test('collectSnapshot counts only real open milestones inside ## Milestones', as
     ].join('\n'));
     const s = await collectSnapshot(input(f.root));
     assert.equal(s.maintenance?.openRoadmapMilestones, 2);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('createCommitReceiptStripper strips chunk-split receipt blocks and caps non-receipt bytes', () => {
+  const sample = [
+    '# Plan',
+    '- [x] Task 1',
+    '<!-- aif:commit-receipt:start id="classic-1" -->',
+    `{"manifest_b64":"${'A'.repeat(20_000)}"}`,
+    '<!-- aif:commit-receipt:end id="classic-1" -->',
+    '- [ ] Task 2',
+  ].join('\n');
+  const stripper = createCommitReceiptStripper(256);
+  // Push in tiny 7-char chunks to split markers across chunk boundaries
+  for (let i = 0; i < sample.length; i += 7) {
+    assert.equal(stripper.push(sample.slice(i, i + 7)), true);
+  }
+  const res = stripper.finish();
+  assert.equal(res.exceeded, false);
+  assert.equal(res.strippedBlocks, 1);
+  assert.match(res.text, /Task 1/);
+  assert.match(res.text, /Task 2/);
+  assert.doesNotMatch(res.text, /manifest_b64/);
+
+  // Non-receipt text exceeding limit must still be rejected
+  const over = createCommitReceiptStripper(100);
+  assert.equal(over.push('x'.repeat(200)), false);
+  assert.equal(over.finish().exceeded, true);
+});
+
+test('plans with multi-megabyte commit-receipt load in collectSnapshot and hwaReadTextFile; invalid reasons surface at diagnostics[0]', async () => {
+  const f = await fixture();
+  try {
+    // Configure .ai-factory.json with antigravity in .agents/skills so codex-app adds an informational diagnostic first
+    const metaPath = path.join(f.root, '.ai-factory.json');
+    const metadata = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+    metadata.agents = [{ ...metadata.agents[0], id: 'antigravity', skillsDir: '.agents/skills' }];
+    await f.write('.ai-factory.json', metadata);
+    await fs.mkdir(path.join(f.root, '.agents', 'skills'), { recursive: true });
+
+    // 1) 2.5 MiB plan caused by commit-receipt manifest_b64 must load cleanly in both reader.ts and hwaReadTextFile
+    const bigReceipt = `{"commit":"abc","manifest_b64":"${'B'.repeat(2_600_000)}"}`;
+    const bigPlan = [
+      '# Huge Receipt Plan',
+      '## Tasks',
+      '- [x] 1 First task',
+      '- [x] 2 Second task',
+      '',
+      '<!-- aif:commit-receipt:start id="classic-1" -->',
+      bigReceipt,
+      '<!-- aif:commit-receipt:end id="classic-1" -->',
+      '',
+    ].join('\n');
+    await f.write('.ai-factory/plans/huge-receipt.md', bigPlan);
+
+    const okSnap = await collectSnapshot(input(f.root, '.ai-factory/plans/huge-receipt.md'));
+    assert.equal(okSnap.profile, 'upstream');
+    assert.equal(okSnap.target?.path, '.ai-factory/plans/huge-receipt.md');
+    assert.equal(okSnap.target?.tasks.length, 2);
+    assert(okSnap.target?.tasks.every(t => t.done));
+
+    // Mutating the receipt payload still changes raw hash / snapshot fingerprint
+    await f.write('.ai-factory/plans/huge-receipt.md', bigPlan.replace('"abc"', '"def"'));
+    const okSnap2 = await collectSnapshot(input(f.root, '.ai-factory/plans/huge-receipt.md'));
+    assert.notEqual(okSnap2.fingerprint, okSnap.fingerprint);
+
+    // Handoff host reader also strips commit-receipt above 2 MiB cleanly
+    const hwaRes = await hwaHandlers.hwaReadTextFile({ projectRoot: f.root, targetPath: '.ai-factory/plans/huge-receipt.md' }, {} as never);
+    assert.equal(hwaRes.ok, true);
+    if (hwaRes.ok) {
+      assert.match(hwaRes.value ?? '', /Huge Receipt Plan/);
+      assert.doesNotMatch(hwaRes.value ?? '', /manifest_b64/);
+    }
+
+    // 2) Genuine >1 MiB non-receipt plan still marks invalid AND puts the real error at diagnostics[0] (not the shared-skills info note!)
+    await f.write('.ai-factory/plans/huge-receipt.md', `# Real Huge Plan\n${'x'.repeat(1_200_000)}\n`);
+    const badSnap = await collectSnapshot(input(f.root, '.ai-factory/plans/huge-receipt.md'));
+    assert.equal(badSnap.profile, 'invalid');
+    assert.match(badSnap.diagnostics[0] ?? '', /больше 1 MiB/);
+    assert(badSnap.diagnostics.some(d => d.includes('используется общая установка antigravity')));
   } finally {
     await f.cleanup();
   }
