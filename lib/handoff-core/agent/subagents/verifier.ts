@@ -21,6 +21,7 @@ function extractVerifyGateResult(
   remediationEnabled: boolean,
 ): VerifyGateResult | null {
   let fence: RegExpMatchArray | null;
+  let fromJsonFallback = false;
   if (remediationEnabled) {
     const opening = [...resultText.matchAll(/^```aif-gate-result[ \t]*\r?\n/gm)].at(-1);
     fence = opening
@@ -28,6 +29,22 @@ function extractVerifyGateResult(
       : null;
   } else {
     fence = resultText.match(/```aif-gate-result\s*([\s\S]*?)```/);
+  }
+  if (!fence) {
+    // Fallback: accept a trailing ```json block ONLY when it is the final block and explicitly
+    // declares `"gate": "verify"` (models occasionally emit ```json instead of ```aif-gate-result).
+    const jsonOpening = [...resultText.matchAll(/^```json[ \t]*\r?\n/gm)].at(-1);
+    if (jsonOpening) {
+      const afterOpen = resultText.slice(jsonOpening.index + jsonOpening[0].length);
+      const jsonFence = afterOpen.match(/^([\s\S]*?)^```[ \t]*\r?$/m);
+      if (jsonFence) {
+        const trailing = afterOpen.slice(jsonFence[0].length).trim();
+        if (trailing.length === 0) {
+          fence = jsonFence;
+          fromJsonFallback = true;
+        }
+      }
+    }
   }
   if (!fence) return null;
 
@@ -37,13 +54,16 @@ function extractVerifyGateResult(
       return null;
     }
     const record = parsed as Record<string, unknown>;
+    if (fromJsonFallback && record.gate !== "verify") {
+      return null;
+    }
     const status =
       record.status === "pass" || record.status === "warn" || record.status === "fail"
         ? record.status
         : undefined;
     const invalidGate =
       !status || (record.blocking !== undefined && typeof record.blocking !== "boolean");
-    if (remediationEnabled && invalidGate) return null;
+    if ((remediationEnabled || fromJsonFallback) && invalidGate) return null;
     const suggested = record.suggested_next;
     return {
       status,

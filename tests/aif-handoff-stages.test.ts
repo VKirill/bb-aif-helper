@@ -1085,6 +1085,50 @@ test("runVerifier honors per-task verifyMaxFixAttempts override from Handoff UI 
   assert.ok(spawnedCalls[0]!.promptText.startsWith("/aif-verify"));
 });
 
+test("runVerifier accepts trailing ```json fallback when gate === verify and rejects unrelated json blocks", async (t) => {
+  const trailingJsonPass = [
+    "All offline tests passed.",
+    "",
+    "```json",
+    JSON.stringify({ gate: "verify", status: "pass", blocking: false, blockers: [] }, null, 2),
+    "```",
+  ].join("\n");
+  const unrelatedJson = [
+    "Some report.",
+    "",
+    "```json",
+    JSON.stringify({ status: "pass", blocking: false }, null, 2),
+    "```",
+  ].join("\n");
+  const { project, projectRoot } = setupStageEnv(t, [
+    { type: "ok", text: trailingJsonPass },
+    { type: "ok", text: unrelatedJson },
+  ]);
+
+  const okTask = await createTask({
+    projectId: project.id,
+    title: "Json Fallback Pass",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(okTask);
+  await runVerifier(okTask.id, projectRoot);
+
+  const badTask = await createTask({
+    projectId: project.id,
+    title: "Unrelated Json Rejected",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(badTask);
+  await assert.rejects(
+    () => runVerifier(badTask.id, projectRoot),
+    (err) =>
+      err instanceof StageManualBlockError &&
+      err.blockedReason.includes("did not return a valid final aif-gate-result"),
+  );
+});
+
 // ---------------------------------------------------------------------------
 // reviewer.ts
 // ---------------------------------------------------------------------------

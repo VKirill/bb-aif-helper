@@ -1,6 +1,8 @@
---- a/packages/agent/src/subagents/verifier.ts
-+++ b/lib/handoff-core/agent/subagents/verifier.ts
-@@ -5,6 +5,7 @@
+diff --git a/a/lib/handoff-core/agent/subagents/verifier.ts b/b/lib/handoff-core/agent/subagents/verifier.ts
+index 33ad8ea..bfef7d0 100644
+--- a/a/lib/handoff-core/agent/subagents/verifier.ts
++++ b/b/lib/handoff-core/agent/subagents/verifier.ts
+@@ -5,6 +5,7 @@ import { assertCurrentBranch, getCurrentBranch, restorePersistedBranch } from ".
  import { logActivity } from "../hooks.js";
  import { StageManualBlockError } from "../stageErrorHandler.js";
  import { executeSubagentQuery } from "../subagentQuery.js";
@@ -8,7 +10,56 @@
  
  const log = logger("verifier");
  
-@@ -80,7 +81,7 @@
+@@ -20,6 +21,7 @@ function extractVerifyGateResult(
+   remediationEnabled: boolean,
+ ): VerifyGateResult | null {
+   let fence: RegExpMatchArray | null;
++  let fromJsonFallback = false;
+   if (remediationEnabled) {
+     const opening = [...resultText.matchAll(/^```aif-gate-result[ \t]*\r?\n/gm)].at(-1);
+     fence = opening
+@@ -28,6 +30,22 @@ function extractVerifyGateResult(
+   } else {
+     fence = resultText.match(/```aif-gate-result\s*([\s\S]*?)```/);
+   }
++  if (!fence) {
++    // Fallback: accept a trailing ```json block ONLY when it is the final block and explicitly
++    // declares `"gate": "verify"` (models occasionally emit ```json instead of ```aif-gate-result).
++    const jsonOpening = [...resultText.matchAll(/^```json[ \t]*\r?\n/gm)].at(-1);
++    if (jsonOpening) {
++      const afterOpen = resultText.slice(jsonOpening.index + jsonOpening[0].length);
++      const jsonFence = afterOpen.match(/^([\s\S]*?)^```[ \t]*\r?$/m);
++      if (jsonFence) {
++        const trailing = afterOpen.slice(jsonFence[0].length).trim();
++        if (trailing.length === 0) {
++          fence = jsonFence;
++          fromJsonFallback = true;
++        }
++      }
++    }
++  }
+   if (!fence) return null;
+ 
+   try {
+@@ -36,13 +54,16 @@ function extractVerifyGateResult(
+       return null;
+     }
+     const record = parsed as Record<string, unknown>;
++    if (fromJsonFallback && record.gate !== "verify") {
++      return null;
++    }
+     const status =
+       record.status === "pass" || record.status === "warn" || record.status === "fail"
+         ? record.status
+         : undefined;
+     const invalidGate =
+       !status || (record.blocking !== undefined && typeof record.blocking !== "boolean");
+-    if (remediationEnabled && invalidGate) return null;
++    if ((remediationEnabled || fromJsonFallback) && invalidGate) return null;
+     const suggested = record.suggested_next;
+     return {
+       status,
+@@ -80,7 +101,7 @@ export async function runVerifier(taskId: string, projectRoot: string): Promise<
    const remediationEnabled = getEnv().AIF_AGENT_VERIFY_REMEDIATION_ENABLED;
  
    if (task.branchName && !task.isFix) {
@@ -17,7 +68,7 @@
        projectRoot,
        taskId,
        persistedBranchName: task.branchName,
-@@ -91,12 +92,13 @@
+@@ -91,12 +112,13 @@ export async function runVerifier(taskId: string, projectRoot: string): Promise<
      task.branchName && !task.isFix
        ? task.branchName
        : remediationEnabled
@@ -33,7 +84,7 @@
    const verifySlashCommand = "/aif-verify";
    const verificationScope = `IMPORTANT: Your working directory is ${projectRoot}
  All file reads, searches, and verification commands must stay within this directory. Do NOT navigate to parent directories or other projects.`;
-@@ -152,12 +154,12 @@
+@@ -152,12 +174,12 @@ Task description: ${task.description}`;
        );
      }
      if (!remediationEnabled && expectedBranch) {
@@ -48,7 +99,7 @@
      }
  
      const gate = extractVerifyGateResult(resultText, remediationEnabled);
-@@ -242,7 +244,7 @@
+@@ -242,7 +264,7 @@ ${JSON.stringify({ blockers: gate.blockers ?? [] })}`;
        });
        saveReport(taskId, `Verify remediation ${fixAttempts + 1}`, fixResult.resultText);
        if (expectedBranch) {
