@@ -16,6 +16,7 @@ export type WorktreeEnvironmentDescriptor = {
   isWorktree?: boolean | null;
   environmentIsWorktree?: boolean | null;
   managed?: boolean | null;
+  workspaceProvisionType?: string | null;
 };
 
 /**
@@ -36,6 +37,7 @@ export function hasWorktreeProviderId(env: WorktreeEnvironmentDescriptor | null 
 export function isWorktreeEnvironment(env: WorktreeEnvironmentDescriptor | null | undefined): boolean {
   if (!env) return false;
   if (env.isWorktree === true || env.environmentIsWorktree === true) return true;
+  if (env.workspaceProvisionType === 'managed-worktree') return true;
   return hasWorktreeProviderId(env);
 }
 
@@ -50,6 +52,7 @@ export function isWorktreeEnvironment(env: WorktreeEnvironmentDescriptor | null 
 export function isManagedWorktreeEnvironment(env: WorktreeEnvironmentDescriptor | null | undefined): boolean {
   if (!env) return false;
   if (hasWorktreeProviderId(env)) return true;
+  if (env.workspaceProvisionType === 'managed-worktree') return true;
   if (!isWorktreeEnvironment(env)) return false;
   return env.managed !== false;
 }

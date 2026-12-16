@@ -295,8 +295,9 @@ export async function runNormalizeBacklogPositionsCli(args: string[]): Promise<n
 const entryScript = process.argv[1];
 
 if (entryScript && import.meta.url === pathToFileURL(entryScript).href) {
-  const exitCode = await runNormalizeBacklogPositionsCli(process.argv.slice(2));
-  if (exitCode !== 0) {
-    process.exitCode = exitCode;
-  }
+  void runNormalizeBacklogPositionsCli(process.argv.slice(2)).then((exitCode) => {
+    if (exitCode !== 0) {
+      process.exitCode = exitCode;
+    }
+  });
 }
