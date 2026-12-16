@@ -694,7 +694,7 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
     }
 
     try {
-      await runGit(baseWorktree.path, ['merge', '--no-edit', '-m', mergeMessage, sourceSha]);
+      await runGit(baseWorktree.path, ['merge', '--no-overwrite-ignore', '--no-edit', '-m', mergeMessage, sourceSha]);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const ownMergeActive = await isOwnInProgressMerge(baseWorktree.path, sourceSha, mergeMessage, msg);
@@ -707,6 +707,8 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
           const abortMsg = abortErr instanceof Error ? abortErr.message : String(abortErr);
           abortNote = `не удалось выполнить merge --abort (${abortMsg})`;
         }
+      } else if (!(await detectInProgressGitOperation(baseWorktree.path))) {
+        abortNote = 'состояние не изменено';
       }
       return {
         ok: false,
@@ -747,7 +749,7 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
 
   // Merge in current checkout: switch to baseBranch -> verify clean + no in-progress op + active branch -> merge -> verify -> push
   try {
-    await runGit(input.root, ['switch', baseBranch]);
+    await runGit(input.root, ['switch', '--no-overwrite-ignore', baseBranch]);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return {
@@ -764,7 +766,9 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
   const postSwitchDirty = await trackedDirtyFiles(input.root);
   if (postSwitchDirty.length > 0) {
     const sample = postSwitchDirty.slice(0, 4).join(', ');
-    if (currentBranch) await tryGit(input.root, ['switch', currentBranch]);
+    if (currentBranch && currentBranch !== baseBranch) {
+      await tryGit(input.root, ['switch', '--no-overwrite-ignore', currentBranch]);
+    }
     return {
       ok: false,
       merged: false,
@@ -801,11 +805,13 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
   }
 
   try {
-    await runGit(input.root, ['merge', '--no-edit', '-m', mergeMessage, sourceSha]);
+    await runGit(input.root, ['merge', '--no-overwrite-ignore', '--no-edit', '-m', mergeMessage, sourceSha]);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const ownMergeActive = await isOwnInProgressMerge(input.root, sourceSha, mergeMessage, msg);
-    let abortNote = `возвращена ветка ${sourceBranch}`;
+    let abortNote = currentBranch && currentBranch !== baseBranch
+      ? `возвращена ветка ${currentBranch}`
+      : 'состояние восстановлено';
     if (ownMergeActive) {
       try {
         await runGit(input.root, ['merge', '--abort']);
@@ -813,8 +819,15 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
         const abortMsg = abortErr instanceof Error ? abortErr.message : String(abortErr);
         abortNote = `не удалось выполнить merge --abort (${abortMsg})`;
       }
-      if (currentBranch) {
-        await tryGit(input.root, ['switch', currentBranch]);
+      if (currentBranch && currentBranch !== baseBranch) {
+        await tryGit(input.root, ['switch', '--no-overwrite-ignore', currentBranch]);
+      }
+    } else if (!(await detectInProgressGitOperation(input.root))) {
+      if (currentBranch && currentBranch !== baseBranch) {
+        await tryGit(input.root, ['switch', '--no-overwrite-ignore', currentBranch]);
+        abortNote = `состояние не изменено, возвращена ветка ${currentBranch}`;
+      } else {
+        abortNote = 'состояние не изменено';
       }
     } else {
       abortNote = 'обнаружена чужая операция — merge --abort не выполнялся';
