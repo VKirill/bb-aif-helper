@@ -196,11 +196,17 @@ Task description: ${task.description}`;
     if (gate.status !== "fail" && gate.blocking !== true) break;
 
     log.warn({ taskId, fixAttempts, maxFixAttempts }, "Verify stage returned blocking result");
+    const normalizedSuggested = gate.suggestedCommand?.trim().split(/\s+/)[0] ?? "";
+    const isSupportedRemediationCommand =
+      normalizedSuggested === "/aif-fix" ||
+      normalizedSuggested === "$aif-fix" ||
+      normalizedSuggested === "/aif-implement" ||
+      normalizedSuggested === "$aif-implement";
     const canFix =
       remediationEnabled &&
       gate.status === "fail" &&
       gate.blocking === true &&
-      gate.suggestedCommand === "/aif-fix";
+      isSupportedRemediationCommand;
     if (!canFix || fixAttempts >= maxFixAttempts || task.useSubagents) {
       if (!remediationEnabled) {
         throw new StageManualBlockError(

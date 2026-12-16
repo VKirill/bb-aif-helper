@@ -1,7 +1,7 @@
-diff --git a/a/lib/handoff-core/agent/subagents/verifier.ts b/b/lib/handoff-core/agent/subagents/verifier.ts
-index 33ad8ea..bfef7d0 100644
---- a/a/lib/handoff-core/agent/subagents/verifier.ts
-+++ b/b/lib/handoff-core/agent/subagents/verifier.ts
+diff --git a/lib/handoff-core/agent/subagents/verifier.ts b/lib/handoff-core/agent/subagents/verifier.ts
+index 33ad8ea..d639803 100644
+--- a/lib/handoff-core/agent/subagents/verifier.ts
++++ b/lib/handoff-core/agent/subagents/verifier.ts
 @@ -5,6 +5,7 @@ import { assertCurrentBranch, getCurrentBranch, restorePersistedBranch } from ".
  import { logActivity } from "../hooks.js";
  import { StageManualBlockError } from "../stageErrorHandler.js";
@@ -99,7 +99,26 @@ index 33ad8ea..bfef7d0 100644
      }
  
      const gate = extractVerifyGateResult(resultText, remediationEnabled);
-@@ -242,7 +264,7 @@ ${JSON.stringify({ blockers: gate.blockers ?? [] })}`;
+@@ -174,11 +196,17 @@ Task description: ${task.description}`;
+     if (gate.status !== "fail" && gate.blocking !== true) break;
+ 
+     log.warn({ taskId, fixAttempts, maxFixAttempts }, "Verify stage returned blocking result");
++    const normalizedSuggested = gate.suggestedCommand?.trim().split(/\s+/)[0] ?? "";
++    const isSupportedRemediationCommand =
++      normalizedSuggested === "/aif-fix" ||
++      normalizedSuggested === "$aif-fix" ||
++      normalizedSuggested === "/aif-implement" ||
++      normalizedSuggested === "$aif-implement";
+     const canFix =
+       remediationEnabled &&
+       gate.status === "fail" &&
+       gate.blocking === true &&
+-      gate.suggestedCommand === "/aif-fix";
++      isSupportedRemediationCommand;
+     if (!canFix || fixAttempts >= maxFixAttempts || task.useSubagents) {
+       if (!remediationEnabled) {
+         throw new StageManualBlockError(
+@@ -242,7 +270,7 @@ ${JSON.stringify({ blockers: gate.blockers ?? [] })}`;
        });
        saveReport(taskId, `Verify remediation ${fixAttempts + 1}`, fixResult.resultText);
        if (expectedBranch) {

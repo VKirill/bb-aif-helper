@@ -1129,6 +1129,63 @@ test("runVerifier accepts trailing ```json fallback when gate === verify and rej
   );
 });
 
+test("runVerifier triggers /aif-fix auto-remediation for /aif-implement and $aif-fix suggested_next commands", async (t) => {
+  const failWithImplement = [
+    "Regression detected.",
+    "",
+    "```aif-gate-result",
+    JSON.stringify({
+      gate: "verify",
+      status: "fail",
+      blocking: true,
+      blockers: ["Test regression in auth.py"],
+      suggested_next: { command: "/aif-implement", reason: "Fix auth.py regression" },
+    }),
+    "```",
+  ].join("\n");
+  const failWithDollarFix = [
+    "Second regression.",
+    "",
+    "```aif-gate-result",
+    JSON.stringify({
+      gate: "verify",
+      status: "fail",
+      blocking: true,
+      blockers: ["Another issue"],
+      suggested_next: { command: "$aif-fix", reason: "Fix now" },
+    }),
+    "```",
+  ].join("\n");
+  const passVerify = [
+    "All green.",
+    "",
+    "```aif-gate-result",
+    JSON.stringify({ gate: "verify", status: "pass", blocking: false, blockers: [] }),
+    "```",
+  ].join("\n");
+
+  const { project, projectRoot, spawnedCalls } = setupStageEnv(t, [
+    { type: "ok", text: failWithImplement },
+    { type: "ok", text: "Fixed auth.py" },
+    { type: "ok", text: failWithDollarFix },
+    { type: "ok", text: "Fixed second issue" },
+    { type: "ok", text: passVerify },
+  ]);
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Remediation Suggested Command Variants",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(task);
+  await runVerifier(task.id, projectRoot);
+
+  assert.equal(spawnedCalls.length, 5);
+  assert.ok(spawnedCalls[1]!.promptText.startsWith("/aif-fix"));
+  assert.ok(spawnedCalls[3]!.promptText.startsWith("/aif-fix"));
+});
+
 // ---------------------------------------------------------------------------
 // reviewer.ts
 // ---------------------------------------------------------------------------
