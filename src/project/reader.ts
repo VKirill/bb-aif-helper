@@ -227,24 +227,6 @@ async function upstream(repo: string, ref: string, signal?: AbortSignal): Promis
   return result;
 }
 
-export async function findSkillInstall(read: Reader, meta: Record<string, any> | null, skillName: string, preferredIds: readonly string[] = ['codex', 'codex-app', 'universal']) {
-  const installs = Array.isArray(meta?.agents) ? meta.agents : meta ? [meta] : [];
-  const ordered = [
-    ...preferredIds.map(id => installs.find((item: any) => (item?.id ?? item?.agent) === id)).filter(Boolean),
-    ...installs.filter((item: any) => !preferredIds.includes(item?.id ?? item?.agent)),
-  ];
-  const seen = new Set<string>();
-  for (const install of ordered) {
-    if (!install?.skillsDir || typeof install.skillsDir !== 'string') continue;
-    const dir = safeRelative(`${install.skillsDir}/${skillName}`);
-    if (seen.has(dir)) continue;
-    seen.add(dir);
-    const skill = await read.skill(`${dir}/SKILL.md`, meta ?? {});
-    if (skill) return { install, dir, skill };
-  }
-  return null;
-}
-
 const FALLBACK_SKILL_DIRS = ['.claude/skills', '.agents/skills', '.codex/skills', '.gemini/skills'];
 const USER_HOME_SKILL_DIRS = [
   '.agents/skills',
@@ -368,19 +350,8 @@ export async function probeWorkspace(
   const hasGitHead = hasGit && !!head && /^[0-9a-f]{40,}$/i.test(head);
   return { exists: true, configured, isEmpty, hasGit, hasGitHead };
 }
-export async function collectSnapshot(input: HostInput, signal?: AbortSignal): Promise<Snapshot> {
-  const root = await fs.realpath(input.root);
-  if (!(await fs.stat(root)).isDirectory()) throw new Error('Рабочая папка недоступна.');
-  const read = new Reader(root);
-  const s: Snapshot = {
-    schemaVersion: 'aif-chat/v1', collectedAt: new Date().toISOString(), fingerprint: '', inputsFingerprint: null, root, runtime: input.runtime, configured: false,
-    profile: 'none', phase: input.phase, phaseSource: input.phase === 'unknown' ? 'Этап не указан; состояние файлов не доказывает активный вызов' : 'Этап указан агентом в карточке; выполнение проверяется BB',
-    threadState: 'unknown', worktree: { hasUncommitted: null },
-    pendingQuestions: null, pendingConfirmation: null,
-    versions: { globalCli: null, globalSource: null, installed: null, sourceVersion: null, sourceWorktreeVersion: null, sourceSha: null, sourceDirty: null },
-    upstream: { version: null, sha: null, ref: null, checkedAt: null, error: null },
-    extensions: [], skills: [], candidates: [], target: null, checks: [], actions: [], readiness: [], diagnostics: [],
-  };
+
+async function loadSnapshotVersions(s: Snapshot, input: HostInput, signal?: AbortSignal) {
   if (input.cachedVersions) {
     Object.assign(s.versions, input.cachedVersions.versions, { installed: null });
     s.versionsCheckedAt = input.cachedVersions.checkedAt;
@@ -393,6 +364,9 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     s.versionsCheckedAt = new Date().toISOString();
   }
   if (input.checkUpdates) s.upstream = await upstream(input.upstreamRepo, input.upstreamRef, signal);
+}
+
+async function loadProjectConfig(s: Snapshot, read: Reader) {
   let meta: Record<string, any> = {};
   let config: Record<string, any> = {};
   try {
@@ -403,7 +377,10 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     s.versions.installed = str(meta.version);
     if (!s.configured) s.diagnostics.push('В рабочей папке нет проектной установки .ai-factory.json.');
   } catch { s.profile = 'invalid'; s.diagnostics.push('Не удалось разобрать конфигурацию проекта. Действия отключены.'); }
-  const installs = Array.isArray(meta.agents) ? meta.agents : meta.agent ? [{ id: meta.agent, skillsDir: meta.skillsDir, installedSkills: meta.installedSkills }] : [];
+  return { meta, config };
+}
+
+function applyFixDefaults(s: Snapshot, config: Record<string, any>) {
   if (supportsAif222(s.versions.installed)) {
     const workflow = obj(config.workflow);
     const mode = ['ask', 'now', 'plan'].includes(workflow.fix_mode) ? workflow.fix_mode : 'ask';
@@ -412,13 +389,19 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     if ('fix_mode' in workflow && mode !== workflow.fix_mode) s.diagnostics.push('workflow.fix_mode некорректен; AI Factory использует ask.');
     if ('fix_patch' in workflow && typeof workflow.fix_patch !== 'boolean') s.diagnostics.push('workflow.fix_patch должен быть boolean; AI Factory использует true.');
   }
+}
+
+type AgentInstall = { id: string; skillsDir?: string; installedSkills?: unknown };
+
+async function loadProjectSkills(s: Snapshot, read: Reader, input: HostInput, meta: Record<string, any>): Promise<AgentInstall | undefined> {
+  const installs: AgentInstall[] = Array.isArray(meta.agents) ? meta.agents : meta.agent ? [{ id: meta.agent, skillsDir: meta.skillsDir, installedSkills: meta.installedSkills }] : [];
   const normalizedRuntime =
     input.runtime === 'claude-code'
       ? 'claude'
       : (input.runtime === 'acp-antigravity' || input.runtime === 'antigravity-pool' || input.runtime.startsWith('antigravity-'))
         ? 'antigravity'
         : input.runtime;
-  let agent = installs.find((v: any) => v.id === normalizedRuntime);
+  let agent = installs.find(v => v.id === normalizedRuntime);
   if (agent && input.runtime !== normalizedRuntime) s.runtime = normalizedRuntime;
   // AI Factory can register the shared .agents/skills target as codex, codex-app,
   // antigravity, or universal. Prefer exact IDs; never borrow another runtime's
@@ -429,10 +412,10 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
       : normalizedRuntime === 'codex'
         ? ['codex-app', 'antigravity', 'universal']
         : ['codex-app', 'universal', 'codex'];
-    const shared = installs.filter((v: any) => siblings.includes(v.id)
+    const shared = installs.filter(v => siblings.includes(v.id)
       && str(v.skillsDir)?.replaceAll('\\', '/') === '.agents/skills');
     for (const candidateId of siblings) {
-      agent = shared.find((v: any) => v.id === candidateId);
+      agent = shared.find(v => v.id === candidateId);
       if (agent) break;
     }
     if (agent) s.diagnostics.push(`Для ${input.runtime} используется общая установка ${agent.id} в .agents/skills.`);
@@ -443,9 +426,9 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     else s.diagnostics.push(`Для ${input.runtime} использованы проектные навыки из ${agent.id} (${str(agent.skillsDir) ?? '.ai-factory.json'}).`);
   }
   if (!agent && !input.providerSkills?.length && (input.runtime.startsWith('acp-') || normalizedRuntime === 'antigravity') && installs.length > 1) {
-    agent = installs.find((v: any) => v.id === 'antigravity')
-      ?? installs.find((v: any) => v.id === 'universal')
-      ?? installs.find((v: any) => v.id === 'claude')
+    agent = installs.find(v => v.id === 'antigravity')
+      ?? installs.find(v => v.id === 'universal')
+      ?? installs.find(v => v.id === 'claude')
       ?? installs[0];
     if (agent) s.diagnostics.push(`Для ${input.runtime} использованы проектные навыки из ${agent.id} (${str(agent.skillsDir) ?? '.ai-factory.json'}).`);
   }
@@ -455,13 +438,19 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
   } else if (!agent && installs.length) s.diagnostics.push('Для текущего runtime установка не найдена: выберите runtime в настройках плагина.');
   const requestedSkills = Array.isArray(agent?.installedSkills) ? agent.installedSkills.filter((v: unknown) => typeof v === 'string') : [];
   // Resolve actual skill files. Registration alone is not enough for a runnable action.
-  if (agent && str(agent.skillsDir)) {
+  const skillsDir = str(agent?.skillsDir);
+  if (skillsDir) {
     for (const skill of requestedSkills.slice(0, 80)) {
       if (!/^[a-z0-9-]+$/.test(skill)) continue;
-      try { if (await read.skill(`${safeRelative(agent.skillsDir)}/${skill}/SKILL.md`, meta)) s.skills.push(skill); }
+      try { if (await read.skill(`${safeRelative(skillsDir)}/${skill}/SKILL.md`, meta)) s.skills.push(skill); }
       catch { s.diagnostics.push(`Skill ${skill}: путь недоступен, ссылка или файл слишком велик.`); }
     }
   }
+  return agent;
+}
+
+async function loadExtensions(s: Snapshot, read: Reader, meta: Record<string, any>, agent: AgentInstall | undefined) {
+  const skillsDir = str(agent?.skillsDir);
   let hub = false;
   for (const entry of (Array.isArray(meta.extensions) ? meta.extensions : []).slice(0, 30)) {
     const name = str(entry.name);
@@ -487,17 +476,25 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     s.extensions.push({ name, recordedVersion: str(entry.version), installedVersion: str(installed?.version), source: sourceLabel(entry.source), state, contributions, commands });
     if (name === 'aifhub-extension' && state === 'present') hub = true;
     // Custom extension skills are installed independently of the base installedSkills list.
-    if (state === 'present' && agent && str(agent.skillsDir) && Array.isArray(installed?.skills)) {
+    if (state === 'present' && skillsDir && Array.isArray(installed?.skills)) {
       for (const declared of installed.skills.slice(0, 40)) {
         if (typeof declared !== 'string') continue;
         try {
           const skill = path.posix.basename(safeRelative(declared));
           if (!/^[a-z0-9-]+$/.test(skill) || s.skills.includes(skill) || installed.replaces?.[declared]) continue;
-          if (await read.skill(`${safeRelative(agent.skillsDir)}/${skill}/SKILL.md`, meta)) s.skills.push(skill);
+          if (await read.skill(`${safeRelative(skillsDir)}/${skill}/SKILL.md`, meta)) s.skills.push(skill);
         } catch { s.diagnostics.push(`Расширение ${name}: путь custom skill недоступен.`); }
       }
     }
   }
+  return hub;
+}
+
+function configDirectory(value: unknown, fallback: string): string {
+  return (str(value) ?? fallback).replaceAll('\\', '/').replace(/\/+$/, '');
+}
+
+function planLayout(s: Snapshot, config: Record<string, any>, hub: boolean) {
   if (s.profile !== 'invalid') s.profile = hub ? 'aifhub-classic' : s.configured ? 'upstream' : 'none';
   const aifhub = obj(config.aifhub);
   const tools = obj(aifhub.tools);
@@ -512,11 +509,16 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
   const paths = obj(config.paths);
   // Directory paths in config.yaml usually end with `/`; normalize separators and strip
   // trailing slashes so joined paths match candidate paths. Reader still validates traversal and links.
-  const directory = (value: string) => value.replaceAll('\\', '/').replace(/\/+$/, '');
-  const dir = (v: unknown, fallback: string) => directory(str(v) ?? fallback);
-  const planRoot = dir(paths.plans, '.ai-factory/plans');
-  const qaRoot = dir(paths.qa, '.ai-factory/qa');
-  const openRoot = dir(obj(aifhub.openspec).root, 'openspec');
+  const planRoot = configDirectory(paths.plans, '.ai-factory/plans');
+  const qaRoot = configDirectory(paths.qa, '.ai-factory/qa');
+  const openRoot = configDirectory(obj(aifhub.openspec).root, 'openspec');
+  return { paths, planRoot, qaRoot, openRoot, native, hub, policy: obj(aifhub.openspec) };
+}
+
+type PlanLayout = ReturnType<typeof planLayout>;
+type ReadPlan = (rel: string) => Promise<string | null>;
+
+async function collectPreparation(s: Snapshot, read: Reader, config: Record<string, any>, paths: PlanLayout['paths']): Promise<ReadinessFacts> {
   // Readiness probes share Reader limits and the fingerprint's seen set; a failed path is a false fact, not a failed snapshot.
   const files: Record<string, boolean> = {};
   const probe = async (rel: string) => {
@@ -544,7 +546,7 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     contextSkill: s.skills.includes('aif') || s.skills.includes('aif-analyze'),
     files, paths: { description, architecture, rulesBase, docs, rulesFile } };
   if (s.profile !== 'invalid') {
-    const rules = dir(paths.rules, '.ai-factory/rules');
+    const rules = configDirectory(paths.rules, '.ai-factory/rules');
     const artifacts = [
       { id: 'describe', label: 'Описать проект', paths: [str(paths.description) ?? '.ai-factory/DESCRIPTION.md'], optional: false },
       { id: 'architecture', label: 'Описать архитектуру', paths: [str(paths.architecture) ?? '.ai-factory/ARCHITECTURE.md'], optional: false },
@@ -552,7 +554,7 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
       { id: 'quality', label: 'Настроить проверки', paths: ['.husky/pre-commit', 'lefthook.yml', '.lefthook.yml', '.pre-commit-config.yaml'], optional: true },
       { id: 'ci', label: 'Настроить CI', paths: ['.github/workflows/', '.gitlab-ci.yml', '.circleci/config.yml', 'Jenkinsfile', 'bitbucket-pipelines.yml'], optional: true },
       { id: 'rules', label: 'Настроить правила проекта', paths: [`${rules}/`], optional: true },
-      { id: 'docs', label: 'Создать документацию', paths: ['README.md', dir(paths.docs, 'docs') + '/'], optional: true },
+      { id: 'docs', label: 'Создать документацию', paths: ['README.md', configDirectory(paths.docs, 'docs') + '/'], optional: true },
       { id: 'build', label: 'Настроить сборку', paths: ['Makefile', 'Taskfile.yml', 'justfile', 'magefile.go'], optional: true },
       { id: 'docker', label: 'Настроить Docker', paths: ['Dockerfile', 'compose.yml', 'compose.yaml', 'docker-compose.yml'], optional: true },
     ];
@@ -566,6 +568,10 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
       })),
     ];
   }
+  return readinessFacts;
+}
+
+async function readGitState(s: Snapshot, root: string, config: Record<string, any>, signal?: AbortSignal) {
   const branch = await git(root, ['branch', '--show-current'], signal);
   const head = await git(root, ['rev-parse', 'HEAD'], signal);
   const dirtyDiff = await git(root, ['diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', '--', '.'], signal);
@@ -595,198 +601,217 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
   } else {
     s.worktree.aheadOfBase = branch && resolvedBaseBranch && branch === resolvedBaseBranch ? 0 : null;
   }
+  return { branch, head, dirtyDiff, status };
+}
+
+async function collectPlanCandidates(s: Snapshot, read: Reader, readPlan: ReadPlan, layout: PlanLayout) {
+  const { paths, planRoot, openRoot, native, hub } = layout;
+  if (native) {
+    for (const item of await read.list(`${safeRelative(openRoot)}/changes`)) {
+      if (!item.directory || item.name === 'archive') continue;
+      const rel = `${openRoot}/changes/${item.name}/tasks.md`;
+      if (await readPlan(rel)) s.candidates.push({ path: rel, title: item.name, kind: 'openspec' });
+    }
+  } else if (usesBasicWorkflow(s)) {
+    for (const basicRoot of BASIC_PLAN_ROOTS) for (const item of await read.list(basicRoot)) {
+      if (item.directory || !item.name.endsWith('.md')) continue;
+      const rel = `${basicRoot}/${item.name}`;
+      if (await readPlan(rel)) s.candidates.push({ path: rel, title: item.name.slice(0, -3), kind: 'basic' });
+    }
+  } else {
+    for (const rel of [str(paths.plan) ?? '.ai-factory/PLAN.md', str(paths.fix_plan) ?? '.ai-factory/FIX_PLAN.md']) {
+      if (await readPlan(rel)) s.candidates.push({ path: rel, title: path.posix.basename(rel), kind: rel === (str(paths.fix_plan) ?? '.ai-factory/FIX_PLAN.md') ? 'fix' : 'fast' });
+    }
+    for (const item of await read.list(planRoot)) {
+      const rel = `${planRoot}/${item.name}`;
+      if (!item.directory && item.name.endsWith('.md')) s.candidates.push({ path: rel, title: item.name.replace(/\.md$/, ''), kind: hub ? 'classic' : 'full' });
+      if (item.directory) {
+        const entry = await readPlan(`${rel}/index.md`);
+        if (entry && /^<!-- aif:plan-mode:ultra -->\s*$/m.test(entry)) s.candidates.push({ path: `${rel}/index.md`, title: item.name, kind: 'ultra' });
+      }
+    }
+  }
+  if (s.candidates.length > 80) throw new Error('Более 80 планов: укажите конкретный путь.');
+  for (const candidate of s.candidates) {
+    const document = await readPlan(candidate.path);
+    if (document === null) continue;
+    if (candidate.kind === 'basic') candidate.title = document.match(/^#\s+(.+)$/m)?.[1]?.slice(0, 200) ?? candidate.title;
+    if (candidate.kind === 'classic') {
+      const id = path.posix.basename(candidate.path, '.md');
+      try {
+        const companion = await readPlan(`${planRoot}/${id}/status.yaml`);
+        if (companion) {
+          const legacy = parseYaml(companion);
+          const references = [legacy.plan_file, obj(legacy.artifacts).plan].filter(value => value !== undefined);
+          const bound = legacy.plan_id === id && references.every(value => value === candidate.path);
+          if (legacy.status === 'done' && bound) candidate.closed = true;
+          else if (legacy.status === 'done' && !bound) s.diagnostics.push(`Статус закрытия ${id} не привязан к этому плану; он остаётся в списке.`);
+        }
+      } catch { s.diagnostics.push(`Не удалось прочитать статус закрытия ${id}; план остаётся в списке.`); }
+    }
+    let tasks: NonNullable<Snapshot['target']>['tasks'];
+    try { tasks = taskList(document); }
+    catch { s.diagnostics.push(`Не удалось посчитать пункты плана ${candidate.path}; проверьте выбранный артефакт.`); continue; }
+    candidate.progress = { completed: tasks.filter(task => task.done).length, total: tasks.length,
+      verified: candidate.kind === 'basic' && planVerification(document).verified };
+  }
+}
+
+async function resetMissingTarget(s: Snapshot, read: Reader, readPlan: ReadPlan, layout: PlanLayout, rel: string) {
+  const { paths, planRoot, openRoot, native } = layout;
+  let archived = false;
+  let missingPlan = false;
+  let researchArtifact = false;
+  if (s.profile !== 'invalid') {
+    const researchFile = safeRelative(str(paths.research) ?? '.ai-factory/RESEARCH.md');
+    const researchParent = path.posix.dirname(researchFile);
+    const researchBundleRoot = researchParent === '.' ? 'research' : `${researchParent}/research`;
+    const scoutRoot = '.ai-factory/scout';
+    researchArtifact = rel === researchFile || rel === researchBundleRoot || rel.startsWith(`${researchBundleRoot}/`)
+      || rel === scoutRoot || rel.startsWith(`${scoutRoot}/`);
+  }
+  const changeRoot = native ? `${safeRelative(openRoot)}/changes/` : '';
+  if (!researchArtifact && native && s.profile !== 'invalid' && rel.startsWith(changeRoot)) {
+    const entry = rel.slice(changeRoot.length);
+    const direct = entry.match(/^archive\/(\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9._-]{0,199})(?:\/tasks\.md)?$/);
+    if (direct) archived = await readPlan(`${changeRoot}archive/${direct[1]}/tasks.md`) !== null;
+    else {
+      const active = entry.match(/^([a-z0-9][a-z0-9._-]{0,199})(?:\/tasks\.md)?$/);
+      if (active && active[1] !== 'archive') {
+        const matches = (await read.list(`${changeRoot}archive`)).filter(item => item.directory
+          && /^\d{4}-\d{2}-\d{2}-/.test(item.name) && item.name.slice(11) === active[1]);
+        if (matches.length > 1) throw new Error('Change найден в нескольких архивах; укажите точный архивный путь.');
+        if (matches.length === 1) archived = await readPlan(`${changeRoot}archive/${matches[0].name}/tasks.md`) !== null;
+      }
+    }
+  } else if (!researchArtifact && !native && !usesBasicWorkflow(s) && s.profile !== 'invalid') {
+    const fastPlan = safeRelative(str(paths.plan) ?? '.ai-factory/PLAN.md');
+    const fixPlan = safeRelative(str(paths.fix_plan) ?? '.ai-factory/FIX_PLAN.md');
+    const activePlanRoot = safeRelative(planRoot);
+    const archivePlans = safeRelative(`${configDirectory(paths.archive, '.ai-factory/archive')}/plans`);
+    const planSub = rel.startsWith(`${activePlanRoot}/`) ? rel.slice(activePlanRoot.length + 1) : null;
+    const singleSlug = planSub !== null && !planSub.includes('/')
+      ? (planSub.endsWith('.md') ? (planSub.length > 3 ? planSub.slice(0, -3) : null) : planSub)
+      : null;
+    const ultraSlug = planSub !== null && planSub.endsWith('/index.md') && planSub.indexOf('/') === planSub.length - '/index.md'.length
+      ? (planSub.length > '/index.md'.length ? planSub.slice(0, -'/index.md'.length) : null)
+      : null;
+    const planSlug = singleSlug ?? ultraSlug ?? (!rel.includes('/') ? rel : null);
+    if (rel.startsWith(`${archivePlans}/`)) {
+      if (rel.endsWith('.md')) archived = await readPlan(rel) !== null;
+      else if ((await read.list(path.posix.dirname(rel))).some(item => item.directory && item.name === path.posix.basename(rel))) {
+        archived = await readPlan(`${rel}/index.md`) !== null;
+      }
+    } else if (planSlug) {
+      if (await readPlan(`${archivePlans}/${planSlug}.md`) !== null) archived = true;
+      else if ((await read.list(archivePlans)).some(item => item.directory && item.name === planSlug)) {
+        archived = await readPlan(`${archivePlans}/${planSlug}/index.md`) !== null;
+      }
+    }
+    if (!archived) {
+      if (rel === fastPlan || rel === path.posix.basename(fastPlan)) missingPlan = await readPlan(fastPlan) === null;
+      else if (rel === fixPlan || rel === path.posix.basename(fixPlan)) missingPlan = await readPlan(fixPlan) === null;
+      else if (planSub !== null) {
+        if (!planSub.includes('/') && planSub.endsWith('.md') && planSub.length > 3) missingPlan = await readPlan(rel) === null;
+        else {
+          const bundleSlug = !planSub.includes('/') ? planSub : ultraSlug;
+          if (bundleSlug) {
+            const bundleDir = `${activePlanRoot}/${bundleSlug}`;
+            const existsInRoot = (await read.list(activePlanRoot)).some(item => item.name === bundleSlug);
+            missingPlan = !existsInRoot && await readPlan(`${bundleDir}/index.md`) === null && (await read.list(bundleDir)).length === 0;
+          }
+        }
+      }
+    }
+  }
+  if (!archived && !missingPlan && !researchArtifact && !usesBasicWorkflow(s)) throw new Error('Выбранный план/change не найден в допустимых артефактах.');
+  s.selectionReset = true;
+  s.diagnostics.push(archived
+    ? 'Выбранный план/change найден в архиве; выбор сброшен. Архив не подтверждает актуальный PASS.'
+    : researchArtifact
+      ? 'Передан файл исследования/разведки, а не план; выбор плана сброшен.'
+      : 'Ранее выбранный план не найден; выбор сброшен. Доступно исследование и составление нового плана.');
+}
+
+async function loadSelectedPlan(s: Snapshot, read: Reader, readPlan: ReadPlan, layout: PlanLayout, selected: Snapshot['candidates'][number]) {
+  const { planRoot, qaRoot, native, hub, policy } = layout;
+  if (s.candidates.some(v => v.path !== selected.path && v.title === selected.title && (v.kind === 'ultra' || selected.kind === 'ultra'))) throw new Error('Collision classic/ultra: требуется разрешить противоречивые артефакты.');
+  const text = await readPlan(selected.path);
+  if (text === null) throw new Error('Выбранный артефакт исчез.');
+  const markerCount = text.split(/^<!-- aif:plan-mode:ultra -->\s*$/m).length - 1;
+  if (selected.kind === 'ultra' && markerCount !== 1) throw new Error('Некорректный marker ultra.');
+  const id = selected.kind === 'openspec' ? selected.path.split('/').at(-2)! : selected.kind === 'basic' ? path.posix.basename(selected.path, '.md') : selected.title;
+  s.target = { path: selected.path, title: text.match(/^#\s+(.+)$/m)?.[1]?.slice(0, 200) ?? selected.title, id,
+    kind: selected.kind as NonNullable<Snapshot['target']>['kind'], tasks: taskList(text), settings: planSettings(text),
+    ...(selected.kind === 'basic' ? { verification: planVerification(text) } : {}) };
+  if (hub && selected.kind === 'ultra') s.profile = 'aifhub-ultra';
+  if (hub && selected.kind === 'fast') s.profile = 'upstream';
+  if (selected.kind === 'classic') {
+    const companion = await readPlan(`${planRoot}/${id}/status.yaml`);
+    if (!companion) s.diagnostics.push('Classic companion status.yaml отсутствует; владелец workflow проверит миграцию.');
+    else {
+      const legacy = parseYaml(companion);
+      if (legacy.verification?.verdict) s.diagnostics.push(`Classic verification: ${String(legacy.verification.verdict).slice(0, 60)}; актуальность отдельно не подтверждена.`);
+    }
+  }
+  if (selected.kind !== 'basic') {
+    const evidenceDir = selected.kind === 'classic' ? `${planRoot}/${id}` : `${qaRoot}/${id}`;
+    for (const [gate, label] of [['verify', 'Соответствие плану'], ['rules', 'Правила проекта'], ['security', 'Безопасность'], ['review', 'Code review']]) {
+      const rel = `${evidenceDir}/${gate === 'rules' && selected.kind === 'classic' ? 'gates/rules' : gate}.md`;
+      const report = await read.read(rel);
+      const parsed = report ? lastGate(report, gate) : null;
+      s.checks.push({ id: gate, label, state: parsed ? parsed.status === 'pass' ? 'reported-pass' : parsed.status as 'warn' | 'fail' : report ? 'unknown' : 'notrun',
+        detail: parsed ? `${parsed.status.toUpperCase()} в отчёте; привязка к текущим inputs не подтверждена` : report ? 'Отчёт есть, валидный gate block не найден' : 'Отчёт проверки не найден',
+        path: report ? rel : null, required: native && (gate === 'verify' || gate === 'rules' && policy.requireRulesPassForDone !== false) });
+    }
+    // coverage.json and done-readiness.json are written only by the AIFHub extension.
+    const artifacts = [['qa-plan', 'QA-сценарии', 'test-cases.md'], ['qa', 'Прохождение QA', 'qa-check.md'],
+      ...(hub ? [['coverage', 'Spec coverage', 'coverage.json'], ['readiness', 'Done readiness', 'done-readiness.json']] : [])];
+    for (const [id, label, filename] of artifacts) {
+      const rel = `${evidenceDir}/${filename}`;
+      const report = await read.read(rel);
+      s.checks.push({ id, label, state: report ? 'unknown' : 'notrun', detail: report ? 'Артефакт существует; результат и актуальность проверяет владелец' : 'Артефакт не найден', path: report ? rel : null,
+        required: native && id === 'coverage' && policy.requireSpecCoverageForDone !== false });
+    }
+    s.checks.push({ id: 'quality', label: 'Качество кода', state: 'unknown', detail: 'Выберите существующие команды lint/types/tests/build по стеку проекта', path: null, required: false },
+      { id: 'ci', label: 'CI', state: 'unknown', detail: 'Нужен фактический run для текущего commit; pipeline-файл не означает PASS', path: null, required: false });
+    if (native) s.checks.push({ id: 'mode', label: 'Конфигурация и артефакты', state: 'unknown',
+      detail: 'Read-only doctor выбранного change; не запускает sync, init или исправления. Результат проверяет владелец workflow.', path: null, required: false });
+  }
+}
+
+async function collectPlans(s: Snapshot, read: Reader, layout: PlanLayout, target: HostInput['target'], branch: string | null) {
   try {
     const documents = new Map<string, string | null>();
     const readPlan = async (rel: string) => {
       if (documents.has(rel)) return documents.get(rel) ?? null;
       const text = await read.read(rel); documents.set(rel, text); return text;
     };
-    if (native) {
-      for (const item of await read.list(`${safeRelative(openRoot)}/changes`)) {
-        if (!item.directory || item.name === 'archive') continue;
-        const rel = `${openRoot}/changes/${item.name}/tasks.md`;
-        if (await readPlan(rel)) s.candidates.push({ path: rel, title: item.name, kind: 'openspec' });
-      }
-    } else if (usesBasicWorkflow(s)) {
-      for (const basicRoot of BASIC_PLAN_ROOTS) for (const item of await read.list(basicRoot)) {
-        if (item.directory || !item.name.endsWith('.md')) continue;
-        const rel = `${basicRoot}/${item.name}`;
-        if (await readPlan(rel)) s.candidates.push({ path: rel, title: item.name.slice(0, -3), kind: 'basic' });
-      }
-    } else {
-      for (const rel of [str(paths.plan) ?? '.ai-factory/PLAN.md', str(paths.fix_plan) ?? '.ai-factory/FIX_PLAN.md']) {
-        if (await readPlan(rel)) s.candidates.push({ path: rel, title: path.posix.basename(rel), kind: rel === (str(paths.fix_plan) ?? '.ai-factory/FIX_PLAN.md') ? 'fix' : 'fast' });
-      }
-      for (const item of await read.list(planRoot)) {
-        const rel = `${planRoot}/${item.name}`;
-        if (!item.directory && item.name.endsWith('.md')) s.candidates.push({ path: rel, title: item.name.replace(/\.md$/, ''), kind: hub ? 'classic' : 'full' });
-        if (item.directory) {
-          const entry = await readPlan(`${rel}/index.md`);
-          if (entry && /^<!-- aif:plan-mode:ultra -->\s*$/m.test(entry)) s.candidates.push({ path: `${rel}/index.md`, title: item.name, kind: 'ultra' });
-        }
-      }
-    }
-    if (s.candidates.length > 80) throw new Error('Более 80 планов: укажите конкретный путь.');
-    for (const candidate of s.candidates) {
-      const document = await readPlan(candidate.path);
-      if (document === null) continue;
-      if (candidate.kind === 'basic') candidate.title = document.match(/^#\s+(.+)$/m)?.[1]?.slice(0, 200) ?? candidate.title;
-      if (candidate.kind === 'classic') {
-        const id = path.posix.basename(candidate.path, '.md');
-        try {
-          const companion = await readPlan(`${planRoot}/${id}/status.yaml`);
-          if (companion) {
-            const legacy = parseYaml(companion);
-            const references = [legacy.plan_file, obj(legacy.artifacts).plan].filter(value => value !== undefined);
-            const bound = legacy.plan_id === id && references.every(value => value === candidate.path);
-            if (legacy.status === 'done' && bound) candidate.closed = true;
-            else if (legacy.status === 'done' && !bound) s.diagnostics.push(`Статус закрытия ${id} не привязан к этому плану; он остаётся в списке.`);
-          }
-        } catch { s.diagnostics.push(`Не удалось прочитать статус закрытия ${id}; план остаётся в списке.`); }
-      }
-      let tasks: NonNullable<Snapshot['target']>['tasks'];
-      try { tasks = taskList(document); }
-      catch { s.diagnostics.push(`Не удалось посчитать пункты плана ${candidate.path}; проверьте выбранный артефакт.`); continue; }
-      candidate.progress = { completed: tasks.filter(task => task.done).length, total: tasks.length,
-        verified: candidate.kind === 'basic' && planVerification(document).verified };
-    }
-    const matching = input.target ? s.candidates.filter(v => v.path === input.target || v.title === input.target
-      || v.kind === 'basic' && path.posix.basename(v.path, '.md') === input.target) : [];
+    await collectPlanCandidates(s, read, readPlan, layout);
+    const matching = target ? s.candidates.filter(v => v.path === target || v.title === target
+      || v.kind === 'basic' && path.posix.basename(v.path, '.md') === target) : [];
     if (matching.length > 1) throw new Error('Несколько планов с таким названием: укажите точный путь.');
     let selected: Snapshot['candidates'][number] | undefined = matching[0];
-    if (input.target && !selected) {
-      const rel = safeRelative(input.target.replace(/^@/, ''));
+    if (target && !selected) {
+      const rel = safeRelative(target.replace(/^@/, ''));
       selected = s.candidates.find(v => v.path === rel || v.path === `${rel}/index.md` || v.path === `${rel}/tasks.md`);
-      if (!selected) {
-        let archived = false;
-        let missingPlan = false;
-        let researchArtifact = false;
-        if (s.profile !== 'invalid') {
-          const researchFile = safeRelative(str(paths.research) ?? '.ai-factory/RESEARCH.md');
-          const researchParent = path.posix.dirname(researchFile);
-          const researchBundleRoot = researchParent === '.' ? 'research' : `${researchParent}/research`;
-          const scoutRoot = '.ai-factory/scout';
-          researchArtifact = rel === researchFile || rel === researchBundleRoot || rel.startsWith(`${researchBundleRoot}/`)
-            || rel === scoutRoot || rel.startsWith(`${scoutRoot}/`);
-        }
-        const changeRoot = native ? `${safeRelative(openRoot)}/changes/` : '';
-        if (!researchArtifact && native && s.profile !== 'invalid' && rel.startsWith(changeRoot)) {
-          const entry = rel.slice(changeRoot.length);
-          const direct = entry.match(/^archive\/(\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9._-]{0,199})(?:\/tasks\.md)?$/);
-          if (direct) archived = await readPlan(`${changeRoot}archive/${direct[1]}/tasks.md`) !== null;
-          else {
-            const active = entry.match(/^([a-z0-9][a-z0-9._-]{0,199})(?:\/tasks\.md)?$/);
-            if (active && active[1] !== 'archive') {
-              const matches = (await read.list(`${changeRoot}archive`)).filter(item => item.directory
-                && /^\d{4}-\d{2}-\d{2}-/.test(item.name) && item.name.slice(11) === active[1]);
-              if (matches.length > 1) throw new Error('Change найден в нескольких архивах; укажите точный архивный путь.');
-              if (matches.length === 1) archived = await readPlan(`${changeRoot}archive/${matches[0].name}/tasks.md`) !== null;
-            }
-          }
-        } else if (!researchArtifact && !native && !usesBasicWorkflow(s) && s.profile !== 'invalid') {
-          const fastPlan = safeRelative(str(paths.plan) ?? '.ai-factory/PLAN.md');
-          const fixPlan = safeRelative(str(paths.fix_plan) ?? '.ai-factory/FIX_PLAN.md');
-          const activePlanRoot = safeRelative(planRoot);
-          const archivePlans = safeRelative(`${dir(paths.archive, '.ai-factory/archive')}/plans`);
-          const planSub = rel.startsWith(`${activePlanRoot}/`) ? rel.slice(activePlanRoot.length + 1) : null;
-          const singleSlug = planSub !== null && !planSub.includes('/')
-            ? (planSub.endsWith('.md') ? (planSub.length > 3 ? planSub.slice(0, -3) : null) : planSub)
-            : null;
-          const ultraSlug = planSub !== null && planSub.endsWith('/index.md') && planSub.indexOf('/') === planSub.length - '/index.md'.length
-            ? (planSub.length > '/index.md'.length ? planSub.slice(0, -'/index.md'.length) : null)
-            : null;
-          const planSlug = singleSlug ?? ultraSlug ?? (!rel.includes('/') ? rel : null);
-          if (rel.startsWith(`${archivePlans}/`)) {
-            if (rel.endsWith('.md')) archived = await readPlan(rel) !== null;
-            else if ((await read.list(path.posix.dirname(rel))).some(item => item.directory && item.name === path.posix.basename(rel))) {
-              archived = await readPlan(`${rel}/index.md`) !== null;
-            }
-          } else if (planSlug) {
-            if (await readPlan(`${archivePlans}/${planSlug}.md`) !== null) archived = true;
-            else if ((await read.list(archivePlans)).some(item => item.directory && item.name === planSlug)) {
-              archived = await readPlan(`${archivePlans}/${planSlug}/index.md`) !== null;
-            }
-          }
-          if (!archived) {
-            if (rel === fastPlan || rel === path.posix.basename(fastPlan)) missingPlan = await readPlan(fastPlan) === null;
-            else if (rel === fixPlan || rel === path.posix.basename(fixPlan)) missingPlan = await readPlan(fixPlan) === null;
-            else if (planSub !== null) {
-              if (!planSub.includes('/') && planSub.endsWith('.md') && planSub.length > 3) missingPlan = await readPlan(rel) === null;
-              else {
-                const bundleSlug = !planSub.includes('/') ? planSub : ultraSlug;
-                if (bundleSlug) {
-                  const bundleDir = `${activePlanRoot}/${bundleSlug}`;
-                  const existsInRoot = (await read.list(activePlanRoot)).some(item => item.name === bundleSlug);
-                  missingPlan = !existsInRoot && await readPlan(`${bundleDir}/index.md`) === null && (await read.list(bundleDir)).length === 0;
-                }
-              }
-            }
-          }
-        }
-        if (!archived && !missingPlan && !researchArtifact && !usesBasicWorkflow(s)) throw new Error('Выбранный план/change не найден в допустимых артефактах.');
-        s.selectionReset = true;
-        s.diagnostics.push(archived
-          ? 'Выбранный план/change найден в архиве; выбор сброшен. Архив не подтверждает актуальный PASS.'
-          : researchArtifact
-            ? 'Передан файл исследования/разведки, а не план; выбор плана сброшен.'
-            : 'Ранее выбранный план не найден; выбор сброшен. Доступно исследование и составление нового плана.');
-      }
+      if (!selected) await resetMissingTarget(s, read, readPlan, layout, rel);
     }
-    if (!selected && !input.target && branch && !usesBasicWorkflow(s)) {
+    if (!selected && !target && branch && !usesBasicWorkflow(s)) {
       const stem = branch.replaceAll('/', '-');
       const matching = s.candidates.filter(v => !isCompletedPlan(v) && (v.title === stem || v.title.replace(/^\d{4}_/, '') === stem));
       if (matching.length === 1) selected = matching[0];
     }
     const active = s.candidates.filter(v => !isCompletedPlan(v));
-    if (!selected && !input.target && active.length === 1) selected = active[0];
+    if (!selected && !target && active.length === 1) selected = active[0];
     if (selected) {
-      if (s.candidates.some(v => v.path !== selected!.path && v.title === selected!.title && (v.kind === 'ultra' || selected!.kind === 'ultra'))) throw new Error('Collision classic/ultra: требуется разрешить противоречивые артефакты.');
-      const text = await readPlan(selected.path);
-      if (text === null) throw new Error('Выбранный артефакт исчез.');
-      const markerCount = text.split(/^<!-- aif:plan-mode:ultra -->\s*$/m).length - 1;
-      if (selected.kind === 'ultra' && markerCount !== 1) throw new Error('Некорректный marker ultra.');
-      const id = selected.kind === 'openspec' ? selected.path.split('/').at(-2)! : selected.kind === 'basic' ? path.posix.basename(selected.path, '.md') : selected.title;
-      s.target = { path: selected.path, title: text.match(/^#\s+(.+)$/m)?.[1]?.slice(0, 200) ?? selected.title, id,
-        kind: selected.kind as NonNullable<Snapshot['target']>['kind'], tasks: taskList(text), settings: planSettings(text),
-        ...(selected.kind === 'basic' ? { verification: planVerification(text) } : {}) };
-      if (hub && selected.kind === 'ultra') s.profile = 'aifhub-ultra';
-      if (hub && selected.kind === 'fast') s.profile = 'upstream';
-      if (selected.kind === 'classic') {
-        const companion = await readPlan(`${planRoot}/${id}/status.yaml`);
-        if (!companion) s.diagnostics.push('Classic companion status.yaml отсутствует; владелец workflow проверит миграцию.');
-        else {
-          const legacy = parseYaml(companion);
-          if (legacy.verification?.verdict) s.diagnostics.push(`Classic verification: ${String(legacy.verification.verdict).slice(0, 60)}; актуальность отдельно не подтверждена.`);
-        }
-      }
-      if (selected.kind !== 'basic') {
-        const evidenceDir = selected.kind === 'classic' ? `${planRoot}/${id}` : `${qaRoot}/${id}`;
-        const policy = obj(aifhub.openspec);
-        for (const [gate, label] of [['verify', 'Соответствие плану'], ['rules', 'Правила проекта'], ['security', 'Безопасность'], ['review', 'Code review']]) {
-          const rel = `${evidenceDir}/${gate === 'rules' && selected.kind === 'classic' ? 'gates/rules' : gate}.md`;
-          const report = await read.read(rel);
-          const parsed = report ? lastGate(report, gate) : null;
-          s.checks.push({ id: gate, label, state: parsed ? parsed.status === 'pass' ? 'reported-pass' : parsed.status as 'warn' | 'fail' : report ? 'unknown' : 'notrun',
-            detail: parsed ? `${parsed.status.toUpperCase()} в отчёте; привязка к текущим inputs не подтверждена` : report ? 'Отчёт есть, валидный gate block не найден' : 'Отчёт проверки не найден',
-            path: report ? rel : null, required: native && (gate === 'verify' || gate === 'rules' && policy.requireRulesPassForDone !== false) });
-        }
-        // coverage.json and done-readiness.json are written only by the AIFHub extension.
-        const artifacts = [['qa-plan', 'QA-сценарии', 'test-cases.md'], ['qa', 'Прохождение QA', 'qa-check.md'],
-          ...(hub ? [['coverage', 'Spec coverage', 'coverage.json'], ['readiness', 'Done readiness', 'done-readiness.json']] : [])];
-        for (const [id, label, filename] of artifacts) {
-          const rel = `${evidenceDir}/${filename}`;
-          const report = await read.read(rel);
-          s.checks.push({ id, label, state: report ? 'unknown' : 'notrun', detail: report ? 'Артефакт существует; результат и актуальность проверяет владелец' : 'Артефакт не найден', path: report ? rel : null,
-            required: native && id === 'coverage' && policy.requireSpecCoverageForDone !== false });
-        }
-        s.checks.push({ id: 'quality', label: 'Качество кода', state: 'unknown', detail: 'Выберите существующие команды lint/types/tests/build по стеку проекта', path: null, required: false },
-          { id: 'ci', label: 'CI', state: 'unknown', detail: 'Нужен фактический run для текущего commit; pipeline-файл не означает PASS', path: null, required: false });
-        if (native) s.checks.push({ id: 'mode', label: 'Конфигурация и артефакты', state: 'unknown',
-          detail: 'Read-only doctor выбранного change; не запускает sync, init или исправления. Результат проверяет владелец workflow.', path: null, required: false });
-      }
+      await loadSelectedPlan(s, read, readPlan, layout, selected);
     } else if (active.length > 1) s.diagnostics.push('Несколько планов/change: выберите цель, автоматического выбора по времени нет.');
     else if (!active.length && s.candidates.length) s.diagnostics.push('Все планы завершены. Включите «Показать завершённые», чтобы открыть их.');
   } catch (e: any) { s.profile = 'invalid'; s.diagnostics.push(String(e.message).slice(0, 300)); }
+}
+
+async function collectProjectChecks(s: Snapshot, read: Reader) {
   if (s.configured && s.profile !== 'invalid' && supportsAif222(s.versions.installed)) {
     s.checks.push({ id: 'coupling', label: 'Архитектурная связанность', state: 'unknown', detail: 'Опциональный review +coupling; наличие кнопки не означает выполненный анализ.', path: null, required: false });
     s.checks.push({ id: 'worktree', label: 'Ресурсы worktree', state: 'unknown', detail: 'Статическая диагностика; окружения не запускаются, runtime-изоляция не подтверждается.', path: null, required: false });
@@ -797,10 +822,11 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
       detail: approval ? 'Есть декларация approval; запуск verifier, актуальность receipt и PASS не подтверждены.' : 'Не настроен. Opt-in для Claude Code 2.1.318 на Linux/macOS; автоматическое включение не выполняется.',
       path: approval ? approvalPath : null, required: false });
   }
-  if (s.extensions.some(e => e.name === 'aifhub-extension' && e.state !== 'present')) {
-    s.profile = 'invalid'; s.diagnostics.push('Установка AIFHub противоречива; восстановите metadata перед выбором workflow.');
-  }
-  if (s.versions.globalCli && s.versions.installed && s.versions.globalCli !== s.versions.installed) s.diagnostics.push('Версии глобального CLI и установки проекта различаются. Для обновления нажмите «Обновить AI Factory».');
+}
+
+async function fingerprintSnapshot(s: Snapshot, read: Reader, gitState: Awaited<ReturnType<typeof readGitState>>, signal?: AbortSignal) {
+  const { root } = read;
+  const { branch, head, dirtyDiff, status } = gitState;
   s.fingerprint = hash(JSON.stringify({ root, runtime: s.runtime, profile: s.profile, target: s.target?.path, phase: s.phase, versions: s.versions, head, branch, dirty: hash(dirtyDiff ?? 'unknown'), status, files: [...read.seen].sort() }));
   // Separate from the card fingerprint: phase, clock, thread activity and
   // upstream lookup do not represent changed verification inputs.
@@ -827,10 +853,12 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
       files: [...read.seen].sort(), untracked: [...extra.seen].sort() }));
   } catch { s.inputsFingerprint = null; }
   s.fingerprint = hash(JSON.stringify([s.fingerprint, s.inputsFingerprint, s.preparation]));
-  if (!agent && s.skills.length) s.fingerprint = hash(JSON.stringify([s.fingerprint, s.skills]));
+}
+
+async function collectMaintenance(s: Snapshot, read: Reader, paths: PlanLayout['paths']) {
   try {
-    const patchesDir = dir(paths.patches, '.ai-factory/patches');
-    const evolutionsDir = dir(paths.evolutions, '.ai-factory/evolutions');
+    const patchesDir = configDirectory(paths.patches, '.ai-factory/patches');
+    const evolutionsDir = configDirectory(paths.evolutions, '.ai-factory/evolutions');
     const roadmapPath = str(paths.roadmap) ?? '.ai-factory/ROADMAP.md';
     let patchFiles: string[] = [];
     try {
@@ -866,6 +894,38 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     } catch { openRoadmapMilestones = 0; }
     s.maintenance = { unprocessedPatches, totalPatches, openRoadmapMilestones };
   } catch { s.maintenance = { unprocessedPatches: 0, totalPatches: 0, openRoadmapMilestones: 0 }; }
+}
+
+export async function collectSnapshot(input: HostInput, signal?: AbortSignal): Promise<Snapshot> {
+  const root = await fs.realpath(input.root);
+  if (!(await fs.stat(root)).isDirectory()) throw new Error('Рабочая папка недоступна.');
+  const read = new Reader(root);
+  const s: Snapshot = {
+    schemaVersion: 'aif-chat/v1', collectedAt: new Date().toISOString(), fingerprint: '', inputsFingerprint: null, root, runtime: input.runtime, configured: false,
+    profile: 'none', phase: input.phase, phaseSource: input.phase === 'unknown' ? 'Этап не указан; состояние файлов не доказывает активный вызов' : 'Этап указан агентом в карточке; выполнение проверяется BB',
+    threadState: 'unknown', worktree: { hasUncommitted: null },
+    pendingQuestions: null, pendingConfirmation: null,
+    versions: { globalCli: null, globalSource: null, installed: null, sourceVersion: null, sourceWorktreeVersion: null, sourceSha: null, sourceDirty: null },
+    upstream: { version: null, sha: null, ref: null, checkedAt: null, error: null },
+    extensions: [], skills: [], candidates: [], target: null, checks: [], actions: [], readiness: [], diagnostics: [],
+  };
+  await loadSnapshotVersions(s, input, signal);
+  const { meta, config } = await loadProjectConfig(s, read);
+  applyFixDefaults(s, config);
+  const agent = await loadProjectSkills(s, read, input, meta);
+  const hub = await loadExtensions(s, read, meta, agent);
+  const layout = planLayout(s, config, hub);
+  const readinessFacts = await collectPreparation(s, read, config, layout.paths);
+  const gitState = await readGitState(s, root, config, signal);
+  await collectPlans(s, read, layout, input.target, gitState.branch);
+  await collectProjectChecks(s, read);
+  if (s.extensions.some(e => e.name === 'aifhub-extension' && e.state !== 'present')) {
+    s.profile = 'invalid'; s.diagnostics.push('Установка AIFHub противоречива; восстановите metadata перед выбором workflow.');
+  }
+  if (s.versions.globalCli && s.versions.installed && s.versions.globalCli !== s.versions.installed) s.diagnostics.push('Версии глобального CLI и установки проекта различаются. Для обновления нажмите «Обновить AI Factory».');
+  await fingerprintSnapshot(s, read, gitState, signal);
+  if (!agent && s.skills.length) s.fingerprint = hash(JSON.stringify([s.fingerprint, s.skills]));
+  await collectMaintenance(s, read, layout.paths);
   s.readiness = s.profile === 'invalid' ? [] : readinessSteps(readinessFacts, []);
   s.actions = workflowActions(s);
   return snapshotSchema.parse(s);

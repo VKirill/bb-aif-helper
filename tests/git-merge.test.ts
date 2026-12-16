@@ -430,3 +430,111 @@ test('round-8 regressions: preflight blocks MERGE_HEAD before branch creation an
   assert.equal(missingSource.ok, false);
   assert.equal(missingSource.sourceSha, null);
 });
+
+test('mergeBranchToBase refuses overwriting local gitignored file in separate base worktree while still allowing unrelated untracked files', async t => {
+  const { repoDir, baseTmp } = makeRepoWithOrigin(t);
+  writeFileSync(path.join(repoDir, '.gitignore'), 'settings.local\n', 'utf8');
+  git(repoDir, ['add', '.gitignore']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'chore: ignore settings.local']);
+  const mainHeadBefore = git(repoDir, ['rev-parse', 'refs/heads/main']);
+
+  const wtDir = path.join(baseTmp, 'wt-force-ignored');
+  git(repoDir, ['worktree', 'add', '-b', 'feature/force-ignored', wtDir, 'main']);
+  writeFileSync(path.join(wtDir, 'settings.local'), 'tracked-from-feature\n', 'utf8');
+  git(wtDir, ['add', '-f', 'settings.local']);
+  git(wtDir, ['commit', '--no-verify', '-m', 'feat: force-track settings.local']);
+
+  // Base worktree has its own local gitignored settings.local + an unrelated untracked file
+  const localIgnoredBytes = 'local-secret=keep-me\n';
+  writeFileSync(path.join(repoDir, 'settings.local'), localIgnoredBytes, 'utf8');
+  writeFileSync(path.join(repoDir, 'unrelated-untracked.txt'), 'safe untracked\n', 'utf8');
+
+  const blocked = await mergeBranchToBase({
+    root: wtDir,
+    baseBranch: 'main',
+    push: false,
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.merged, false);
+  assert.equal(readFileSync(path.join(repoDir, 'settings.local'), 'utf8'), localIgnoredBytes);
+  assert.equal(git(repoDir, ['rev-parse', 'refs/heads/main']), mainHeadBefore);
+
+  // Removing only the colliding gitignored file while keeping unrelated untracked file allows merge
+  rmSync(path.join(repoDir, 'settings.local'));
+  const allowed = await mergeBranchToBase({
+    root: wtDir,
+    baseBranch: 'main',
+    push: false,
+  });
+  assert.equal(allowed.ok, true, allowed.error ?? undefined);
+  assert.equal(allowed.merged, true);
+  assert.equal(readFileSync(path.join(repoDir, 'settings.local'), 'utf8'), 'tracked-from-feature\n');
+  assert.equal(readFileSync(path.join(repoDir, 'unrelated-untracked.txt'), 'utf8'), 'safe untracked\n');
+});
+
+test('mergeBranchToBase refuses overwriting local gitignored file during git switch to baseBranch in single working copy', async t => {
+  const { repoDir } = makeRepoWithOrigin(t);
+  writeFileSync(path.join(repoDir, '.gitignore'), 'settings.local\n', 'utf8');
+  git(repoDir, ['add', '.gitignore']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'chore: ignore settings.local']);
+
+  // Create feature branch from common commit BEFORE main force-tracks settings.local
+  git(repoDir, ['checkout', '-b', 'feature/local-ignored']);
+  writeFileSync(path.join(repoDir, 'feature-work.txt'), 'work\n', 'utf8');
+  git(repoDir, ['add', 'feature-work.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'feat: add feature-work']);
+
+  // Advance main with a force-tracked settings.local
+  git(repoDir, ['checkout', 'main']);
+  writeFileSync(path.join(repoDir, 'settings.local'), 'tracked-on-main\n', 'utf8');
+  git(repoDir, ['add', '-f', 'settings.local']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'main: force-track settings.local']);
+  const mainHeadBefore = git(repoDir, ['rev-parse', 'refs/heads/main']);
+
+  // Switch back to feature and create a local gitignored settings.local with precious local bytes
+  git(repoDir, ['checkout', 'feature/local-ignored']);
+  const localFeatureBytes = 'feature-local-secret=must-not-lose\n';
+  writeFileSync(path.join(repoDir, 'settings.local'), localFeatureBytes, 'utf8');
+
+  const res = await mergeBranchToBase({
+    root: repoDir,
+    baseBranch: 'main',
+    push: false,
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.merged, false);
+  assert.equal(git(repoDir, ['branch', '--show-current']), 'feature/local-ignored');
+  assert.equal(readFileSync(path.join(repoDir, 'settings.local'), 'utf8'), localFeatureBytes);
+  assert.equal(git(repoDir, ['rev-parse', 'refs/heads/main']), mainHeadBefore);
+});
+
+test('mergeBranchToBase refuses overwriting local gitignored file on pre-merge collision in single working copy and restores active branch', async t => {
+  const { repoDir } = makeRepoWithOrigin(t);
+  writeFileSync(path.join(repoDir, '.gitignore'), 'settings.local\n', 'utf8');
+  git(repoDir, ['add', '.gitignore']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'chore: ignore settings.local']);
+  const mainHeadBefore = git(repoDir, ['rev-parse', 'refs/heads/main']);
+
+  // Feature branch force-tracks settings.local
+  git(repoDir, ['checkout', '-b', 'feature/incoming-ignored']);
+  writeFileSync(path.join(repoDir, 'settings.local'), 'tracked-from-feature\n', 'utf8');
+  git(repoDir, ['add', '-f', 'settings.local']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'feat: force-track settings.local']);
+
+  // Helper branch does NOT track settings.local (same as main), and holds a local gitignored settings.local
+  git(repoDir, ['checkout', '-b', 'helper/caller', 'main']);
+  const localCallerBytes = 'caller-local-secret=preserve-me\n';
+  writeFileSync(path.join(repoDir, 'settings.local'), localCallerBytes, 'utf8');
+
+  const res = await mergeBranchToBase({
+    root: repoDir,
+    sourceBranch: 'feature/incoming-ignored',
+    baseBranch: 'main',
+    push: false,
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.merged, false);
+  assert.equal(git(repoDir, ['branch', '--show-current']), 'helper/caller');
+  assert.equal(readFileSync(path.join(repoDir, 'settings.local'), 'utf8'), localCallerBytes);
+  assert.equal(git(repoDir, ['rev-parse', 'refs/heads/main']), mainHeadBefore);
+});

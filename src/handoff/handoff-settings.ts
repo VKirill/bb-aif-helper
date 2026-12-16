@@ -36,12 +36,6 @@ export const roleHelp: Record<HandoffRoleKey, string> = {
   securityModel: 'Аудит безопасности реализации (/aif-security-checklist) в параллель с ревью кода.',
 };
 
-export const isCodexProvider = (providerId?: string | null): boolean =>
-  providerId === 'codex' || providerId === 'codex-app';
-
-export const skillPrefix = (providerId?: string | null): '$' | '/' =>
-  !providerId || isCodexProvider(providerId) ? '$' : '/';
-
 export const selectionSchema = z.object({
   providerId: z.string().trim().min(1).max(100),
   model: z.string().trim().min(1).max(200),
@@ -284,24 +278,6 @@ export function delegationToHandoffLayer(delegation: DelegationState | null | un
 export function isGitInherited(overrides: HandoffProfile | null | undefined): boolean {
   if (!overrides) return true;
   return GIT_SETTING_KEYS.every(key => !Object.hasOwn(overrides, key) || overrides[key] === undefined);
-}
-
-/** Returns a shallow copy of `profile` with overrides removed for the given shared delegation roles. */
-export function stripSharedRoleOverrides(
-  profile: HandoffProfile,
-  roles: readonly ('implement' | 'verify' | 'review')[],
-): HandoffProfile {
-  const copy: HandoffProfile = { ...profile };
-  for (const roleName of roles) {
-    if (roleName === 'implement') {
-      delete copy.coder;
-    } else if (roleName === 'verify') {
-      delete copy.verifier;
-    } else if (roleName === 'review') {
-      delete copy.reviewer;
-    }
-  }
-  return copy;
 }
 
 export interface HandoffSettingsLayers {
@@ -609,22 +585,6 @@ export function computeSettingsPermissions(
   }
 }
 
-export function compactBrief(brief: unknown, maxChars = 3_000): string {
-  const full = JSON.stringify(brief);
-  if (full.length <= maxChars) return full;
-  if (!brief || typeof brief !== 'object' || Array.isArray(brief)) return full.slice(0, maxChars) + '…';
-  const rec = brief as Record<string, unknown>;
-  const slim: Record<string, unknown> = {};
-  for (const key of ['slug', 'goal', 'constraints', 'outOfScope', 'criteria', 'research']) {
-    if (rec[key] !== undefined) slim[key] = rec[key];
-  }
-  if (Array.isArray(rec.decisions)) {
-    slim.decisions = rec.decisions.map(d => (d && typeof d === 'object' && 'decision' in d ? (d as { decision: unknown }).decision : d));
-  }
-  const encoded = JSON.stringify(slim);
-  return encoded.length <= maxChars ? encoded : encoded.slice(0, maxChars) + '…';
-}
-
 const KNOWN_PROVIDER_NAMES: Record<string, string> = {
   codex: 'Codex',
   'codex-app': 'Codex',
@@ -725,7 +685,7 @@ export function humanizeModelId(raw: string): string {
   return out.join(' ');
 }
 
-export function formatReasoningLevelLabel(
+function formatReasoningLevelLabel(
   level: string | null | undefined,
   customLabels?: Record<string, string>,
 ): string | null {
@@ -736,7 +696,7 @@ export function formatReasoningLevelLabel(
   return customLabels?.[trimmed] ?? trimmed;
 }
 
-export function formatServiceTierLabel(
+function formatServiceTierLabel(
   tier: string | null | undefined,
   customLabels?: Record<string, string>,
 ): string | null {

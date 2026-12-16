@@ -77,14 +77,6 @@ export interface RecoveryFixRow {
   updated_at: string;
 }
 
-export interface PendingDelegationSyncRow {
-  host_id: string;
-  root_key: string;
-  root_path: string;
-  payload_json: string;
-  updated_at: string;
-}
-
 export type PendingDelegationPayload = Partial<Record<DelegationRole, DelegationChoice>>;
 
 function detectFlavor(rawPath: string): PathFlavor {
@@ -198,7 +190,7 @@ export function ensureHandoffServerTables(db: Database.Database): void {
   `);
 }
 
-export interface HandoffThreadLinkRow {
+interface HandoffThreadLinkRow {
   handoff_thread_id: string;
   origin_thread_id: string;
   task_id: string;
@@ -857,7 +849,7 @@ export function hasActiveHandoffRunOnCheckout(
   );
 }
 
-export interface ActivePlanWorkerRow {
+interface ActivePlanWorkerRow {
   worker_thread_id: string;
   parent_thread_id: string;
   host_id: string;
