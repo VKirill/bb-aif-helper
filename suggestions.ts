@@ -211,6 +211,15 @@ export function chipDraft<M extends { from: number; to: number; kind?: string; p
   };
 }
 
+/** Pure eligibility check: a suggestion chip can launch in a new thread when available,
+ * not an improve-approval, and its draft resolves to submit. */
+export function canLaunchSuggestionInNewThread(
+  item: Pick<Suggestions['items'][number], 'id' | 'command' | 'available' | 'kind'>,
+  draft: { text: string; mentions: readonly { from: number; to: number; kind?: string; provider?: string; id?: string }[] },
+): boolean {
+  return Boolean(item.available && item.kind !== 'improve-approval' && chipDraft(draft, item.command, item.id).submit);
+}
+
 /**
  * Chips for a chat whose last reply names no AI Factory command (mode on): up to three available
  * `next` actions whose skill is installed, one per skill, in the runtime's prefix.

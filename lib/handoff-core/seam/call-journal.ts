@@ -647,7 +647,7 @@ export function listActiveCallsForTask(
       `
       SELECT * FROM aifh_runtime_calls
       WHERE task_id = ?
-        AND state IN ('prepared', 'dispatch_unknown', 'running', 'stop_pending')
+        AND state IN ('prepared', 'dispatch_unknown', 'running', 'stop_pending', 'uncertain')
       ORDER BY created_at ASC
       `,
     )
@@ -662,6 +662,20 @@ export function listInFlightCalls(sqlite: Database.Database): RuntimeCallRecord[
       `
       SELECT * FROM aifh_runtime_calls
       WHERE state IN ('dispatch_unknown', 'running', 'stop_pending')
+      ORDER BY created_at ASC
+      `,
+    )
+    .all() as RuntimeCallDbRow[];
+  return rows.map(rowToRuntimeCall);
+}
+
+export function listUnsettledCalls(sqlite: Database.Database): RuntimeCallRecord[] {
+  ensureRuntimeJournalTables(sqlite);
+  const rows = sqlite
+    .prepare(
+      `
+      SELECT * FROM aifh_runtime_calls
+      WHERE state IN ('prepared', 'dispatch_unknown', 'running', 'stop_pending', 'uncertain')
       ORDER BY created_at ASC
       `,
     )

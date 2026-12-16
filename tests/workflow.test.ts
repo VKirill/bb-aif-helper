@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EVOLVE_PATCH_THRESHOLD, workflowActions, actionPrompt, contextSetupInDetails } from '../workflow.ts';
+import { EVOLVE_PATCH_THRESHOLD, NEW_THREAD_INELIGIBLE_ACTIONS, canLaunchActionInNewThread, workflowActions, actionPrompt, contextSetupInDetails } from '../workflow.ts';
 import { skills as baseSkills, snapshot } from './fixtures.ts';
 
 test('invalid plan/config keeps the installation updater while blocking workflow and setup', () => {
@@ -361,4 +361,13 @@ test('uncommitted files never preempt fix-verify, blocking chat FAIL findings, o
   const inProgressNext = workflowActions(inProgress).filter(a => a.group === 'next');
   assert.equal(inProgressNext[0]?.id, 'implement');
   assert(inProgressNext.some(a => a.id === 'commit'));
+});
+
+test('new-thread eligibility allows available plan/project/check/maintenance actions but never basic-plan', () => {
+  for (const id of ['implement', 'improve', 'verify', 'commit', 'archive-plan', 'roadmap-next', 'evolve-skills', 'scout', 'basic-explore', 'check-review', 'update-factory']) {
+    assert.equal(canLaunchActionInNewThread({ id, available: true }), true, id);
+  }
+  assert.equal(canLaunchActionInNewThread({ id: 'implement', available: false }), false);
+  assert.equal(canLaunchActionInNewThread({ id: 'basic-plan', available: true }), false);
+  assert.deepEqual([...NEW_THREAD_INELIGIBLE_ACTIONS], ['basic-plan']);
 });
