@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { DelegationChoice, DelegationRole, DelegationState } from './delegation.ts';
 import {
@@ -921,46 +922,34 @@ function readCheckoutTaskOwner(
 
 function hasLiveCallForTask(db: Database.Database, taskId: string, hasCalls: boolean): boolean {
   if (!hasCalls) return false;
-  try {
-    const hit = db
-      .prepare(
-        'SELECT 1 AS hit FROM aifh_runtime_calls WHERE task_id = ? AND state IN ('
-          + LIVE_CHECKOUT_CALL_STATES
-          + ') LIMIT 1',
-      )
-      .get(taskId) as { hit: number } | undefined;
-    return Boolean(hit);
-  } catch {
-    return false;
-  }
+  const hit = db
+    .prepare(
+      'SELECT 1 AS hit FROM aifh_runtime_calls WHERE task_id = ? AND state IN ('
+        + LIVE_CHECKOUT_CALL_STATES
+        + ') LIMIT 1',
+    )
+    .get(taskId) as { hit: number } | undefined;
+  return Boolean(hit);
 }
 
 function hasLiveCommitCallForTask(db: Database.Database, taskId: string, hasCalls: boolean): boolean {
   if (!hasCalls) return false;
-  try {
-    const hit = db
-      .prepare(
-        "SELECT 1 AS hit FROM aifh_runtime_calls WHERE task_id = ? AND workflow_kind = 'commit' AND state IN ("
-          + LIVE_CHECKOUT_CALL_STATES
-          + ') LIMIT 1',
-      )
-      .get(taskId) as { hit: number } | undefined;
-    return Boolean(hit);
-  } catch {
-    return false;
-  }
+  const hit = db
+    .prepare(
+      "SELECT 1 AS hit FROM aifh_runtime_calls WHERE task_id = ? AND workflow_kind = 'commit' AND state IN ("
+        + LIVE_CHECKOUT_CALL_STATES
+        + ') LIMIT 1',
+    )
+    .get(taskId) as { hit: number } | undefined;
+  return Boolean(hit);
 }
 
 function hasLiveRecoveryForTask(db: Database.Database, taskId: string, hasRecovery: boolean): boolean {
   if (!hasRecovery) return false;
-  try {
-    const hit = db
-      .prepare("SELECT 1 AS hit FROM aifh_recovery_fixes WHERE task_id = ? AND state IN ('running', 'stopping') LIMIT 1")
-      .get(taskId) as { hit: number } | undefined;
-    return Boolean(hit);
-  } catch {
-    return false;
-  }
+  const hit = db
+    .prepare("SELECT 1 AS hit FROM aifh_recovery_fixes WHERE task_id = ? AND state IN ('running', 'stopping') LIMIT 1")
+    .get(taskId) as { hit: number } | undefined;
+  return Boolean(hit);
 }
 
 function classifyCheckoutHandoffRow(
@@ -989,7 +978,7 @@ function classifyCheckoutHandoffRow(
   if (reasons.length === 0) return null;
   let revision: string | null = null;
   try {
-    revision = String(readTaskRevision(db, row.task_id));
+    revision = peekTaskRevisionToken(db, row.task_id);
   } catch {
     revision = null;
   }
@@ -1012,35 +1001,65 @@ function classifyCheckoutHandoffRow(
   };
 }
 
-function collectCheckoutHandoffRuns(db: Database.Database, hostId?: string): ActiveCheckoutHandoffRun[] {
+function collectCheckoutHandoffRuns(
+  db: Database.Database,
+  options?: { hostId?: string; targetKey?: string; excludeTaskId?: string },
+): ActiveCheckoutHandoffRun[] {
   if (!tableExists(db, 'tasks') || !tableExists(db, 'aifh_project_bindings')) return [];
   const tables = checkoutHandoffTables(db);
-  let rows: CheckoutHandoffCandidateRow[];
-  try {
-    if (hostId) {
-      rows = db
+  const placeholders = ACTIVE_PIPELINE_STATUSES.map(() => '?').join(', ');
+  const activeCallClause = tables.hasCalls
+    ? `OR EXISTS (
+        SELECT 1 FROM aifh_runtime_calls c
+        WHERE c.task_id = t.id
+          AND c.state IN (${LIVE_CHECKOUT_CALL_STATES})
+      )`
+    : '';
+  const activeRecoveryClause = tables.hasRecovery
+    ? `OR EXISTS (
+        SELECT 1 FROM aifh_recovery_fixes rf
+        WHERE rf.task_id = t.id
+          AND rf.state IN ('running', 'stopping')
+      )`
+    : '';
+  const candidatePredicate =
+    `(t.status IN (${placeholders})`
+    + ` OR t.auto_queue_commit_status IN ('pending', 'running')`
+    + ` ${activeCallClause}`
+    + ` ${activeRecoveryClause})`;
+  const hostId = options?.hostId;
+  // Fail closed: propagate SQLite errors (e.g. SQLITE_BUSY) rather than pretending checkout is free.
+  const rows: CheckoutHandoffCandidateRow[] = hostId
+    ? (db
         .prepare(
           'SELECT t.id AS task_id, t.status AS status, t.paused AS paused, '
             + 't.auto_queue_commit_status AS commit_status, t.title AS title, t.updated_at AS updated_at, '
             + 't.worktree_path AS worktree_path, b.host_id AS host_id, b.root_path AS root_path '
-            + 'FROM tasks t JOIN aifh_project_bindings b ON b.project_id = t.project_id WHERE b.host_id = ?',
+            + 'FROM tasks t JOIN aifh_project_bindings b ON b.project_id = t.project_id '
+            + `WHERE b.host_id = ? AND ${candidatePredicate}`,
         )
-        .all(hostId) as CheckoutHandoffCandidateRow[];
-    } else {
-      rows = db
+        .all(hostId, ...ACTIVE_PIPELINE_STATUSES) as CheckoutHandoffCandidateRow[])
+    : (db
         .prepare(
           'SELECT t.id AS task_id, t.status AS status, t.paused AS paused, '
             + 't.auto_queue_commit_status AS commit_status, t.title AS title, t.updated_at AS updated_at, '
             + 't.worktree_path AS worktree_path, b.host_id AS host_id, b.root_path AS root_path '
-            + 'FROM tasks t JOIN aifh_project_bindings b ON b.project_id = t.project_id',
+            + 'FROM tasks t JOIN aifh_project_bindings b ON b.project_id = t.project_id '
+            + `WHERE ${candidatePredicate}`,
         )
-        .all() as CheckoutHandoffCandidateRow[];
-    }
-  } catch {
-    return [];
-  }
+        .all(...ACTIVE_PIPELINE_STATUSES) as CheckoutHandoffCandidateRow[]);
+  const targetKey = options?.targetKey;
+  const excludeTaskId = options?.excludeTaskId;
   const out: ActiveCheckoutHandoffRun[] = [];
   for (const row of rows) {
+    if (excludeTaskId && row.task_id === excludeTaskId) continue;
+    if (
+      targetKey
+      && canonicalCheckoutKey(row.root_path) !== targetKey
+      && !(row.worktree_path && canonicalCheckoutKey(row.worktree_path) === targetKey)
+    ) {
+      continue;
+    }
     const classified = classifyCheckoutHandoffRow(db, row, tables);
     if (classified) out.push(classified);
   }
@@ -1059,11 +1078,7 @@ export function listActiveHandoffRunsOnCheckout(
 ): ActiveCheckoutHandoffRun[] {
   if (!hostId || !rootPath) return [];
   const targetKey = canonicalCheckoutKey(rootPath);
-  return collectCheckoutHandoffRuns(db, hostId).filter(
-    (row) => row.taskId !== excludeTaskId
-      && (canonicalCheckoutKey(row.rootPath) === targetKey
-        || (row.worktreePath ? canonicalCheckoutKey(row.worktreePath) === targetKey : false)),
-  );
+  return collectCheckoutHandoffRuns(db, { hostId, targetKey, excludeTaskId });
 }
 
 export function clearOrphanedCommitStatusForTask(
@@ -1368,8 +1383,10 @@ export function overlayDelegationPendingSync(
   };
 }
 
-export function readTaskRevision(db: Database.Database, task: HydratedTaskRow | string): number {
-  ensureHandoffServerTables(db);
+function computeTaskRevisionState(
+  db: Database.Database,
+  task: HydratedTaskRow | string,
+): { taskId: string; stateSig: string } | { missingTaskId: string } {
   let taskId: string;
   let status: string;
   let updatedAt: string;
@@ -1387,14 +1404,7 @@ export function readTaskRevision(db: Database.Database, task: HydratedTaskRow | 
       row = undefined;
     }
     if (!row) {
-      try {
-        const existing = db
-          .prepare('SELECT revision FROM aifh_task_revisions WHERE task_id = ?')
-          .get(taskId) as { revision: number } | undefined;
-        return existing?.revision ?? 0;
-      } catch {
-        return 0;
-      }
+      return { missingTaskId: taskId };
     }
     status = row.status;
     updatedAt = row.updated_at;
@@ -1432,17 +1442,94 @@ export function readTaskRevision(db: Database.Database, task: HydratedTaskRow | 
         .prepare('SELECT id, state FROM aifh_recovery_fixes WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
         .get(taskId) as { id: string; state: string } | undefined)
     : undefined;
-  const stateSig = `${status}:${updatedAt}:${pausedFlag}:${manualReviewFlag}:${intakeRow?.state ?? ''}:${intakeRow?.stop_requested ?? 0}:${bridgeRow?.state ?? ''}:${bridgeRow?.stop_requested ?? 0}:${recoveryRow?.id ?? ''}:${recoveryRow?.state ?? ''}:${commitStatus}`;
-  const existing = db
-    .prepare('SELECT revision, state_sig FROM aifh_task_revisions WHERE task_id = ?')
-    .get(taskId) as { revision: number; state_sig: string } | undefined;
-  if (!existing) {
-    db.prepare('INSERT INTO aifh_task_revisions (task_id, revision, state_sig) VALUES (?, 0, ?)').run(taskId, stateSig);
+  const activeCallRows = tableExists(db, 'aifh_runtime_calls')
+    ? (db
+        .prepare(
+          'SELECT call_id, workflow_kind, state, stop_requested FROM aifh_runtime_calls WHERE task_id = ? AND state IN ('
+            + LIVE_CHECKOUT_CALL_STATES
+            + ') ORDER BY call_id ASC',
+        )
+        .all(taskId) as Array<{ call_id: string; workflow_kind: string; state: string; stop_requested: number }>)
+    : [];
+  const callsSig = activeCallRows
+    .map((c) => `${c.call_id}/${c.workflow_kind}/${c.state}/${c.stop_requested}`)
+    .join(',');
+  const stateSig = `${status}:${updatedAt}:${pausedFlag}:${manualReviewFlag}:${intakeRow?.state ?? ''}:${intakeRow?.stop_requested ?? 0}:${bridgeRow?.state ?? ''}:${bridgeRow?.stop_requested ?? 0}:${recoveryRow?.id ?? ''}:${recoveryRow?.state ?? ''}:${commitStatus}:${callsSig}`;
+  return { taskId, stateSig };
+}
+
+function peekTaskRevisionFromComputed(
+  db: Database.Database,
+  computed: { taskId: string; stateSig: string } | { missingTaskId: string },
+): number {
+  const hasRevisionsTable = tableExists(db, 'aifh_task_revisions');
+  if ('missingTaskId' in computed) {
+    if (!hasRevisionsTable) return 0;
+    try {
+      const existing = db
+        .prepare('SELECT revision FROM aifh_task_revisions WHERE task_id = ?')
+        .get(computed.missingTaskId) as { revision: number } | undefined;
+      return existing?.revision ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+  if (!hasRevisionsTable) return 0;
+  try {
+    const existing = db
+      .prepare('SELECT revision, state_sig FROM aifh_task_revisions WHERE task_id = ?')
+      .get(computed.taskId) as { revision: number; state_sig: string } | undefined;
+    if (!existing) return 0;
+    return existing.state_sig !== computed.stateSig ? existing.revision + 1 : existing.revision;
+  } catch {
     return 0;
   }
-  if (existing.state_sig !== stateSig) {
+}
+
+/**
+ * Pure read-only revision lookup (never creates tables or writes to `aifh_task_revisions`).
+ * Matches the revision value `readTaskRevision` would return for the same DB state.
+ */
+export function peekTaskRevision(db: Database.Database, task: HydratedTaskRow | string): number {
+  return peekTaskRevisionFromComputed(db, computeTaskRevisionState(db, task));
+}
+
+/**
+ * Pure read-only revision token combining the monotonic revision number and a
+ * short fingerprint of the current `state_sig`. Detects consecutive multi-step
+ * state changes even when `aifh_task_revisions` has not been written between reads.
+ */
+export function peekTaskRevisionToken(db: Database.Database, task: HydratedTaskRow | string): string {
+  const computed = computeTaskRevisionState(db, task);
+  const rev = peekTaskRevisionFromComputed(db, computed);
+  if ('missingTaskId' in computed) return `${rev}:missing`;
+  const fingerprint = createHash('sha256').update(computed.stateSig).digest('hex').slice(0, 12);
+  return `${rev}:${fingerprint}`;
+}
+
+export function readTaskRevision(db: Database.Database, task: HydratedTaskRow | string): number {
+  ensureHandoffServerTables(db);
+  const computed = computeTaskRevisionState(db, task);
+  if ('missingTaskId' in computed) {
+    try {
+      const existing = db
+        .prepare('SELECT revision FROM aifh_task_revisions WHERE task_id = ?')
+        .get(computed.missingTaskId) as { revision: number } | undefined;
+      return existing?.revision ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+  const existing = db
+    .prepare('SELECT revision, state_sig FROM aifh_task_revisions WHERE task_id = ?')
+    .get(computed.taskId) as { revision: number; state_sig: string } | undefined;
+  if (!existing) {
+    db.prepare('INSERT INTO aifh_task_revisions (task_id, revision, state_sig) VALUES (?, 0, ?)').run(computed.taskId, computed.stateSig);
+    return 0;
+  }
+  if (existing.state_sig !== computed.stateSig) {
     const next = existing.revision + 1;
-    db.prepare('UPDATE aifh_task_revisions SET revision = ?, state_sig = ? WHERE task_id = ?').run(next, stateSig, taskId);
+    db.prepare('UPDATE aifh_task_revisions SET revision = ?, state_sig = ? WHERE task_id = ?').run(next, computed.stateSig, computed.taskId);
     return next;
   }
   return existing.revision;

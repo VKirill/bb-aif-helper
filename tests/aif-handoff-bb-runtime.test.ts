@@ -59,6 +59,7 @@ import { setHandoffLogSink } from "../lib/handoff-core/seam/log-sink.ts";
 import { setBbRuntimeAdapterDeps } from "../lib/handoff-core/seam/runtime-bootstrap.ts";
 import {
   createHandoffThreadBridge,
+  extractHandoffBrief,
   type ThreadBridgeSdk,
 } from "../lib/handoff-core/seam/thread-bridge.ts";
 import { unbindDb } from "../lib/handoff-core/shared/db.ts";
@@ -6854,4 +6855,403 @@ test("CommitStatus 2: buildHandoffLinkedRunView scopes commitInProgress and comm
   const vDoneIdle = buildHandoffLinkedRunView(sqlite, makeLink(doneIdle.id))!;
   assert.equal(vDoneIdle.needsAttention, true);
   assert.equal(vDoneIdle.attentionReason, "Ожидает подтверждения результата");
+});
+
+test("Regression: silent Explore vs Grilling instructions, direct SKILL.md fallback, ## handoff-brief + json fence extraction, and single-turn AskUserQuestion resolution", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+
+  const sampleBriefObj = {
+    slug: "ad-post-stats-on-delete",
+    goal: "Capture post stats before deletion and clean up admin daily digest.",
+    constraints: ["Capture views before Telegram message deletion."],
+    outOfScope: ["Monthly reports."],
+    criteria: ["Ad post deletion notice includes views and reactions."],
+    decisions: [],
+    references: [{ seq: 1, quote: "Пост /post9 удалён" }],
+    facts: ["post-stats returns disabled without MTProto."],
+    proposals: ["Run snapshot right before deletion."],
+    unknowns: ["Which Telegram account owns MTPROTO_SESSION."],
+    research: null,
+    reconciliation: false,
+  };
+
+  // 1) Silent Explore (explore=true, grilling=false) vs Grilling (explore=true, grilling=true)
+  const baseSdk: ThreadBridgeSdk = {
+    threads: {
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "proj_explore_reg",
+          environmentId: "env_explore_reg",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      list: async () => [],
+      stop: async () => stopOk(),
+      events: { list: async () => [] },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+  const bridge = createHandoffThreadBridge({ sqlite, sdk: baseSdk });
+
+  await bridge.enable({
+    threadId: "thr_silent_explore",
+    projectId: "proj_explore_reg",
+    environmentId: "env_explore_reg",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: true,
+    grilling: false,
+    providerId: "claude-code",
+  });
+  const silentPrompt = bridge.instructions("thr_silent_explore", {
+    providerId: "claude-code",
+    supportsNativeUserQuestion: false,
+    nativeGrilling: null,
+  });
+  assert.ok(silentPrompt.includes("/aif-explore"), "silent explore must reference /aif-explore");
+  assert.ok(!silentPrompt.includes("--grilling"), "silent explore must not pass --grilling");
+  assert.ok(!silentPrompt.includes("Веди интервью"), "silent explore must not instruct running an interview");
+  assert.ok(
+    !silentPrompt.includes("Пока решений недостаточно, задай вопрос"),
+    "silent explore must not ask the owner questions",
+  );
+  assert.ok(
+    !silentPrompt.includes("bb-bridge:AskUserQuestion"),
+    "silent explore must not append AskUserQuestion hint when grilling is disabled",
+  );
+  assert.ok(
+    !silentPrompt.includes("Дополнение aif-ext-grilling"),
+    "silent explore must not embed grilling-text.json",
+  );
+  assert.match(
+    silentPrompt,
+    /aif-explore\/SKILL\.md/,
+    "explore instructions must provide direct SKILL.md read fallback for disable-model-invocation runtimes",
+  );
+  assert.ok(
+    silentPrompt.includes("```handoff-brief"),
+    "instructions must show exact ```handoff-brief fenced block syntax",
+  );
+
+  await bridge.enable({
+    threadId: "thr_grilling_on",
+    projectId: "proj_explore_reg",
+    environmentId: "env_explore_reg",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: true,
+    grilling: true,
+    providerId: "claude-code",
+  });
+  const grillPromptWithNullCap = bridge.instructions("thr_grilling_on", {
+    providerId: "claude-code",
+    supportsNativeUserQuestion: true,
+    nativeGrilling: null,
+  });
+  assert.ok(grillPromptWithNullCap.includes("/aif-explore --grilling"));
+  assert.ok(
+    grillPromptWithNullCap.includes("Дополнение aif-ext-grilling"),
+    "grilling=true with nativeGrilling=null (production server.ts default) must embed grilling-text.json",
+  );
+  assert.match(grillPromptWithNullCap, /aif-explore\/SKILL\.md/);
+
+  // 2) extractHandoffBrief recognizes `## handoff-brief` + ```json fence without false-positiving on unrelated JSON snippets
+  const headingJsonMsg = [
+    "**Решения собраны.**",
+    "",
+    "## handoff-brief",
+    "",
+    "```json",
+    JSON.stringify(sampleBriefObj, null, 2),
+    "```",
+  ].join("\n");
+  const parsedHeadingBrief = extractHandoffBrief(headingJsonMsg);
+  assert.equal(parsedHeadingBrief.kind, "valid", "must parse ## handoff-brief followed by ```json fence");
+
+  const unrelatedExampleMsg = [
+    "Какой формат вебхука используем?",
+    "```json",
+    '{"webhook": true, "port": 3000}',
+    "```",
+  ].join("\n");
+  assert.equal(
+    extractHandoffBrief(unrelatedExampleMsg).kind,
+    "none",
+    "unrelated example JSON block inside a question must not be treated as an invalid handoff-brief",
+  );
+
+  // 3) Single-turn in-flight AskUserQuestion (pending -> resolving -> resolved -> non-question/non-brief message -> turn/completed)
+  const singleTurnTid = "thr_single_turn_ask_stall";
+  const singleTurnEvents: any[] = [
+    evRequested(singleTurnTid, 1, {
+      requestId: "req_st_1",
+      text: "Сделай статистику поста при удалении",
+      initiator: "user",
+      senderThreadId: null,
+    }),
+    evTurnStarted(singleTurnTid, 2, "turn_st_1"),
+    evAccepted(singleTurnTid, 3, "req_st_1", "turn_st_1"),
+    {
+      seq: 4,
+      type: "system/interaction/lifecycle",
+      scope: { kind: "turn", turnId: "turn_st_1" },
+      data: {
+        interaction: {
+          id: "int_st_1",
+          status: "pending",
+          statusReason: null,
+          origin: { kind: "provider" },
+          payload: { kind: "user_question", questions: [] },
+          resolution: null,
+        },
+      },
+    },
+    {
+      seq: 5,
+      type: "system/interaction/lifecycle",
+      scope: { kind: "turn", turnId: "turn_st_1" },
+      data: {
+        interaction: {
+          id: "int_st_1",
+          status: "resolving",
+          statusReason: null,
+          origin: { kind: "provider" },
+          payload: { kind: "user_question", questions: [] },
+          resolution: null,
+        },
+      },
+    },
+    {
+      seq: 6,
+      type: "system/interaction/lifecycle",
+      scope: { kind: "turn", turnId: "turn_st_1" },
+      data: {
+        interaction: {
+          id: "int_st_1",
+          status: "resolved",
+          statusReason: null,
+          origin: { kind: "provider" },
+          payload: { kind: "user_question", questions: [] },
+          resolution: { kind: "answered" },
+        },
+      },
+    },
+    evAgentMessage(singleTurnTid, 7, "turn_st_1", "Спасибо за ответы, записал их."),
+    evTurnCompleted(singleTurnTid, 8, "turn_st_1", "completed"),
+  ];
+
+  let visibleSingleTurnSeq = 0;
+  const singleTurnBridge = createHandoffThreadBridge({
+    sqlite,
+    sdk: {
+      threads: {
+        ...baseSdk.threads,
+        events: {
+          list: async ({ afterSeq }) =>
+            singleTurnEvents.filter(
+              (e) => e.seq <= visibleSingleTurnSeq && e.seq > Number(afterSeq ?? 0),
+            ),
+        },
+      },
+    },
+  });
+  await singleTurnBridge.enable({
+    threadId: singleTurnTid,
+    projectId: "proj_explore_reg",
+    environmentId: "env_explore_reg",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: true,
+    grilling: true,
+    providerId: "claude-code",
+  });
+
+  visibleSingleTurnSeq = 4;
+  const whilePending = await singleTurnBridge.ensureIntake(singleTurnTid);
+  assert.equal(whilePending.grillingTurnHasQuestion, true);
+  assert.equal(whilePending.grillingStallKind, null);
+
+  visibleSingleTurnSeq = 8;
+  const afterResolvedNoBrief = await singleTurnBridge.ensureIntake(singleTurnTid);
+  assert.equal(
+    afterResolvedNoBrief.grillingTurnHasQuestion,
+    false,
+    "resolved in-turn AskUserQuestion must clear grillingTurnHasQuestion",
+  );
+  assert.equal(
+    afterResolvedNoBrief.grillingStallKind,
+    "missing_brief_or_question",
+    "finishing turn after resolved AskUserQuestion without brief or new question must flag missing_brief_or_question",
+  );
+});
+
+test("Explore edge cases: silent Explore ignores prose '?', signature-matched json brief, cancelled interaction, and @Handoff draft mention context", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+
+  // 1) Signature-matched ```json brief without 'handoff-brief' heading (both valid and invalid field reporting)
+  const validSignatureJson = [
+    "Итог исследования:",
+    "```json",
+    JSON.stringify(
+      {
+        slug: "silent-explore-digest",
+        goal: "Clean up admin daily digest.",
+        constraints: [],
+        outOfScope: [],
+        criteria: ["Daily digest omits queue table."],
+        decisions: [],
+        references: [],
+        facts: ["locales/ru/admin.ftl builds digest."],
+        proposals: ["Keep one-line health status."],
+        unknowns: [],
+        research: null,
+        reconciliation: false,
+      },
+      null,
+      2,
+    ),
+    "```",
+  ].join("\n");
+  const sigValid = extractHandoffBrief(validSignatureJson);
+  assert.equal(sigValid.kind, "valid");
+  if (sigValid.kind === "valid") {
+    assert.equal(sigValid.brief.slug, "silent-explore-digest");
+  }
+
+  const invalidSignatureJson = [
+    "```json",
+    JSON.stringify({
+      slug: "Bad_Slug_With_Caps",
+      goal: "Clean up admin daily digest.",
+      constraints: [],
+      outOfScope: [],
+      criteria: [],
+      decisions: [],
+      references: [],
+      facts: [],
+    }),
+    "```",
+  ].join("\n");
+  const sigInvalid = extractHandoffBrief(invalidSignatureJson);
+  assert.equal(sigInvalid.kind, "invalid");
+
+  // 2) Silent Explore (explore=true, grilling=false) reply containing prose '?' without brief -> missing_brief_or_question (never hangs awaiting reply)
+  const silentTid = "thr_silent_prose_q";
+  let silentVisibleSeq = 0;
+  const silentEvents: any[] = [
+    evRequested(silentTid, 1, {
+      requestId: "req_sil_1",
+      text: "Проверь сводку",
+      initiator: "user",
+      senderThreadId: null,
+    }),
+    evTurnStarted(silentTid, 2, "turn_sil_1"),
+    evAccepted(silentTid, 3, "req_sil_1", "turn_sil_1"),
+    evAgentMessage(silentTid, 4, "turn_sil_1", "Я изучил код — почему здесь пустая таблица? Исследование окончено."),
+    evTurnCompleted(silentTid, 5, "turn_sil_1", "completed"),
+  ];
+  const baseSdk: ThreadBridgeSdk = {
+    threads: {
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "proj_edge",
+          environmentId: "env_edge",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      list: async () => [],
+      stop: async () => stopOk(),
+      events: {
+        list: async ({ afterSeq }) =>
+          silentEvents.filter((e) => e.seq <= silentVisibleSeq && e.seq > Number(afterSeq ?? 0)),
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+  const silentBridge = createHandoffThreadBridge({ sqlite, sdk: baseSdk });
+  await silentBridge.enable({
+    threadId: silentTid,
+    projectId: "proj_edge",
+    environmentId: "env_edge",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: true,
+    grilling: false,
+  });
+  silentVisibleSeq = 5;
+  const silentAfter = await silentBridge.ensureIntake(silentTid);
+  assert.equal(silentAfter.grillingTurnHasQuestion, false);
+  assert.equal(silentAfter.grillingStallKind, "missing_brief_or_question");
+
+  // 3) Cancelled user_question interaction clears grillingTurnHasQuestion
+  const cancelTid = "thr_cancel_interaction";
+  let cancelVisibleSeq = 0;
+  const cancelEvents: any[] = [
+    evRequested(cancelTid, 1, {
+      requestId: "req_can_1",
+      text: "Обнови отчёт",
+      initiator: "user",
+      senderThreadId: null,
+    }),
+    evTurnStarted(cancelTid, 2, "turn_can_1"),
+    evAccepted(cancelTid, 3, "req_can_1", "turn_can_1"),
+    {
+      seq: 4,
+      type: "system/interaction/lifecycle",
+      scope: { kind: "turn", turnId: "turn_can_1" },
+      data: {
+        interaction: {
+          id: "int_can_1",
+          status: "pending",
+          statusReason: null,
+          origin: { kind: "provider" },
+          payload: { kind: "user_question", questions: [] },
+          resolution: null,
+        },
+      },
+    },
+    {
+      seq: 5,
+      type: "system/interaction/lifecycle",
+      scope: { kind: "turn", turnId: "turn_can_1" },
+      data: {
+        interaction: {
+          id: "int_can_1",
+          status: "cancelled",
+          statusReason: "dismissed",
+          origin: { kind: "provider" },
+          payload: { kind: "user_question", questions: [] },
+          resolution: null,
+        },
+      },
+    },
+  ];
+  const cancelBridge = createHandoffThreadBridge({
+    sqlite,
+    sdk: {
+      threads: {
+        ...baseSdk.threads,
+        events: {
+          list: async ({ afterSeq }) =>
+            cancelEvents.filter((e) => e.seq <= cancelVisibleSeq && e.seq > Number(afterSeq ?? 0)),
+        },
+      },
+    },
+  });
+  await cancelBridge.enable({
+    threadId: cancelTid,
+    projectId: "proj_edge",
+    environmentId: "env_edge",
+    hostId: "host_1",
+    rootPath: tmpRoot,
+    explore: true,
+    grilling: true,
+  });
+  cancelVisibleSeq = 4;
+  assert.equal((await cancelBridge.ensureIntake(cancelTid)).grillingTurnHasQuestion, true);
+  cancelVisibleSeq = 5;
+  const afterCancel = await cancelBridge.ensureIntake(cancelTid);
+  assert.equal(afterCancel.grillingTurnHasQuestion, false);
 });

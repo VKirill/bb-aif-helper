@@ -1082,3 +1082,68 @@ test('nextWorkflowModeCycle walks off to aif to handoff and back to off', () => 
   assert.equal(nextWorkflowModeCycle('aif', { canHandoff: false }), 'off');
   assert.equal(nextWorkflowModeCycle('handoff'), 'off');
 });
+
+test('handoff mention provider resolves draft context accurately for direct, silent Explore, and Explore + Grilling without new-thread wording', async () => {
+  const h = await setup();
+  try {
+    h.harness.sdk.stub('projects.get', async () => ({
+      id: 'proj_test',
+      kind: 'standard',
+      name: 'Test Project',
+      gitRemoteUrl: null,
+      createdAt: 1,
+      updatedAt: 1,
+      sources: [{ id: 's1', projectId: 'proj_test', hostId: 'host_test', path: '/project', type: 'local_path', isDefault: true, createdAt: 1, updatedAt: 1 }],
+    }) as any);
+    h.harness.sdk.stub('projects.defaultExecutionOptions', async () => ({
+      providerId: 'claude-code',
+      model: 'claude-opus-5-5',
+      reasoningLevel: 'high',
+      serviceTier: 'default',
+    }) as any);
+    h.harness.sdk.stub('providers.list', async () => ([{
+      id: 'claude-code',
+      displayName: 'Claude Code',
+      installed: true,
+      authenticated: true,
+      capabilities: { supportsNativeUserQuestion: true },
+    }]) as any);
+    const rpc = h.harness.behavior.callRpc.bind(h.harness.behavior);
+    const handoffMention = h.harness.inspection.registrations.mentionProviders.find(p => p.id === 'handoff')!;
+    assert(handoffMention, 'handoff mention provider registered');
+
+    const draft = await rpc('prepareHandoffDraft', {
+      projectId: 'proj_test',
+      environmentId: 'env_test',
+      previous: null,
+      research: { explore: false, grilling: false },
+    }) as any;
+    const directResolved = await Promise.resolve(handoffMention.resolve(`draft/${draft.id}`));
+    assert.doesNotMatch(directResolved.context, /черновик нового треда/);
+    assert.match(directResolved.context, /Координатор ведёт задачу в фоне/);
+
+    const silentDraft = await rpc('prepareHandoffDraft', {
+      projectId: 'proj_test',
+      environmentId: 'env_test',
+      previous: null,
+      research: { explore: true, grilling: false },
+    }) as any;
+    const silentResolved = await Promise.resolve(handoffMention.resolve(`draft/${silentDraft.id}`));
+    assert.doesNotMatch(silentResolved.context, /черновик нового треда/);
+    assert.match(silentResolved.context, /без опроса владельца/);
+    assert.match(silentResolved.context, /```handoff-brief/);
+
+    const grillDraft = await rpc('prepareHandoffDraft', {
+      projectId: 'proj_test',
+      environmentId: 'env_test',
+      previous: null,
+      research: { explore: true, grilling: true },
+    }) as any;
+    const grillResolved = await Promise.resolve(handoffMention.resolve(`draft/${grillDraft.id}`));
+    assert.doesNotMatch(grillResolved.context, /черновик нового треда/);
+    assert.match(grillResolved.context, /Explore \+ Прожарка/);
+    assert.match(grillResolved.context, /не предлагай открывать новый тред/);
+  } finally {
+    await h.harness.lifecycle.dispose();
+  }
+});

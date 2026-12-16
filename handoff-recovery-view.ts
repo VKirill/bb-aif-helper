@@ -559,14 +559,17 @@ export function checkoutBlockerStatusLabel(blocker: CheckoutBlockerStatusInput):
   if (blocker.parentState === 'archived') return 'Чат в архиве';
   if (blocker.bridgeState === 'stopping') return 'Останавливается…';
   const reasons = blocker.reasons;
+  if (blocker.commitStatus === 'running') return 'Создаётся коммит…';
   if (reasons.includes('commit') && !reasons.includes('pipeline')) {
-    if (blocker.commitStatus === 'running') return 'Создаётся коммит…';
     if (blocker.bridgeState === 'stopped' || blocker.intakeState === 'stopped') return 'Зависший флаг коммита';
     return 'Ожидает коммит';
   }
   if (reasons.includes('recovery') && !reasons.includes('pipeline')) return 'Исправляет в фоне';
   if (reasons.includes('call') && !reasons.includes('pipeline')) return 'Активный шаг агента';
-  if (blocker.status === 'done') return 'Ждёт подтверждения (done)';
+  if (blocker.status === 'done') {
+    if (blocker.commitStatus === 'pending' && reasons.includes('commit')) return 'Ожидает коммит';
+    return 'Ждёт подтверждения (done)';
+  }
   if (blocker.status === 'blocked_external') return 'Пауза · нужно решение';
   if (blocker.paused) return 'На паузе';
   if (blocker.status === 'plan_ready') return 'План готов · ждёт решения';

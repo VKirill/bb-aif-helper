@@ -20,9 +20,12 @@ export function confirmationProse(text: string): string {
     .replace(/[*_]/g, '').toLowerCase().replace(/ё/g, 'е').slice(-16000);
 }
 
+const HANDOFF_BRIEF_HEADING_RE =
+  /(?:^|\r?\n)[ \t]*(?:#{1,6}[ \t]+|\*{1,2})?`?handoff-brief`?(?:\*{1,2})?[ \t]*:?[ \t]*(?:\r?\n)+[ \t]*(?:`{3,}|~{3,})(?:json|jsonc)?[^\S\r\n]*\r?\n/i;
+
 /** True when a Handoff grilling reply asks a follow-up question (including Markdown blockquotes) without ending the interview with a handoff-brief block. */
 export function grillingContainsQuestion(text: string): boolean {
-  if (text.includes('```handoff-brief')) return false;
+  if (/(?:`{3,}|~{3,})handoff-brief\b/i.test(text) || HANDOFF_BRIEF_HEADING_RE.test(text)) return false;
   let fence: { character: string; length: number } | null = null;
   const prose: string[] = [];
   for (const line of text.slice(0, 1024 * 1024).split('\n')) {
