@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import grillingText from '../lib/grilling-text.json' with { type: 'json' };
 import {
+  AIF_STARTER_FIRST_TURN_SCOPE,
   AIF_STARTER_MODES,
   AIF_STARTER_RESEARCH_DELEGATION,
   DEFAULT_AIF_STARTER_STATE,
@@ -175,6 +176,7 @@ test('aifStarterInstructions builds Explore, Explore + Grilling, and Plan instru
   assert.doesNotMatch(planDollar, /--parallel/);
 
   for (const text of [exploreSlash, exploreGrillDollar, planSlash, planDollar]) {
+    assert.ok(text.includes(AIF_STARTER_FIRST_TURN_SCOPE), 'first-turn-only scope header must be present');
     assert.doesNotMatch(text, /\b(claude-opus|claude-sonnet|gpt-4|gpt-5|gpt-6|gemini-\d)\b/i);
   }
 });

@@ -27,7 +27,6 @@ import { AIF_MENTION, nextWorkflowModeCycle, type WorkflowMode } from './aif-mod
 import {
   DEFAULT_AIF_STARTER_STATE,
   aifStarterCommandPrefix,
-  aifStarterPill,
   isAifModePillId,
   isAifStarterPillId,
   shouldShowManualAifStarter,
@@ -8502,6 +8501,7 @@ function NewThreadSetupCard() {
 
 function NewAifStarterCard() {
   const composer = useComposer();
+  const rpc = useRpc<typeof rpcContract>();
   const compact = useIsCompactViewport();
   const projectId = composer.scope.kind === 'new-thread' ? composer.scope.projectId : null;
   const envHint = projectId ? composerEnvHint(composer.selection?.environment) : {};
@@ -8523,6 +8523,25 @@ function NewAifStarterCard() {
   const scopeToken = `${composer.key}:${projectId ?? ''}:${envHintKey}`;
   const prevScopeTokenRef = useRef(scopeToken);
   const wasVisibleRef = useRef(visible);
+  const armedScopeInputRef = useRef<ReturnType<typeof aifModeInput> | null>(null);
+  const submittedRef = useRef(false);
+  const isSubmitting = composer.isSubmitting;
+  const isSubmittingRef = useRef(isSubmitting);
+  isSubmittingRef.current = isSubmitting;
+
+  const syncStarter = useCallback((nextState: AifStarterState) => {
+    submittedRef.current = false;
+    setState(nextState);
+    if (!projectId) return;
+    const scopeInput = aifModeInput(null, projectId, envHint);
+    if (nextState.mode === 'chat') {
+      armedScopeInputRef.current = null;
+      void rpc.call('setAifStarter', { ...scopeInput, mode: 'chat', grilling: false }).catch(() => {});
+    } else {
+      armedScopeInputRef.current = scopeInput;
+      void rpc.call('setAifStarter', { ...scopeInput, mode: nextState.mode, grilling: nextState.grilling }).catch(() => {});
+    }
+  }, [envHintKey, projectId, rpc]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const scopeChanged = prevScopeTokenRef.current !== scopeToken;
@@ -8530,85 +8549,48 @@ function NewAifStarterCard() {
     prevScopeTokenRef.current = scopeToken;
     wasVisibleRef.current = visible;
     if (scopeChanged || hid) {
+      submittedRef.current = false;
       setState(DEFAULT_AIF_STARTER_STATE);
-      composer.replace(current => {
-        const cleaned = stripDraftPills(current, isAifStarterPill);
-        return cleaned.changed ? { text: cleaned.text, mentions: cleaned.mentions } : current;
-      });
+      const prevArmed = armedScopeInputRef.current;
+      armedScopeInputRef.current = null;
+      if (prevArmed) {
+        void rpc.call('setAifStarter', { ...prevArmed, mode: 'chat', grilling: false }).catch(() => {});
+      }
     }
-  }, [composer, scopeToken, visible]);
+  }, [rpc, scopeToken, visible]);
 
   useEffect(() => {
     if (!projectId) return;
     return composer.onSubmitted(() => {
+      submittedRef.current = true;
+      armedScopeInputRef.current = null;
       setState(DEFAULT_AIF_STARTER_STATE);
     });
   }, [composer, projectId]);
 
+  useEffect(() => {
+    return () => {
+      const prevArmed = armedScopeInputRef.current;
+      armedScopeInputRef.current = null;
+      if (prevArmed && !submittedRef.current && !isSubmittingRef.current) {
+        void rpc.call('setAifStarter', { ...prevArmed, mode: 'chat', grilling: false }).catch(() => {});
+      }
+    };
+  }, [rpc]);
+
   const providerId = composer.selection?.providerId ?? null;
   const draftSnapshot = composer.draft;
-  const attachmentTotal = Math.max(draftSnapshot.attachments.length, composer.attachmentCount ?? 0);
-  const isSubmitting = composer.isSubmitting;
   const cleanDraft = stripDraftPills(draftSnapshot, isAifStarterPill);
   const commandOverride = isCommandDraft({ text: cleanDraft.text, mentions: cleanDraft.mentions });
-  const hasContent = Boolean(cleanDraft.text.trim()) || attachmentTotal > 0;
-  const desiredPill = visible && !commandOverride && hasContent ? aifStarterPill(state, providerId) : null;
 
+  // Strip any legacy @Explore / @План starter pill left in a persisted draft before the server-armed update.
   useEffect(() => {
-    if (isSubmitting) return;
-    const existingStarterPills = draftSnapshot.mentions.filter(isAifStarterPill);
-    if (!desiredPill) {
-      if (existingStarterPills.length > 0) {
-        composer.replace(current => {
-          const cleaned = stripDraftPills(current, isAifStarterPill);
-          return cleaned.changed ? { text: cleaned.text, mentions: cleaned.mentions } : current;
-        });
-      }
-      return;
-    }
-    const singleExactMatch =
-      existingStarterPills.length === 1 &&
-      existingStarterPills[0]!.kind === 'plugin' &&
-      existingStarterPills[0]!.id === desiredPill.id &&
-      existingStarterPills[0]!.label === desiredPill.label &&
-      existingStarterPills[0]!.from === 0;
-    if (singleExactMatch) return;
+    if (isSubmitting || !draftSnapshot.mentions.some(isAifStarterPill)) return;
     composer.replace(current => {
       const cleaned = stripDraftPills(current, isAifStarterPill);
-      if (isCommandDraft({ text: cleaned.text, mentions: cleaned.mentions })) {
-        return cleaned.changed ? { text: cleaned.text, mentions: cleaned.mentions } : current;
-      }
-      const currentHasContent =
-        Boolean(cleaned.text.trim()) ||
-        current.attachments.length > 0 ||
-        (composer.attachmentCount ?? 0) > 0;
-      if (!currentHasContent) {
-        return cleaned.changed ? { text: cleaned.text, mentions: cleaned.mentions } : current;
-      }
-      const head = `@${desiredPill.label}`;
-      const spacer = cleaned.text && !/^\s/.test(cleaned.text) ? ' ' : '';
-      const prefix = head + spacer;
-      return {
-        text: prefix + cleaned.text,
-        mentions: [
-          {
-            kind: 'plugin',
-            pluginId: 'aif-chat',
-            provider: desiredPill.provider,
-            id: desiredPill.id,
-            label: desiredPill.label,
-            from: 0,
-            to: head.length,
-          },
-          ...cleaned.mentions.map(m => ({
-            ...m,
-            from: m.from + prefix.length,
-            to: m.to + prefix.length,
-          })),
-        ],
-      };
+      return cleaned.changed ? { text: cleaned.text, mentions: cleaned.mentions } : current;
     });
-  }, [attachmentTotal, composer, desiredPill, draftSnapshot, isSubmitting]);
+  }, [composer, draftSnapshot.mentions, isSubmitting]);
 
   if (!visible) return null;
 
@@ -8655,10 +8637,10 @@ function NewAifStarterCard() {
           ariaLabel="Режим первого сообщения AI Factory"
           disabled={controlsDisabled}
           onChange={nextMode =>
-            setState(prev => ({
+            syncStarter({
               mode: nextMode,
-              grilling: nextMode === 'explore' ? prev.grilling : false,
-            }))
+              grilling: nextMode === 'explore' ? state.grilling : false,
+            })
           }
         />
       </div>
@@ -8668,7 +8650,7 @@ function NewAifStarterCard() {
           disabled={controlsDisabled}
           borderTop
           helpText="Агент проведёт короткое интервью по спорным решениям перед формированием итогов исследования."
-          onChange={grilling => setState(prev => ({ ...prev, grilling }))}
+          onChange={grilling => syncStarter({ mode: 'explore', grilling })}
         />
       )}
       {hintLine && (

@@ -20,6 +20,9 @@ export interface ParsedAifStarterPill {
   prefix: AifStarterPrefix;
 }
 
+export const AIF_STARTER_FIRST_TURN_SCOPE =
+  "## First-Message Starter (Turn 1 ONLY)\nApply this starter directive ONLY to the very first user message in this conversation (when there are no prior assistant replies in the transcript). On Turn 2 and all later user messages, do not re-run this starter command automatically — respond normally or follow the user's explicit command.";
+
 export const AIF_STARTER_RESEARCH_DELEGATION =
   "For read-only codebase analysis, read the skill's applicable project contexts. If the managed Research delegation block is present in `.ai-factory/skill-context/global-skill-context.md`, assign the relevant investigations to the workers it specifies, wait for their reports, and use the findings instead of investigating everything solely in the main thread. Otherwise follow the skill's normal research flow. Preserve the skill's own questions, approvals, and artifact ownership rules.";
 
@@ -88,6 +91,7 @@ export function aifStarterInstructions(parsed: ParsedAifStarterPill, grillingTex
       : `Start immediately by running \`${command}\` using the user's message and any attached files as the research topic. Do not modify code or create implementation plans yet.`;
     const trimmedGrilling = parsed.grilling && grillingText?.trim() ? grillingText.trim() : null;
     return [
+      AIF_STARTER_FIRST_TURN_SCOPE,
       intro,
       skillReadFallback,
       AIF_STARTER_RESEARCH_DELEGATION,
@@ -97,5 +101,5 @@ export function aifStarterInstructions(parsed: ParsedAifStarterPill, grillingTex
 
   const command = `${sym}aif-plan`;
   const intro = `Start immediately by running \`${command}\` using the user's message and any attached files as the feature request.`;
-  return [intro, skillReadFallback, AIF_STARTER_RESEARCH_DELEGATION].join('\n\n');
+  return [AIF_STARTER_FIRST_TURN_SCOPE, intro, skillReadFallback, AIF_STARTER_RESEARCH_DELEGATION].join('\n\n');
 }
