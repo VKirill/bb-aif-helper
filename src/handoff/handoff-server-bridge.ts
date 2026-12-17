@@ -89,6 +89,18 @@ export function canonicalCheckoutKey(rawPath: string): string {
   return normalizeBindingRootKey(rawPath, detectFlavor(rawPath));
 }
 
+function ensureColumnExists(
+  db: Database.Database,
+  tableName: string,
+  columnName: string,
+  columnDefinition: string,
+): void {
+  const columns = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+  if (!columns.some(col => col.name === columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDefinition}`);
+  }
+}
+
 /** Create server-side Handoff profile, sync, recovery-fix, and revision tables if absent. */
 export function ensureHandoffServerTables(db: Database.Database): void {
   db.exec(`
@@ -154,11 +166,14 @@ export function ensureHandoffServerTables(db: Database.Database): void {
       auto_rounds_used INTEGER NOT NULL DEFAULT 0,
       scheduled_for TEXT,
       cancelled_for_updated_at TEXT,
+      review_entered_at TEXT,
+      delay_minutes INTEGER,
       updated_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS aif_active_plan_workers (
       worker_thread_id TEXT PRIMARY KEY,
       parent_thread_id TEXT NOT NULL,
+      origin_thread_id TEXT,
       host_id TEXT NOT NULL,
       root_key TEXT NOT NULL,
       plan_path TEXT NOT NULL,
@@ -188,9 +203,12 @@ export function ensureHandoffServerTables(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_aifh_thread_links_task
       ON aifh_thread_links (task_id);
   `);
+  ensureColumnExists(db, 'aif_active_plan_workers', 'origin_thread_id', 'TEXT');
+  ensureColumnExists(db, 'aifh_manual_review_timers', 'review_entered_at', 'TEXT');
+  ensureColumnExists(db, 'aifh_manual_review_timers', 'delay_minutes', 'INTEGER');
 }
 
-interface HandoffThreadLinkRow {
+export interface HandoffThreadLinkRow {
   handoff_thread_id: string;
   origin_thread_id: string;
   task_id: string;
@@ -471,6 +489,8 @@ interface ManualReviewTimerRow {
   auto_rounds_used: number;
   scheduled_for: string | null;
   cancelled_for_updated_at: string | null;
+  review_entered_at: string | null;
+  delay_minutes: number | null;
   updated_at: string;
 }
 
@@ -479,6 +499,68 @@ export interface ManualReviewTimerState {
   autoReworkRoundsUsed: number;
   autoReworkMaxRounds: number;
   autoReworkCancelled: boolean;
+}
+
+const LIVE_CHECKOUT_CALL_STATES = "'prepared', 'dispatch_unknown', 'running', 'stop_pending', 'uncertain'";
+
+function hasLiveCallForTask(db: Database.Database, taskId: string, hasCalls: boolean): boolean {
+  if (!hasCalls) return false;
+  const hit = db
+    .prepare(
+      'SELECT 1 AS hit FROM aifh_runtime_calls WHERE task_id = ? AND state IN ('
+        + LIVE_CHECKOUT_CALL_STATES
+        + ') LIMIT 1',
+    )
+    .get(taskId) as { hit: number } | undefined;
+  return Boolean(hit);
+}
+
+function hasLiveRecoveryForTask(db: Database.Database, taskId: string, hasRecovery: boolean): boolean {
+  if (!hasRecovery) return false;
+  const hit = db
+    .prepare("SELECT 1 AS hit FROM aifh_recovery_fixes WHERE task_id = ? AND state IN ('running', 'stopping') LIMIT 1")
+    .get(taskId) as { hit: number } | undefined;
+  return Boolean(hit);
+}
+
+export function isTaskEligibleForManualReviewAutoRework(
+  db: Database.Database,
+  task: HydratedTaskRow | null | undefined,
+  parentThreadId: string,
+  bridgeMode: string,
+): boolean {
+  if (
+    !task ||
+    task.status !== 'review' ||
+    !task.manualReviewRequired ||
+    task.paused ||
+    task.executionOwner !== 'human' ||
+    bridgeMode !== 'active'
+  ) {
+    return false;
+  }
+  if (!tableExists(db, 'aifh_thread_bridge_state')) return false;
+  const bridgeRow = db
+    .prepare('SELECT state, stop_requested FROM aifh_thread_bridge_state WHERE parent_thread_id = ?')
+    .get(parentThreadId) as { state: string; stop_requested: number } | undefined;
+  if (!bridgeRow || bridgeRow.state !== 'active' || bridgeRow.stop_requested === 1) {
+    return false;
+  }
+  if (tableExists(db, 'aifh_thread_intake')) {
+    const intakeRow = db
+      .prepare('SELECT state, stop_requested FROM aifh_thread_intake WHERE task_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(task.id) as { state: string; stop_requested: number } | undefined;
+    if (intakeRow && (intakeRow.state === 'stopped' || intakeRow.stop_requested === 1)) {
+      return false;
+    }
+  }
+  if (hasLiveCallForTask(db, task.id, tableExists(db, 'aifh_runtime_calls'))) {
+    return false;
+  }
+  if (hasLiveRecoveryForTask(db, task.id, tableExists(db, 'aifh_recovery_fixes'))) {
+    return false;
+  }
+  return true;
 }
 
 export function syncManualReviewAutoReworkTimer(
@@ -507,9 +589,10 @@ export function syncManualReviewAutoReworkTimer(
   );
 
   if (!input.eligible || input.delayMinutes <= 0 || roundsUsed >= maxRounds || cancelledForCurrent) {
-    if (existing?.scheduled_for) {
-      db.prepare('UPDATE aifh_manual_review_timers SET scheduled_for = NULL, updated_at = ? WHERE task_id = ?')
-        .run(nowIso, input.taskId);
+    if (existing?.scheduled_for || existing?.review_entered_at || existing?.delay_minutes !== null) {
+      db.prepare(
+        'UPDATE aifh_manual_review_timers SET scheduled_for = NULL, review_entered_at = NULL, delay_minutes = NULL, updated_at = ? WHERE task_id = ?',
+      ).run(nowIso, input.taskId);
     }
     return {
       autoReworkAt: null,
@@ -520,18 +603,45 @@ export function syncManualReviewAutoReworkTimer(
   }
 
   let scheduledFor = existing?.scheduled_for ?? null;
-  if (!scheduledFor) {
-    scheduledFor = new Date(nowMs + input.delayMinutes * 60_000).toISOString();
+  const isNewReviewCycle = !scheduledFor || existing?.review_entered_at !== input.taskUpdatedAt;
+  const delayChanged = existing?.delay_minutes !== input.delayMinutes;
+
+  if (isNewReviewCycle || delayChanged) {
+    let baseMs = nowMs;
+    if (
+      !isNewReviewCycle &&
+      delayChanged &&
+      scheduledFor &&
+      typeof existing?.delay_minutes === 'number' &&
+      existing.delay_minutes > 0
+    ) {
+      const derivedStartMs = Date.parse(scheduledFor) - existing.delay_minutes * 60_000;
+      if (Number.isFinite(derivedStartMs)) {
+        baseMs = derivedStartMs;
+      }
+    }
+    scheduledFor = new Date(baseMs + input.delayMinutes * 60_000).toISOString();
     db.prepare(`
       INSERT INTO aifh_manual_review_timers (
-        task_id, parent_thread_id, auto_rounds_used, scheduled_for, cancelled_for_updated_at, updated_at
+        task_id, parent_thread_id, auto_rounds_used, scheduled_for, cancelled_for_updated_at, review_entered_at, delay_minutes, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(task_id) DO UPDATE SET
         parent_thread_id = excluded.parent_thread_id,
         scheduled_for = excluded.scheduled_for,
+        review_entered_at = excluded.review_entered_at,
+        delay_minutes = excluded.delay_minutes,
         updated_at = excluded.updated_at
-    `).run(input.taskId, input.parentThreadId, roundsUsed, scheduledFor, existing?.cancelled_for_updated_at ?? null, nowIso);
+    `).run(
+      input.taskId,
+      input.parentThreadId,
+      roundsUsed,
+      scheduledFor,
+      existing?.cancelled_for_updated_at ?? null,
+      input.taskUpdatedAt,
+      input.delayMinutes,
+      nowIso,
+    );
   }
 
   return {
@@ -552,12 +662,14 @@ export function cancelManualReviewAutoReworkTimer(
   ensureHandoffServerTables(db);
   db.prepare(`
     INSERT INTO aifh_manual_review_timers (
-      task_id, parent_thread_id, auto_rounds_used, scheduled_for, cancelled_for_updated_at, updated_at
+      task_id, parent_thread_id, auto_rounds_used, scheduled_for, cancelled_for_updated_at, review_entered_at, delay_minutes, updated_at
     )
-    VALUES (?, ?, 0, NULL, ?, ?)
+    VALUES (?, ?, 0, NULL, ?, NULL, NULL, ?)
     ON CONFLICT(task_id) DO UPDATE SET
       scheduled_for = NULL,
       cancelled_for_updated_at = excluded.cancelled_for_updated_at,
+      review_entered_at = NULL,
+      delay_minutes = NULL,
       updated_at = excluded.updated_at
   `).run(taskId, parentThreadId, taskUpdatedAt, nowIso);
 }
@@ -568,8 +680,9 @@ export function clearManualReviewAutoReworkSchedule(
   nowIso = new Date().toISOString(),
 ): void {
   ensureHandoffServerTables(db);
-  db.prepare('UPDATE aifh_manual_review_timers SET scheduled_for = NULL, updated_at = ? WHERE task_id = ?')
-    .run(nowIso, taskId);
+  db.prepare(
+    'UPDATE aifh_manual_review_timers SET scheduled_for = NULL, review_entered_at = NULL, delay_minutes = NULL, updated_at = ? WHERE task_id = ?',
+  ).run(nowIso, taskId);
 }
 
 export function listManualReviewWaitingTasks(
@@ -849,9 +962,10 @@ export function hasActiveHandoffRunOnCheckout(
   );
 }
 
-interface ActivePlanWorkerRow {
+export interface ActivePlanWorkerRow {
   worker_thread_id: string;
   parent_thread_id: string;
+  origin_thread_id: string | null;
   host_id: string;
   root_key: string;
   plan_path: string;
@@ -864,6 +978,7 @@ export function recordActivePlanWorker(
   entry: {
     workerThreadId: string;
     parentThreadId: string;
+    originThreadId?: string | null;
     hostId: string;
     rootKey: string;
     planPath: string;
@@ -874,10 +989,11 @@ export function recordActivePlanWorker(
   ensureHandoffServerTables(db);
   db.prepare(`
     INSERT INTO aif_active_plan_workers (
-      worker_thread_id, parent_thread_id, host_id, root_key, plan_path, worker_title, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      worker_thread_id, parent_thread_id, origin_thread_id, host_id, root_key, plan_path, worker_title, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(worker_thread_id) DO UPDATE SET
       parent_thread_id = excluded.parent_thread_id,
+      origin_thread_id = excluded.origin_thread_id,
       host_id = excluded.host_id,
       root_key = excluded.root_key,
       plan_path = excluded.plan_path,
@@ -886,6 +1002,7 @@ export function recordActivePlanWorker(
   `).run(
     entry.workerThreadId,
     entry.parentThreadId,
+    entry.originThreadId ?? null,
     entry.hostId,
     entry.rootKey,
     entry.planPath,
@@ -897,16 +1014,18 @@ export function recordActivePlanWorker(
 export function clearActivePlanWorker(
   db: Database.Database,
   workerThreadId: string,
-): Array<{ hostId: string; rootKey: string; parentThreadId: string }> {
+): Array<{ hostId: string; rootKey: string; parentThreadId: string; originThreadId: string | null }> {
   if (!workerThreadId || !tableExists(db, 'aif_active_plan_workers')) return [];
+  ensureHandoffServerTables(db);
   const rows = db
     .prepare(
-      'SELECT host_id, root_key, parent_thread_id FROM aif_active_plan_workers WHERE worker_thread_id = ? OR parent_thread_id = ?',
+      'SELECT host_id, root_key, parent_thread_id, origin_thread_id FROM aif_active_plan_workers WHERE worker_thread_id = ? OR parent_thread_id = ?',
     )
     .all(workerThreadId, workerThreadId) as Array<{
       host_id: string;
       root_key: string;
       parent_thread_id: string;
+      origin_thread_id: string | null;
     }>;
   if (rows.length > 0) {
     db.prepare('DELETE FROM aif_active_plan_workers WHERE worker_thread_id = ?').run(workerThreadId);
@@ -915,6 +1034,7 @@ export function clearActivePlanWorker(
     hostId: r.host_id,
     rootKey: r.root_key,
     parentThreadId: r.parent_thread_id,
+    originThreadId: r.origin_thread_id ?? null,
   }));
 }
 
@@ -1410,6 +1530,7 @@ export async function buildHandoffBlockInfo(input: {
   }
 
   const branchKind = parseBranchIsolationKind(blockedReason);
+  const mappedCallBlock = parsedCallBlock ? mapCallBlockCategory(parsedCallBlock) : 'unknown';
   if (branchKind) {
     errorCategory = branchKind;
   } else if (blockedReason.startsWith('Verify stage returned a blocking gate result')) {
@@ -1418,9 +1539,14 @@ export async function buildHandoffBlockInfo(input: {
     errorCategory = 'verify_invalid_gate';
   } else if (
     blockedReason.startsWith('Verify remediation failed') ||
-    blockedReason.startsWith('Verification failed after remediation')
+    blockedReason.startsWith('Verification failed after remediation') ||
+    blockedReason.startsWith('Verify stage timed out')
   ) {
     errorCategory = 'verify_remediation_failed';
+  } else if (blockedReason.startsWith('Auto-queue commit left uncommitted changes')) {
+    errorCategory = 'dirty_worktree';
+  } else if (blockedReason.startsWith('Auto-queue commit changed the task branch')) {
+    errorCategory = 'branch_drift';
   } else if (
     blockedReason.includes('without producing a non-empty plan') ||
     blockedReason.includes('No plan was generated')
@@ -1428,8 +1554,10 @@ export async function buildHandoffBlockInfo(input: {
     errorCategory = 'plan_missing_or_invalid';
   } else if (blockedReason.startsWith('Coordinator pre-start runtime gate:')) {
     errorCategory = 'rate_limit';
-  } else if (parsedCallBlock) {
-    errorCategory = mapCallBlockCategory(parsedCallBlock);
+  } else if (blockedReason.startsWith('Watchdog: task stale in ')) {
+    errorCategory = 'timeout';
+  } else if (mappedCallBlock !== 'unknown') {
+    errorCategory = mappedCallBlock;
   } else if (blockedReason.startsWith('Configured model was not found')) {
     errorCategory = 'model_not_found';
   } else if (blockedReason.startsWith('Runtime authentication failed')) {
@@ -1438,6 +1566,14 @@ export async function buildHandoffBlockInfo(input: {
     errorCategory = 'rate_limit';
   } else if (blockedReason.startsWith('Runtime request timed out')) {
     errorCategory = 'timeout';
+  } else if (blockedReason.startsWith('Request exceeded the model context limit')) {
+    errorCategory = 'context_length';
+  } else if (blockedReason.startsWith('Request blocked by provider content policy')) {
+    errorCategory = 'content_filter';
+  } else if (blockedReason.startsWith('Runtime permissions blocked this task')) {
+    errorCategory = 'permission';
+  } else if (blockedReason.startsWith('Runtime stream failed')) {
+    errorCategory = 'stream';
   } else if (
     blockedReason.startsWith('Provider temporarily unavailable') ||
     blockedReason.startsWith('Runtime request failed')
@@ -1742,6 +1878,37 @@ export function computePermittedActionsForTask(task: HydratedTaskRow): HandoffPe
   return actions;
 }
 
+export function localizeCommitError(rawError: string | null | undefined): string | null {
+  if (!rawError) return null;
+  const trimmed = rawError.trim();
+  if (!trimmed) return null;
+  if (trimmed === 'Task status changed before the transition could be applied') {
+    return 'Статус задачи изменился до применения перехода. Обновите карточку и повторите.';
+  }
+  if (trimmed === 'Task not found' || /^Auto-queue commit failed:\s*task\s+\S+\s+not found\.?$/i.test(trimmed)) {
+    return 'Задача не найдена.';
+  }
+  if (trimmed.startsWith('Auto-queue commit runtime failed')) {
+    return 'Агент автоматического коммита завершился с ошибкой до подтверждения чистого коммита. Проверьте логи и повторите.';
+  }
+  if (trimmed.startsWith('Auto-queue commit left uncommitted changes')) {
+    return 'После автоматического коммита остались незакоммиченные изменения. Проверьте рабочее дерево и повторите.';
+  }
+  if (trimmed.startsWith('Auto-queue commit did not create exactly one commit')) {
+    return 'Автоматический коммит не создал ровно один коммит. Проверьте состояние Git и повторите.';
+  }
+  if (trimmed.startsWith('Auto-queue commit changed the task branch')) {
+    return 'Во время автоматического коммита изменилась ветка задачи. Восстановите ветку задачи и повторите.';
+  }
+  if (trimmed.startsWith('Auto-queue commit aborted')) {
+    return 'Автоматический коммит прерван, так как задача была остановлена.';
+  }
+  if (trimmed.startsWith('Auto-queue commit')) {
+    return 'Ошибка автоматического коммита. Проверьте состояние Git и повторите.';
+  }
+  return rawError;
+}
+
 export async function buildHandoffRunView(input: {
   db: Database.Database;
   threadId: string;
@@ -1925,23 +2092,14 @@ export async function buildHandoffRunView(input: {
             ? 'malformed_review_output_fallback'
             : null;
     // Re-read live DB state AFTER async child-thread listing so a delayed handoffStatus never re-arms
-    // an auto-rework timer on a task that was stopped or paused in the meantime.
+    // an auto-rework timer on a task that was stopped, paused, AI-owned, or running calls/recovery in the meantime.
     const liveTask = findTaskById(task.id);
-    const liveBridgeRow = db
-      .prepare('SELECT state, stop_requested FROM aifh_thread_bridge_state WHERE parent_thread_id = ?')
-      .get(threadId) as { state: string; stop_requested: number } | undefined;
-    const liveIntakeRow = db
-      .prepare('SELECT state FROM aifh_thread_intake WHERE task_id = ? ORDER BY updated_at DESC LIMIT 1')
-      .get(task.id) as { state: string } | undefined;
-    const liveTimerEligible =
-      Boolean(liveTask) &&
-      liveTask!.status === 'review' &&
-      Boolean(liveTask!.manualReviewRequired) &&
-      !liveTask!.paused &&
-      bridgeView.mode === 'active' &&
-      liveBridgeRow?.state === 'active' &&
-      liveBridgeRow?.stop_requested === 0 &&
-      liveIntakeRow?.state !== 'stopped';
+    const liveTimerEligible = isTaskEligibleForManualReviewAutoRework(
+      db,
+      liveTask,
+      threadId,
+      bridgeView.mode,
+    );
     const timerState = syncManualReviewAutoReworkTimer(db, {
       taskId: task.id,
       parentThreadId: threadId,
@@ -1983,7 +2141,7 @@ export async function buildHandoffRunView(input: {
         : never
       : never,
     sha: task.commitSha ?? null,
-    error: task.autoQueueCommitError ?? null,
+    error: localizeCommitError(task.autoQueueCommitError),
     defaultOnApprove: effective.git && effective.commitMode !== 'none',
   };
 
