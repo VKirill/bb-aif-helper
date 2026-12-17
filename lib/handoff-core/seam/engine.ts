@@ -463,8 +463,39 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         });
 
         // Drain new events if any
+        let hydratedFromZero = call.cursorSeq === 0;
+        const replayChildEventsFromZero = async (): Promise<void> => {
+          hydratedFromZero = true;
+          writeHandoffLog(
+            "debug",
+            LOG_PREFIX,
+            "Replaying child thread events from seq 0 during reconcile",
+            {
+              callId: call.callId,
+              bbThreadId,
+              previousCursorSeq: call.cursorSeq,
+            },
+          );
+          let rebuilt = createInitialCallReducerState({
+            marker: call.marker,
+            bbThreadId,
+          });
+          for (let replayIdx = 0; replayIdx < 50; replayIdx += 1) {
+            const histPage = await sdk.threads.events.list({
+              threadId: bbThreadId,
+              afterSeq: String(rebuilt.cursorSeq),
+              order: "asc",
+              limit: "100",
+            });
+            if (histPage.length === 0) break;
+            const prevReplayCursor = rebuilt.cursorSeq;
+            rebuilt = reduceCallEvents(rebuilt, histPage);
+            if (histPage.length < 100 || rebuilt.cursorSeq <= prevReplayCursor) break;
+          }
+          reducerState = rebuilt;
+        };
+
         try {
-          let hydratedFromZero = call.cursorSeq === 0;
           let cursor = call.cursorSeq;
           for (let pageIdx = 0; pageIdx < 50; pageIdx += 1) {
             const page = await sdk.threads.events.list({
@@ -502,44 +533,9 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
               });
 
             if (needsReplay) {
-              hydratedFromZero = true;
-              writeHandoffLog(
-                "debug",
-                LOG_PREFIX,
-                "Replaying child thread events from seq 0 during reconcile",
-                {
-                  callId: call.callId,
-                  bbThreadId,
-                  previousCursorSeq: call.cursorSeq,
-                },
-              );
-              let rebuilt = createInitialCallReducerState({
-                marker: call.marker,
-                bbThreadId,
-              });
-              let replayCaughtUp = false;
-              for (let replayIdx = 0; replayIdx < 50; replayIdx += 1) {
-                const histPage = await sdk.threads.events.list({
-                  threadId: bbThreadId,
-                  afterSeq: String(rebuilt.cursorSeq),
-                  order: "asc",
-                  limit: "100",
-                });
-                if (histPage.length === 0) {
-                  replayCaughtUp = true;
-                  break;
-                }
-                const prevReplayCursor = rebuilt.cursorSeq;
-                rebuilt = reduceCallEvents(rebuilt, histPage);
-                if (histPage.length < 100 || rebuilt.cursorSeq <= prevReplayCursor) {
-                  replayCaughtUp = true;
-                  break;
-                }
-              }
-              reducerState = rebuilt;
+              await replayChildEventsFromZero();
               cursor = reducerState.cursorSeq;
-              if (replayCaughtUp) break;
-              continue;
+              break;
             }
 
             reducerState = reduceCallEvents(reducerState, page);
@@ -663,15 +659,31 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           continue;
         }
 
+        const lastObservedEnvId = call.switchedEnvironmentId ?? call.environmentId;
+        const confirmedSwitchCount = Math.max(
+          call.confirmedEnvSwitchCount ?? 0,
+          call.switchedEnvironmentId ? 1 : 0,
+        );
+        if (
+          !hydratedFromZero &&
+          (call.pendingEnvSwitchTurnId != null ||
+            (threadEnvironmentId != null && threadEnvironmentId !== lastObservedEnvId))
+        ) {
+          try {
+            await replayChildEventsFromZero();
+          } catch {
+            // Keep existing reducer state if replay fails
+          }
+        }
+
         // Orphaned call from crashed process that finished while server was offline
         if (reducerState.finalResultTurnId && reducerState.finalResultText !== null) {
           const pendingByState =
             reducerState.pendingEnvSwitchContinuationTurnId === reducerState.finalResultTurnId;
           const pendingByEnvChange =
             threadEnvironmentId != null &&
-            threadEnvironmentId !== call.environmentId &&
-            call.switchedEnvironmentId !== threadEnvironmentId &&
-            reducerState.envSwitchContinuationRequestIds.length === 0;
+            threadEnvironmentId !== lastObservedEnvId &&
+            reducerState.envSwitchContinuationRequestIds.length <= confirmedSwitchCount;
 
           if (pendingByState || pendingByEnvChange) {
             const updatedMs = Date.parse(call.updatedAt);
@@ -709,11 +721,13 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             );
           }
 
+          const hasNewSwitchContinuation =
+            reducerState.envSwitchContinuationRequestIds.length > 0;
           const switchedEnvironmentId =
-            reducerState.envSwitchContinuationRequestIds.length > 0 &&
-            threadEnvironmentId &&
-            threadEnvironmentId !== call.environmentId
-              ? threadEnvironmentId
+            hasNewSwitchContinuation && threadEnvironmentId
+              ? threadEnvironmentId !== call.environmentId
+                ? threadEnvironmentId
+                : null
               : call.switchedEnvironmentId;
 
           updateRuntimeCall(sqlite, call.callId, {
@@ -723,7 +737,11 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             providerThreadId: reducerState.providerThreadId,
             cursorSeq: reducerState.cursorSeq,
             pendingEnvSwitchTurnId: null,
-            ...(switchedEnvironmentId ? { switchedEnvironmentId } : {}),
+            switchedEnvironmentId,
+            confirmedEnvSwitchCount: Math.max(
+              confirmedSwitchCount,
+              reducerState.envSwitchContinuationRequestIds.length,
+            ),
             now: nowIso,
           });
           releaseOrphanedTaskBarrierIfIdle(call.taskId, {

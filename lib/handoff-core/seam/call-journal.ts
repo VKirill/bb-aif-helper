@@ -17,19 +17,6 @@ export type RuntimeCallState =
   | "cancelled"
   | "uncertain";
 
-export const IN_FLIGHT_CALL_STATES: readonly RuntimeCallState[] = [
-  "prepared",
-  "dispatch_unknown",
-  "running",
-  "stop_pending",
-];
-
-export const FINISHED_CALL_STATES: readonly RuntimeCallState[] = [
-  "completed",
-  "failed",
-  "cancelled",
-];
-
 export interface HandoffBlockInfo {
   category: RuntimeErrorCategory;
   adapterCode?: string;
@@ -91,12 +78,14 @@ export interface RuntimeCallRecord {
   rootRequestId: string | null;
   turnId: string | null;
   pendingEnvSwitchTurnId: string | null;
+  confirmedEnvSwitchCount: number;
   providerThreadId: string | null;
   marker: string;
   cursorSeq: number;
   state: RuntimeCallState;
   stopRequested: boolean;
   archivedAt: string | null;
+  archiveSkippedAt: string | null;
   resultText: string | null;
   errorJson: string | null;
   blockInfoJson: string | null;
@@ -136,12 +125,14 @@ interface RuntimeCallDbRow {
   root_request_id: string | null;
   turn_id: string | null;
   pending_env_switch_turn_id: string | null;
+  confirmed_env_switch_count: number | null;
   provider_thread_id: string | null;
   marker: string;
   cursor_seq: number;
   state: RuntimeCallState;
   stop_requested: number;
   archived_at: string | null;
+  archive_skipped_at: string | null;
   result_text: string | null;
   error_json: string | null;
   block_info_json: string | null;
@@ -182,12 +173,14 @@ function rowToRuntimeCall(row: RuntimeCallDbRow): RuntimeCallRecord {
     rootRequestId: row.root_request_id,
     turnId: row.turn_id,
     pendingEnvSwitchTurnId: row.pending_env_switch_turn_id ?? null,
+    confirmedEnvSwitchCount: row.confirmed_env_switch_count ?? 0,
     providerThreadId: row.provider_thread_id,
     marker: row.marker,
     cursorSeq: row.cursor_seq,
     state: row.state,
     stopRequested: row.stop_requested === 1,
     archivedAt: row.archived_at,
+    archiveSkippedAt: row.archive_skipped_at ?? null,
     resultText: row.result_text,
     errorJson: row.error_json,
     blockInfoJson: row.block_info_json,
@@ -247,12 +240,14 @@ export function ensureRuntimeJournalTables(sqlite: Database.Database): void {
       root_request_id TEXT,
       turn_id TEXT,
       pending_env_switch_turn_id TEXT,
+      confirmed_env_switch_count INTEGER NOT NULL DEFAULT 0,
       provider_thread_id TEXT,
       marker TEXT NOT NULL,
       cursor_seq INTEGER NOT NULL DEFAULT 0,
       state TEXT NOT NULL,
       stop_requested INTEGER NOT NULL DEFAULT 0,
       archived_at TEXT,
+      archive_skipped_at TEXT,
       result_text TEXT,
       error_json TEXT,
       block_info_json TEXT,
@@ -290,6 +285,8 @@ export function ensureRuntimeJournalTables(sqlite: Database.Database): void {
 
   ensureColumn(sqlite, "aifh_runtime_calls", "switched_environment_id", "TEXT");
   ensureColumn(sqlite, "aifh_runtime_calls", "pending_env_switch_turn_id", "TEXT");
+  ensureColumn(sqlite, "aifh_runtime_calls", "confirmed_env_switch_count", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(sqlite, "aifh_runtime_calls", "archive_skipped_at", "TEXT");
 }
 
 export interface CreateRuntimeCallInput {
@@ -309,6 +306,7 @@ export interface CreateRuntimeCallInput {
   rootRequestId?: string | null;
   turnId?: string | null;
   pendingEnvSwitchTurnId?: string | null;
+  confirmedEnvSwitchCount?: number;
   providerThreadId?: string | null;
   marker: string;
   cursorSeq?: number;
@@ -332,11 +330,11 @@ export function createRuntimeCall(
         call_id, task_id, stage_attempt_id, workflow_kind, logical_slot, iteration,
         bb_thread_id, environment_id, switched_environment_id, provider_id, model,
         reasoning_level, service_tier, root_request_id, turn_id, pending_env_switch_turn_id,
-        provider_thread_id, marker, cursor_seq,
-        state, stop_requested, archived_at, result_text, error_json, block_info_json,
+        confirmed_env_switch_count, provider_thread_id, marker, cursor_seq,
+        state, stop_requested, archived_at, archive_skipped_at, result_text, error_json, block_info_json,
         created_at, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?)
       `,
     )
     .run(
@@ -356,6 +354,7 @@ export function createRuntimeCall(
       input.rootRequestId ?? null,
       input.turnId ?? null,
       input.pendingEnvSwitchTurnId ?? null,
+      input.confirmedEnvSwitchCount ?? 0,
       input.providerThreadId ?? null,
       input.marker,
       input.cursorSeq ?? 0,
@@ -501,11 +500,13 @@ export interface UpdateRuntimeCallPatch {
   rootRequestId?: string | null;
   turnId?: string | null;
   pendingEnvSwitchTurnId?: string | null;
+  confirmedEnvSwitchCount?: number;
   providerThreadId?: string | null;
   cursorSeq?: number;
   state?: RuntimeCallState;
   stopRequested?: boolean;
   archivedAt?: string | null;
+  archiveSkippedAt?: string | null;
   resultText?: string | null;
   errorJson?: string | null;
   blockInfoJson?: string | null;
@@ -541,6 +542,10 @@ export function updateRuntimeCall(
     sets.push("pending_env_switch_turn_id = ?");
     values.push(patch.pendingEnvSwitchTurnId);
   }
+  if (patch.confirmedEnvSwitchCount !== undefined) {
+    sets.push("confirmed_env_switch_count = ?");
+    values.push(patch.confirmedEnvSwitchCount);
+  }
   if (patch.providerThreadId !== undefined) {
     sets.push("provider_thread_id = ?");
     values.push(patch.providerThreadId);
@@ -560,6 +565,10 @@ export function updateRuntimeCall(
   if (patch.archivedAt !== undefined) {
     sets.push("archived_at = ?");
     values.push(patch.archivedAt);
+  }
+  if (patch.archiveSkippedAt !== undefined) {
+    sets.push("archive_skipped_at = ?");
+    values.push(patch.archiveSkippedAt);
   }
   if (patch.resultText !== undefined) {
     sets.push("result_text = ?");
@@ -765,6 +774,7 @@ export function listUnarchivedFinishedCalls(sqlite: Database.Database): RuntimeC
       SELECT * FROM aifh_runtime_calls
       WHERE state IN ('completed', 'failed', 'cancelled')
         AND archived_at IS NULL
+        AND archive_skipped_at IS NULL
         AND bb_thread_id IS NOT NULL
       ORDER BY updated_at ASC
       `,
@@ -779,6 +789,14 @@ export function markCallArchived(
   archivedAt = new Date().toISOString(),
 ): RuntimeCallRecord | null {
   return updateRuntimeCall(sqlite, callId, { archivedAt, now: archivedAt });
+}
+
+export function markCallArchiveSkipped(
+  sqlite: Database.Database,
+  callId: string,
+  archiveSkippedAt = new Date().toISOString(),
+): RuntimeCallRecord | null {
+  return updateRuntimeCall(sqlite, callId, { archiveSkippedAt, now: archiveSkippedAt });
 }
 
 export interface UpsertThreadIntakeInput {
@@ -945,9 +963,12 @@ export interface CallReducerState {
   lastInterruptedCause: string | null;
   envSwitchRequestedTurnIds: string[];
   pendingEnvSwitchContinuationTurnId: string | null;
+  pendingEnvSwitchRequestIds: string[];
   envSwitchContinuationRequestIds: string[];
   lastEnvSwitchTargetPath: string | null;
 }
+
+export type CallEventReducerState = CallReducerState;
 
 export interface CreateInitialCallReducerStateInput {
   marker: string;
@@ -1006,6 +1027,7 @@ export function createInitialCallReducerState(
     lastInterruptedCause: null,
     envSwitchRequestedTurnIds: [],
     pendingEnvSwitchContinuationTurnId: input.pendingEnvSwitchContinuationTurnId ?? null,
+    pendingEnvSwitchRequestIds: [],
     envSwitchContinuationRequestIds: [],
     lastEnvSwitchTargetPath: null,
   };
@@ -1029,6 +1051,7 @@ function cloneReducerState(state: CallReducerState): CallReducerState {
     modelFallbacks: [...state.modelFallbacks],
     latestTokenUsage: state.latestTokenUsage ? { ...state.latestTokenUsage } : null,
     envSwitchRequestedTurnIds: [...state.envSwitchRequestedTurnIds],
+    pendingEnvSwitchRequestIds: [...state.pendingEnvSwitchRequestIds],
     envSwitchContinuationRequestIds: [...state.envSwitchContinuationRequestIds],
   };
 }
@@ -1183,6 +1206,15 @@ export function reduceCallEvents(
             } else {
               state.requestGraph[requestId] = retryOfRequestId;
             }
+            if (state.pendingEnvSwitchRequestIds.includes(retryOfRequestId)) {
+              state.pendingEnvSwitchRequestIds = state.pendingEnvSwitchRequestIds.filter(
+                (id) => id !== retryOfRequestId,
+              );
+              addUnique(state.pendingEnvSwitchRequestIds, requestId);
+            }
+            if (state.envSwitchContinuationRequestIds.includes(retryOfRequestId)) {
+              addUnique(state.envSwitchContinuationRequestIds, requestId);
+            }
             if (execution) {
               state.latestExecution = {
                 model: execution.model,
@@ -1221,6 +1253,7 @@ export function reduceCallEvents(
             state.requestGraph[requestId] = parentReqId;
           }
           addUnique(state.envSwitchContinuationRequestIds, requestId);
+          addUnique(state.pendingEnvSwitchRequestIds, requestId);
           state.pendingEnvSwitchContinuationTurnId = null;
           state.finalResultTurnId = null;
           state.finalResultText = null;
@@ -1277,6 +1310,9 @@ export function reduceCallEvents(
         }
         if (check.inFamily) {
           addUnique(state.rejectedRequestIds, requestId);
+          state.pendingEnvSwitchRequestIds = state.pendingEnvSwitchRequestIds.filter(
+            (id) => id !== requestId,
+          );
           state.pendingThreadScopeRequestId = null;
           state.lastFailureSeq = event.seq;
           state.failures.push({
@@ -1302,6 +1338,17 @@ export function reduceCallEvents(
           break;
         }
         if (check.inFamily) {
+          if (
+            state.envSwitchContinuationRequestIds.includes(clientRequestId) ||
+            state.pendingEnvSwitchRequestIds.includes(clientRequestId)
+          ) {
+            state.pendingEnvSwitchRequestIds = state.pendingEnvSwitchRequestIds.filter(
+              (id) => id !== clientRequestId,
+            );
+            state.pendingEnvSwitchContinuationTurnId = null;
+            state.finalResultTurnId = null;
+            state.finalResultText = null;
+          }
           if (scope.kind === "turn") {
             addUnique(state.acceptedTurnIds, scope.turnId);
             state.turnId = scope.turnId;
@@ -1516,21 +1563,25 @@ export function reduceCallEvents(
           }
           if (event.data.status === "completed") {
             addUnique(state.completedTurnIds, turnId);
-            if (state.envSwitchRequestedTurnIds.includes(turnId)) {
-              state.pendingEnvSwitchContinuationTurnId = turnId;
-            } else if (
-              state.pendingEnvSwitchContinuationTurnId != null &&
-              turnId !== state.pendingEnvSwitchContinuationTurnId
-            ) {
+            if (state.pendingEnvSwitchRequestIds.length > 0) {
               state.pendingEnvSwitchContinuationTurnId = null;
-            }
-            const messages = state.agentMessagesByTurn[turnId] ?? [];
-            const finalText = messages.length > 0 ? messages[messages.length - 1]! : null;
-            if (state.finalResultTurnId && state.finalResultTurnId !== turnId) {
-              addUnique(state.competingCompletedTurnIds, turnId);
             } else {
-              state.finalResultTurnId = turnId;
-              state.finalResultText = finalText;
+              if (state.envSwitchRequestedTurnIds.includes(turnId)) {
+                state.pendingEnvSwitchContinuationTurnId = turnId;
+              } else if (
+                state.pendingEnvSwitchContinuationTurnId != null &&
+                turnId !== state.pendingEnvSwitchContinuationTurnId
+              ) {
+                state.pendingEnvSwitchContinuationTurnId = null;
+              }
+              const messages = state.agentMessagesByTurn[turnId] ?? [];
+              const finalText = messages.length > 0 ? messages[messages.length - 1]! : null;
+              if (state.finalResultTurnId && state.finalResultTurnId !== turnId) {
+                addUnique(state.competingCompletedTurnIds, turnId);
+              } else {
+                state.finalResultTurnId = turnId;
+                state.finalResultText = finalText;
+              }
             }
           } else {
             const priorTurnError = [...state.failures]

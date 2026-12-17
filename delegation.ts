@@ -159,13 +159,24 @@ export function parseChecker(text: string, role: CheckerRole): DelegationChoice 
 // Panel reads, status refreshes and saves of one project write the same files; one at a time per folder,
 // so a refresh started before a save never puts the old model back after it.
 const queues = new Map<string, Promise<unknown>>();
-export function serialByRoot<T>(root: string, job: () => Promise<T>): Promise<T> {
-  const key = resolve(root); // `/repo` and `/repo/` are one folder
-  const next = (queues.get(key) ?? Promise.resolve()).then(job, job);
-  const tail = next.catch(() => undefined);
+async function canonicalSerialRootKey(root: string): Promise<string> {
+  const resolved = await realpath(root).catch(() => resolve(root));
+  return process.platform === 'win32' || process.platform === 'darwin' ? resolved.toLowerCase() : resolved;
+}
+export async function serialByRoot<T>(root: string, job: () => Promise<T>): Promise<T> {
+  const key = await canonicalSerialRootKey(root); // `/repo`, `/repo/`, symlinks and case aliases share one queue
+  const prev = queues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  const tail = prev.then(() => gate);
   queues.set(key, tail);
-  void tail.then(() => { if (queues.get(key) === tail) queues.delete(key); });
-  return next;
+  try {
+    await prev;
+    return await job();
+  } finally {
+    release();
+    if (queues.get(key) === tail) queues.delete(key);
+  }
 }
 
 export function readDelegation(root: string, options?: { readOnly?: boolean }): Promise<DelegationState> {
@@ -312,9 +323,14 @@ async function writeAtomic(path: string, content: string) {
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   // A new file gets the umask's mode; an existing one keeps its own (a private 0600 file stays private).
   const mode = await stat(path).then(s => s.mode & 0o777, () => undefined);
-  await writeFile(tmp, content, mode === undefined ? 'utf8' : { encoding: 'utf8', mode });
-  if (mode !== undefined) await chmod(tmp, mode); // writeFile's mode is masked by the umask
-  await rename(tmp, path);
+  try {
+    await writeFile(tmp, content, mode === undefined ? 'utf8' : { encoding: 'utf8', mode });
+    if (mode !== undefined) await chmod(tmp, mode); // writeFile's mode is masked by the umask
+    await rename(tmp, path);
+  } catch (err) {
+    await unlink(tmp).catch(() => undefined);
+    throw err;
+  }
 }
 
 /** Replace or remove the managed block; text outside the markers is the owner's. */

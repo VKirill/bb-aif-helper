@@ -28,7 +28,18 @@ export class SnapshotCache {
     }
     if (force || !entry || this.now() - entry.at >= MAX_AGE) {
       const epoch = this.epochs.get(key) ?? 0;
-      let live = await this.refresh(key, load);
+      let live: Entry;
+      try {
+        live = await this.refresh(key, load);
+      } catch (error) {
+        if (!this.disposed && epoch !== (this.epochs.get(key) ?? 0)) {
+          const newer = this.entries.get(key);
+          if (newer && !newer.dirty) live = newer;
+          else return this.get(key, load, true);
+        } else {
+          throw error;
+        }
+      }
       if (!this.disposed && epoch !== (this.epochs.get(key) ?? 0)) {
         const newer = this.entries.get(key);
         if (newer && !newer.dirty) live = newer;

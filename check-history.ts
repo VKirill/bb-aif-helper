@@ -32,7 +32,7 @@ function extractRawEnvSwitchPath(row: HistoryRow): string | null {
 export function scopeRowsToActiveCheckout(
   rows: HistoryRow[],
   activeRoot?: string,
-  options?: { caseInsensitive?: boolean },
+  options?: { caseInsensitive?: boolean; initialRoot?: string },
 ): HistoryRow[] {
   const sorted = [...rows].sort((a, b) => a.seq - b.seq);
   const rawBoundaries: Array<{ index: number; rawPath: string }> = [];
@@ -40,38 +40,108 @@ export function scopeRowsToActiveCheckout(
     const rawDir = extractRawEnvSwitchPath(sorted[i]!);
     if (rawDir !== null) rawBoundaries.push({ index: i, rawPath: rawDir });
   }
-  if (rawBoundaries.length === 0) return sorted;
   const effectiveCaseInsensitive =
     options?.caseInsensitive !== undefined
       ? options.caseInsensitive
       : (activeRoot && isCaseInsensitivePathHint(activeRoot)) ||
+          (options?.initialRoot && isCaseInsensitivePathHint(options.initialRoot)) ||
           rawBoundaries.some(b => b.rawPath && isCaseInsensitivePathHint(b.rawPath))
         ? true
         : undefined;
+  if (rawBoundaries.length === 0) {
+    if (activeRoot && options?.initialRoot !== undefined) {
+      const activeNorm = normalizeWorkspaceDir(activeRoot, effectiveCaseInsensitive);
+      const initialNorm = options.initialRoot
+        ? normalizeWorkspaceDir(options.initialRoot, effectiveCaseInsensitive)
+        : '';
+      if (activeNorm && (!initialNorm || initialNorm !== activeNorm)) return [];
+    }
+    return sorted;
+  }
   const boundaries = rawBoundaries.map(b => ({
     index: b.index,
     path: b.rawPath ? normalizeWorkspaceDir(b.rawPath, effectiveCaseInsensitive) : '',
   }));
   const last = boundaries[boundaries.length - 1]!;
   const activeNorm = activeRoot ? normalizeWorkspaceDir(activeRoot, effectiveCaseInsensitive) : '';
-  if (!activeNorm || !last.path || last.path === activeNorm) {
+  if (!activeNorm) {
     return sorted.slice(last.index + 1);
   }
-  // Active checkout differs from the latest recorded switch target: keep only segments whose
-  // boundary explicitly matches activeRoot, plus the initial pre-switch segment if it wasn't switched to from activeRoot.
-  const kept: HistoryRow[] = [];
+  if (!last.path) {
+    return [];
+  }
+
   const firstBoundary = boundaries[0]!;
-  if (firstBoundary.path && firstBoundary.path !== activeNorm) {
+  const includePreFirstBoundary =
+    options?.initialRoot !== undefined
+      ? Boolean(options.initialRoot) &&
+        normalizeWorkspaceDir(options.initialRoot, effectiveCaseInsensitive) === activeNorm
+      : boundaries.length === 1 && Boolean(firstBoundary.path) && firstBoundary.path !== activeNorm;
+
+  const matchingBoundaries: Array<{ boundaryRow: HistoryRow; rows: HistoryRow[] }> = [];
+  for (let b = 0; b < boundaries.length; b++) {
+    const boundary = boundaries[b]!;
+    if (boundary.path !== activeNorm) continue;
+    const start = boundary.index + 1;
+    const end = b + 1 < boundaries.length ? boundaries[b + 1]!.index : sorted.length;
+    matchingBoundaries.push({
+      boundaryRow: sorted[boundary.index]!,
+      rows: sorted.slice(start, end),
+    });
+  }
+
+  const kept: HistoryRow[] = [];
+  if (includePreFirstBoundary) {
     kept.push(...sorted.slice(0, firstBoundary.index));
   }
-  for (let b = 0; b < boundaries.length; b++) {
-    const start = boundaries[b]!.index + 1;
-    const end = b + 1 < boundaries.length ? boundaries[b + 1]!.index : sorted.length;
-    if (boundaries[b]!.path === activeNorm) {
-      kept.push(...sorted.slice(start, end));
+  const includeBoundaryMarkers = includePreFirstBoundary || matchingBoundaries.length > 1;
+  for (const seg of matchingBoundaries) {
+    if (includeBoundaryMarkers) {
+      kept.push(seg.boundaryRow);
     }
+    kept.push(...seg.rows);
   }
   return kept;
+}
+
+function scopeRowsToLatestActiveSegment(
+  sorted: HistoryRow[],
+  activeRoot?: string,
+  options?: { caseInsensitive?: boolean; initialRoot?: string },
+): HistoryRow[] {
+  const rawBoundaries: Array<{ index: number; rawPath: string }> = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const rawDir = extractRawEnvSwitchPath(sorted[i]!);
+    if (rawDir !== null) rawBoundaries.push({ index: i, rawPath: rawDir });
+  }
+  const effectiveCaseInsensitive =
+    options?.caseInsensitive !== undefined
+      ? options.caseInsensitive
+      : (activeRoot && isCaseInsensitivePathHint(activeRoot)) ||
+          (options?.initialRoot && isCaseInsensitivePathHint(options.initialRoot)) ||
+          rawBoundaries.some(b => b.rawPath && isCaseInsensitivePathHint(b.rawPath))
+        ? true
+        : undefined;
+  if (rawBoundaries.length === 0) {
+    if (activeRoot && options?.initialRoot !== undefined) {
+      const activeNorm = normalizeWorkspaceDir(activeRoot, effectiveCaseInsensitive);
+      const initialNorm = options.initialRoot
+        ? normalizeWorkspaceDir(options.initialRoot, effectiveCaseInsensitive)
+        : '';
+      if (activeNorm && (!initialNorm || initialNorm !== activeNorm)) return [];
+    }
+    return sorted;
+  }
+  const lastRaw = rawBoundaries[rawBoundaries.length - 1]!;
+  const lastPath = lastRaw.rawPath ? normalizeWorkspaceDir(lastRaw.rawPath, effectiveCaseInsensitive) : '';
+  const activeNorm = activeRoot ? normalizeWorkspaceDir(activeRoot, effectiveCaseInsensitive) : '';
+  if (!activeNorm) {
+    return sorted.slice(lastRaw.index + 1);
+  }
+  if (!lastPath || lastPath !== activeNorm) {
+    return [];
+  }
+  return sorted.slice(lastRaw.index + 1);
 }
 
 function parseCheckCommandArgs(text: string): { gate: GateResult['gate']; positional: string[] } | null {
@@ -83,7 +153,7 @@ function parseCheckCommandArgs(text: string): { gate: GateResult['gate']; positi
   const rawRest = (match[2] ?? '').trim();
   if (!rawRest) return { gate, positional: [] };
   const tokens: string[] = [];
-  const tokenRe = /"([^"]+)"|'([^']+)'|(\S+)/g;
+  const tokenRe = /@?"([^"\r\n]+)"|@?'([^'\r\n]+)'|(\S+)/g;
   let m: RegExpExecArray | null;
   while ((m = tokenRe.exec(rawRest)) !== null) {
     const token = m[1] ?? m[2] ?? m[3] ?? '';
@@ -105,68 +175,117 @@ function evaluateRequestRow(
   plans: ReadonlyArray<{ path: string; kind: string }>,
   paths: readonly string[],
 ) {
-  const tokens = new Set((text.match(/(?:\.?[\w.-]+\/)+[\w.-]+/g) ?? []).map(normalize));
+  const quotedSpanRe = /(?<![\w])@?"@?([^"\r\n]+)"|(?<![\w])@?'@?([^'\r\n]+)'(?!\w)/g;
+  const quotedSpans: string[] = [];
+  let qm: RegExpExecArray | null;
+  while ((qm = quotedSpanRe.exec(text)) !== null) {
+    const span = (qm[1] ?? qm[2] ?? '').trim();
+    if (span) quotedSpans.push(span);
+  }
+  const unquotedText = text.replace(quotedSpanRe, ' ');
+  const tokens = new Set([
+    ...quotedSpans.map(normalize),
+    ...(unquotedText.match(/(?:\.?[\w.-]+\/)+[\w.-]+/g) ?? []).map(normalize),
+  ]);
   const requested = paths.filter(path => tokens.has(path));
   const parsedCmd = parseCheckCommandArgs(text);
-  const singleChange =
-    parsedCmd && parsedCmd.positional.length === 1 && /^[\w-]+$/.test(parsedCmd.positional[0]!)
-      ? parsedCmd.positional[0]!
-      : null;
-  let changeRequest: { gate: GateResult['gate']; paths: string[] } | undefined =
-    parsedCmd && singleChange
-      ? {
-          gate: parsedCmd.gate,
-          paths: plans
-            .filter(plan => plan.kind === 'openspec' && plan.path.endsWith(`/${singleChange}/tasks.md`))
-            .map(plan => plan.path),
-        }
-      : undefined;
+  let changeRequest: { gate: GateResult['gate']; paths: string[] } | undefined;
   let namesOtherPlan = false;
   // R22-02: Always inspect all explicit plan paths and command positional arguments even when
   // one candidate plan already matched, so a multi-plan prompt (`demo.md another.md`) is treated
   // as ambiguous instead of binding to the sole available candidate.
-  const rawTokens = text.match(/(?:\.?[\w.-]+\/)+[\w.-]+|[\w.-]+\.md/gi) ?? [];
+  const quotedPlanLikeSpans = quotedSpans.filter(span => {
+    const norm = normalize(span);
+    return EXPLICIT_PLAN_PATH_RE.test(norm) || MARKDOWN_FILE_RE.test(norm);
+  });
+  const rawTokens = [
+    ...quotedPlanLikeSpans,
+    ...(unquotedText.match(/(?:\.?[\w.-]+\/)+[\w.-]+|[\w.-]+\.md/gi) ?? []),
+  ];
   const candidateBasenames = new Set(paths.map(p => p.slice(p.lastIndexOf('/') + 1).toLowerCase()));
-  for (const raw of rawTokens) {
-    const norm = normalize(raw);
-    if (paths.includes(norm)) continue;
-    if (EXPLICIT_PLAN_PATH_RE.test(norm)) {
-      namesOtherPlan = true;
-      break;
-    }
-    if (
-      requested.length === 0 &&
-      !(changeRequest && changeRequest.paths.length > 0) &&
-      MARKDOWN_FILE_RE.test(norm) &&
-      !candidateBasenames.has(norm.toLowerCase())
-    ) {
-      namesOtherPlan = true;
-      break;
-    }
-  }
-  const shortMdMatches: string[] = [];
-  if (!namesOtherPlan && parsedCmd && parsedCmd.positional.length > 0) {
+  const positionalMatches: string[] = [];
+  if (parsedCmd && parsedCmd.positional.length > 0) {
     for (const pos of parsedCmd.positional) {
       const arg = normalize(pos);
-      const exactOrOpenspec = plans.filter(
-        plan =>
-          plan.path === arg ||
-          (plan.kind === 'openspec' && plan.path.endsWith(`/${arg}/tasks.md`)),
-      );
-      if (exactOrOpenspec.length > 0) continue;
+      const exact = plans.filter(plan => plan.path === arg);
+      if (exact.length > 0) {
+        positionalMatches.push(...exact.map(plan => plan.path));
+        continue;
+      }
       // R22-02: Handle an unambiguous short markdown plan filename (e.g. `/aif-review demo.md`)
       // identically in readChatChecks and resolveObservedReplyGateCheck.
       if (MARKDOWN_FILE_RE.test(arg) && !arg.includes('/')) {
         const byBasename = plans.filter(plan => plan.path === arg || plan.path.endsWith(`/${arg}`));
         if (byBasename.length === 1) {
-          shortMdMatches.push(byBasename[0]!.path);
+          positionalMatches.push(byBasename[0]!.path);
           continue;
         }
         namesOtherPlan = true;
         break;
       }
+      if (!arg.includes('/') && !MARKDOWN_FILE_RE.test(arg)) {
+        const openspecMatches = plans.filter(
+          plan => plan.kind === 'openspec' && plan.path.endsWith(`/${arg}/tasks.md`),
+        );
+        if (openspecMatches.length === 1) {
+          positionalMatches.push(openspecMatches[0]!.path);
+          continue;
+        }
+        if (openspecMatches.length > 1) {
+          namesOtherPlan = true;
+          break;
+        }
+        const classicMatches = plans.filter(
+          plan =>
+            plan.kind === 'classic' &&
+            (plan.path === `${arg}.md` ||
+              plan.path.endsWith(`/${arg}.md`) ||
+              plan.path.endsWith(`/${arg}/index.md`)),
+        );
+        if (classicMatches.length === 1) {
+          positionalMatches.push(classicMatches[0]!.path);
+          continue;
+        }
+        if (classicMatches.length > 1) {
+          namesOtherPlan = true;
+          break;
+        }
+        const slugMatches = plans.filter(
+          plan =>
+            (plan.kind === 'full' || plan.kind === 'ultra' || plan.kind === 'basic') &&
+            (plan.path === `${arg}.md` ||
+              plan.path.endsWith(`/${arg}.md`) ||
+              plan.path.endsWith(`/${arg}/index.md`)),
+        );
+        if (slugMatches.length === 1) {
+          positionalMatches.push(slugMatches[0]!.path);
+          continue;
+        }
+      }
       namesOtherPlan = true;
       break;
+    }
+  }
+  if (!namesOtherPlan && parsedCmd && positionalMatches.length > 0) {
+    changeRequest = { gate: parsedCmd.gate, paths: [...new Set(positionalMatches)] };
+  }
+  if (!namesOtherPlan) {
+    for (const raw of rawTokens) {
+      const norm = normalize(raw);
+      if (paths.includes(norm)) continue;
+      if (EXPLICIT_PLAN_PATH_RE.test(norm)) {
+        namesOtherPlan = true;
+        break;
+      }
+      if (
+        requested.length === 0 &&
+        !(changeRequest && changeRequest.paths.length > 0) &&
+        MARKDOWN_FILE_RE.test(norm) &&
+        !candidateBasenames.has(norm.toLowerCase())
+      ) {
+        namesOtherPlan = true;
+        break;
+      }
     }
   }
   if (namesOtherPlan) {
@@ -176,10 +295,6 @@ function evaluateRequestRow(
       requestedOtherPlan: true,
       ownNoArgCommandGate: null as GateResult['gate'] | null,
     };
-  }
-  if (parsedCmd && shortMdMatches.length > 0) {
-    const mergedShort = [...new Set([...(changeRequest?.paths ?? []), ...shortMdMatches])];
-    changeRequest = { gate: parsedCmd.gate, paths: mergedShort };
   }
   // An explicit flag-only/no-arg check command (e.g. `/aif-review +check`) scopes to the sole candidate plan (R21-01).
   const ownNoArgCommandGate: GateResult['gate'] | null =
@@ -198,7 +313,7 @@ function evaluateRequestRow(
 export function readChatChecks(
   rows: HistoryRow[],
   candidates: Pick<Snapshot['candidates'][number], 'path' | 'kind'>[],
-  options?: { activeRoot?: string; caseInsensitive?: boolean },
+  options?: { activeRoot?: string; caseInsensitive?: boolean; initialRoot?: string },
 ): ChatCheck[] {
   const plans = candidates.map(candidate => ({ path: normalize(candidate.path), kind: candidate.kind }));
   const paths = plans.map(plan => plan.path);
@@ -206,9 +321,18 @@ export function readChatChecks(
   let changeRequest: { gate: GateResult['gate']; paths: string[] } | undefined;
   let ownNoArgCommandGate: GateResult['gate'] | null = null;
   const results: ChatCheck[] = [];
-  for (const row of scopeRowsToActiveCheckout(rows, options?.activeRoot, { caseInsensitive: options?.caseInsensitive })) {
+  for (const row of scopeRowsToActiveCheckout(rows, options?.activeRoot, {
+    caseInsensitive: options?.caseInsensitive,
+    initialRoot: options?.initialRoot,
+  })) {
     if (row.type === 'client/turn/requested') {
-      const text = row.data.input.filter(i => i.type === 'text').map(i => i.text).join('\n');
+      if (extractRawEnvSwitchPath(row) !== null) {
+        requested = [];
+        changeRequest = undefined;
+        ownNoArgCommandGate = null;
+        continue;
+      }
+      const text = (row.data.input ?? []).filter(i => i.type === 'text').map(i => i.text).join('\n');
       const evaluated = evaluateRequestRow(text, plans, paths);
       requested = evaluated.requested;
       changeRequest = evaluated.changeRequest;
@@ -253,6 +377,7 @@ export function resolveObservedReplyGateCheck(
     allowSingleCandidateFallback?: boolean;
     activeRoot?: string;
     caseInsensitive?: boolean;
+    initialRoot?: string;
     maxPreOutputRequestSeq?: number;
   },
 ): ChatCheck | null {
@@ -262,8 +387,9 @@ export function resolveObservedReplyGateCheck(
 
   const sortedAll = [...rows].sort((a, b) => a.seq - b.seq);
   const hasEnvSwitchBoundary = sortedAll.some(row => extractRawEnvSwitchPath(row) !== null);
-  const scopedRows = scopeRowsToActiveCheckout(sortedAll, options?.activeRoot, {
+  const scopedRows = scopeRowsToLatestActiveSegment(sortedAll, options?.activeRoot, {
     caseInsensitive: options?.caseInsensitive,
+    initialRoot: options?.initialRoot,
   });
   const serializedObserved = JSON.stringify(observedGate);
   const preCap = options?.maxPreOutputRequestSeq;

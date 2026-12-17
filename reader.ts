@@ -336,9 +336,11 @@ async function scanCheckoutForSkill(
     try {
       const real = await fs.realpath(candidate);
       if (!(await fs.stat(real)).isFile()) continue;
-      const rel = path.relative(checkout, real);
-      const insideCheckout = !(rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel));
-      if (insideCheckout && !inlineAlways) {
+      const fold = (p: string) => (process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p);
+      const rel = path.relative(fold(checkout), fold(real));
+      const insideCheckout = Boolean(rel) && rel !== '.' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+      if (!insideCheckout) continue;
+      if (!inlineAlways) {
         return { path: `${clean}/${skill}/SKILL.md` };
       }
       const content = await readSkillContent(real);

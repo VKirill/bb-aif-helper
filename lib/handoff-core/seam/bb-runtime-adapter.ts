@@ -1907,7 +1907,10 @@ export function createBbRuntimeAdapter(
     let lastObservedEnvironmentId: string = call.switchedEnvironmentId ?? call.environmentId;
     let persistedSwitchedEnvironmentId: string | null = call.switchedEnvironmentId;
     let envSwitchWaitStartedAtMs: number | null = null;
-    let confirmedEnvSwitchCount = 0;
+    let confirmedEnvSwitchCount = Math.max(
+      call.confirmedEnvSwitchCount ?? 0,
+      call.switchedEnvironmentId ? 1 : 0,
+    );
 
     const hydrateHistoryFromZeroIfNeeded = async (
       page: Awaited<ReturnType<BbRuntimeSdk["threads"]["events"]["list"]>>,
@@ -2266,7 +2269,9 @@ export function createBbRuntimeAdapter(
 
         const pendingByTool =
           state.pendingEnvSwitchContinuationTurnId === state.finalResultTurnId;
-        if (threadGetError !== null && pendingByTool) {
+        const hasUnconfirmedEnvSwitch =
+          state.envSwitchContinuationRequestIds.length > confirmedEnvSwitchCount;
+        if (threadGetError !== null && (pendingByTool || hasUnconfirmedEnvSwitch)) {
           throwIfEngineStopped(deps);
           const details = readHttpErrorDetails(threadGetError);
           if (details.httpStatus === 404) {
@@ -2280,6 +2285,8 @@ export function createBbRuntimeAdapter(
               threadGetError,
             );
           }
+          await waitNextPoll();
+          continue;
         }
 
         if (
@@ -2290,6 +2297,7 @@ export function createBbRuntimeAdapter(
         ) {
           updateRuntimeCall(deps.sqlite, call.callId, {
             switchedEnvironmentId: liveThread.environmentId,
+            confirmedEnvSwitchCount: state.envSwitchContinuationRequestIds.length,
             now: new Date(nowFn()).toISOString(),
           });
           persistedSwitchedEnvironmentId = liveThread.environmentId;
@@ -2306,6 +2314,7 @@ export function createBbRuntimeAdapter(
           liveThread &&
           state.envSwitchContinuationRequestIds.length > confirmedEnvSwitchCount
         ) {
+          const nextConfirmedCount = state.envSwitchContinuationRequestIds.length;
           if (liveThread.environmentId) {
             if (
               liveThread.environmentId === call.environmentId &&
@@ -2313,13 +2322,24 @@ export function createBbRuntimeAdapter(
             ) {
               updateRuntimeCall(deps.sqlite, call.callId, {
                 switchedEnvironmentId: null,
+                confirmedEnvSwitchCount: nextConfirmedCount,
                 now: new Date(nowFn()).toISOString(),
               });
               persistedSwitchedEnvironmentId = null;
+            } else {
+              updateRuntimeCall(deps.sqlite, call.callId, {
+                confirmedEnvSwitchCount: nextConfirmedCount,
+                now: new Date(nowFn()).toISOString(),
+              });
             }
             lastObservedEnvironmentId = liveThread.environmentId;
+          } else {
+            updateRuntimeCall(deps.sqlite, call.callId, {
+              confirmedEnvSwitchCount: nextConfirmedCount,
+              now: new Date(nowFn()).toISOString(),
+            });
           }
-          confirmedEnvSwitchCount = state.envSwitchContinuationRequestIds.length;
+          confirmedEnvSwitchCount = nextConfirmedCount;
         }
 
         const pendingByEnvChange =
