@@ -875,7 +875,7 @@ export function ensureFeatureBranch(input: EnsureFeatureBranchInput): EnsureFeat
   }
 
   const checkoutArgs = createFromRef
-    ? ["checkout", "--no-track", "-b", branchName, createFromRef]
+    ? ["checkout", "--no-track", "--no-overwrite-ignore", "-b", branchName, createFromRef]
     : ["checkout", "-b", branchName];
   const { status, stderr } = runGit(projectRoot, checkoutArgs, {
     ignoreExit: true,

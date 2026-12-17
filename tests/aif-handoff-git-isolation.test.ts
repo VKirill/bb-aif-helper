@@ -784,3 +784,53 @@ test("ensureFeatureBranch creates branch directly when base_branch is checked ou
   assert.equal(createdNoOrigin.action, "created");
   assert.equal(runGitLocal(wtDir, ["rev-parse", "HEAD"]), divergedLocalSha);
 });
+
+test("ensureFeatureBranch does not overwrite gitignored local file when branching from busy base", async (t) => {
+  const { tmpRoot, repoDir } = setupHostEnv(t);
+
+  const originDir = path.join(tmpRoot, "origin.git");
+  runGitLocal(tmpRoot, ["init", "--bare", originDir]);
+  fs.writeFileSync(path.join(repoDir, ".gitignore"), "settings.local\n", "utf8");
+  runGitLocal(repoDir, ["add", ".gitignore"]);
+  runGitLocal(repoDir, ["commit", "-m", "ignore settings.local"]);
+  runGitLocal(repoDir, ["remote", "add", "origin", originDir]);
+  runGitLocal(repoDir, ["push", "-u", "origin", "main"]);
+
+  // Sibling worktree holds a different branch while repoDir stays on `main`
+  const wtDir = path.join(tmpRoot, "wt-ignore");
+  runGitLocal(repoDir, ["worktree", "add", "-b", "bb/task", wtDir, "main"]);
+  bindProject({
+    projectId: "proj-git-iso-ignore",
+    hostId: "host-local",
+    rootPath: wtDir,
+    pathFlavor: process.platform === "win32" ? "win32" : "posix",
+  });
+
+  // Write local gitignored data in wtDir
+  const localIgnoredPath = path.join(wtDir, "settings.local");
+  fs.writeFileSync(localIgnoredPath, "local-secret-value\n", "utf8");
+
+  // Force-add conflicting file on main and push to origin
+  fs.writeFileSync(path.join(repoDir, "settings.local"), "from-main-value\n", "utf8");
+  runGitLocal(repoDir, ["add", "-f", "settings.local"]);
+  runGitLocal(repoDir, ["commit", "-m", "force-add settings.local on main"]);
+  runGitLocal(repoDir, ["push", "origin", "main"]);
+
+  await assert.rejects(
+    () =>
+      ensureFeatureBranch({
+        projectRoot: wtDir,
+        taskId: "task-wt-ignore",
+        title: "Preserve Ignored File",
+        gitOverride: {
+          enabled: true,
+          base_branch: "main",
+          create_branches: true,
+          branch_prefix: "feat/",
+          strict_base_update: true,
+        },
+      }),
+    (err: unknown) => err instanceof BranchIsolationError && err.kind === "create_failed",
+  );
+  assert.equal(fs.readFileSync(localIgnoredPath, "utf8"), "local-secret-value\n");
+});
