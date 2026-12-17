@@ -17,6 +17,8 @@ import { attachChatChecks, hasBlockingGateForTarget, readChatChecks, resolveObse
 import { lockUnchangedChecks, unchangedCheck, unchangedReason } from './check-actions.ts';
 import { SnapshotCache } from './snapshot-cache.ts';
 import { AIF_MENTION, WORKFLOW_MODES, aifMentionItems, aifModeInstructions, folderScopeKey, normalizeScopePath, projectScopeKey, resolveCanonicalScope, resolveEffectiveWorkflowMode, scopeLookupKeys, shouldContribute, type ResolvedScope, type ScopeLocation, type WorkflowMode } from './aif-mode.ts';
+import { aifStarterInstructions, isAifModePillId, parseAifStarterPillId } from './aif-starter.ts';
+import grillingText from './lib/grilling-text.json' with { type: 'json' };
 import { versionSampleFresh } from './versions.ts';
 import { DECISIONS_URL, chipContext, decisionsRequest, decisionsResponseSchema, probabilitiesFor, scoringErrorMessage, scoringKey } from './chip-scoring.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './live-updates.ts';
@@ -1235,13 +1237,19 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const markers = ctx.input.blocks.flatMap(p => p.type === 'text' ? p.mentions.map(m => m.resource) : [])
       .filter(r => r.kind === 'plugin' && r.pluginId === 'aif-chat');
-    if (markers.some(r => r.kind === 'plugin' && r.itemId === `${AIF_MENTION.provider}:${AIF_MENTION.id}`)) {
+    const aifModeMarker = markers.find(r => {
+      if (r.kind !== 'plugin' || !r.itemId.startsWith(`${AIF_MENTION.provider}:`)) return false;
+      const rawId = r.itemId.slice(AIF_MENTION.provider.length + 1);
+      return isAifModePillId(rawId);
+    });
+    if (aifModeMarker && aifModeMarker.kind === 'plugin') {
       addBounded(threadHasAifContext, ctx.thread.id);
       addBounded(threadPanelSkills, ctx.thread.id);
       addBounded(threadExplicitAifMention, ctx.thread.id);
       if (threadNeedsActivation.delete(ctx.thread.id)) {
         bb.rpc.experimental_invalidate([threadTag(ctx.thread.id)]);
       }
+      bb.log.debug(`aif-chat: message.dispatch matched aif-mode marker threadId=${ctx.thread.id} itemId=${aifModeMarker.itemId}`);
     }
     const handoffMarker = markers.find(
       r => r.kind === 'plugin' && r.itemId.startsWith('handoff:') && !r.itemId.startsWith('handoff:factory/'),
@@ -9322,9 +9330,21 @@ export default async function plugin(bb: BbPluginApi) {
       return aifMentionItems(query);
     },
     resolve: itemId => {
-      if (itemId !== AIF_MENTION.id) throw new Error('Неизвестное упоминание AI Factory.');
-      bb.log.info('aif-chat: aif-mode mention resolved');
-      return { context: aifModeInstructions() };
+      if (itemId === AIF_MENTION.id) {
+        bb.log.info('aif-chat: aif-mode mention resolved');
+        return { context: aifModeInstructions() };
+      }
+      const parsedStarter = parseAifStarterPillId(itemId);
+      if (parsedStarter) {
+        bb.log.info(
+          `aif-chat: aif-starter mention resolved mode=${parsedStarter.mode} grilling=${parsedStarter.grilling} prefix=${parsedStarter.prefix}`,
+        );
+        return {
+          context: aifStarterInstructions(parsedStarter, parsedStarter.grilling ? grillingText : null),
+        };
+      }
+      bb.log.warn(`aif-chat: unknown aif-mode mention rejected itemId=${itemId}`);
+      throw new Error('Неизвестное упоминание AI Factory.');
     },
   });
   bb.ui.registerMentionProvider({

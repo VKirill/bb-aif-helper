@@ -24,6 +24,16 @@ import { updateInVersionDetails, VERSION_TTL } from './versions.ts';
 import { canLaunchActionInNewThread, contextSetupInDetails, EVOLVE_PATCH_THRESHOLD } from './workflow.ts';
 import { STANDALONE_CHIP_COMMANDS, canLaunchSuggestionInNewThread, chipDraft, compactSuggestionLabel, isCommandDraft, suggestionTooltip } from './suggestions.ts';
 import { AIF_MENTION, nextWorkflowModeCycle, type WorkflowMode } from './aif-mode.ts';
+import {
+  DEFAULT_AIF_STARTER_STATE,
+  aifStarterCommandPrefix,
+  aifStarterPill,
+  isAifModePillId,
+  isAifStarterPillId,
+  shouldShowManualAifStarter,
+  type AifStarterMode,
+  type AifStarterState,
+} from './aif-starter.ts';
 import { isBasicPlanPath, usesBasicWorkflow, isCompletedPlan, preThreadInstallPrompt, preThreadBootstrapPlanPrompt } from './basic-workflow.ts';
 import { mountPlanPresentation } from './plan-presentation.ts';
 import { sessionBriefBlocked } from './session-brief.ts';
@@ -717,8 +727,10 @@ function HandoffCheckoutBlockerBanner({ threadId, blockers, compact = false, onR
 type LaunchTargetChoice = 'current' | 'new-thread' | 'new-thread-split';
 
 /** Portaled launch menu shared by workflow actions and suggestion chips: responsive bottom drawer on compact viewports, portaled floating menu on desktop. */
-function LaunchMenu({ triggerRef, currentDisabled, newThreadDisabled, onPick, onClose }: {
+function LaunchMenu({ triggerRef, anchorRef, preferAbove = false, currentDisabled, newThreadDisabled, onPick, onClose }: {
   triggerRef: { readonly current: HTMLElement | null };
+  anchorRef?: { readonly current: HTMLElement | null };
+  preferAbove?: boolean;
   currentDisabled: boolean;
   newThreadDisabled: boolean;
   onPick: (choice: LaunchTargetChoice) => void;
@@ -730,17 +742,26 @@ function LaunchMenu({ triggerRef, currentDisabled, newThreadDisabled, onPick, on
   const descBaseId = useId();
   const portalProps = usePortalScopeProps();
   const menuRef = useRef<HTMLDivElement>(null);
-  const rect = triggerRef.current?.getBoundingClientRect();
+  const triggerRect = triggerRef.current?.getBoundingClientRect();
+  const rect = anchorRef?.current?.getBoundingClientRect() ?? triggerRect;
   const MENU_WIDTH = 264;
   const MENU_HEIGHT = 176;
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
-  // Suggestion chips sit above the composer at the bottom of the screen: flip above the trigger when space below is tight.
-  const openAbove = rect ? vh - rect.bottom < MENU_HEIGHT + 12 : false;
-  let top = rect ? (openAbove ? rect.top - MENU_HEIGHT - 4 : rect.bottom + 4) : 8;
+  const spaceAbove = rect ? rect.top : 0;
+  const spaceBelow = rect ? vh - rect.bottom : vh;
+  // Suggestion chips sit above the composer: open upward when requested (if space allows) or when bottom space is tight.
+  const openAbove = rect
+    ? preferAbove
+      ? spaceAbove >= MENU_HEIGHT + 12 || spaceAbove > spaceBelow
+      : spaceBelow < MENU_HEIGHT + 12 && spaceAbove > spaceBelow
+    : false;
+  let top = rect ? rect.bottom + 4 : 8;
   if (top < 8) top = 8;
   const maxTop = Math.max(8, vh - MENU_HEIGHT - 8);
   if (top > maxTop) top = maxTop;
+  const bottom = rect ? Math.max(8, Math.min(vh - rect.top + 4, vh - 8)) : 8;
+  const maxAboveHeight = rect ? Math.max(96, rect.top - 12) : undefined;
   let left = rect ? rect.left : 8;
   if (left < 8) left = 8;
   const maxLeft = Math.max(8, vw - MENU_WIDTH - 8);
@@ -842,8 +863,12 @@ function LaunchMenu({ triggerRef, currentDisabled, newThreadDisabled, onPick, on
     );
   }
   return createPortal(
-    <div {...portalProps} ref={menuRef} role="menu" aria-label="Выбор запуска" className="z-50 rounded-lg border border-border bg-card p-1 text-sm shadow-lg"
-      style={{ position: 'fixed', top, left, width: MENU_WIDTH, zIndex: 50 }}
+    <div {...portalProps} ref={menuRef} role="menu" aria-label="Выбор запуска"
+      data-placement={openAbove ? 'above' : 'below'}
+      className="z-50 overflow-y-auto rounded-lg border border-border bg-card p-1 text-sm shadow-lg"
+      style={openAbove
+        ? { position: 'fixed', bottom, left, width: MENU_WIDTH, maxHeight: maxAboveHeight, zIndex: 50 }
+        : { position: 'fixed', top, left, width: MENU_WIDTH, zIndex: 50 }}
       onKeyDown={handleMenuKeyDown}>
       {renderMenuItems(false)}
     </div>,
@@ -866,11 +891,12 @@ function SplitActionButton({ actionId, variant, hint, mainDisabled, currentDisab
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const groupRef = useRef<HTMLSpanElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const close = useCallback(() => setOpen(false), []);
   const pick = useCallback((choice: LaunchTargetChoice) => { setOpen(false); onPick(choice); }, [onPick]);
   return (
-    <span className="inline-flex max-w-full items-stretch">
+    <span ref={groupRef} className="inline-flex max-w-full items-stretch">
       <Hint text={hint} className="items-stretch">
         <Button {...mainDataAttributes} type={submit ? 'submit' : 'button'} size="sm" variant={variant} disabled={mainDisabled}
           onClick={submit ? undefined : onMain} className="aif-split-main h-auto min-h-8 max-w-full rounded-r-none whitespace-normal py-1.5 text-left">
@@ -889,7 +915,7 @@ function SplitActionButton({ actionId, variant, hint, mainDisabled, currentDisab
         <Icon name="ChevronRight" className={cn('size-3.5 shrink-0 transition-transform duration-150', open ? '-rotate-90' : 'rotate-90')} aria-hidden="true" />
       </Button>
       {open && typeof document !== 'undefined' && (
-        <LaunchMenu triggerRef={triggerRef} currentDisabled={currentDisabled} newThreadDisabled={newThreadDisabled} onPick={pick} onClose={close} />
+        <LaunchMenu triggerRef={triggerRef} anchorRef={groupRef} currentDisabled={currentDisabled} newThreadDisabled={newThreadDisabled} onPick={pick} onClose={close} />
       )}
     </span>
   );
@@ -2708,12 +2734,60 @@ function StageModelRow({
   );
 }
 
+function GrillingToggleRow({
+  checked,
+  disabled = false,
+  onChange,
+  helpText = 'Исследователь задаёт уточняющие вопросы, разбирает спорные решения и фиксирует ответы для планировщика.',
+  borderTop = false,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (checked: boolean) => void;
+  helpText?: string;
+  borderTop?: boolean;
+}) {
+  const [help, setHelp] = useState(false);
+  const grillingId = useId();
+  return (
+    <div className={cn('flex min-w-0 flex-col py-1', borderTop && 'border-t border-border/70 pt-1.5')}>
+      <div className="flex min-h-7 min-w-0 items-center justify-between gap-3 max-md:pointer-coarse:min-h-9">
+        <span className="inline-flex min-w-0 items-center gap-1">
+          <label htmlFor={grillingId} className="cursor-pointer text-xs font-medium text-foreground">
+            Прожарка (Grilling)
+          </label>
+          <button
+            type="button"
+            aria-label="Что такое Grilling?"
+            aria-expanded={help}
+            onClick={() => setHelp(v => !v)}
+            className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <InfoIcon />
+          </button>
+        </span>
+        <input
+          id={grillingId}
+          type="checkbox"
+          disabled={disabled}
+          className="size-4 shrink-0 cursor-pointer rounded accent-primary disabled:cursor-not-allowed disabled:opacity-50"
+          checked={checked}
+          onChange={e => onChange(e.target.checked)}
+        />
+      </div>
+      {help && (
+        <p className="m-0 mt-1 rounded-md bg-muted/60 px-2.5 py-1.5 text-[11px] leading-snug text-muted-foreground">
+          {helpText}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function ResearchControls({ value, thread = false, disabled = false, change }: {
   value: Research; environmentId?: string | null; hostId?: string | null; thread?: boolean; disabled?: boolean; change: (patch: Partial<Research>) => void;
 }) {
-  const [help, setHelp] = useState(false);
   const exploreId = useId();
-  const grillingId = useId();
   return <div className="mt-1.5 flex min-w-0 flex-col divide-y divide-border/70 border-t border-border/70 pt-1">
     <div className="flex min-h-8 min-w-0 items-center justify-between gap-3 py-1">
       <label htmlFor={exploreId} className="cursor-pointer text-xs font-medium text-foreground">
@@ -2728,39 +2802,13 @@ function ResearchControls({ value, thread = false, disabled = false, change }: {
         onChange={e => change({ explore: e.target.checked })}
       />
     </div>
-    {value.explore && <>
-      <div className="flex min-w-0 flex-col py-1">
-        <div className="flex min-h-7 min-w-0 items-center justify-between gap-3">
-          <span className="inline-flex min-w-0 items-center gap-1">
-            <label htmlFor={grillingId} className="cursor-pointer text-xs font-medium text-foreground">
-              Прожарка (Grilling)
-            </label>
-            <button
-              type="button"
-              aria-label="Что такое Grilling?"
-              aria-expanded={help}
-              onClick={() => setHelp(v => !v)}
-              className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              <InfoIcon />
-            </button>
-          </span>
-          <input
-            id={grillingId}
-            type="checkbox"
-            disabled={disabled}
-            className="size-4 shrink-0 cursor-pointer rounded accent-primary disabled:cursor-not-allowed disabled:opacity-50"
-            checked={value.grilling}
-            onChange={e => change({ grilling: e.target.checked })}
-          />
-        </div>
-        {help && (
-          <p className="m-0 mt-1 rounded-md bg-muted/60 px-2.5 py-1.5 text-[11px] leading-snug text-muted-foreground">
-            Исследователь задаёт уточняющие вопросы, разбирает спорные решения и фиксирует ответы для планировщика.
-          </p>
-        )}
-      </div>
-    </>}
+    {value.explore && (
+      <GrillingToggleRow
+        checked={value.grilling}
+        disabled={disabled}
+        onChange={grilling => change({ grilling })}
+      />
+    )}
   </div>;
 }
 
@@ -5086,6 +5134,7 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
   const navigate = useBbNavigate();
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const menuAnchorRef = useRef<HTMLElement | null>(null);
+  const menuChipRef = useRef<HTMLElement | null>(null);
   const closeMenu = useCallback(() => setMenuFor(null), []);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   async function act(id: string, dismiss: boolean) {
@@ -5224,7 +5273,11 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
           {canLaunchSuggestionInNewThread(item, composer.draft) && (
             <button type="button" className="aif-suggestion-more" aria-label="Открыть меню запуска" aria-haspopup="menu"
               aria-expanded={menuFor === item.id} data-suggestion-menu={item.id} disabled={newThreadDisabled && !enabled}
-              onClick={(event) => { menuAnchorRef.current = event.currentTarget; setMenuFor(value => value === item.id ? null : item.id); }}>
+              onClick={(event) => {
+                menuAnchorRef.current = event.currentTarget;
+                menuChipRef.current = event.currentTarget.closest<HTMLElement>('.aif-suggestion') ?? event.currentTarget;
+                setMenuFor(value => value === item.id ? null : item.id);
+              }}>
               <Icon name="ChevronRight" className={cn('size-3.5 shrink-0 transition-transform duration-150', menuFor === item.id ? '-rotate-90' : 'rotate-90')} aria-hidden="true" />
             </button>
           )}
@@ -5232,7 +5285,7 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
             <button type="button" className="aif-suggestion-dismiss" disabled={working} aria-label={`Удалить предложение ${text}`} onClick={() => void act(item.id, true)}>×</button>
           </Hint>
         </div>{menuFor === item.id && typeof document !== 'undefined' && (
-          <LaunchMenu triggerRef={menuAnchorRef} currentDisabled={!enabled} newThreadDisabled={newThreadDisabled}
+          <LaunchMenu triggerRef={menuAnchorRef} anchorRef={menuChipRef} preferAbove currentDisabled={!enabled} newThreadDisabled={newThreadDisabled}
             onPick={(choice) => { setMenuFor(null); if (choice === 'current') void act(item.id, false); else void actNewThread(item.id, choice); }}
             onClose={closeMenu} />
         )}{!item.available && <p className="aif-suggestion-reason" role="note">{item.reason}</p>}</div>;
@@ -5245,25 +5298,38 @@ function SuggestionBar({ threadId, composer, composerBusy }: { threadId: string;
 type DraftMention = PluginComposerApi['draft']['mentions'][number];
 const isLocalFactoryPill = (m: DraftMention) =>
   m.kind === 'plugin' && m.pluginId === 'aif-chat' && m.provider === 'handoff' && m.id.startsWith('factory/');
+const isAifStarterPill = (m: DraftMention) =>
+  m.kind === 'plugin' && m.provider === AIF_MENTION.provider && isAifStarterPillId(m.id);
 const isAifPill = (m: DraftMention) =>
-  isLocalFactoryPill(m) || (m.kind === 'plugin' && m.provider === AIF_MENTION.provider && m.id === AIF_MENTION.id);
+  isLocalFactoryPill(m) || (m.kind === 'plugin' && m.provider === AIF_MENTION.provider && isAifModePillId(m.id));
 const isPreparingHandoff = (m: DraftMention) =>
   m.kind === 'plugin' && m.pluginId === 'aif-chat' && m.provider === 'handoff' && m.id.startsWith('preparing/');
 const isHandoffPill = (m: DraftMention) =>
   m.kind === 'plugin' && m.pluginId === 'aif-chat' && m.provider === 'handoff' && !isLocalFactoryPill(m) && !isPreparingHandoff(m);
 
-/** Return a copy of a composer draft with matching pills removed and later mention spans shifted left. */
+/** Return a copy of a composer draft with matching pills removed (trimming a starter pill's inserted leading separator space) and later mention spans shifted left. */
 function stripDraftPills(current: Pick<PluginComposerApi['draft'], 'text' | 'mentions'>, matches = isAifPill) {
   const pills = current.mentions.filter(matches).sort((a, b) => a.from - b.from);
   if (!pills.length) return { text: current.text, mentions: current.mentions, changed: false };
+  const others = current.mentions.filter(m => !matches(m));
+  const ranges = pills.map((m, idx) => {
+    const nextPillFrom = pills[idx + 1]?.from ?? Infinity;
+    const canTrimStarterSpace =
+      isAifStarterPill(m) &&
+      m.from === 0 &&
+      current.text[m.to] === ' ' &&
+      m.to + 1 <= nextPillFrom &&
+      !others.some(o => o.from < m.to + 1 && o.to > m.to);
+    return { from: m.from, to: canTrimStarterSpace ? m.to + 1 : m.to };
+  });
   let text = '';
   let pos = 0;
-  for (const m of pills) { text += current.text.slice(pos, m.from); pos = Math.max(pos, m.to); }
+  for (const r of ranges) { text += current.text.slice(pos, r.from); pos = Math.max(pos, r.to); }
   text += current.text.slice(pos);
-  const shift = (at: number) => pills.reduce((n, m) => n + (m.to <= at ? m.to - m.from : m.from < at ? at - m.from : 0), 0);
+  const shift = (at: number) => ranges.reduce((n, r) => n + (r.to <= at ? r.to - r.from : r.from < at ? at - r.from : 0), 0);
   return {
     text,
-    mentions: current.mentions.filter(m => !matches(m)).map(m => ({ ...m, from: m.from - shift(m.from), to: m.to - shift(m.to) })),
+    mentions: others.map(m => ({ ...m, from: m.from - shift(m.from), to: m.to - shift(m.to) })),
     changed: true,
   };
 }
@@ -8434,6 +8500,184 @@ function NewThreadSetupCard() {
   );
 }
 
+function NewAifStarterCard() {
+  const composer = useComposer();
+  const compact = useIsCompactViewport();
+  const projectId = composer.scope.kind === 'new-thread' ? composer.scope.projectId : null;
+  const envHint = projectId ? composerEnvHint(composer.selection?.environment) : {};
+  const envHintKey = JSON.stringify(envHint);
+  const modeInput = aifModeInput(null, projectId, envHint);
+  const aifQuery = experimental_useRpcQuery({ contract: rpcContract, method: 'aifMode', input: modeInput, enabled: !!projectId });
+  const fresh = useNewHandoff(composer);
+  const [state, setState] = useState<AifStarterState>(DEFAULT_AIF_STARTER_STATE);
+
+  const workspace = aifQuery.data?.workspace ?? null;
+  const configured = aifQuery.data?.configured ?? workspace?.configured ?? null;
+  const visible = Boolean(projectId) && shouldShowManualAifStarter({
+    scopeKind: composer.scope.kind,
+    aifOn: Boolean(aifQuery.data?.on),
+    handoffOn: fresh.on,
+    configured,
+  });
+
+  const scopeToken = `${composer.key}:${projectId ?? ''}:${envHintKey}`;
+  const prevScopeTokenRef = useRef(scopeToken);
+  const wasVisibleRef = useRef(visible);
+
+  useEffect(() => {
+    const scopeChanged = prevScopeTokenRef.current !== scopeToken;
+    const hid = wasVisibleRef.current && !visible;
+    prevScopeTokenRef.current = scopeToken;
+    wasVisibleRef.current = visible;
+    if (scopeChanged || hid) {
+      setState(DEFAULT_AIF_STARTER_STATE);
+      composer.replace(current => {
+        const cleaned = stripDraftPills(current, isAifStarterPill);
+        return cleaned.changed ? { text: cleaned.text, mentions: cleaned.mentions } : current;
+      });
+    }
+  }, [composer, scopeToken, visible]);
+
+  useEffect(() => {
+    if (!projectId) return;
+    return composer.onSubmitted(() => {
+      setState(DEFAULT_AIF_STARTER_STATE);
+    });
+  }, [composer, projectId]);
+
+  const providerId = composer.selection?.providerId ?? null;
+  const draftSnapshot = composer.draft;
+  const attachmentTotal = Math.max(draftSnapshot.attachments.length, composer.attachmentCount ?? 0);
+  const isSubmitting = composer.isSubmitting;
+  const cleanDraft = stripDraftPills(draftSnapshot, isAifStarterPill);
+  const commandOverride = isCommandDraft({ text: cleanDraft.text, mentions: cleanDraft.mentions });
+  const hasContent = Boolean(cleanDraft.text.trim()) || attachmentTotal > 0;
+  const desiredPill = visible && !commandOverride && hasContent ? aifStarterPill(state, providerId) : null;
+
+  useEffect(() => {
+    if (isSubmitting) return;
+    const existingStarterPills = draftSnapshot.mentions.filter(isAifStarterPill);
+    if (!desiredPill) {
+      if (existingStarterPills.length > 0) {
+        composer.replace(current => {
+          const cleaned = stripDraftPills(current, isAifStarterPill);
+          return cleaned.changed ? { text: cleaned.text, mentions: cleaned.mentions } : current;
+        });
+      }
+      return;
+    }
+    const singleExactMatch =
+      existingStarterPills.length === 1 &&
+      existingStarterPills[0]!.kind === 'plugin' &&
+      existingStarterPills[0]!.id === desiredPill.id &&
+      existingStarterPills[0]!.label === desiredPill.label &&
+      existingStarterPills[0]!.from === 0;
+    if (singleExactMatch) return;
+    composer.replace(current => {
+      const cleaned = stripDraftPills(current, isAifStarterPill);
+      if (isCommandDraft({ text: cleaned.text, mentions: cleaned.mentions })) {
+        return cleaned.changed ? { text: cleaned.text, mentions: cleaned.mentions } : current;
+      }
+      const currentHasContent =
+        Boolean(cleaned.text.trim()) ||
+        current.attachments.length > 0 ||
+        (composer.attachmentCount ?? 0) > 0;
+      if (!currentHasContent) {
+        return cleaned.changed ? { text: cleaned.text, mentions: cleaned.mentions } : current;
+      }
+      const head = `@${desiredPill.label}`;
+      const spacer = cleaned.text && !/^\s/.test(cleaned.text) ? ' ' : '';
+      const prefix = head + spacer;
+      return {
+        text: prefix + cleaned.text,
+        mentions: [
+          {
+            kind: 'plugin',
+            pluginId: 'aif-chat',
+            provider: desiredPill.provider,
+            id: desiredPill.id,
+            label: desiredPill.label,
+            from: 0,
+            to: head.length,
+          },
+          ...cleaned.mentions.map(m => ({
+            ...m,
+            from: m.from + prefix.length,
+            to: m.to + prefix.length,
+          })),
+        ],
+      };
+    });
+  }, [attachmentTotal, composer, desiredPill, draftSnapshot, isSubmitting]);
+
+  if (!visible) return null;
+
+  const cmdSym = aifStarterCommandPrefix(providerId) === 'dollar' ? '$' : '/';
+  const controlsDisabled = fresh.busy || composer.isSubmitting || composer.isRunning;
+  const starterOptions: { value: AifStarterMode; label: string }[] = [
+    { value: 'chat', label: 'Обычный чат' },
+    { value: 'explore', label: 'Explore' },
+    { value: 'plan', label: 'План' },
+  ];
+  const hintLine =
+    state.mode === 'chat'
+      ? null
+      : commandOverride
+        ? 'Явная команда в поле ввода имеет приоритет над выбором карточки.'
+        : state.mode === 'explore'
+          ? state.grilling
+            ? `Первое сообщение запустит ${cmdSym}aif-explore --grilling с разведчиками и уточняющими вопросами.`
+            : `Первое сообщение запустит ${cmdSym}aif-explore с разведчиками кода без правок файлов.`
+          : `Первое сообщение запустит ${cmdSym}aif-plan с разведчиками проекта.`;
+
+  return (
+    <section
+      aria-label="Старт AI Factory"
+      className={cn(
+        'flex min-w-0 flex-col gap-1.5 rounded-xl border border-orange-500/40 bg-orange-500/10 text-sm shadow-xs',
+        compact ? 'px-2.5 py-1.5' : 'px-3 py-2.5',
+      )}
+      aria-live="polite"
+    >
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="grid size-5 shrink-0 place-items-center rounded-md text-white" style={{ background: '#EA580C' }}>
+            <FactoryIcon className="size-3" />
+          </span>
+          <strong className="truncate text-[13px] font-semibold leading-snug text-foreground">
+            AI Factory · Старт
+          </strong>
+        </div>
+        <SegmentedControl
+          compact
+          value={state.mode}
+          options={starterOptions}
+          ariaLabel="Режим первого сообщения AI Factory"
+          disabled={controlsDisabled}
+          onChange={nextMode =>
+            setState(prev => ({
+              mode: nextMode,
+              grilling: nextMode === 'explore' ? prev.grilling : false,
+            }))
+          }
+        />
+      </div>
+      {state.mode === 'explore' && (
+        <GrillingToggleRow
+          checked={state.grilling}
+          disabled={controlsDisabled}
+          borderTop
+          helpText="Агент проведёт короткое интервью по спорным решениям перед формированием итогов исследования."
+          onChange={grilling => setState(prev => ({ ...prev, grilling }))}
+        />
+      )}
+      {hintLine && (
+        <p className="m-0 text-xs leading-snug text-muted-foreground">{hintLine}</p>
+      )}
+    </section>
+  );
+}
+
 function composerScopeKey(scope: PluginComposerApi['scope']): string {
   return scope.kind === 'thread' ? `t:${scope.threadId}` : `p:${scope.projectId ?? ''}`;
 }
@@ -8442,7 +8686,7 @@ function ComposerRunCard() {
   const scope = useComposer().scope;
   const scopeKey = composerScopeKey(scope);
   return scope.kind === 'new-thread'
-    ? <Fragment key={scopeKey}><NewHandoffCard /><NewThreadSetupCard /></Fragment>
+    ? <Fragment key={scopeKey}><NewHandoffCard /><NewThreadSetupCard /><NewAifStarterCard /></Fragment>
     : <Fragment key={scopeKey}><HandoffRunCard /><AifActivationCard /></Fragment>;
 }
 
@@ -8613,9 +8857,13 @@ function AifModeAction() {
     setError('');
     try {
       const next = await rpc.call('setAifMode', input);
+      await Promise.all([
+        query.refetch().catch(() => null),
+        workflowQuery.refetch().catch(() => null),
+      ]);
       if (!mounted.current) return;
       setView(next);
-      if (threadId && !next.on) removeModePills(composer);
+      if (!next.on) removeModePills(composer);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       if (mounted.current) setError(message);
