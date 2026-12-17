@@ -267,7 +267,8 @@ async function checkLocalMergeCollisions(
   baseBranch: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   try {
-    const ignoreCaseCfg = (await tryGit(targetCwd, ['config', '--bool', 'core.ignorecase']))?.toLowerCase();
+    const worktreeTop = (await runGit(targetCwd, ['rev-parse', '--show-toplevel'])).trim() || targetCwd;
+    const ignoreCaseCfg = (await tryGit(worktreeTop, ['config', '--bool', 'core.ignorecase']))?.toLowerCase();
     const ignoreCase =
       ignoreCaseCfg === 'true' ||
       (ignoreCaseCfg !== 'false' && (process.platform === 'darwin' || process.platform === 'win32'));
@@ -276,7 +277,7 @@ async function checkLocalMergeCollisions(
       return ignoreCase ? posix.toLowerCase() : posix;
     };
 
-    const mergeBasesRaw = await tryGit(targetCwd, ['merge-base', '--all', 'HEAD', sourceSha]);
+    const mergeBasesRaw = await tryGit(worktreeTop, ['merge-base', '--all', 'HEAD', sourceSha]);
     const mergeBases = (mergeBasesRaw ?? '')
       .split(/\r?\n/)
       .map(line => line.trim())
@@ -293,11 +294,11 @@ async function checkLocalMergeCollisions(
 
     if (mergeBases.length > 0) {
       for (const mb of mergeBases) {
-        const diffRaw = await runGit(targetCwd, ['diff', '--name-only', '-z', '--no-renames', mb, sourceSha]);
+        const diffRaw = await runGit(worktreeTop, ['diff', '--name-only', '--no-relative', '-z', '--no-renames', mb, sourceSha]);
         addIncomingFromZ(diffRaw);
       }
     } else {
-      const treeRaw = await runGit(targetCwd, ['ls-tree', '-r', '--name-only', '-z', sourceSha]);
+      const treeRaw = await runGit(worktreeTop, ['ls-tree', '-r', '--full-tree', '--name-only', '-z', sourceSha]);
       addIncomingFromZ(treeRaw);
     }
 
@@ -305,7 +306,7 @@ async function checkLocalMergeCollisions(
       return { ok: true };
     }
 
-    const trackedRaw = await runGit(targetCwd, ['ls-files', '-z']);
+    const trackedRaw = await runGit(worktreeTop, ['ls-files', '--full-name', '-z']);
     const trackedKeys = new Set<string>();
     const trackedDirs = new Set<string>();
     for (const entry of trackedRaw.split('\0')) {
@@ -321,7 +322,7 @@ async function checkLocalMergeCollisions(
     }
 
     // Without `--exclude-standard`, `git ls-files --others` returns BOTH untracked AND gitignored files.
-    const othersRaw = await runGit(targetCwd, ['ls-files', '--others', '-z']);
+    const othersRaw = await runGit(worktreeTop, ['ls-files', '--others', '--full-name', '-z']);
     const otherExact = new Map<string, string>();
     const otherUnderDir = new Map<string, string>();
     for (const entry of othersRaw.split('\0')) {
@@ -373,7 +374,7 @@ async function checkLocalMergeCollisions(
           break;
         }
         if (!trackedKeys.has(ancKey) && !trackedDirs.has(ancKey)) {
-          const ancStat = await lstat(path.join(targetCwd, anc)).catch(() => null);
+          const ancStat = await lstat(path.join(worktreeTop, anc)).catch(() => null);
           if (ancStat && !ancStat.isDirectory()) {
             recordCollision(anc);
             ancestorHit = true;
@@ -384,7 +385,7 @@ async function checkLocalMergeCollisions(
       if (ancestorHit) continue;
 
       if (!trackedKeys.has(incKey) && !trackedDirs.has(incKey)) {
-        const leafStat = await lstat(path.join(targetCwd, incPath)).catch(() => null);
+        const leafStat = await lstat(path.join(worktreeTop, incPath)).catch(() => null);
         if (leafStat) {
           recordCollision(incPath);
         }
@@ -977,7 +978,7 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
       error: switchedBranchCheck.error,
     };
   }
-  const singleCollisions = await checkLocalMergeCollisions(input.root, sourceSha, baseBranch);
+  const singleCollisions = await checkLocalMergeCollisions(normalizedRootTop, sourceSha, baseBranch);
   if (!singleCollisions.ok) {
     if (currentBranch && currentBranch !== baseBranch) {
       await tryGit(input.root, ['switch', '--no-overwrite-ignore', currentBranch]);
