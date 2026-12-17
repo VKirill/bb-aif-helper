@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, or } from "drizzle-orm";
 import { COORDINATOR_ID, pollAndProcess } from "../agent/coordinator.js";
 import { flushAllActivityQueues } from "../agent/hooks.js";
 import { startPollScheduler, type PollScheduler } from "../agent/pollScheduler.js";
@@ -237,12 +237,12 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     taskId: string,
     stageAttemptId: string,
     forcePaused = false,
-  ): void => {
-    if (!taskId || taskId === "standalone") return;
+  ): boolean => {
+    if (!taskId || taskId === "standalone") return false;
     const nowMs = nowFn();
     const nowIso = new Date(nowMs).toISOString();
     const lockedUntil = new Date(nowMs + stageLockDurationMs).toISOString();
-    getDb()
+    const result = getDb()
       .update(tasks)
       .set({
         lockedBy: COORDINATOR_ID,
@@ -252,11 +252,17 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         stageAttemptId,
         ...(forcePaused ? { paused: true } : {}),
       })
-      .where(eq(tasks.id, taskId))
+      .where(
+        and(
+          eq(tasks.id, taskId),
+          or(isNull(tasks.stageAttemptId), eq(tasks.stageAttemptId, stageAttemptId)),
+        ),
+      )
       .run();
+    return result.changes > 0;
   };
 
-  const releaseOrphanedTaskBarrierIfIdle = (taskId: string): void => {
+  const releaseOrphanedTaskBarrierIfIdle = (taskId: string, stageAttemptId: string): void => {
     if (!taskId || taskId === "standalone") return;
     if (getActiveStageAbortController(taskId) !== null) return;
     if (listActiveCallsForTask(sqlite, taskId).length > 0) return;
@@ -267,8 +273,43 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         lockedBy: null,
         lockedUntil: null,
       })
-      .where(and(eq(tasks.id, taskId)))
+      .where(
+        and(
+          eq(tasks.id, taskId),
+          or(isNull(tasks.stageAttemptId), eq(tasks.stageAttemptId, stageAttemptId)),
+        ),
+      )
       .run();
+  };
+
+  const isLocalLiveStageActive = (taskId: string): boolean =>
+    getActiveStageAbortController(taskId) !== null;
+
+  const isCallStillReconcilable = (
+    callId: string,
+    expectedStates: ReadonlyArray<string>,
+    taskId: string,
+    stageAttemptId: string,
+  ): ReturnType<typeof getRuntimeCallById> => {
+    const freshCall = getRuntimeCallById(sqlite, callId);
+    if (!freshCall || !expectedStates.includes(freshCall.state)) {
+      return null;
+    }
+    if (taskId && taskId !== "standalone") {
+      const taskRow = getDb()
+        .select({ stageAttemptId: tasks.stageAttemptId })
+        .from(tasks)
+        .where(eq(tasks.id, taskId))
+        .get();
+      if (
+        taskRow &&
+        taskRow.stageAttemptId !== null &&
+        taskRow.stageAttemptId !== stageAttemptId
+      ) {
+        return null;
+      }
+    }
+    return freshCall;
   };
 
   const reconcileInFlightCalls = async (): Promise<ReconcileSummary> => {
@@ -288,13 +329,22 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
       summary.checked += 1;
       const nowIso = new Date(nowFn()).toISOString();
       const taskCtx = threadBridge.resolveTaskThreadContext(call.taskId);
-      const hasLocalLiveStage = getActiveStageAbortController(call.taskId) !== null;
 
       // 1. Resolve `dispatch_unknown`
       if (call.state === "dispatch_unknown") {
         if (!call.bbThreadId && taskCtx) {
           const locatedId = await locateChildThreadForCall(sdk, call, taskCtx).catch(() => null);
-          if (locatedId) {
+          const freshCall = isCallStillReconcilable(
+            call.callId,
+            ["dispatch_unknown"],
+            call.taskId,
+            call.stageAttemptId,
+          );
+          if (!freshCall) {
+            continue;
+          }
+          call = freshCall;
+          if (locatedId && !call.bbThreadId) {
             bindCallThreadId(sqlite, call.callId, locatedId, nowIso);
             call = getRuntimeCallById(sqlite, call.callId) ?? call;
             summary.reboundDispatchUnknown += 1;
@@ -308,9 +358,10 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         }
 
         if (!call.bbThreadId) {
-          if (hasLocalLiveStage) {
-            holdTaskBarrier(call.taskId, call.stageAttemptId, call.stopRequested);
-            summary.heldBarriers += 1;
+          if (isLocalLiveStageActive(call.taskId)) {
+            if (holdTaskBarrier(call.taskId, call.stageAttemptId, call.stopRequested)) {
+              summary.heldBarriers += 1;
+            }
             continue;
           }
 
@@ -341,7 +392,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             blockInfoJson: JSON.stringify(blockInfo),
             now: nowIso,
           });
-          releaseOrphanedTaskBarrierIfIdle(call.taskId);
+          releaseOrphanedTaskBarrierIfIdle(call.taskId, call.stageAttemptId);
           summary.failedDispatchUnknown += 1;
           writeHandoffLog("warn", LOG_PREFIX, "Marked unlocated dispatch_unknown call as failed for retry", {
             callId: call.callId,
@@ -356,7 +407,17 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         holdTaskBarrier(call.taskId, call.stageAttemptId, true);
         if (!call.bbThreadId && taskCtx) {
           const locatedId = await locateChildThreadForCall(sdk, call, taskCtx).catch(() => null);
-          if (locatedId) {
+          const freshCall = getRuntimeCallById(sqlite, call.callId);
+          if (
+            !freshCall ||
+            (freshCall.state !== "dispatch_unknown" &&
+              freshCall.state !== "running" &&
+              freshCall.state !== "stop_pending")
+          ) {
+            continue;
+          }
+          call = freshCall;
+          if (locatedId && !call.bbThreadId) {
             bindCallThreadId(sqlite, call.callId, locatedId, nowIso);
             call = getRuntimeCallById(sqlite, call.callId) ?? call;
           }
@@ -390,6 +451,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         });
 
         // Drain new events if any
+        let eventsPolled = false;
         try {
           let cursor = call.cursorSeq;
           for (let pageIdx = 0; pageIdx < 50; pageIdx += 1) {
@@ -404,28 +466,42 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             cursor = reducerState.cursorSeq;
             if (page.length < 100) break;
           }
-          if (
-            reducerState.cursorSeq > call.cursorSeq ||
-            reducerState.rootRequestId !== call.rootRequestId ||
-            reducerState.turnId !== call.turnId ||
-            reducerState.providerThreadId !== call.providerThreadId
-          ) {
-            updateRuntimeCall(sqlite, call.callId, {
-              cursorSeq: reducerState.cursorSeq,
-              rootRequestId: reducerState.rootRequestId,
-              turnId: reducerState.turnId,
-              providerThreadId: reducerState.providerThreadId,
-              now: nowIso,
-            });
-          }
+          eventsPolled = true;
         } catch {
           // Keep barrier if event poll transiently fails
+        }
+
+        const freshAfterEvents = isCallStillReconcilable(
+          call.callId,
+          ["running"],
+          call.taskId,
+          call.stageAttemptId,
+        );
+        if (!freshAfterEvents) {
+          continue;
+        }
+        call = freshAfterEvents;
+
+        if (
+          eventsPolled &&
+          (reducerState.cursorSeq > call.cursorSeq ||
+            reducerState.rootRequestId !== call.rootRequestId ||
+            reducerState.turnId !== call.turnId ||
+            reducerState.providerThreadId !== call.providerThreadId)
+        ) {
+          updateRuntimeCall(sqlite, call.callId, {
+            cursorSeq: reducerState.cursorSeq,
+            rootRequestId: reducerState.rootRequestId,
+            turnId: reducerState.turnId,
+            providerThreadId: reducerState.providerThreadId,
+            now: nowIso,
+          });
         }
 
         const knownRequestIds = new Set(Object.keys(reducerState.requestGraph));
         if (reducerState.rootRequestId) knownRequestIds.add(reducerState.rootRequestId);
 
-        let threadAlive = hasLocalLiveStage;
+        let threadAlive = false;
         let threadError = false;
         let threadDeleted = false;
 
@@ -453,9 +529,21 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           }
         }
 
-        if (threadAlive || hasLocalLiveStage) {
-          holdTaskBarrier(call.taskId, call.stageAttemptId);
-          summary.heldBarriers += 1;
+        const freshAfterGet = isCallStillReconcilable(
+          call.callId,
+          ["running"],
+          call.taskId,
+          call.stageAttemptId,
+        );
+        if (!freshAfterGet) {
+          continue;
+        }
+        call = freshAfterGet;
+
+        if (threadAlive || isLocalLiveStageActive(call.taskId)) {
+          if (holdTaskBarrier(call.taskId, call.stageAttemptId)) {
+            summary.heldBarriers += 1;
+          }
           continue;
         }
 
@@ -469,7 +557,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             cursorSeq: reducerState.cursorSeq,
             now: nowIso,
           });
-          releaseOrphanedTaskBarrierIfIdle(call.taskId);
+          releaseOrphanedTaskBarrierIfIdle(call.taskId, call.stageAttemptId);
           summary.settledOrphaned += 1;
           writeHandoffLog("info", LOG_PREFIX, "Recovered completed orphaned runtime call", {
             callId: call.callId,
@@ -504,14 +592,15 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             blockInfoJson: JSON.stringify(blockInfo),
             now: nowIso,
           });
-          releaseOrphanedTaskBarrierIfIdle(call.taskId);
+          releaseOrphanedTaskBarrierIfIdle(call.taskId, call.stageAttemptId);
           summary.settledOrphaned += 1;
           continue;
         }
 
         // Thread is idle without completed turn result yet -> hold barrier conservatively if unresolved
-        holdTaskBarrier(call.taskId, call.stageAttemptId);
-        summary.heldBarriers += 1;
+        if (holdTaskBarrier(call.taskId, call.stageAttemptId)) {
+          summary.heldBarriers += 1;
+        }
       }
     }
 
@@ -531,25 +620,33 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     return summary;
   };
 
-  const runTickInternal = async (): Promise<ChildArchiverSummary> => {
-    if (stopped) {
-      return { checked: 0, archived: 0, alreadyArchived: 0, skipped: 0, pending: 0 };
-    }
-    await reconcileInFlightCalls();
-    if (stopped) {
-      return { checked: 0, archived: 0, alreadyArchived: 0, skipped: 0, pending: 0 };
-    }
-    await pollAndProcess();
-    return archiveFinishedHandoffChildren({
+  const archiveFinishedUnserialized = (): Promise<ChildArchiverSummary> =>
+    archiveFinishedHandoffChildren({
       sqlite,
       sdk,
       getParentThreadId: (taskId) => threadBridge.getParentThreadId(taskId),
       getTaskEnvironmentId: (taskId) => threadBridge.resolveTaskThreadContext(taskId)?.environmentId,
       now: nowFn,
     });
+
+  const runTickInternal = async (serializeSubsteps: boolean): Promise<ChildArchiverSummary> => {
+    if (stopped) {
+      return { checked: 0, archived: 0, alreadyArchived: 0, skipped: 0, pending: 0 };
+    }
+    await (serializeSubsteps ? enqueueSerialized(reconcileInFlightCalls) : reconcileInFlightCalls());
+    if (stopped) {
+      return { checked: 0, archived: 0, alreadyArchived: 0, skipped: 0, pending: 0 };
+    }
+    await pollAndProcess();
+    return serializeSubsteps
+      ? enqueueSerialized(archiveFinishedUnserialized)
+      : archiveFinishedUnserialized();
   };
 
-  const pollOnce = (): Promise<ChildArchiverSummary> => enqueueSerialized(runTickInternal);
+  const pollOnce = (): Promise<ChildArchiverSummary> =>
+    getEnv().AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED
+      ? runTickInternal(true)
+      : enqueueSerialized(() => runTickInternal(false));
   const reconcileNow = (): Promise<ReconcileSummary> => enqueueSerialized(reconcileInFlightCalls);
 
   const wake = async (reason: string): Promise<void> => {
@@ -577,18 +674,25 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
   if (registerService) {
     registerService(HANDOFF_COORDINATOR_SERVICE_NAME, {
       async start(signal) {
+        const overlapping = getEnv().AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED;
         writeHandoffLog("info", LOG_PREFIX, "Starting handoff coordinator background service", {
           pollIntervalMs: env.POLL_INTERVAL_MS,
+          overlapping,
           coordinatorId: COORDINATOR_ID,
         });
-        await pollOnce();
+        if (overlapping) {
+          await reconcileNow();
+          void pollOnce().catch(() => {});
+        } else {
+          await pollOnce();
+        }
         if (!signal.aborted && !stopped) {
           scheduler = startPollScheduler(
             async () => {
               await pollOnce();
             },
             env.POLL_INTERVAL_MS,
-            { awaitCallback: true },
+            { awaitCallback: !overlapping },
           );
         }
         await new Promise<void>((resolve) => {
@@ -602,8 +706,10 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
       },
     });
   } else if (deps.autoStart !== false) {
+    const overlapping = getEnv().AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED;
     writeHandoffLog("info", LOG_PREFIX, "Starting handoff coordinator poll scheduler", {
       pollIntervalMs: env.POLL_INTERVAL_MS,
+      overlapping,
       coordinatorId: COORDINATOR_ID,
     });
     scheduler = startPollScheduler(
@@ -611,7 +717,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         await pollOnce();
       },
       env.POLL_INTERVAL_MS,
-      { awaitCallback: true },
+      { awaitCallback: !overlapping },
     );
   }
 

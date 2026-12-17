@@ -803,7 +803,10 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       successStatus,
       {
         ...CLEAN_STATE_RESET,
-        reviewIterationCount: stage.label === "implementer" ? (task.reviewIterationCount ?? 0) : 0,
+        reviewIterationCount:
+          stage.label === "implementer" || stage.label === "verifier"
+            ? (task.reviewIterationCount ?? 0)
+            : 0,
       },
       { title: taskTitle, fromStatus: stage.inProgress },
     );

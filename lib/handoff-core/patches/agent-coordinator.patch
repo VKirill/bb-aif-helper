@@ -1,6 +1,6 @@
 --- a/packages/agent/src/coordinator.ts
 +++ b/lib/handoff-core/agent/coordinator.ts
-@@ -35,7 +35,7 @@
+@@ -35,7 +35,7 @@ import {
    type TaskFieldsPatch,
    type TaskRow,
  } from "@aif/data";
@@ -9,7 +9,7 @@
  import {
    logger,
    getEnv,
-@@ -347,39 +347,41 @@
+@@ -347,39 +347,41 @@ async function ensureCommitBeforeTerminalStatus(task: TaskRow, projectRoot: stri
    }
  }
  
@@ -62,7 +62,19 @@
    if (!dirtyPreview) {
      return false;
    }
-@@ -896,7 +898,7 @@
+@@ -801,7 +803,10 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+       successStatus,
+       {
+         ...CLEAN_STATE_RESET,
+-        reviewIterationCount: stage.label === "implementer" ? (task.reviewIterationCount ?? 0) : 0,
++        reviewIterationCount:
++          stage.label === "implementer" || stage.label === "verifier"
++            ? (task.reviewIterationCount ?? 0)
++            : 0,
+       },
+       { title: taskTitle, fromStatus: stage.inProgress },
+     );
+@@ -896,7 +901,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
   * as the human `start_ai` event). Clears `scheduledAt` atomically, records an
   * activity-log entry, and broadcasts `task:scheduled_fired`.
   */
@@ -71,7 +83,7 @@
    const nowIso = new Date().toISOString();
    const due = listDueScheduledTasks(nowIso);
    if (due.length === 0) {
-@@ -910,12 +912,12 @@
+@@ -910,12 +915,12 @@ export function processDueScheduledTasks(): number {
    for (const task of due) {
      try {
        const project = findProjectById(task.projectId);
@@ -86,7 +98,7 @@
            : undefined;
        // CAS-style claim: only proceed if the row is still backlog+unpaused
        // at the moment of the write. Prevents racing with auto-queue or with
-@@ -947,6 +949,13 @@
+@@ -947,6 +952,13 @@ export function processDueScheduledTasks(): number {
          "Scheduled task fired",
        );
      } catch (err) {
@@ -100,7 +112,7 @@
        log.error({ taskId: task.id, err }, "Failed to fire scheduled task");
      }
    }
-@@ -971,7 +980,7 @@
+@@ -971,7 +983,7 @@ export function processDueScheduledTasks(): number {
   * blocked_external). Terminal = done/verified. Backlog itself is the source
   * pool and doesn't count.
   */
@@ -109,7 +121,7 @@
    const projects = listAutoQueueProjects();
    if (projects.length === 0) {
      log.debug("No projects with auto-queue mode enabled");
-@@ -980,124 +989,138 @@
+@@ -980,124 +992,138 @@ export function processAutoQueueAdvance(): number {
  
    let advanced = 0;
    for (const project of projects) {
@@ -304,11 +316,6 @@
 -            poolDepth: `${active}/${limit}`,
 -          },
 -          "Auto-queue advanced next backlog task",
--        );
--      } catch (err) {
--        log.error({ projectId: project.id, taskId: next.id, err }, "Auto-queue advance failed");
--        // Bail out of this project's loop on error; try again next tick.
--        break;
 +            fromStatus: next.status,
 +            toStatus: "planning",
 +          });
@@ -339,20 +346,24 @@
 +          // Bail out of this project's loop on error; try again next tick.
 +          break;
 +        }
-       }
++      }
 +    } catch (err) {
 +      if (err instanceof RuntimeExecutionError && err.category === "transport") {
 +        log.warn(
 +          { projectId: project.id, error: err.message },
 +          "Host unavailable during auto-queue advance, skipping project",
-+        );
+         );
+-      } catch (err) {
+-        log.error({ projectId: project.id, taskId: next.id, err }, "Auto-queue advance failed");
+-        // Bail out of this project's loop on error; try again next tick.
+-        break;
 +        continue;
-+      }
+       }
 +      throw err;
      }
    }
  
-@@ -1136,16 +1159,16 @@
+@@ -1136,16 +1162,16 @@ function isolatedWorktreePath(worktreePath: string | null, projectRoot: string):
    }
  }
  
@@ -372,7 +383,7 @@
      activeTasks.length >= env.COORDINATOR_MAX_CONCURRENT_TASKS_PER_PROJECT
    )
      return null;
-@@ -1186,17 +1209,17 @@
+@@ -1186,17 +1212,17 @@ function findRunnableProjectCandidates(
    }
  }
  
@@ -394,7 +405,7 @@
    if (!canRun) return false;
    return PIPELINE.some(
      (stage) =>
-@@ -1262,9 +1285,9 @@
+@@ -1262,9 +1288,9 @@ async function runPollCycle(
  
    releaseDueBlockedTasks();
    recoverStaleInProgressTasks();
@@ -406,7 +417,7 @@
  
    const maxProjectLanes = env.COORDINATOR_MAX_CONCURRENT_PROJECTS;
    const globalMaxTasks = env.COORDINATOR_MAX_CONCURRENT_TASKS;
-@@ -1276,13 +1299,17 @@
+@@ -1276,13 +1302,17 @@ async function runPollCycle(
    // Legacy branch-bound tasks without worktreePath still mutate one shared
    // projectRoot, so those projects stay serial until the legacy task drains.
    const projectConcurrencyCache = new Map<string, { parallel: boolean; max: number }>();
@@ -426,7 +437,7 @@
        cached = {
          parallel: configuredParallel && !requiresSerialExecution,
          max:
-@@ -1304,9 +1331,14 @@
+@@ -1304,9 +1334,14 @@ async function runPollCycle(
    // Exclude busy projects before the SQL limit so they cannot hide an idle lane.
    // The isolated-admission rollout permits only work that can run in a distinct
    // task worktree; shared checkouts preserve project-local stage order.
@@ -444,7 +455,7 @@
    const projectIds = listCoordinatorActionableProjectIds(maxProjectLanes, { excludeProjectIds });
    if (projectIds.length === 0) {
      log.debug({ overlapping: options.overlapping }, "No actionable project lanes");
-@@ -1325,13 +1357,13 @@
+@@ -1325,13 +1360,13 @@ async function runPollCycle(
  
    async function processProjectLane(projectId: string): Promise<void> {
      for (const stage of PIPELINE) {
@@ -460,7 +471,7 @@
        const candidates = canRun
          ? findRunnableProjectCandidates(
              projectId,
-@@ -1432,7 +1464,7 @@
+@@ -1432,7 +1467,7 @@ async function runPollCycle(
  
              // Re-read isolation after waiting for capacity; queued candidates may have changed.
              const currentTask = isIsolatedProjectAdmissionEnabled() ? findTaskById(task.id) : task;

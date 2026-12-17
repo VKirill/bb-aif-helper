@@ -159,8 +159,9 @@
     },
     "data/normalizeBacklogPositions.ts": {
       "sourcePath": "packages/data/src/normalizeBacklogPositions.ts",
-      "class": "V",
-      "upstreamSha256": "d6b35b0074316df32168e1d05706f00e8040651958bd093c2edd2caf007a95e7"
+      "class": "N",
+      "upstreamSha256": "d6b35b0074316df32168e1d05706f00e8040651958bd093c2edd2caf007a95e7",
+      "patch": "data-normalize-backlog-positions.patch"
     },
     "data/participants.ts": {
       "sourcePath": "packages/data/src/participants.ts",

@@ -4,6 +4,7 @@ import {
   listCallsForTask,
   listUnarchivedFinishedCalls,
   markCallArchived,
+  markCallArchiveSkipped,
   type RuntimeCallRecord,
 } from "./call-journal.js";
 import { writeHandoffLog } from "./log-sink.js";
@@ -134,7 +135,8 @@ export async function archiveFinishedHandoffChildren(
     pending: 0,
   };
 
-  const processedThreads = new Map<string, "archived" | "skip">();
+  const processedThreads = new Map<string, "archived" | "skip_permanent" | "skip_transient">();
+  const envProvisionCache = new Map<string, string | null>();
 
   for (const call of candidates) {
     const threadId = call.bbThreadId;
@@ -148,7 +150,12 @@ export async function archiveFinishedHandoffChildren(
       summary.alreadyArchived += 1;
       continue;
     }
-    if (priorOutcome === "skip") {
+    if (priorOutcome === "skip_permanent") {
+      markCallArchiveSkipped(sqlite, call.callId, new Date(nowFn()).toISOString());
+      summary.skipped += 1;
+      continue;
+    }
+    if (priorOutcome === "skip_transient") {
       summary.skipped += 1;
       continue;
     }
@@ -159,7 +166,7 @@ export async function archiveFinishedHandoffChildren(
         taskId: call.taskId,
         bbThreadId: threadId,
       });
-      processedThreads.set(threadId, "skip");
+      processedThreads.set(threadId, "skip_transient");
       summary.skipped += 1;
       continue;
     }
@@ -171,7 +178,7 @@ export async function archiveFinishedHandoffChildren(
         taskId: call.taskId,
         bbThreadId: threadId,
       });
-      processedThreads.set(threadId, "skip");
+      processedThreads.set(threadId, "skip_transient");
       summary.skipped += 1;
       continue;
     }
@@ -182,7 +189,8 @@ export async function archiveFinishedHandoffChildren(
         taskId: call.taskId,
         bbThreadId: threadId,
       });
-      processedThreads.set(threadId, "skip");
+      markCallArchiveSkipped(sqlite, call.callId, new Date(nowFn()).toISOString());
+      processedThreads.set(threadId, "skip_permanent");
       summary.skipped += 1;
       continue;
     }
@@ -205,7 +213,7 @@ export async function archiveFinishedHandoffChildren(
         httpStatus: details.httpStatus,
         error: details.message,
       });
-      processedThreads.set(threadId, "skip");
+      processedThreads.set(threadId, "skip_transient");
       summary.pending += 1;
       continue;
     }
@@ -238,7 +246,8 @@ export async function archiveFinishedHandoffChildren(
         expectedTaskEnvId: expectedTaskEnvId ?? null,
         projectId: child.projectId,
       });
-      processedThreads.set(threadId, "skip");
+      markCallArchiveSkipped(sqlite, call.callId, new Date(nowFn()).toISOString());
+      processedThreads.set(threadId, "skip_permanent");
       summary.skipped += 1;
       continue;
     }
@@ -246,15 +255,21 @@ export async function archiveFinishedHandoffChildren(
     // Never auto-archive a managed worktree environment without explicit transfer/release proof
     if (sdk.environments?.get && child.environmentId) {
       try {
-        const envInfo = await sdk.environments.get({ environmentId: child.environmentId });
-        if ((envInfo as { workspaceProvisionType?: string }).workspaceProvisionType === "managed-worktree") {
+        let provisionType = envProvisionCache.get(child.environmentId);
+        if (provisionType === undefined) {
+          const envInfo = await sdk.environments.get({ environmentId: child.environmentId });
+          provisionType = (envInfo as { workspaceProvisionType?: string }).workspaceProvisionType ?? null;
+          envProvisionCache.set(child.environmentId, provisionType);
+        }
+        if (provisionType === "managed-worktree") {
           writeHandoffLog("warn", LOG_PREFIX, "Skipped archive on managed-worktree environment", {
             callId: call.callId,
             taskId: call.taskId,
             bbThreadId: threadId,
             environmentId: child.environmentId,
           });
-          processedThreads.set(threadId, "skip");
+          markCallArchiveSkipped(sqlite, call.callId, new Date(nowFn()).toISOString());
+          processedThreads.set(threadId, "skip_permanent");
           summary.skipped += 1;
           continue;
         }
@@ -266,7 +281,7 @@ export async function archiveFinishedHandoffChildren(
           environmentId: child.environmentId,
           error: details.message,
         });
-        processedThreads.set(threadId, "skip");
+        processedThreads.set(threadId, "skip_transient");
         summary.pending += 1;
         continue;
       }
@@ -286,7 +301,7 @@ export async function archiveFinishedHandoffChildren(
         queuedMessageCount: child.queuedMessageCount,
         activeBackgroundAgentCount: child.activeBackgroundAgentCount ?? 0,
       });
-      processedThreads.set(threadId, "skip");
+      processedThreads.set(threadId, "skip_transient");
       summary.pending += 1;
       continue;
     }
@@ -301,7 +316,7 @@ export async function archiveFinishedHandoffChildren(
         bbThreadId: threadId,
         error: details.message,
       });
-      processedThreads.set(threadId, "skip");
+      processedThreads.set(threadId, "skip_transient");
       summary.pending += 1;
       continue;
     }
@@ -313,7 +328,7 @@ export async function archiveFinishedHandoffChildren(
         bbThreadId: threadId,
         queueLength: queuedRows.length,
       });
-      processedThreads.set(threadId, "skip");
+      processedThreads.set(threadId, "skip_transient");
       summary.pending += 1;
       continue;
     }
@@ -328,7 +343,7 @@ export async function archiveFinishedHandoffChildren(
             bbThreadId: threadId,
             interactionCount: interactions.length,
           });
-          processedThreads.set(threadId, "skip");
+          processedThreads.set(threadId, "skip_transient");
           summary.pending += 1;
           continue;
         }
@@ -337,7 +352,7 @@ export async function archiveFinishedHandoffChildren(
           callId: call.callId,
           bbThreadId: threadId,
         });
-        processedThreads.set(threadId, "skip");
+        processedThreads.set(threadId, "skip_transient");
         summary.pending += 1;
         continue;
       }
@@ -381,7 +396,7 @@ export async function archiveFinishedHandoffChildren(
         httpStatus: details.httpStatus,
         error: details.message,
       });
-      processedThreads.set(threadId, "skip");
+      processedThreads.set(threadId, "skip_transient");
       summary.pending += 1;
     }
   }

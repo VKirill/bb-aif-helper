@@ -82,6 +82,7 @@ export interface RuntimeCallRecord {
   state: RuntimeCallState;
   stopRequested: boolean;
   archivedAt: string | null;
+  archiveSkippedAt: string | null;
   resultText: string | null;
   errorJson: string | null;
   blockInfoJson: string | null;
@@ -125,6 +126,7 @@ interface RuntimeCallDbRow {
   state: RuntimeCallState;
   stop_requested: number;
   archived_at: string | null;
+  archive_skipped_at?: string | null;
   result_text: string | null;
   error_json: string | null;
   block_info_json: string | null;
@@ -169,6 +171,7 @@ function rowToRuntimeCall(row: RuntimeCallDbRow): RuntimeCallRecord {
     state: row.state,
     stopRequested: row.stop_requested === 1,
     archivedAt: row.archived_at,
+    archiveSkippedAt: row.archive_skipped_at ?? null,
     resultText: row.result_text,
     errorJson: row.error_json,
     blockInfoJson: row.block_info_json,
@@ -220,6 +223,7 @@ export function ensureRuntimeJournalTables(sqlite: Database.Database): void {
       state TEXT NOT NULL,
       stop_requested INTEGER NOT NULL DEFAULT 0,
       archived_at TEXT,
+      archive_skipped_at TEXT,
       result_text TEXT,
       error_json TEXT,
       block_info_json TEXT,
@@ -254,6 +258,13 @@ export function ensureRuntimeJournalTables(sqlite: Database.Database): void {
       ON aifh_thread_intake (parent_thread_id, activation, root_request_id)
       WHERE root_request_id IS NOT NULL;
   `);
+
+  const callColumns = sqlite
+    .prepare("PRAGMA table_info(aifh_runtime_calls)")
+    .all() as Array<{ name: string }>;
+  if (!callColumns.some((c) => c.name === "archive_skipped_at")) {
+    sqlite.exec("ALTER TABLE aifh_runtime_calls ADD COLUMN archive_skipped_at TEXT;");
+  }
 }
 
 export interface CreateRuntimeCallInput {
@@ -419,6 +430,7 @@ export interface UpdateRuntimeCallPatch {
   state?: RuntimeCallState;
   stopRequested?: boolean;
   archivedAt?: string | null;
+  archiveSkippedAt?: string | null;
   resultText?: string | null;
   errorJson?: string | null;
   blockInfoJson?: string | null;
@@ -465,6 +477,10 @@ export function updateRuntimeCall(
   if (patch.archivedAt !== undefined) {
     sets.push("archived_at = ?");
     values.push(patch.archivedAt);
+  }
+  if (patch.archiveSkippedAt !== undefined) {
+    sets.push("archive_skipped_at = ?");
+    values.push(patch.archiveSkippedAt);
   }
   if (patch.resultText !== undefined) {
     sets.push("result_text = ?");
@@ -656,6 +672,7 @@ export function listUnarchivedFinishedCalls(sqlite: Database.Database): RuntimeC
       SELECT * FROM aifh_runtime_calls
       WHERE state IN ('completed', 'failed', 'cancelled')
         AND archived_at IS NULL
+        AND archive_skipped_at IS NULL
         AND bb_thread_id IS NOT NULL
       ORDER BY updated_at ASC
       `,
@@ -670,6 +687,14 @@ export function markCallArchived(
   archivedAt = new Date().toISOString(),
 ): RuntimeCallRecord | null {
   return updateRuntimeCall(sqlite, callId, { archivedAt, now: archivedAt });
+}
+
+export function markCallArchiveSkipped(
+  sqlite: Database.Database,
+  callId: string,
+  skippedAt = new Date().toISOString(),
+): RuntimeCallRecord | null {
+  return updateRuntimeCall(sqlite, callId, { archiveSkippedAt: skippedAt, now: skippedAt });
 }
 
 export interface UpsertThreadIntakeInput {
