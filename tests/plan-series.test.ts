@@ -12,12 +12,18 @@ import { DEFAULT_AIF_PROJECT_CONFIG } from '../aif-config.ts';
 import { DEFAULT_HANDOFF_SETTINGS, DEFAULT_PROJECT_GIT, handoffSettingsViewSchema } from '../handoff-settings.ts';
 import { handoffRunViewSchema, type HandoffRunView, type Snapshot } from '../model.ts';
 import { parsePlanPartDescriptor, resolvePlanSeries, type PlanSeriesCandidate } from '../plan-series.ts';
+import { getPlanSeriesQueue } from '../handoff-server-bridge.ts';
 import { workflowActions } from '../workflow.ts';
-import { findTaskById, handoffTaskExecution, setTaskFields, transitionTaskStatus } from '../lib/handoff-core/data/index.ts';
+import { createProject, createTask, findTaskById, handoffTaskExecution, setTaskFields, transitionTaskStatus } from '../lib/handoff-core/data/index.ts';
 import type { TaskStatus } from '../lib/handoff-core/shared/types.ts';
+import { createRuntimeCall, getRuntimeCallById, updateRuntimeCall } from '../lib/handoff-core/seam/call-journal.ts';
+import { bindProject, initHandoffCoreDb } from '../lib/handoff-core/seam/bindings.ts';
+import { startHandoffCore } from '../lib/handoff-core/seam/engine.ts';
 import { resetHandoffEnv } from '../lib/handoff-core/seam/env-source.ts';
+import { setHandoffHostClient } from '../lib/handoff-core/seam/host-client.ts';
 import { hwaHandlers } from '../lib/handoff-core/seam/host-handlers.ts';
 import { unbindDb } from '../lib/handoff-core/shared/db.ts';
+import Database from 'better-sqlite3';
 import { snapshot, threadRuntime, threadScope } from './fixtures.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
@@ -554,6 +560,14 @@ test('server handoffLaunchPlan locks queued parts, auto-advances Part 2 -> Part 
     assert.equal(viewDone.series?.state, 'completed');
     assert.deepEqual(viewDone.series?.items.map((i: any) => i.status), ['completed', 'completed']);
 
+    // Starting a fresh Handoff cycle (`forceNew: true`) in the same chat clears stale series state
+    await h.rpc('enableHandoff', { threadId: handoffThreadId, previous: null, forceNew: true });
+    assert.equal(
+      getPlanSeriesQueue(h.bb.storage.database(), handoffThreadId),
+      null,
+      'enableHandoff(forceNew) must delete stale plan series queue row',
+    );
+
     // Test stopHandoff halting an active series on Part 2 so Part 3 never starts
     const launched2 = await h.rpc('handoffLaunchPlan', {
       threadId: 'thr_origin',
@@ -573,6 +587,50 @@ test('server handoffLaunchPlan locks queued parts, auto-advances Part 2 -> Part 
       phase: 'unknown',
     });
     assert.equal(stoppedOther.planActiveElsewhere ?? null, null);
+
+    // Test missing/deleted next plan file during advance stops series queue and releases lock
+    const part4Path = '.ai-factory/plans/ovh-clean-prod-part4-smoke.md';
+    await fs.writeFile(path.join(ws.root, part4Path), '# Part 4: Smoke\n\n- [ ] Task 1\n');
+    const launched3 = await h.rpc('handoffLaunchPlan', {
+      threadId: 'thr_origin',
+      planPath: part2Path,
+      planTitle: 'Part 2: DB & Deploy',
+      planKind: 'full',
+      verifyOnly: false,
+      queuePlans: [
+        { planPath: part2Path, planTitle: 'Part 2: DB & Deploy', partNumber: 2 },
+        { planPath: part3Path, planTitle: 'Part 3: Cutover & Cleanup', partNumber: 3 },
+        { planPath: part4Path, planTitle: 'Part 4: Smoke', partNumber: 4 },
+      ],
+    });
+    // Remove Part 3 file before Part 2 finishes
+    await fs.unlink(path.join(ws.root, part3Path));
+    forceTaskState(launched3.taskId, {
+      status: 'done',
+      executionOwner: 'human',
+      autoQueueCommitStatus: 'committed',
+    });
+    const view3Done = await h.rpc('handoffStatus', { threadId: launched3.threadId });
+    await h.rpc('handoffTaskEvent', {
+      threadId: launched3.threadId,
+      taskId: launched3.taskId,
+      revision: view3Done.revision,
+      event: 'approve_done',
+    });
+    await waitUntil(async () => {
+      const q = getPlanSeriesQueue(h.bb.storage.database(), launched3.threadId);
+      return q?.state === 'stopped';
+    });
+    const part4Unlocked = await h.rpc('status', {
+      threadId: 'thr_other',
+      target: part4Path,
+      phase: 'unknown',
+    });
+    assert.equal(
+      part4Unlocked.planActiveElsewhere ?? null,
+      null,
+      'remaining queued parts must be unlocked when series halts on missing plan file',
+    );
   } finally {
     await h.harness.lifecycle.dispose();
     unbindDb();
@@ -1022,4 +1080,116 @@ test('UI highlights Handoff config lock callout in burgundy with padlock icon an
   } finally {
     cardSlot.lifecycle.unmount();
   }
+});
+
+test('engine reconcileNow does not falsely pause task on internal stage_timeout stop_pending cleanup', async (t) => {
+  const sqlite = new Database(':memory:');
+  t.after(() => {
+    unbindDb();
+    sqlite.close();
+  });
+  initHandoffCoreDb(sqlite, 'ef2170dc22ed2b1714ea92132094e80b81b8d0a4');
+
+  const proj = (await createProject({ name: 'TimeoutTest', rootPath: '/tmp/timeout-proj' }))!;
+  bindProject({
+    projectId: proj.id,
+    hostId: 'h1',
+    rootPath: '/tmp/timeout-proj',
+    pathFlavor: 'posix',
+    bbProjectId: 'proj_1',
+    bbEnvironmentId: 'env_1',
+  });
+  setHandoffHostClient({
+    call: async (method: string, input: unknown) =>
+      (hwaHandlers as unknown as Record<string, (i: unknown, ctx: unknown) => Promise<unknown>>)[method]!(input, {}),
+  } as any);
+  const task = (await createTask({
+    projectId: proj.id,
+    title: 'Long CI deploy task',
+    description: 'desc',
+    plannerMode: 'full',
+  }))!;
+  forceTaskState(task.id, { status: 'implementing', executionOwner: 'ai' });
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk: {
+      threads: {
+        get: async ({ threadId }: { threadId: string }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: 'proj_1',
+            parentThreadId: 'thr_parent_timeout',
+            environmentId: 'env_1',
+            status: 'idle',
+            runtime: threadRuntime('idle'),
+          }),
+        stop: async () => ({ status: 'idle', progress: 'complete' }) as never,
+        archive: async () => ({ archivedCount: 0, threadIds: [] }) as never,
+        queuedMessages: { list: async () => [] },
+        events: { list: async () => [] },
+      },
+      environments: {
+        get: async ({ environmentId }: { environmentId: string }) =>
+          ({ id: environmentId, projectId: 'proj_1', hostId: 'h1', path: '/tmp/timeout-proj', status: 'ready' }) as never,
+      },
+    } as never,
+    autoStart: false,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  createRuntimeCall(sqlite, {
+    callId: 'call_internal_timeout',
+    taskId: task.id,
+    stageAttemptId: 'sa_timeout_1',
+    workflowKind: 'implementer',
+    logicalSlot: 'implementer',
+    iteration: 1,
+    bbThreadId: 'thr_child_timeout',
+    environmentId: 'env_1',
+    providerId: 'antigravity-pool',
+    model: 'gemini-4-hydrogen',
+    marker: 'aifh_timeout_marker',
+    state: 'running',
+  });
+  updateRuntimeCall(sqlite, 'call_internal_timeout', {
+    state: 'stop_pending',
+    stopRequested: true,
+    errorJson: JSON.stringify({
+      op: 'stop',
+      providerCode: 'stage_timeout',
+      message: 'BB child timed out and was stopped',
+    }),
+  });
+
+  const summary = await engine.reconcileNow();
+  assert.equal(summary.confirmedStops, 1);
+  assert.equal(getRuntimeCallById(sqlite, 'call_internal_timeout')?.state, 'cancelled');
+  const afterTimeoutTask = findTaskById(task.id)!;
+  assert.equal(afterTimeoutTask.paused, false, 'internal 60-minute stage_timeout must NEVER set paused=true');
+  assert.equal(afterTimeoutTask.lockedBy, null, 'barrier lock must be released immediately after stop confirmation');
+
+  // Contrast: an owner-initiated stop_pending (no internal timeout errorJson) MUST pause the task
+  createRuntimeCall(sqlite, {
+    callId: 'call_owner_stop',
+    taskId: task.id,
+    stageAttemptId: 'sa_owner_2',
+    workflowKind: 'implementer',
+    logicalSlot: 'implementer',
+    iteration: 2,
+    bbThreadId: 'thr_child_owner_stop',
+    environmentId: 'env_1',
+    providerId: 'antigravity-pool',
+    model: 'gemini-4-hydrogen',
+    marker: 'aifh_owner_marker',
+    state: 'running',
+  });
+  updateRuntimeCall(sqlite, 'call_owner_stop', {
+    state: 'stop_pending',
+    stopRequested: true,
+  });
+  await engine.reconcileNow();
+  assert.equal(findTaskById(task.id)?.paused, true, 'owner manual stop must still set paused=true');
 });

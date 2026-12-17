@@ -656,7 +656,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       return false;
     }
     if (
-      (stage.label === "planner" || stage.label === "plan-checker" || stage.label === "implementer") &&
+      (stage.label === "planner" || stage.label === "plan-checker" || stage.label === "implementer" || stage.label === "verifier") &&
       executionBoundaryTask.autoQueueCommitBaseSha == null &&
       (await hasUiAutoCommitEnabled(task.id, project.rootPath)) &&
       (await isGitRepo(executionRoot))
