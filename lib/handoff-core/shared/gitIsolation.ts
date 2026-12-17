@@ -418,14 +418,90 @@ function handleBaseBranchRefreshResult(input: {
   );
 }
 
+function isBranchCheckedOutInAnyWorktree(projectRoot: string, branchName: string): boolean {
+  const { status, stdout } = runGit(projectRoot, ["worktree", "list", "--porcelain"], {
+    ignoreExit: true,
+  });
+  if (status !== 0 || !stdout) return false;
+  const targetLine = `branch refs/heads/${branchName}`;
+  return stdout.split(/\r?\n/).some((line) => line.trim() === targetLine);
+}
+
+function refreshBaseBranchWithoutCheckout(input: {
+  projectRoot: string;
+  branchName: string;
+  baseBranch: string;
+  config: AifProjectGit;
+  fallbackRef: string;
+}): string {
+  const { projectRoot, branchName, baseBranch, config, fallbackRef } = input;
+  const localRef = `refs/heads/${baseBranch}`;
+  const remoteRef = `refs/remotes/origin/${baseBranch}`;
+  const fetchRefspec = `+${localRef}:${remoteRef}`;
+  const fetchResult = runGit(projectRoot, ["fetch", "origin", fetchRefspec], {
+    ignoreExit: true,
+  });
+  handleBaseBranchRefreshResult({
+    projectRoot,
+    branchName,
+    baseBranch,
+    config,
+    result: fetchResult,
+    operation: `git fetch origin ${fetchRefspec}`,
+  });
+  if (fetchResult.status !== 0 || !remoteBranchExists(projectRoot, baseBranch)) {
+    return fallbackRef;
+  }
+
+  const baseIsAncestorOfRemote =
+    runGit(projectRoot, ["merge-base", "--is-ancestor", localRef, remoteRef], {
+      ignoreExit: true,
+    }).status === 0;
+  if (baseIsAncestorOfRemote) {
+    return remoteRef;
+  }
+
+  const remoteIsAncestorOfBase =
+    runGit(projectRoot, ["merge-base", "--is-ancestor", remoteRef, localRef], {
+      ignoreExit: true,
+    }).status === 0;
+  if (remoteIsAncestorOfBase) {
+    return localRef;
+  }
+
+  handleBaseBranchRefreshResult({
+    projectRoot,
+    branchName,
+    baseBranch,
+    config,
+    result: {
+      stdout: "",
+      stderr: `Local base branch ${baseBranch} and origin/${baseBranch} have diverged`,
+      status: 1,
+    },
+    operation: `fast-forward check for ${baseBranch}`,
+  });
+  return fallbackRef;
+}
+
 function refreshBaseBranchForWorktree(input: {
   projectRoot: string;
   branchName: string;
   baseBranch: string;
   config: AifProjectGit;
-}): void {
-  const { projectRoot, branchName, baseBranch, config } = input;
+  defaultBaseRef: string;
+}): string {
+  const { projectRoot, branchName, baseBranch, config, defaultBaseRef } = input;
   const current = getCurrentBranch(projectRoot);
+  if (current !== baseBranch && isBranchCheckedOutInAnyWorktree(projectRoot, baseBranch)) {
+    return refreshBaseBranchWithoutCheckout({
+      projectRoot,
+      branchName,
+      baseBranch,
+      config,
+      fallbackRef: defaultBaseRef,
+    });
+  }
   const args =
     current === baseBranch
       ? ["pull", "--ff-only", "origin", baseBranch]
@@ -439,6 +515,7 @@ function refreshBaseBranchForWorktree(input: {
     result,
     operation: `git ${args.join(" ")}`,
   });
+  return defaultBaseRef;
 }
 
 export function projectUsesSharedBranchIsolation(
@@ -615,18 +692,20 @@ export function ensureTaskWorktree(input: EnsureTaskWorktreeInput): EnsureTaskWo
     );
   }
 
+  let startRef = baseRef;
   if (!branchExists(projectRoot, branchName)) {
-    refreshBaseBranchForWorktree({
+    startRef = refreshBaseBranchForWorktree({
       projectRoot,
       branchName,
       baseBranch: resolvedBaseBranch.branchName,
       config,
+      defaultBaseRef: baseRef,
     });
   }
 
   const args = branchExists(projectRoot, branchName)
     ? ["worktree", "add", worktreePath, branchName]
-    : ["worktree", "add", "-b", branchName, worktreePath, baseRef];
+    : ["worktree", "add", "--no-track", "-b", branchName, worktreePath, startRef];
   const { status, stderr } = runGit(projectRoot, args, { ignoreExit: true });
   if (status !== 0) {
     throw new BranchIsolationError(
@@ -706,6 +785,7 @@ export function ensureFeatureBranch(input: EnsureFeatureBranchInput): EnsureFeat
     hasProjectConfigFile(projectRoot) || Boolean(gitOverride?.base_branch),
   );
   const baseBranch = resolvedBaseBranch.branchName;
+  let createFromRef: string | null = null;
   if (current !== baseBranch) {
     if (!branchExists(projectRoot, baseBranch)) {
       if (!resolvedBaseBranch.createFromRemote) {
@@ -741,6 +821,18 @@ export function ensureFeatureBranch(input: EnsureFeatureBranchInput): EnsureFeat
         { projectRoot, branchName: baseBranch, remoteBranch: `origin/${baseBranch}` },
         "Created local base branch from origin default branch",
       );
+    } else if (isBranchCheckedOutInAnyWorktree(projectRoot, baseBranch)) {
+      createFromRef = refreshBaseBranchWithoutCheckout({
+        projectRoot,
+        branchName,
+        baseBranch,
+        config,
+        fallbackRef: `refs/heads/${baseBranch}`,
+      });
+      log.info(
+        { projectRoot, branchName, baseBranch, startRef: createFromRef, taskId },
+        "Base branch is checked out in another worktree; creating feature branch directly without switching",
+      );
     } else {
       const { status: checkoutStatus, stderr: checkoutErr } = runGit(
         projectRoot,
@@ -768,25 +860,30 @@ export function ensureFeatureBranch(input: EnsureFeatureBranchInput): EnsureFeat
   // opt into strict mode via `git.strict_base_update: true` — pull failure
   // becomes a hard BranchIsolationError("base_update_failed") classified as
   // blocked_external by the coordinator.
-  const pullResult = runGit(projectRoot, ["pull", "--ff-only", "origin", baseBranch], {
-    ignoreExit: true,
-  });
-  handleBaseBranchRefreshResult({
-    projectRoot,
-    branchName,
-    baseBranch,
-    config,
-    result: pullResult,
-    operation: `git pull --ff-only origin ${baseBranch}`,
-  });
+  if (createFromRef === null) {
+    const pullResult = runGit(projectRoot, ["pull", "--ff-only", "origin", baseBranch], {
+      ignoreExit: true,
+    });
+    handleBaseBranchRefreshResult({
+      projectRoot,
+      branchName,
+      baseBranch,
+      config,
+      result: pullResult,
+      operation: `git pull --ff-only origin ${baseBranch}`,
+    });
+  }
 
-  const { status, stderr } = runGit(projectRoot, ["checkout", "-b", branchName], {
+  const checkoutArgs = createFromRef
+    ? ["checkout", "--no-track", "--no-overwrite-ignore", "-b", branchName, createFromRef]
+    : ["checkout", "-b", branchName];
+  const { status, stderr } = runGit(projectRoot, checkoutArgs, {
     ignoreExit: true,
   });
   if (status !== 0) {
     throw new BranchIsolationError(
       "create_failed",
-      `git checkout -b ${branchName} failed: ${stderr || "unknown error"}`,
+      `git ${checkoutArgs.join(" ")} failed: ${stderr || "unknown error"}`,
       projectRoot,
       branchName,
     );

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { readFile, stat } from 'node:fs/promises';
+import { lstat, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { normalizeWorkspaceDir } from './workspace-path.ts';
 
@@ -252,6 +252,162 @@ async function verifyMergedIntoBase(
 async function trackedDirtyFiles(cwd: string): Promise<string[]> {
   const out = await runGit(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignore-submodules=all']);
   return parseTrackedDirtyPaths(out);
+}
+
+/**
+ * Git's `ort` merge strategy only honors `--no-overwrite-ignore` during fast-forward merges
+ * and silently overwrites gitignored local files during 3-way merges on diverged branches.
+ * Inspect all paths touched between merge-base(HEAD, sourceSha) and sourceSha before running
+ * `git merge` and refuse if any non-tracked path in `targetCwd` collides with a local
+ * gitignored or untracked file/directory on disk.
+ */
+async function checkLocalMergeCollisions(
+  targetCwd: string,
+  sourceSha: string,
+  baseBranch: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const ignoreCaseCfg = (await tryGit(targetCwd, ['config', '--bool', 'core.ignorecase']))?.toLowerCase();
+    const ignoreCase =
+      ignoreCaseCfg === 'true' ||
+      (ignoreCaseCfg !== 'false' && (process.platform === 'darwin' || process.platform === 'win32'));
+    const norm = (p: string): string => {
+      const posix = p.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      return ignoreCase ? posix.toLowerCase() : posix;
+    };
+
+    const mergeBasesRaw = await tryGit(targetCwd, ['merge-base', '--all', 'HEAD', sourceSha]);
+    const mergeBases = (mergeBasesRaw ?? '')
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(Boolean);
+
+    const incomingByKey = new Map<string, string>();
+    const addIncomingFromZ = (raw: string) => {
+      for (const entry of raw.split('\0')) {
+        if (!entry) continue;
+        const key = norm(entry);
+        if (key && !incomingByKey.has(key)) incomingByKey.set(key, entry);
+      }
+    };
+
+    if (mergeBases.length > 0) {
+      for (const mb of mergeBases) {
+        const diffRaw = await runGit(targetCwd, ['diff', '--name-only', '-z', '--no-renames', mb, sourceSha]);
+        addIncomingFromZ(diffRaw);
+      }
+    } else {
+      const treeRaw = await runGit(targetCwd, ['ls-tree', '-r', '--name-only', '-z', sourceSha]);
+      addIncomingFromZ(treeRaw);
+    }
+
+    if (incomingByKey.size === 0) {
+      return { ok: true };
+    }
+
+    const trackedRaw = await runGit(targetCwd, ['ls-files', '-z']);
+    const trackedKeys = new Set<string>();
+    const trackedDirs = new Set<string>();
+    for (const entry of trackedRaw.split('\0')) {
+      if (!entry) continue;
+      const key = norm(entry);
+      if (!key) continue;
+      trackedKeys.add(key);
+      const parts = entry.replace(/\\/g, '/').split('/');
+      for (let i = 1; i < parts.length; i += 1) {
+        const prefix = norm(parts.slice(0, i).join('/'));
+        if (prefix) trackedDirs.add(prefix);
+      }
+    }
+
+    // Without `--exclude-standard`, `git ls-files --others` returns BOTH untracked AND gitignored files.
+    const othersRaw = await runGit(targetCwd, ['ls-files', '--others', '-z']);
+    const otherExact = new Map<string, string>();
+    const otherUnderDir = new Map<string, string>();
+    for (const entry of othersRaw.split('\0')) {
+      if (!entry) continue;
+      const key = norm(entry);
+      if (!key || trackedKeys.has(key)) continue;
+      if (!otherExact.has(key)) otherExact.set(key, entry);
+      const parts = entry.replace(/\\/g, '/').split('/');
+      for (let i = 1; i < parts.length; i += 1) {
+        const prefix = norm(parts.slice(0, i).join('/'));
+        if (prefix && !otherUnderDir.has(prefix)) otherUnderDir.set(prefix, entry);
+      }
+    }
+
+    const collisions: string[] = [];
+    const seenCollisions = new Set<string>();
+    const recordCollision = (displayPath: string) => {
+      const key = norm(displayPath);
+      if (key && !seenCollisions.has(key)) {
+        seenCollisions.add(key);
+        collisions.push(displayPath);
+      }
+    };
+
+    for (const [incKey, incPath] of incomingByKey.entries()) {
+      if (!trackedKeys.has(incKey)) {
+        const exactHit = otherExact.get(incKey);
+        if (exactHit) {
+          recordCollision(exactHit);
+          continue;
+        }
+        const nestedHit = otherUnderDir.get(incKey);
+        if (nestedHit) {
+          recordCollision(nestedHit);
+          continue;
+        }
+      }
+
+      const parts = incPath.replace(/\\/g, '/').split('/');
+      let ancestorHit = false;
+      for (let i = 1; i < parts.length; i += 1) {
+        const anc = parts.slice(0, i).join('/');
+        const ancKey = norm(anc);
+        if (!ancKey) continue;
+        const ancOther = otherExact.get(ancKey);
+        if (ancOther) {
+          recordCollision(ancOther);
+          ancestorHit = true;
+          break;
+        }
+        if (!trackedKeys.has(ancKey) && !trackedDirs.has(ancKey)) {
+          const ancStat = await lstat(path.join(targetCwd, anc)).catch(() => null);
+          if (ancStat && !ancStat.isDirectory()) {
+            recordCollision(anc);
+            ancestorHit = true;
+            break;
+          }
+        }
+      }
+      if (ancestorHit) continue;
+
+      if (!trackedKeys.has(incKey) && !trackedDirs.has(incKey)) {
+        const leafStat = await lstat(path.join(targetCwd, incPath)).catch(() => null);
+        if (leafStat) {
+          recordCollision(incPath);
+        }
+      }
+    }
+
+    if (collisions.length > 0) {
+      const sample = collisions.slice(0, 4).join(', ');
+      const more = collisions.length > 4 ? ` и ещё ${collisions.length - 4}` : '';
+      return {
+        ok: false,
+        error: `Слияние в ${baseBranch} перезаписало бы локальные неотслеживаемые или игнорируемые файлы (${sample}${more}). Переместите или удалите их вручную перед слиянием.`,
+      };
+    }
+
+    return { ok: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      error: `Не удалось проверить коллизии локальных файлов перед слиянием в ${baseBranch}: ${msg}`,
+    };
+  }
 }
 
 async function assertValidBranchRef(cwd: string, branch: string, label: string): Promise<void> {
@@ -692,6 +848,18 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
         error: preMergeBranchCheck.error,
       };
     }
+    const baseCollisions = await checkLocalMergeCollisions(baseWorktree.path, sourceSha, baseBranch);
+    if (!baseCollisions.ok) {
+      return {
+        ok: false,
+        merged: false,
+        pushed: false,
+        sourceBranch,
+        baseBranch,
+        mergeCommitSha: null,
+        error: baseCollisions.error,
+      };
+    }
 
     try {
       await runGit(baseWorktree.path, ['merge', '--no-overwrite-ignore', '--no-edit', '-m', mergeMessage, sourceSha]);
@@ -781,6 +949,9 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
   }
   const postSwitchOp = await detectInProgressGitOperation(input.root);
   if (postSwitchOp) {
+    if (currentBranch && currentBranch !== baseBranch) {
+      await tryGit(input.root, ['switch', '--no-overwrite-ignore', currentBranch]);
+    }
     return {
       ok: false,
       merged: false,
@@ -793,6 +964,9 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
   }
   const switchedBranchCheck = await verifyActiveBaseBranch(input.root, baseBranch);
   if (!switchedBranchCheck.ok) {
+    if (currentBranch && currentBranch !== baseBranch) {
+      await tryGit(input.root, ['switch', '--no-overwrite-ignore', currentBranch]);
+    }
     return {
       ok: false,
       merged: false,
@@ -801,6 +975,21 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
       baseBranch,
       mergeCommitSha: null,
       error: switchedBranchCheck.error,
+    };
+  }
+  const singleCollisions = await checkLocalMergeCollisions(input.root, sourceSha, baseBranch);
+  if (!singleCollisions.ok) {
+    if (currentBranch && currentBranch !== baseBranch) {
+      await tryGit(input.root, ['switch', '--no-overwrite-ignore', currentBranch]);
+    }
+    return {
+      ok: false,
+      merged: false,
+      pushed: false,
+      sourceBranch,
+      baseBranch,
+      mergeCommitSha: null,
+      error: singleCollisions.error,
     };
   }
 
