@@ -536,6 +536,7 @@ test("C3-08: bringBack handles canonical path aliases and rejects symlinks/broke
   execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
   execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "ignore" });
   execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: repoDir, stdio: "ignore" });
   fs.writeFileSync(path.join(repoDir, "app.txt"), "v1\n", "utf8");
   execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "ignore" });
   execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
@@ -564,7 +565,7 @@ test("C3-08: bringBack handles canonical path aliases and rejects symlinks/broke
       : wt.path;
   const res = await bringBack({ root: repoDir, copy: copyArg });
   assert.equal(res.applied, true);
-  assert.equal(fs.readFileSync(path.join(repoDir, "app.txt"), "utf8"), "v2-from-worker\n");
+  assert.equal(fs.readFileSync(path.join(repoDir, "app.txt"), "utf8").replace(/\r\n/g, "\n"), "v2-from-worker\n");
 });
 
 test("C1-12: SnapshotCache.get retries invalidated epoch when stale forced load rejects", async () => {
