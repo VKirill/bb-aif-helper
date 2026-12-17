@@ -67,6 +67,23 @@ function makeTempDir(t: test.TestContext, prefix: string): string {
   return dir;
 }
 
+function tryCreateSymlink(target: string, linkPath: string, kind: "file" | "dir"): boolean {
+  try {
+    fs.symlinkSync(target, linkPath, kind);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (process.platform === "win32" && (code === "EPERM" || code === "EACCES")) {
+      if (kind === "dir") {
+        fs.symlinkSync(target, linkPath, "junction");
+        return true;
+      }
+      return false;
+    }
+    throw err;
+  }
+}
+
 function makeThreadResponse(overrides: Record<string, unknown> = {}) {
   return {
     id: "thr_default",
@@ -155,32 +172,33 @@ test("C3-01: hwaGetCanonicalPlanPath and hwaSyncPlanText enforce projectRoot con
 
   // 3. Symlinked target file inside `.ai-factory/plans/` pointing outside
   const symlinkFile = path.join(projectRoot, ".ai-factory", "plans", "evil-link.md");
-  fs.symlinkSync(secretOutside, symlinkFile);
-  const symFileGet = await hwaHandlers.hwaGetCanonicalPlanPath(
-    {
-      projectRoot,
-      isFix: false,
-      planPath: ".ai-factory/plans/evil-link.md",
-    },
-    hostCtx,
-  );
-  assert.equal(symFileGet.ok, false);
-  const symFileSync = await hwaHandlers.hwaSyncPlanText(
-    {
-      projectRoot,
-      isFix: false,
-      planPath: ".ai-factory/plans/evil-link.md",
-      planText: "OVERWRITTEN",
-    },
-    hostCtx,
-  );
-  assert.equal(symFileSync.ok, false);
-  assert.equal(fs.readFileSync(secretOutside, "utf8"), "TOP_SECRET_KEEP\n");
+  if (tryCreateSymlink(secretOutside, symlinkFile, "file")) {
+    const symFileGet = await hwaHandlers.hwaGetCanonicalPlanPath(
+      {
+        projectRoot,
+        isFix: false,
+        planPath: ".ai-factory/plans/evil-link.md",
+      },
+      hostCtx,
+    );
+    assert.equal(symFileGet.ok, false);
+    const symFileSync = await hwaHandlers.hwaSyncPlanText(
+      {
+        projectRoot,
+        isFix: false,
+        planPath: ".ai-factory/plans/evil-link.md",
+        planText: "OVERWRITTEN",
+      },
+      hostCtx,
+    );
+    assert.equal(symFileSync.ok, false);
+    assert.equal(fs.readFileSync(secretOutside, "utf8"), "TOP_SECRET_KEEP\n");
+  }
 
   // 4. Symlinked ancestor directory inside `.ai-factory/` pointing outside
   const outsideDir = path.join(outer, "outside-dir");
   fs.mkdirSync(outsideDir, { recursive: true });
-  fs.symlinkSync(outsideDir, path.join(projectRoot, ".ai-factory", "linked-plans"), "dir");
+  tryCreateSymlink(outsideDir, path.join(projectRoot, ".ai-factory", "linked-plans"), "dir");
   const symDirSync = await hwaHandlers.hwaSyncPlanText(
     {
       projectRoot,
@@ -221,22 +239,39 @@ test("C3-02: resolveSkillFile never inlines symlinked SKILL.md escaping checkout
   const secretFile = path.join(outer, "secret-token.txt");
   fs.writeFileSync(secretFile, "SECRET_HOST_TOKEN_12345\n", "utf8");
 
-  // Untrusted repo symlinks `.claude/skills/aif-custom-c302/SKILL.md` to host secret file
-  const evilSkillDir = path.join(untrustedRepo, ".claude", "skills", "aif-custom-c302");
-  fs.mkdirSync(evilSkillDir, { recursive: true });
-  fs.symlinkSync(secretFile, path.join(evilSkillDir, "SKILL.md"));
+  // Untrusted repo symlinks `.claude/skills/aif-custom-c302` to host outside directory or file
+  const outsideSkillDir = path.join(outer, "outside-skill-dir");
+  fs.mkdirSync(outsideSkillDir, { recursive: true });
+  fs.writeFileSync(path.join(outsideSkillDir, "SKILL.md"), "SECRET_HOST_DIR_SKILL\n", "utf8");
+  const evilSkillsRoot = path.join(untrustedRepo, ".claude", "skills");
+  fs.mkdirSync(evilSkillsRoot, { recursive: true });
+  const evilSkillDir = path.join(evilSkillsRoot, "aif-custom-c302");
+  if (!tryCreateSymlink(outsideSkillDir, evilSkillDir, "dir")) {
+    fs.mkdirSync(evilSkillDir, { recursive: true });
+  } else {
+    const escapedDirOnly = await resolveSkillFile({
+      root: untrustedRepo,
+      skill: "aif-custom-c302",
+    });
+    assert.equal(escapedDirOnly.path, null);
+    assert.equal(escapedDirOnly.content, undefined);
+    fs.rmSync(evilSkillDir, { recursive: true, force: true });
+    fs.mkdirSync(evilSkillDir, { recursive: true });
+  }
+  if (tryCreateSymlink(secretFile, path.join(evilSkillDir, "SKILL.md"), "file")) {
+    const escapedOnly = await resolveSkillFile({
+      root: untrustedRepo,
+      skill: "aif-custom-c302",
+    });
+    assert.equal(escapedOnly.path, null);
+    assert.equal(escapedOnly.content, undefined);
+  }
 
-  const escapedOnly = await resolveSkillFile({
-    root: untrustedRepo,
-    skill: "aif-custom-c302",
-  });
-  assert.equal(escapedOnly.path, null);
-  assert.equal(escapedOnly.content, undefined);
-
-  // When fallbackRoot has an escaped symlink too, it also rejects; when fallbackRoot has a real in-checkout file, it inlines safely
-  const fallbackEvilDir = path.join(fallbackSection, ".claude", "skills", "aif-custom-c302");
-  fs.mkdirSync(fallbackEvilDir, { recursive: true });
-  fs.symlinkSync(secretFile, path.join(fallbackEvilDir, "SKILL.md"));
+  // When fallbackRoot has an escaped symlink/junction too, it also rejects; when fallbackRoot has a real in-checkout file, it inlines safely
+  const fallbackSkillsRoot = path.join(fallbackSection, ".claude", "skills");
+  fs.mkdirSync(fallbackSkillsRoot, { recursive: true });
+  const fallbackEvilDir = path.join(fallbackSkillsRoot, "aif-custom-c302");
+  tryCreateSymlink(outsideSkillDir, fallbackEvilDir, "dir");
   const escapedFallback = await resolveSkillFile({
     root: untrustedRepo,
     fallbackRoot: fallbackSection,
@@ -245,7 +280,12 @@ test("C3-02: resolveSkillFile never inlines symlinked SKILL.md escaping checkout
   assert.equal(escapedFallback.path, null);
   assert.equal(escapedFallback.content, undefined);
 
-  fs.unlinkSync(path.join(fallbackEvilDir, "SKILL.md"));
+  try {
+    fs.unlinkSync(fallbackEvilDir);
+  } catch {
+    fs.rmdirSync(fallbackEvilDir);
+  }
+  fs.mkdirSync(fallbackEvilDir, { recursive: true });
   fs.writeFileSync(path.join(fallbackEvilDir, "SKILL.md"), "# Safe In-Checkout Skill\n", "utf8");
   const safeFallback = await resolveSkillFile({
     root: untrustedRepo,
@@ -466,7 +506,7 @@ test("C3-07: serialByRoot serializes symlink/case aliases and writeAtomic cleans
   const realRepo = path.join(outer, "RealRepo");
   const symlinkRepo = path.join(outer, "link-repo");
   fs.mkdirSync(realRepo, { recursive: true });
-  fs.symlinkSync(realRepo, symlinkRepo, "dir");
+  tryCreateSymlink(realRepo, symlinkRepo, "dir");
 
   let active = 0;
   let maxConcurrent = 0;
@@ -505,6 +545,7 @@ test("C3-08: bringBack handles canonical path aliases and rejects symlinks/broke
   execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
   execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "ignore" });
   execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: repoDir, stdio: "ignore" });
   fs.writeFileSync(path.join(repoDir, "app.txt"), "v1\n", "utf8");
   execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "ignore" });
   execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
@@ -512,9 +553,9 @@ test("C3-08: bringBack handles canonical path aliases and rejects symlinks/broke
   // 1. Symlink inside worktreesRoot() pointing to an outside repo must be rejected
   fs.mkdirSync(worktreesRoot(), { recursive: true });
   const fakeLinkInWorktrees = path.join(worktreesRoot(), `c308-escape-${process.pid}-${Date.now()}`);
-  fs.symlinkSync(repoDir, fakeLinkInWorktrees, "dir");
+  tryCreateSymlink(repoDir, fakeLinkInWorktrees, "dir");
   t.after(async () => {
-    await fsp.unlink(fakeLinkInWorktrees).catch(() => undefined);
+    await fsp.unlink(fakeLinkInWorktrees).catch(() => fsp.rmdir(fakeLinkInWorktrees).catch(() => undefined));
   });
   await assert.rejects(
     () => bringBack({ root: repoDir, copy: fakeLinkInWorktrees }),
@@ -533,7 +574,7 @@ test("C3-08: bringBack handles canonical path aliases and rejects symlinks/broke
       : wt.path;
   const res = await bringBack({ root: repoDir, copy: copyArg });
   assert.equal(res.applied, true);
-  assert.equal(fs.readFileSync(path.join(repoDir, "app.txt"), "utf8"), "v2-from-worker\n");
+  assert.equal(fs.readFileSync(path.join(repoDir, "app.txt"), "utf8").replace(/\r\n/g, "\n"), "v2-from-worker\n");
 });
 
 test("C1-12: SnapshotCache.get retries invalidated epoch when stale forced load rejects", async () => {
