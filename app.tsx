@@ -3333,11 +3333,29 @@ function HandoffSettingsForm({
               />
             </SettingGuideRow>
             {gitModeInherited ? (
-              <p className="m-0 py-2 text-xs text-muted-foreground">
-                {s.git
-                  ? `Базовая ветка ${s.baseBranch} · ${s.createBranches ? 'отдельная ветка задачи' : 'текущая ветка'} · ${s.commitMode === 'commit_and_push' ? 'коммит и push' : s.commitMode === 'commit' ? 'автокоммит' : 'без автокоммита'} (${gitSourceDetail})`
-                  : `Git отключён (${gitSourceDetail})`}
-              </p>
+              <>
+                <p className="m-0 py-2 text-xs text-muted-foreground">
+                  {s.git
+                    ? `Базовая ветка ${s.baseBranch} · ${s.createBranches ? 'отдельная ветка задачи' : 'текущая ветка'} · ${s.commitMode === 'commit_and_push' ? 'коммит и push' : s.commitMode === 'commit' ? 'автокоммит' : 'без автокоммита'} (${gitSourceDetail})`
+                    : `Git отключён (${gitSourceDetail})`}
+                </p>
+                {s.git && (
+                  <label className={handoffSettingRow}>
+                    <span>Коммит при завершении</span>
+                    <select
+                      aria-label="Коммит при завершении"
+                      disabled={cycleDisabled}
+                      value={s.commitMode}
+                      onChange={e => change('commitMode', e.target.value as HandoffSettings['commitMode'])}
+                      className="h-8 min-w-0 max-w-full cursor-pointer rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <option value="none">Вручную</option>
+                      <option value="commit">Коммит</option>
+                      <option value="commit_and_push">Коммит и push</option>
+                    </select>
+                  </label>
+                )}
+              </>
             ) : (
               <>
                 <FlagToggleRow

@@ -1695,7 +1695,7 @@ export function projectConfigToHandoffLayer(cfg: HwaProjectConfig | null | undef
     baseBranch: cfg.git.base_branch,
     branchPrefix: cfg.git.branch_prefix,
     createBranches: cfg.git.create_branches,
-    commitMode: cfg.git.skip_push_after_commit ? 'commit' : 'none',
+    ...(cfg.git.skip_push_after_commit ? { commitMode: 'commit' as const } : {}),
   };
   if (cfg.task_defaults.autoMode !== null) out.autoMode = cfg.task_defaults.autoMode;
   if (cfg.task_defaults.plannerMode !== null) out.planMode = cfg.task_defaults.plannerMode;

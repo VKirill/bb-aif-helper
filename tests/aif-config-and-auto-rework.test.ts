@@ -21,6 +21,7 @@ import { clearProjectConfigCache } from '../lib/handoff-core/shared/projectConfi
 import {
   computeFixAttemptIndex,
   DEFAULT_HANDOFF_SETTINGS,
+  resolveEffectiveSettings,
   resolveRoleForStage,
   selectFixModel,
 } from '../handoff-settings.ts';
@@ -30,6 +31,7 @@ import {
   clearManualReviewAutoReworkSchedule,
   listDueManualReviewAutoReworks,
   listManualReviewWaitingTasks,
+  projectConfigToHandoffLayer,
   syncManualReviewAutoReworkTimer,
 } from '../handoff-server-bridge.ts';
 
@@ -540,6 +542,69 @@ test('hwaGetProjectConfig normalizes AI Factory sequential plan_id_format for ha
     if (parsed.ok) {
       assert.equal(parsed.value.workflow.plan_id_format, 'slug');
       assert.equal(parsed.value.language.technical_terms, 'keep');
+    }
+  } finally {
+    clearProjectConfigCache(tmp);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('projectConfigToHandoffLayer preserves global commit_and_push when skip_push_after_commit is false and caps push when true', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'aif-commit-mode-layer-'));
+  try {
+    mkdirSync(path.join(tmp, '.ai-factory'), { recursive: true });
+
+    // 1. skip_push_after_commit: false -> global commit_and_push passes through (NOT clobbered to none!)
+    writeFileSync(path.join(tmp, '.ai-factory/config.yaml'), SAMPLE_CONFIG_YAML, 'utf8');
+    clearProjectConfigCache(tmp);
+    const allowPushRes = hwaHostContract.hwaGetProjectConfig.output.parse(
+      await hwaHandlers.hwaGetProjectConfig({ projectRoot: tmp }, {} as never),
+    );
+    assert.equal(allowPushRes.ok, true);
+    if (allowPushRes.ok) {
+      const layer = projectConfigToHandoffLayer(allowPushRes.value);
+      const effFromGlobalPush = resolveEffectiveSettings({
+        global: { commitMode: 'commit_and_push' },
+        projectConfig: layer,
+      });
+      assert.equal(effFromGlobalPush.commitMode, 'commit_and_push');
+
+      const effFromGlobalNone = resolveEffectiveSettings({
+        global: { commitMode: 'none' },
+        projectConfig: layer,
+      });
+      assert.equal(effFromGlobalNone.commitMode, 'none');
+    }
+
+    // 2. skip_push_after_commit: true -> caps global commit_and_push to commit, leaves global none as none, allows explicit project override
+    writeFileSync(
+      path.join(tmp, '.ai-factory/config.yaml'),
+      SAMPLE_CONFIG_YAML.replace('skip_push_after_commit: false', 'skip_push_after_commit: true'),
+      'utf8',
+    );
+    clearProjectConfigCache(tmp);
+    const skipPushRes = hwaHostContract.hwaGetProjectConfig.output.parse(
+      await hwaHandlers.hwaGetProjectConfig({ projectRoot: tmp }, {} as never),
+    );
+    assert.equal(skipPushRes.ok, true);
+    if (skipPushRes.ok) {
+      const layer = projectConfigToHandoffLayer(skipPushRes.value);
+      assert.equal(
+        resolveEffectiveSettings({ global: { commitMode: 'commit_and_push' }, projectConfig: layer }).commitMode,
+        'commit',
+      );
+      assert.equal(
+        resolveEffectiveSettings({ global: { commitMode: 'none' }, projectConfig: layer }).commitMode,
+        'none',
+      );
+      assert.equal(
+        resolveEffectiveSettings({
+          global: { commitMode: 'commit_and_push' },
+          projectConfig: layer,
+          project: { commitMode: 'commit_and_push' },
+        }).commitMode,
+        'commit_and_push',
+      );
     }
   } finally {
     clearProjectConfigCache(tmp);

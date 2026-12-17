@@ -314,6 +314,7 @@ function setupStageEnv(
           { name: "aif-fix", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
           { name: "aif-review", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
           { name: "aif-security-checklist", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
+          { name: "aif-commit", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
         ],
       }),
     },
@@ -1559,4 +1560,101 @@ test("coordinator rework_requested with auto-queue commit gate disabled keeps au
   const actions = computePermittedActionsForTask(current);
   assert.ok(actions.includes("approve_done"), `expected approve_done in ${actions.join(",")}`);
   assert.ok(actions.includes("request_changes"));
+});
+
+test("coordinator runs auto-commit and git push before done when UI commitMode is commit_and_push even with auto-queue disabled", async (t) => {
+  let repoRoot = "";
+  let taskIdForTurn = "";
+  const { project, spawnedCalls } = setupStageEnv(
+    t,
+    [
+      // 1. Implementer creates a local commit and marks plan [x] during implementation (leaving clean working tree, advanced HEAD!)
+      {
+        type: "ok",
+        text: "Implemented feature and committed locally",
+        onTurn: () => {
+          fs.mkdirSync(path.join(repoRoot, ".ai-factory"), { recursive: true });
+          fs.writeFileSync(path.join(repoRoot, ".ai-factory", "PLAN.md"), "# Plan\n- [x] Add feature\n", "utf8");
+          setTaskFields(taskIdForTurn, { plan: "# Plan\n- [x] Add feature" });
+          fs.writeFileSync(path.join(repoRoot, "feature.ts"), "export const ok = true;\n", "utf8");
+          runGit(repoRoot, ["add", "feature.ts"]);
+          runGit(repoRoot, ["commit", "--no-verify", "-m", "feat: add feature"]);
+        },
+      },
+      // 2. Reviewer passes with 0 blockers
+      {
+        type: "ok",
+        text: [
+          "## Blocking Findings",
+          "- none",
+          "",
+          "## Advisories",
+          "- none",
+          "",
+          "## Previous Findings",
+          "- none",
+        ].join("\n"),
+      },
+      // 3. Auto-commit gate runs push-only prompt because coder already committed locally and commitMode === commit_and_push
+      {
+        type: "ok",
+        text: "Pushed branch to origin",
+      },
+    ],
+    { gitRepo: true },
+  );
+  repoRoot = project.rootPath;
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+  setHandoffRuntimeSettingsResolver({
+    resolveReviewSettings: () => ({ reviewStrategy: "closure_first", runSecurityAudit: false }),
+    resolveGitOverride: () => ({
+      enabled: true,
+      base_branch: "main",
+      branch_prefix: "feature/",
+      create_branches: false,
+      skip_push_after_commit: false,
+      commitMode: "commit_and_push",
+    }),
+  });
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "UI Auto Commit And Push",
+    description: "Auto commit and push before done",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: false,
+  });
+  assert.ok(task);
+  taskIdForTurn = task.id;
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Plan\n- [ ] Add feature",
+  });
+
+  await pollAndProcess();
+  let current = findTaskById(task.id)!;
+  if (current.status === "review") {
+    await pollAndProcess();
+    current = findTaskById(task.id)!;
+  }
+
+  assert.equal(current.status, "done");
+  assert.equal(current.autoQueueCommitStatus, "committed");
+  assert.ok(current.commitSha && current.commitSha.length >= 7);
+  const lastSpawnPrompt = spawnedCalls[spawnedCalls.length - 1]?.promptText ?? "";
+  assert.match(lastSpawnPrompt, /git push/, "commit_and_push must run git push even when coder already committed locally");
 });
