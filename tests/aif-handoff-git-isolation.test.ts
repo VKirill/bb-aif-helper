@@ -26,6 +26,7 @@ import {
   branchExists,
   buildBranchName,
   ensureFeatureBranch,
+  ensureTaskWorktree,
   getCurrentBranch,
   getGitStatus,
   getHeadCommitSha,
@@ -579,4 +580,207 @@ test("readDelegation with readOnly: true performs zero writes and leaves .ai-fac
   // Positive control: without readOnly: true, the stale block IS refreshed
   await harness.experimental_call("delegation", { root: repoDir });
   assert.notEqual(fs.readFileSync(implementSkillPath, "utf8"), staleImplement);
+});
+
+test("ensureFeatureBranch creates branch directly when base_branch is checked out in another worktree", async (t) => {
+  const { tmpRoot, repoDir } = setupHostEnv(t);
+
+  // Set up a bare origin and push initial main
+  const originDir = path.join(tmpRoot, "origin.git");
+  runGitLocal(tmpRoot, ["init", "--bare", originDir]);
+  runGitLocal(repoDir, ["remote", "add", "origin", originDir]);
+  runGitLocal(repoDir, ["push", "-u", "origin", "main"]);
+
+  // Advance local main in repoDir ahead of origin/main while repoDir holds `main`
+  fs.writeFileSync(path.join(repoDir, "local-main.txt"), "local-ahead\n", "utf8");
+  runGitLocal(repoDir, ["add", "local-main.txt"]);
+  runGitLocal(repoDir, ["commit", "-m", "local main ahead of origin"]);
+  const localMainSha = runGitLocal(repoDir, ["rev-parse", "main"]);
+
+  // Create a sibling BB-style worktree on a different branch while repoDir stays on `main`
+  const wtDir = path.join(tmpRoot, "wt-task");
+  runGitLocal(repoDir, ["worktree", "add", "-b", "bb/thr-1", wtDir, "main"]);
+  bindProject({
+    projectId: "proj-git-iso-wt",
+    hostId: "host-local",
+    rootPath: wtDir,
+    pathFlavor: process.platform === "win32" ? "win32" : "posix",
+  });
+
+  // Case 1: local main is ahead of origin/main -> branches directly from local main without checking it out
+  const createdLocal = await ensureFeatureBranch({
+    projectRoot: wtDir,
+    taskId: "task-wt-1",
+    title: "Branch From Busy Local Main",
+    gitOverride: {
+      enabled: true,
+      base_branch: "main",
+      create_branches: true,
+      branch_prefix: "feat/",
+      strict_base_update: false,
+    },
+  });
+  assert.equal(createdLocal.action, "created");
+  assert.ok(createdLocal.branchName?.startsWith("feat/"));
+  assert.equal(await getCurrentBranch(wtDir), createdLocal.branchName);
+  assert.equal(runGitLocal(wtDir, ["rev-parse", "HEAD"]), localMainSha);
+  assert.equal(runGitLocal(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+
+  // Case 2: push local main and advance origin/main from another clone -> strict_base_update picks origin/main
+  runGitLocal(repoDir, ["push", "origin", "main"]);
+  const otherClone = path.join(tmpRoot, "other-clone");
+  runGitLocal(tmpRoot, ["clone", "-b", "main", originDir, otherClone]);
+  runGitLocal(otherClone, ["config", "user.name", "Other User"]);
+  runGitLocal(otherClone, ["config", "user.email", "other@example.com"]);
+  fs.writeFileSync(path.join(otherClone, "remote-main.txt"), "remote-ahead\n", "utf8");
+  runGitLocal(otherClone, ["add", "remote-main.txt"]);
+  runGitLocal(otherClone, ["commit", "-m", "remote main ahead"]);
+  runGitLocal(otherClone, ["push", "origin", "main"]);
+  const remoteMainSha = runGitLocal(otherClone, ["rev-parse", "main"]);
+
+  const createdRemote = await ensureFeatureBranch({
+    projectRoot: wtDir,
+    taskId: "task-wt-2",
+    title: "Branch From Busy Remote Main",
+    gitOverride: {
+      enabled: true,
+      base_branch: "main",
+      create_branches: true,
+      branch_prefix: "feat/",
+      strict_base_update: true,
+    },
+  });
+  assert.equal(createdRemote.action, "created");
+  assert.equal(runGitLocal(wtDir, ["rev-parse", "HEAD"]), remoteMainSha);
+  assert.equal(runGitLocal(repoDir, ["rev-parse", "HEAD"]), localMainSha);
+
+  // Must NOT set upstream tracking to origin/main (--no-track)
+  assert.throws(
+    () => runGitLocal(wtDir, ["config", "--get", `branch.${createdRemote.branchName}.merge`]),
+    "feature branch must not track origin/main",
+  );
+
+  // Case 3: narrow single-branch remote.origin.fetch still updates refs/remotes/origin/main
+  runGitLocal(repoDir, ["config", "remote.origin.fetch", "+refs/heads/unrelated:refs/remotes/origin/unrelated"]);
+  fs.writeFileSync(path.join(otherClone, "narrow-fetch.txt"), "narrow\n", "utf8");
+  runGitLocal(otherClone, ["add", "narrow-fetch.txt"]);
+  runGitLocal(otherClone, ["commit", "-m", "remote advance under narrow fetch refspec"]);
+  runGitLocal(otherClone, ["push", "origin", "main"]);
+  const narrowRemoteSha = runGitLocal(otherClone, ["rev-parse", "main"]);
+
+  const createdNarrow = await ensureFeatureBranch({
+    projectRoot: wtDir,
+    taskId: "task-wt-3",
+    title: "Narrow Fetch Refspec",
+    gitOverride: {
+      enabled: true,
+      base_branch: "main",
+      create_branches: true,
+      branch_prefix: "feat/",
+      strict_base_update: true,
+    },
+  });
+  assert.equal(createdNarrow.action, "created");
+  assert.equal(runGitLocal(wtDir, ["rev-parse", "HEAD"]), narrowRemoteSha);
+  assert.throws(() =>
+    runGitLocal(wtDir, ["config", "--get", `branch.${createdNarrow.branchName}.merge`]),
+  );
+
+  // Case 4: ensureTaskWorktree when base_branch is checked out in another worktree
+  const taskWtPath = path.join(tmpRoot, "wt-subtask");
+  const createdTaskWt = await ensureTaskWorktree({
+    projectRoot: wtDir,
+    taskId: "task-wt-4",
+    title: "Subtask Worktree Busy Base",
+    explicitWorktreePath: taskWtPath,
+    gitOverride: {
+      enabled: true,
+      base_branch: "main",
+      create_branches: true,
+      branch_prefix: "feat/",
+      strict_base_update: true,
+    },
+  });
+  assert.equal(createdTaskWt.action, "created");
+  assert.equal(runGitLocal(taskWtPath, ["rev-parse", "HEAD"]), narrowRemoteSha);
+  assert.throws(() =>
+    runGitLocal(taskWtPath, ["config", "--get", `branch.${createdTaskWt.branchName}.merge`]),
+  );
+
+  // Case 5: diverged local main vs origin/main
+  fs.writeFileSync(path.join(repoDir, "diverge.txt"), "diverged\n", "utf8");
+  runGitLocal(repoDir, ["add", "diverge.txt"]);
+  runGitLocal(repoDir, ["commit", "-m", "diverge local main"]);
+  const divergedLocalSha = runGitLocal(repoDir, ["rev-parse", "main"]);
+
+  await assert.rejects(
+    () =>
+      ensureFeatureBranch({
+        projectRoot: wtDir,
+        taskId: "task-wt-5",
+        title: "Diverged Strict",
+        gitOverride: {
+          enabled: true,
+          base_branch: "main",
+          create_branches: true,
+          branch_prefix: "feat/",
+          strict_base_update: true,
+        },
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof BranchIsolationError);
+      assert.equal(err.kind, "base_update_failed");
+      assert.match(err.message, /fast-forward check for main/);
+      return true;
+    },
+  );
+
+  const createdDivergedNonStrict = await ensureFeatureBranch({
+    projectRoot: wtDir,
+    taskId: "task-wt-6",
+    title: "Diverged Non Strict",
+    gitOverride: {
+      enabled: true,
+      base_branch: "main",
+      create_branches: true,
+      branch_prefix: "feat/",
+      strict_base_update: false,
+    },
+  });
+  assert.equal(createdDivergedNonStrict.action, "created");
+  assert.equal(runGitLocal(wtDir, ["rev-parse", "HEAD"]), divergedLocalSha);
+
+  // Case 6: missing origin remote -> fails under strict_base_update=true, falls back to local main when false
+  runGitLocal(repoDir, ["remote", "remove", "origin"]);
+  await assert.rejects(
+    () =>
+      ensureFeatureBranch({
+        projectRoot: wtDir,
+        taskId: "task-wt-7",
+        title: "No Origin Strict",
+        gitOverride: {
+          enabled: true,
+          base_branch: "main",
+          create_branches: true,
+          branch_prefix: "feat/",
+          strict_base_update: true,
+        },
+      }),
+    (err: unknown) => err instanceof BranchIsolationError && err.kind === "base_update_failed",
+  );
+
+  const createdNoOrigin = await ensureFeatureBranch({
+    projectRoot: wtDir,
+    taskId: "task-wt-8",
+    title: "No Origin Non Strict",
+    gitOverride: {
+      enabled: true,
+      base_branch: "main",
+      create_branches: true,
+      branch_prefix: "feat/",
+      strict_base_update: false,
+    },
+  });
+  assert.equal(createdNoOrigin.action, "created");
+  assert.equal(runGitLocal(wtDir, ["rev-parse", "HEAD"]), divergedLocalSha);
 });
