@@ -1,4 +1,4 @@
-import type { Action, Snapshot } from '../model.ts';
+import { PLUGIN_SKILLS, type Action, type Snapshot } from '../model.ts';
 import { basicActions, basicPrompt, usesBasicWorkflow } from './basic-workflow.ts';
 import { supportsAif222 } from '../project/aif222.ts';
 import { compileBriefCommand, sessionBriefBlocked, sessionBriefCommandAvailable } from '../plans/session-brief.ts';
@@ -78,7 +78,7 @@ export function workflowActions(s: Snapshot): Action[] {
     : briefBlocked ? 'SessionBrief заблокирован по отчёту из чата; сначала восстановите контекст выбранного change' : null;
   const arg = s.target ? ` ${JSON.stringify(s.target.kind === 'openspec' || s.target.kind === 'classic' ? s.target.id : '@' + s.target.path)}` : '';
   const add = (id: string, label: string, skill: string, group: Action['group'], reason: string, target = arg) => {
-    const available = s.skills.includes(skill);
+    const available = s.skills.includes(skill) || (PLUGIN_SKILLS as readonly string[]).includes(skill);
     const blocked = id === 'implement' ? contextBlock : null;
     result.push({ id, label, command: `${prefix}${skill}${target}`, group,
       reason: blocked ?? (available ? reason : `${reason} · skill не установлен для ${s.runtime}`),
@@ -159,7 +159,6 @@ export function workflowActions(s: Snapshot): Action[] {
   add('qa-run', 'Пройти QA-сценарии', 'aif-qa-check', 'check', 'Выбрать human/agent режим; записать результаты сценариев', '');
   add('quality', 'Качество кода', 'aif-quality-setup', 'check', 'Read-only аудит стека и существующих проверок; команды не запускаются автоматически', ' audit');
   add('ci', 'Посмотреть CI', 'aif-chat', 'check', 'Проверить существующий CI для нужного SHA; не генерировать конфигурацию', ' ci');
-  result[result.length - 1].available = true; // bundled plugin skill, not an AI Factory installation record
   return [...result, ...maintenance].filter((v, i, a) => a.findIndex(x => x.id === v.id) === i);
 }
 

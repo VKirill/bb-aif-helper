@@ -151,6 +151,7 @@ export interface StartDraftInput {
 
 export interface DraftLocatorInput {
   draftId?: string;
+  id?: string;
   projectId?: string;
   environmentId?: string;
   threadId?: string;
@@ -549,23 +550,39 @@ export function classifyPlanReference(text: string): PlanReferenceClassification
   return { kind: "ordinary" };
 }
 
-export function extractHandoffBrief(
-  text: string,
-):
-  | { kind: "none" }
-  | { kind: "valid"; brief: HandoffBrief }
-  | { kind: "invalid"; reason: string } {
-  const fenceRegex = /```handoff-brief\s*\n([\s\S]*?)```/g;
-  let lastMatch: RegExpExecArray | null = null;
-  let match: RegExpExecArray | null;
-  while ((match = fenceRegex.exec(text)) !== null) {
-    lastMatch = match;
-  }
-  if (!lastMatch) return { kind: "none" };
+const BRIEF_SIGNATURE_OPTIONAL_KEYS = [
+  "constraints",
+  "outOfScope",
+  "decisions",
+  "references",
+  "facts",
+  "proposals",
+  "unknowns",
+  "research",
+  "reconciliation",
+] as const;
 
+function hasHandoffBriefSignature(candidate: unknown): boolean {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return false;
+  }
+  const obj = candidate as Record<string, unknown>;
+  if (!("slug" in obj) || !("goal" in obj) || !("criteria" in obj)) {
+    return false;
+  }
+  let optionalHits = 0;
+  for (const key of BRIEF_SIGNATURE_OPTIONAL_KEYS) {
+    if (key in obj) optionalHits += 1;
+  }
+  return optionalHits >= 3;
+}
+
+function parseAndValidateHandoffBriefJson(
+  rawJson: string,
+): { kind: "valid"; brief: HandoffBrief } | { kind: "invalid"; reason: string } {
   let parsedJson: unknown;
   try {
-    parsedJson = JSON.parse(lastMatch[1]!.trim());
+    parsedJson = JSON.parse(rawJson);
   } catch (err) {
     return {
       kind: "invalid",
@@ -584,6 +601,117 @@ export function extractHandoffBrief(
   }
 
   return { kind: "valid", brief: parsed.data };
+}
+
+export function extractHandoffBrief(
+  text: string,
+):
+  | { kind: "none" }
+  | { kind: "valid"; brief: HandoffBrief }
+  | { kind: "invalid"; reason: string } {
+  const briefHeadingRe =
+    /^[ \t]*(?:#{1,6}[ \t]+|\*{1,2})?`?handoff-brief`?(?:\*{1,2})?[ \t]*:?[ \t]*$/i;
+  const openFenceRe = /^[ \t]*((`|~)\2{2,})[ \t]*([^\r\n]*)$/;
+  const closeFenceRe = /^[ \t]*((`|~)\2{2,})[ \t]*$/;
+
+  const fencedBlocks: Array<{
+    info: string;
+    precededByBriefHeading: boolean;
+    body: string;
+  }> = [];
+
+  let openFence: {
+    char: string;
+    length: number;
+    info: string;
+    precededByBriefHeading: boolean;
+    bodyLines: string[];
+  } | null = null;
+  let lastNonBlankLine = "";
+
+  for (const line of text.split(/\r?\n/)) {
+    if (openFence === null) {
+      const openMatch = openFenceRe.exec(line);
+      if (openMatch) {
+        const fenceRun = openMatch[1]!;
+        const fenceChar = openMatch[2]!;
+        const info = (openMatch[3] ?? "").trim();
+        // Per CommonMark, a backtick code fence's info string cannot contain backticks.
+        if (!(fenceChar === "`" && info.includes("`"))) {
+          openFence = {
+            char: fenceChar,
+            length: fenceRun.length,
+            info,
+            precededByBriefHeading: briefHeadingRe.test(lastNonBlankLine),
+            bodyLines: [],
+          };
+          continue;
+        }
+      }
+      if (line.trim().length > 0) {
+        lastNonBlankLine = line;
+      }
+    } else {
+      const closeMatch = closeFenceRe.exec(line);
+      if (
+        closeMatch &&
+        closeMatch[2] === openFence.char &&
+        closeMatch[1]!.length >= openFence.length
+      ) {
+        fencedBlocks.push({
+          info: openFence.info,
+          precededByBriefHeading: openFence.precededByBriefHeading,
+          body: openFence.bodyLines.join("\n").trim(),
+        });
+        openFence = null;
+        lastNonBlankLine = "";
+      } else {
+        openFence.bodyLines.push(line);
+      }
+    }
+  }
+
+  // 1. Canonical ```handoff-brief fenced block (last match wins)
+  for (let i = fencedBlocks.length - 1; i >= 0; i -= 1) {
+    const block = fencedBlocks[i]!;
+    if (/^handoff-brief$/i.test(block.info)) {
+      return parseAndValidateHandoffBriefJson(block.body);
+    }
+  }
+
+  // 2. Explicit Markdown heading/label `## handoff-brief` followed by a ```json or ``` code block
+  for (let i = fencedBlocks.length - 1; i >= 0; i -= 1) {
+    const block = fencedBlocks[i]!;
+    if (block.precededByBriefHeading && /^(?:jsonc?)?$/i.test(block.info)) {
+      const result = parseAndValidateHandoffBriefJson(block.body);
+      writeHandoffLog("info", LOG_PREFIX, "[FIX] Extracted handoff-brief from heading-prefixed JSON fence", {
+        resultKind: result.kind,
+      });
+      return result;
+    }
+  }
+
+  // 3. Fallback: ```json fence carrying the unmistakable handoff-brief object signature
+  for (let i = fencedBlocks.length - 1; i >= 0; i -= 1) {
+    const block = fencedBlocks[i]!;
+    if (!/^jsonc?$/i.test(block.info)) continue;
+    let parsedCandidate: unknown;
+    try {
+      parsedCandidate = JSON.parse(block.body);
+    } catch {
+      continue;
+    }
+    if (!hasHandoffBriefSignature(parsedCandidate)) {
+      continue;
+    }
+    const result = parseAndValidateHandoffBriefJson(block.body);
+    writeHandoffLog("info", LOG_PREFIX, "[FIX] Extracted handoff-brief from signature-matched JSON fence", {
+      resultKind: result.kind,
+    });
+    return result;
+  }
+
+  return { kind: "none" };
 }
 
 function extractVisibleTextAndAttachments(
@@ -1835,10 +1963,11 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
 
   const cancelDraft = async (input: DraftLocatorInput): Promise<{ cancelled: boolean }> => {
     let changes = 0;
-    if (input.draftId) {
+    const targetDraftId = input.draftId ?? input.id;
+    if (targetDraftId) {
       changes = sqlite
         .prepare("DELETE FROM aifh_thread_drafts WHERE id = ?")
-        .run(input.draftId).changes;
+        .run(targetDraftId).changes;
     } else if (input.threadId) {
       changes = sqlite
         .prepare("DELETE FROM aifh_thread_drafts WHERE thread_id = ?")
@@ -1854,6 +1983,12 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
           "DELETE FROM aifh_thread_drafts WHERE project_id = ? AND environment_id = ? AND status = 'draft'",
         )
         .run(input.projectId, input.environmentId).changes;
+    } else if (input.projectId) {
+      changes = sqlite
+        .prepare(
+          "DELETE FROM aifh_thread_drafts WHERE project_id = ? AND status = 'draft'",
+        )
+        .run(input.projectId).changes;
     }
     return { cancelled: changes > 0 };
   };
@@ -2552,8 +2687,12 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       return view(threadId);
     }
 
-    // If the bridge still holds a synthetic draft environment ID (`env:...`), try to heal it from BB.
-    if (isSyntheticEnvironmentId(row.bb_environment_id)) {
+    const syncPreTaskEnvironmentFromLiveThread = async (
+      currentRow: BridgeStateRow,
+    ): Promise<BridgeStateRow> => {
+      if (getActiveIntake(currentRow)?.taskId) {
+        return currentRow;
+      }
       try {
         const liveThread = await sdk.threads.get({ threadId });
         const realEnvId = liveThread?.environmentId?.trim();
@@ -2565,15 +2704,28 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
             if (env?.path) envPath = env.path;
             if (env?.hostId) envHostId = env.hostId;
           }
-          syncEnvironmentId(threadId, realEnvId, {
-            rootPath: !getActiveIntake(row)?.taskId ? envPath : null,
-            hostId: !getActiveIntake(row)?.taskId ? envHostId : null,
-          });
-          row = getBridgeStateRow(sqlite, threadId) ?? row;
+          if (
+            isSyntheticEnvironmentId(currentRow.bb_environment_id) ||
+            realEnvId !== currentRow.bb_environment_id ||
+            (envPath !== null && envPath !== currentRow.root_path) ||
+            (envHostId !== null && envHostId !== currentRow.host_id)
+          ) {
+            syncEnvironmentId(threadId, realEnvId, {
+              rootPath: envPath,
+              hostId: envHostId,
+            });
+            return getBridgeStateRow(sqlite, threadId) ?? currentRow;
+          }
         }
       } catch {
         // Non-fatal: `BbRuntimeAdapter` also self-heals on stage execution.
       }
+      return currentRow;
+    };
+
+    // Heal synthetic draft environment ID (`env:...`) or pre-task environment switches from BB.
+    if (!getActiveIntake(row)?.taskId) {
+      row = await syncPreTaskEnvironmentFromLiveThread(row);
     }
 
     // If an intake already created a task, no further parent-thread intake parsing is needed
@@ -2720,13 +2872,21 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
 
     const grillingTurns = new Set<string>(parseTurnIdList(row.grilling_turn_ids_json));
     let turnHasQuestion = row.grilling_turn_has_question === 1;
-    let turnHadInvalidBrief = false;
+    let turnHadInvalidBrief = row.grilling_stall_kind === "invalid_brief_json";
+    const openQuestionInteractionIds = new Set<string>();
+    const acceptedRequestIds = new Set<string>();
+    for (const ev of events) {
+      if (ev.type === "turn/input/accepted" && ev.seq <= processedSeq) {
+        acceptedRequestIds.add(ev.data.clientRequestId);
+      }
+    }
 
     for (const ev of events) {
       if (ev.seq <= processedSeq) continue;
       processedSeq = ev.seq;
 
       if (ev.type === "turn/input/accepted") {
+        acceptedRequestIds.add(ev.data.clientRequestId);
         const rootReq = resolveUserRootRequest(ev.data.clientRequestId);
         if (!rootReq) {
           if (
@@ -2735,10 +2895,12 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
             resolveGrillingContinuationRequest(ev.data.clientRequestId)
           ) {
             grillingTurns.add(ev.scope.turnId);
+            openQuestionInteractionIds.clear();
             turnHasQuestion = false;
             turnHadInvalidBrief = false;
             updateBridgeState(threadId, {
               cursorSeq: ev.seq,
+              grillingRequestId: ev.data.clientRequestId,
               grillingTurnIds: [...grillingTurns],
               grillingTurnHasQuestion: false,
               grillingStallKind: null,
@@ -2770,10 +2932,12 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         if (row.state === "grilling") {
           if (ev.scope.kind === "turn") {
             grillingTurns.add(ev.scope.turnId);
+            openQuestionInteractionIds.clear();
             turnHasQuestion = false;
             turnHadInvalidBrief = false;
             updateBridgeState(threadId, {
               cursorSeq: ev.seq,
+              grillingRequestId: ev.data.clientRequestId,
               grillingTurnIds: [...grillingTurns],
               grillingTurnHasQuestion: false,
               grillingStallKind: null,
@@ -2825,6 +2989,9 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
 
         if (classification.kind === "adopt") {
           try {
+            if (!getActiveIntake(row)?.taskId) {
+              row = await syncPreTaskEnvironmentFromLiveThread(row);
+            }
             ensureProjectBinding({
               bbProjectId: row.bb_project_id,
               bbEnvironmentId: row.bb_environment_id,
@@ -2926,6 +3093,9 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
 
         // Ordinary request: explore === false -> direct task + start_ai -> planning
         if (row.explore === 0) {
+          if (!getActiveIntake(row)?.taskId) {
+            row = await syncPreTaskEnvironmentFromLiveThread(row);
+          }
           const intakeId = `intake_${randomUUID()}`;
           await createAndTransitionTask({
             row,
@@ -3018,6 +3188,9 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
             }
             const originalReq = row.root_request_text ?? briefResult.brief.goal;
             const description = `${originalReq}\n\nExplore Brief:\n${JSON.stringify(briefResult.brief, null, 2)}`;
+            if (!getActiveIntake(row)?.taskId) {
+              row = await syncPreTaskEnvironmentFromLiveThread(row);
+            }
             await createAndTransitionTask({
               row,
               intakeId: intake.id,
@@ -3070,7 +3243,12 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
             (origin?.kind === "plugin" &&
               (origin.pluginId === "ask-user-question" || origin.rendererId === "ask-user-question"));
           if (isQuestionInteraction) {
+            const interactionId =
+              "id" in payload && typeof payload.id === "string" && payload.id.trim().length > 0
+                ? payload.id
+                : "default";
             if (payload.status === "pending" || payload.status === "resolving") {
+              openQuestionInteractionIds.add(interactionId);
               turnHasQuestion = true;
               updateBridgeState(threadId, {
                 cursorSeq: ev.seq,
@@ -3082,12 +3260,89 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
               deps.invalidateThread?.(threadId);
               continue;
             }
-            if (payload.status === "resolved") {
-              turnHasQuestion = true;
+            if (typeof payload.status === "string") {
+              openQuestionInteractionIds.delete(interactionId);
+              const stillOpen = openQuestionInteractionIds.size > 0;
+              turnHasQuestion = stillOpen;
+              writeHandoffLog(
+                "debug",
+                LOG_PREFIX,
+                "[FIX] Question interaction settled during pre-task explore",
+                {
+                  threadId,
+                  interactionId,
+                  status: payload.status,
+                  stillOpen,
+                  seq: ev.seq,
+                },
+              );
+              const nonAnswerTerminalStatuses = new Set([
+                "cancelled",
+                "dismissed",
+                "rejected",
+                "expired",
+              ]);
+              if (
+                !stillOpen &&
+                !turnHadInvalidBrief &&
+                nonAnswerTerminalStatuses.has(payload.status)
+              ) {
+                const hasUnacceptedFollowUpInBatch = events.some(
+                  (later) =>
+                    later.type === "client/turn/requested" &&
+                    !acceptedRequestIds.has(later.data.requestId) &&
+                    (resolveUserRootRequest(later.data.requestId) !== null ||
+                      resolveGrillingContinuationRequest(later.data.requestId) !== null),
+                );
+                let hasActiveGrillingTurn = false;
+                if (!hasUnacceptedFollowUpInBatch && grillingTurns.size > 0) {
+                  const historyEvents = await getParentThreadTurnEvents(
+                    threadId,
+                    row.activation_since_seq,
+                  ).catch(() => events);
+                  const endedTurns = new Set<string>();
+                  let latestAcceptedTurn: string | null = null;
+                  for (const h of historyEvents) {
+                    if (h.seq > ev.seq) break;
+                    if (h.type === "turn/input/accepted" && h.scope.kind === "turn") {
+                      latestAcceptedTurn = h.scope.turnId;
+                    } else if (h.type === "turn/started" && h.scope.kind === "turn") {
+                      latestAcceptedTurn = h.scope.turnId;
+                    } else if (h.type === "turn/completed" && h.scope.kind === "turn") {
+                      endedTurns.add(h.scope.turnId);
+                    } else if (h.type === "system/thread/interrupted" && latestAcceptedTurn) {
+                      endedTurns.add(latestAcceptedTurn);
+                    }
+                  }
+                  hasActiveGrillingTurn = [...grillingTurns].some((tid) => !endedTurns.has(tid));
+                }
+                if (!hasUnacceptedFollowUpInBatch && !hasActiveGrillingTurn) {
+                  const [liveThread, queued] = await Promise.all([
+                    sdk.threads.get({ threadId }).catch(() => null),
+                    sdk.threads.queuedMessages.list({ threadId }).catch(() => []),
+                  ]);
+                  const threadSettled = liveThread ? isThreadSettledStatus(liveThread) : false;
+                  const hasLiveQueuedFollowUp = queued.some(
+                    (q) => isLiveQueuedRow(q) && q.payload.kind !== "retry",
+                  );
+                  if (threadSettled && !hasLiveQueuedFollowUp) {
+                    updateBridgeState(threadId, {
+                      cursorSeq: ev.seq,
+                      grillingTurnHasQuestion: false,
+                      grillingStallKind: "missing_brief_or_question",
+                      errorText:
+                        "Интервью завершилось без вопроса владельцу и без итогового блока handoff-brief.",
+                    });
+                    row = getBridgeStateRow(sqlite, threadId)!;
+                    deps.invalidateThread?.(threadId);
+                    continue;
+                  }
+                }
+              }
               updateBridgeState(threadId, {
                 cursorSeq: ev.seq,
-                grillingStallKind: null,
-                errorText: null,
+                grillingTurnHasQuestion: stillOpen,
+                ...(turnHadInvalidBrief ? {} : { grillingStallKind: null, errorText: null }),
               });
               row = getBridgeStateRow(sqlite, threadId)!;
               deps.invalidateThread?.(threadId);
@@ -3097,15 +3352,34 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         } else if (ev.type === "turn/completed") {
           if (ev.data.status === "completed") {
             if (!turnHasQuestion && !turnHadInvalidBrief) {
-              updateBridgeState(threadId, {
-                cursorSeq: ev.seq,
-                grillingStallKind: "missing_brief_or_question",
-                errorText:
-                  "Интервью завершилось без вопроса владельцу и без итогового блока handoff-brief.",
-              });
-              row = getBridgeStateRow(sqlite, threadId)!;
-              deps.invalidateThread?.(threadId);
-              continue;
+              const hasUnacceptedFollowUpInBatch = events.some(
+                (later) =>
+                  later.type === "client/turn/requested" &&
+                  !acceptedRequestIds.has(later.data.requestId) &&
+                  (resolveUserRootRequest(later.data.requestId) !== null ||
+                    resolveGrillingContinuationRequest(later.data.requestId) !== null),
+              );
+              let hasLiveQueuedFollowUp = false;
+              if (!hasUnacceptedFollowUpInBatch) {
+                const queued = await sdk.threads.queuedMessages
+                  .list({ threadId })
+                  .catch(() => []);
+                hasLiveQueuedFollowUp = queued.some(
+                  (q) => isLiveQueuedRow(q) && q.payload.kind !== "retry",
+                );
+              }
+              if (!hasUnacceptedFollowUpInBatch && !hasLiveQueuedFollowUp) {
+                updateBridgeState(threadId, {
+                  cursorSeq: ev.seq,
+                  grillingTurnHasQuestion: false,
+                  grillingStallKind: "missing_brief_or_question",
+                  errorText:
+                    "Интервью завершилось без вопроса владельцу и без итогового блока handoff-brief.",
+                });
+                row = getBridgeStateRow(sqlite, threadId)!;
+                deps.invalidateThread?.(threadId);
+                continue;
+              }
             }
           } else {
             // Check if a retry is already queued before flagging error
@@ -3189,8 +3463,9 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     if (!row) return false;
     const nextRootPath = options?.rootPath?.trim() || row.root_path;
     const nextHostId = options?.hostId?.trim() || row.host_id;
+    const activeIntakeForSync = getActiveIntake(row);
     const hasLiveTaskBinding =
-      Boolean(row.active_intake_id) &&
+      Boolean(activeIntakeForSync?.taskId) &&
       ["active", "grilling", "stopping"].includes(row.state);
     if (hasLiveTaskBinding) {
       const providedCheckout = Boolean(options?.hostId?.trim() && options?.rootPath?.trim());

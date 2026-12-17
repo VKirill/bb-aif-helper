@@ -137,16 +137,71 @@ async function restore(top: string, s: Saved) {
  * index and refuses a patch that does not fit before writing anything; if writing then fails (a locked or read-only
  * file), the files it already touched are put back, so the workspace stays as it was and a retry is a normal one.
  */
+const caseFoldPath = (p: string) =>
+  process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p;
+
+async function resolveCanonicalPath(target: string): Promise<string> {
+  const resolved = path.resolve(target);
+  const direct = await realpath(resolved).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (direct) return direct;
+  const suffix: string[] = [path.basename(resolved)];
+  let parent = path.dirname(resolved);
+  while (true) {
+    const canonicalParent = await realpath(parent).catch((err: NodeJS.ErrnoException) => {
+      if (err?.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (canonicalParent) {
+      return path.join(canonicalParent, ...suffix);
+    }
+    const nextParent = path.dirname(parent);
+    if (nextParent === parent) {
+      return resolved;
+    }
+    suffix.unshift(path.basename(parent));
+    parent = nextParent;
+  }
+}
+
 export async function bringBack(input: { root: string; copy: string }) {
   const copy = path.resolve(input.copy);
-  const inside = path.relative(worktreesRoot(), copy);
-  if (!inside || inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside)) throw new Error(`${copy} не копия AI Factory`);
+  const canonicalWorktreesRoot = await resolveCanonicalPath(worktreesRoot());
+  const canonicalCopy = await resolveCanonicalPath(copy);
+  const foldedWorktreesRoot = caseFoldPath(canonicalWorktreesRoot);
+  const inside = path.relative(foldedWorktreesRoot, caseFoldPath(canonicalCopy));
+  if (!inside || inside === '.' || inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside)) {
+    throw new Error(`${copy} не копия AI Factory`);
+  }
   const mine = await repo(input.root);
   // The worker may have renamed its own section: git still works from the nearest folder of the copy that exists.
-  let probe = copy;
-  while (!(await exists(probe)) && path.relative(worktreesRoot(), path.dirname(probe)).split(path.sep).length >= 2) probe = path.dirname(probe);
+  let probe = canonicalCopy;
+  while (
+    !(await exists(probe)) &&
+    path.relative(foldedWorktreesRoot, caseFoldPath(path.dirname(probe))).split(path.sep).length >= 2
+  ) {
+    probe = path.dirname(probe);
+  }
   const theirs = await repo(probe);
-  const common = async (dir: string) => path.resolve(line(await git(dir, ['rev-parse', '--path-format=absolute', '--git-common-dir'])));
+  const [canonicalMineTop, canonicalTheirsTop] = await Promise.all([
+    resolveCanonicalPath(mine.top),
+    resolveCanonicalPath(theirs.top),
+  ]);
+  const theirsInside = path.relative(foldedWorktreesRoot, caseFoldPath(canonicalTheirsTop));
+  if (
+    caseFoldPath(canonicalTheirsTop) === caseFoldPath(canonicalMineTop) ||
+    !theirsInside ||
+    theirsInside === '.' ||
+    theirsInside === '..' ||
+    theirsInside.startsWith('..' + path.sep) ||
+    path.isAbsolute(theirsInside)
+  ) {
+    throw new Error(`${copy} не копия AI Factory`);
+  }
+  const common = async (dir: string) =>
+    caseFoldPath(await resolveCanonicalPath(line(await git(dir, ['rev-parse', '--path-format=absolute', '--git-common-dir']))));
   if (await common(mine.top) !== await common(theirs.top)) throw new Error(`${copy} — копия другого репозитория`);
   // The copy's own git folder (one per worktree) remembers the tree that was brought back last, or the coordinator's
   // work the copy was seeded with: only the worker's own changes come back.

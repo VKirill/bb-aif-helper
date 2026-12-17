@@ -1,6 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { randomUUID } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExperimentalHostRpcHandlers } from "@get-bb/plugin-sdk";
 import {
   assertCurrentBranch,
@@ -22,7 +33,7 @@ import {
   workingTreeClean,
 } from "../shared/gitIsolation.js";
 import { getProjectConfig } from "../shared/projectConfig.js";
-import { getCanonicalPlanPath, syncPlanTextToCanonicalFile } from "../shared/planFile.js";
+import { getCanonicalPlanPath } from "../shared/planFile.js";
 import { writeHandoffLog } from "./log-sink.js";
 import type {
   DirtyFileEntry,
@@ -164,6 +175,85 @@ function resolveContainedPath(projectRoot: string, targetPath: string): string |
   }
 
   return isStrictlyInsideRoot(realRoot, realTarget) ? realTarget : null;
+}
+
+function assertNoSymlinkSegmentsUnderRealRoot(
+  realRoot: string,
+  relPath: string,
+  rawCanonical: string,
+): void {
+  const parts = relPath.split(/[\\/]+/);
+  let cur = realRoot;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (!part || part === "." || part === "..") {
+      throw new Error(`Invalid plan path segment in: ${rawCanonical}`);
+    }
+    cur = resolve(cur, part);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`Plan path must not traverse symbolic links: ${rawCanonical}`);
+    }
+    const isLast = i === parts.length - 1;
+    if (!isLast && !st.isDirectory()) {
+      throw new Error(`Plan path ancestor is not a directory: ${rawCanonical}`);
+    }
+    if (isLast && st.isDirectory()) {
+      throw new Error(`Plan path points to a directory: ${rawCanonical}`);
+    }
+  }
+}
+
+function resolveContainedCanonicalPlanTarget(input: {
+  projectRoot: string;
+  isFix: boolean;
+  planPath?: string | null;
+}): { canonicalPath: string; realRoot: string; relFromRoot: string; realTargetPath: string } {
+  assertAbsoluteProjectRoot(input.projectRoot);
+  if (input.planPath?.includes("\0")) {
+    throw new Error("Plan path must not contain NUL bytes");
+  }
+  const realRoot = realpathSync(input.projectRoot);
+  if (!statSync(realRoot).isDirectory()) {
+    throw new Error(`projectRoot must be an existing directory: ${input.projectRoot}`);
+  }
+
+  const resolvedInputRoot = resolve(input.projectRoot);
+  const canonicalPath = getCanonicalPlanPath({
+    projectRoot: input.projectRoot,
+    isFix: input.isFix,
+    planPath: input.planPath ?? undefined,
+  });
+  if (canonicalPath.includes("\0")) {
+    throw new Error("Plan path must not contain NUL bytes");
+  }
+
+  const relFromRoot = relative(resolvedInputRoot, canonicalPath);
+  if (
+    !relFromRoot ||
+    relFromRoot === "." ||
+    relFromRoot === ".." ||
+    relFromRoot.startsWith(`..${sep}`) ||
+    isAbsolute(relFromRoot)
+  ) {
+    throw new Error(`Plan path escapes projectRoot: ${canonicalPath}`);
+  }
+
+  const realTargetPath = resolve(realRoot, relFromRoot);
+  if (!isStrictlyInsideRoot(realRoot, realTargetPath)) {
+    throw new Error(`Plan path escapes projectRoot: ${canonicalPath}`);
+  }
+
+  assertNoSymlinkSegmentsUnderRealRoot(realRoot, relFromRoot, canonicalPath);
+  return { canonicalPath, realRoot, relFromRoot, realTargetPath };
 }
 
 function toHwaError(err: unknown): HwaError {
@@ -376,23 +466,29 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
 
   hwaGetCanonicalPlanPath: (input) =>
     runGuarded("hwaGetCanonicalPlanPath", () => {
-      assertAbsoluteProjectRoot(input.projectRoot);
-      return getCanonicalPlanPath({
-        projectRoot: input.projectRoot,
-        isFix: input.isFix,
-        planPath: input.planPath ?? undefined,
-      });
+      return resolveContainedCanonicalPlanTarget(input).canonicalPath;
     }),
 
   hwaSyncPlanText: (input) =>
     runGuarded("hwaSyncPlanText", () => {
-      assertAbsoluteProjectRoot(input.projectRoot);
-      return syncPlanTextToCanonicalFile({
-        projectRoot: input.projectRoot,
-        isFix: input.isFix,
-        planPath: input.planPath ?? undefined,
-        planText: input.planText,
-      });
+      const { canonicalPath, realRoot, relFromRoot, realTargetPath } =
+        resolveContainedCanonicalPlanTarget(input);
+      mkdirSync(dirname(realTargetPath), { recursive: true });
+      assertNoSymlinkSegmentsUnderRealRoot(realRoot, relFromRoot, canonicalPath);
+      const normalized = (input.planText ?? "").trimEnd();
+      const tmp = `${realTargetPath}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        writeFileSync(tmp, `${normalized}\n`, { encoding: "utf8", flag: "wx" });
+        renameSync(tmp, realTargetPath);
+      } catch (err) {
+        try {
+          unlinkSync(tmp);
+        } catch {
+          // Best-effort temp file cleanup
+        }
+        throw err;
+      }
+      return canonicalPath;
     }),
 
   hwaFileExists: (input) =>
