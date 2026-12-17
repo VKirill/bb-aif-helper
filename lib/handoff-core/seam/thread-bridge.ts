@@ -1,3 +1,4 @@
+import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
@@ -2538,77 +2539,83 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       return markCheckoutBusy(created.id);
     }
 
-    if (input.route === "adopt" && input.planPath) {
-      setTaskFields(created.id, {
-        planPath: input.planPath,
-        ...(input.planContent !== undefined ? { plan: input.planContent } : {}),
-        ...(input.branchName && !input.isFix ? { branchName: input.branchName } : {}),
-      });
-    }
-
-    const freshTask = findTaskById(created.id)!;
+    let freshTask: ReturnType<typeof findTaskById>;
     const event = input.route === "adopt" ? "accept_existing_plan" : "start_ai";
-    const resolution = resolveTaskAction(
-      {
-        status: freshTask.status,
-        autoMode: freshTask.autoMode,
-        executionOwner: freshTask.executionOwner,
-        assignees: freshTask.assignees,
-        blockedFromStatus: freshTask.blockedFromStatus,
-        skipReview: freshTask.skipReview,
-        runPostVerify: freshTask.runPostVerify,
-      },
-      event,
-      { participantsModeEnabled: false, actor },
-    );
-    if (!resolution.ok) {
-      throw new Error(`Переход задачи "${event}" отклонён: ${resolution.error}`);
-    }
-
-    const transition = applyTaskAction({
-      taskId: created.id,
-      event,
-      expectedStatus: "backlog",
-      participantsModeEnabled: false,
-      actor,
-    });
-    if (!transition.ok) {
-      throw new Error(`Не удалось применить переход "${event}": ${transition.message}`);
-    }
-
-    if (input.route === "adopt" && input.verifyOnly) {
-      // Completed plans launched with "Проверить в Handoff" jump straight to `verify`
-      // regardless of checkbox format, autoMode, or useSubagents.
-      setTaskFields(created.id, {
-        implementationLog:
-          "Skipped implementation: launched existing completed plan directly for Handoff verification & review.",
-      });
-      const toVerify = transitionTaskStatus({
-        taskId: created.id,
-        expectedStatus: "plan_ready",
-        status: "verify",
-        actor,
-        action: "task.verify_only_launch",
-      });
-      if (!toVerify.ok) {
-        throw new Error(`Не удалось перевести задачу на верификацию: ${toVerify.message}`);
+    try {
+      if (input.route === "adopt" && input.planPath) {
+        setTaskFields(created.id, {
+          planPath: input.planPath,
+          ...(input.planContent !== undefined ? { plan: input.planContent } : {}),
+          ...(input.branchName && !input.isFix ? { branchName: input.branchName } : {}),
+        });
       }
-    }
 
-    const nowIso = new Date(nowFn()).toISOString();
-    upsertThreadIntake(sqlite, {
-      id: input.intakeId,
-      parentThreadId: input.row.parent_thread_id,
-      activation: input.row.activation,
-      rootRequestId: input.rootRequestId,
-      taskId: created.id,
-      route: input.route,
-      state: "task_created",
-      cursorSeq: input.seq,
-      briefJson: input.brief ? JSON.stringify(input.brief) : null,
-      errorText: null,
-      now: nowIso,
-    });
+      freshTask = findTaskById(created.id)!;
+      const resolution = resolveTaskAction(
+        {
+          status: freshTask.status,
+          autoMode: freshTask.autoMode,
+          executionOwner: freshTask.executionOwner,
+          assignees: freshTask.assignees,
+          blockedFromStatus: freshTask.blockedFromStatus,
+          skipReview: freshTask.skipReview,
+          runPostVerify: freshTask.runPostVerify,
+        },
+        event,
+        { participantsModeEnabled: false, actor },
+      );
+      if (!resolution.ok) {
+        throw new Error(`Переход задачи "${event}" отклонён: ${resolution.error}`);
+      }
+
+      const transition = applyTaskAction({
+        taskId: created.id,
+        event,
+        expectedStatus: "backlog",
+        participantsModeEnabled: false,
+        actor,
+      });
+      if (!transition.ok) {
+        throw new Error(`Не удалось применить переход "${event}": ${transition.message}`);
+      }
+
+      if (input.route === "adopt" && input.verifyOnly) {
+        // Completed plans launched with "Проверить в Handoff" jump straight to `verify`
+        // regardless of checkbox format, autoMode, or useSubagents.
+        setTaskFields(created.id, {
+          implementationLog:
+            "Skipped implementation: launched existing completed plan directly for Handoff verification & review.",
+        });
+        const toVerify = transitionTaskStatus({
+          taskId: created.id,
+          expectedStatus: "plan_ready",
+          status: "verify",
+          actor,
+          action: "task.verify_only_launch",
+        });
+        if (!toVerify.ok) {
+          throw new Error(`Не удалось перевести задачу на верификацию: ${toVerify.message}`);
+        }
+      }
+
+      const nowIso = new Date(nowFn()).toISOString();
+      upsertThreadIntake(sqlite, {
+        id: input.intakeId,
+        parentThreadId: input.row.parent_thread_id,
+        activation: input.row.activation,
+        rootRequestId: input.rootRequestId,
+        taskId: created.id,
+        route: input.route,
+        state: "task_created",
+        cursorSeq: input.seq,
+        briefJson: input.brief ? JSON.stringify(input.brief) : null,
+        errorText: null,
+        now: nowIso,
+      });
+    } catch (err) {
+      deleteTask(created.id);
+      throw err;
+    }
 
     updateBridgeState(input.row.parent_thread_id, {
       state: "active",
@@ -2763,7 +2770,10 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     return view(input.threadId);
   };
 
-  const advanceSeriesPlan = async (input: LaunchFromPlanInput): Promise<HandoffThreadBridgeView> => {
+  const runOutsideTaskAttempt = AsyncResource.bind(<T>(fn: () => T): T => fn());
+
+  const advanceSeriesPlan = async (input: LaunchFromPlanInput): Promise<HandoffThreadBridgeView> =>
+    runOutsideTaskAttempt(async () => {
     const existing = getBridgeStateRow(sqlite, input.threadId);
     if (
       !existing ||
@@ -2809,7 +2819,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     });
 
     return view(input.threadId);
-  };
+  });
 
   const ensureIntake = async (threadId: string): Promise<HandoffThreadBridgeView> => {
     let row = getBridgeStateRow(sqlite, threadId);

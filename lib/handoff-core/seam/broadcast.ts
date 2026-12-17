@@ -1,7 +1,9 @@
+import { AsyncResource } from "node:async_hooks";
 import type { TaskNotificationInfo } from "../agent/notifier.js";
 import { logger } from "../shared/logger.js";
 
 const log = logger("broadcast");
+const runInRootAsyncContext = AsyncResource.bind(<T>(fn: () => T): T => fn());
 
 export type HandoffBroadcastEvent =
   | {
@@ -42,9 +44,10 @@ export function setHandoffBroadcastHandler(handler: HandoffBroadcastHandler | nu
  * Best-effort broadcast emission used by `agent/notifier.ts`.
  */
 export async function emitHandoffBroadcast(event: HandoffBroadcastEvent): Promise<boolean> {
-  if (!activeHandler) return false;
+  const handler = activeHandler;
+  if (!handler) return false;
   try {
-    const result = await activeHandler(event);
+    const result = await runInRootAsyncContext(() => handler(event));
     return result !== false;
   } catch (error) {
     log.warn(

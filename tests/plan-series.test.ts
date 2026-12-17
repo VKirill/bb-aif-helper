@@ -14,7 +14,8 @@ import { handoffRunViewSchema, type HandoffRunView, type Snapshot } from '../mod
 import { parsePlanPartDescriptor, resolvePlanSeries, type PlanSeriesCandidate } from '../plan-series.ts';
 import { getPlanSeriesQueue } from '../handoff-server-bridge.ts';
 import { workflowActions } from '../workflow.ts';
-import { createProject, createTask, findTaskById, handoffTaskExecution, setTaskFields, transitionTaskStatus } from '../lib/handoff-core/data/index.ts';
+import { createProject, createTask, findTaskById, handoffTaskExecution, setTaskFields, transitionTaskStatus, withTaskAttempt } from '../lib/handoff-core/data/index.ts';
+import { notifyTaskBroadcast } from '../lib/handoff-core/agent/notifier.ts';
 import type { TaskStatus } from '../lib/handoff-core/shared/types.ts';
 import { createRuntimeCall, getRuntimeCallById, updateRuntimeCall } from '../lib/handoff-core/seam/call-journal.ts';
 import { bindProject, initHandoffCoreDb } from '../lib/handoff-core/seam/bindings.ts';
@@ -507,19 +508,24 @@ test('server handoffLaunchPlan locks queued parts, auto-advances Part 2 -> Part 
     });
     assert.equal(otherStatus.planActiveElsewhere?.threadId, handoffThreadId);
 
-    // Simulate Part 2 finishing with auto-commit (`committed`) and reaching `done`, then trigger task completion event
+    // Simulate Part 2 finishing with auto-commit (`committed`) INSIDE coordinator `withTaskAttempt` AsyncLocalStorage!
     forceTaskState(launched.taskId, {
       status: 'done',
       executionOwner: 'human',
       autoQueueCommitStatus: 'committed',
     });
-    const view1Done = await h.rpc('handoffStatus', { threadId: handoffThreadId });
-    await h.rpc('handoffTaskEvent', {
-      threadId: handoffThreadId,
-      taskId: launched.taskId,
-      revision: view1Done.revision,
-      event: 'approve_done',
-    });
+    setTaskFields(launched.taskId, { stageAttemptId: 'attempt_part2_live' });
+    await withTaskAttempt(
+      {
+        taskId: launched.taskId,
+        attemptId: 'attempt_part2_live',
+        coordinatorId: 'coord_live',
+        ownershipRevision: findTaskById(launched.taskId)?.ownershipRevision ?? 0,
+      },
+      async () => {
+        await notifyTaskBroadcast(launched.taskId, 'task:moved', { toStatus: 'done' });
+      },
+    );
 
     await waitUntil(async () => {
       const next = await h.rpc('handoffStatus', { threadId: handoffThreadId });
