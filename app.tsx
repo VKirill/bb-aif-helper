@@ -718,15 +718,16 @@ function LaunchMenu({ triggerRef, currentDisabled, newThreadDisabled, onPick, on
   const responsiveRoot = useResponsiveRoot(true, (next) => {
     if (!next) onClose();
   });
+  const descBaseId = useId();
   const portalProps = usePortalScopeProps();
   const menuRef = useRef<HTMLDivElement>(null);
   const rect = triggerRef.current?.getBoundingClientRect();
-  const MENU_WIDTH = 240;
-  const MENU_HEIGHT = 152;
+  const MENU_WIDTH = 264;
+  const MENU_HEIGHT = 176;
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
   // Suggestion chips sit above the composer at the bottom of the screen: flip above the trigger when space below is tight.
-  const openAbove = rect ? vh - rect.bottom < 140 : false;
+  const openAbove = rect ? vh - rect.bottom < MENU_HEIGHT + 12 : false;
   let top = rect ? (openAbove ? rect.top - MENU_HEIGHT - 4 : rect.bottom + 4) : 8;
   if (top < 8) top = 8;
   const maxTop = Math.max(8, vh - MENU_HEIGHT - 8);
@@ -778,20 +779,42 @@ function LaunchMenu({ triggerRef, currentDisabled, newThreadDisabled, onPick, on
   };
   const renderMenuItems = (compact: boolean) => {
     const itemClassName = cn(
-      'flex w-full items-center gap-2 rounded-md text-left text-foreground hover:bg-state-hover disabled:cursor-default disabled:opacity-50',
-      compact ? 'px-3 py-2.5 text-sm' : 'px-2 py-1.5 text-xs',
+      'flex w-full items-start gap-2.5 rounded-md text-left text-foreground hover:bg-state-hover disabled:cursor-default disabled:opacity-50',
+      compact ? 'min-h-11 px-3 py-2.5' : 'px-2.5 py-1.5',
     );
+    const titleClassName = cn('font-medium leading-tight', compact ? 'text-sm' : 'text-xs');
+    const descClassName = 'text-[11px] leading-snug text-muted-foreground';
+    const currentDescId = `${descBaseId}-current`;
+    const newDescId = `${descBaseId}-new`;
+    const splitDescId = `${descBaseId}-split`;
     return (
       <>
-        <button type="button" role="menuitem" disabled={currentDisabled} onClick={() => onPick('current')} className={itemClassName}>
-          <Icon name="Play" className="size-3.5 shrink-0" aria-hidden="true" />В этом чате
+        <button type="button" role="menuitem" aria-label="В этом чате" aria-describedby={currentDescId}
+          disabled={currentDisabled} onClick={() => onPick('current')} className={itemClassName}>
+          <Icon name="Play" className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+          <span className="flex min-w-0 flex-col gap-0.5">
+            <span className={titleClassName}>В этом чате</span>
+            <span id={currentDescId} className={descClassName}>Продолжит текущий разговор</span>
+          </span>
         </button>
-        <button type="button" role="menuitem" disabled={newThreadDisabled} onClick={() => onPick('new-thread')} className={itemClassName}>
-          <Icon name="ExternalLink" className="size-3.5 shrink-0" aria-hidden="true" />В новом чате
+        <button type="button" role="menuitem" aria-label="В новом чате" aria-describedby={newDescId}
+          disabled={newThreadDisabled} onClick={() => onPick('new-thread')} className={itemClassName}>
+          <Icon name="ExternalLink" className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+          <span className="flex min-w-0 flex-col gap-0.5">
+            <span className={titleClassName}>В новом чате</span>
+            <span id={newDescId} className={descClassName}>{compact ? 'Чистый чат в этом же разделе' : 'Заменит текущий экран'}</span>
+          </span>
         </button>
-        <button type="button" role="menuitem" disabled={newThreadDisabled} onClick={() => onPick('new-thread-split')} className={itemClassName}>
-          <Icon name="Workflow" className="size-3.5 shrink-0" aria-hidden="true" />В новом чате рядом
-        </button>
+        {!compact && (
+          <button type="button" role="menuitem" aria-label="В новом чате рядом" aria-describedby={splitDescId}
+            disabled={newThreadDisabled} onClick={() => onPick('new-thread-split')} className={itemClassName}>
+            <Icon name="Workflow" className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+            <span className="flex min-w-0 flex-col gap-0.5">
+              <span className={titleClassName}>В новом чате рядом</span>
+              <span id={splitDescId} className={descClassName}>Откроет второй колонкой</span>
+            </span>
+          </button>
+        )}
       </>
     );
   };
@@ -802,6 +825,7 @@ function LaunchMenu({ triggerRef, currentDisabled, newThreadDisabled, onPick, on
         onOpenChange={responsiveRoot.onOpenChange}
         srLabel="Выбор запуска"
       >
+        <p className="m-0 px-3 pb-1 text-xs font-medium text-muted-foreground">Куда отправить команду</p>
         <div ref={menuRef} role="menu" aria-label="Выбор запуска" className="flex flex-col gap-1 px-3 pb-4 pt-1" onKeyDown={handleMenuKeyDown}>
           {renderMenuItems(true)}
         </div>
@@ -837,9 +861,9 @@ function SplitActionButton({ actionId, variant, hint, mainDisabled, currentDisab
   const pick = useCallback((choice: LaunchTargetChoice) => { setOpen(false); onPick(choice); }, [onPick]);
   return (
     <span className="inline-flex max-w-full items-stretch">
-      <Hint text={hint}>
+      <Hint text={hint} className="items-stretch">
         <Button type={submit ? 'submit' : 'button'} size="sm" variant={variant} disabled={mainDisabled}
-          onClick={submit ? undefined : onMain} className="h-auto min-h-8 max-w-full rounded-r-none whitespace-normal py-1.5 text-left">
+          onClick={submit ? undefined : onMain} className="aif-split-main h-auto min-h-8 max-w-full rounded-r-none whitespace-normal py-1.5 text-left">
           {children}
         </Button>
       </Hint>
@@ -848,7 +872,10 @@ function SplitActionButton({ actionId, variant, hint, mainDisabled, currentDisab
         disabled={newThreadDisabled && currentDisabled}
         onClick={() => setOpen(value => !value)}
         onKeyDown={(event) => { if (event.key === 'ArrowDown' && !open) { event.preventDefault(); setOpen(true); } }}
-        className={variant === 'default' ? 'rounded-l-none border-l border-primary-foreground/25 px-1.5' : '-ml-px rounded-l-none border-l border-border px-1.5'}>
+        className={cn(
+          'aif-split-chevron h-auto min-h-8 rounded-l-none border-l px-1.5',
+          variant === 'default' ? 'border-background/25' : '-ml-px border-border',
+        )}>
         <Icon name="ChevronRight" className={cn('size-3.5 shrink-0 transition-transform duration-150', open ? '-rotate-90' : 'rotate-90')} aria-hidden="true" />
       </Button>
       {open && typeof document !== 'undefined' && (

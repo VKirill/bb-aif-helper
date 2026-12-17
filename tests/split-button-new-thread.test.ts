@@ -375,3 +375,53 @@ test('suggestion split trigger hides for improve-approval and bare topic chips w
     assert.equal(rootOf(second).querySelector('[data-suggestion-menu]'), null);
   } finally { second.lifecycle.unmount(); }
 });
+
+test('desktop menu renders 3 items with subtitles while compact mobile drawer hides side-by-side split option', async () => {
+  const desktopSlot = renderSlot(app.messageDirectives[0], cardProps, { rpc: { status: () => cardData() } });
+  try {
+    await desktopSlot.findByRole('button', { name: 'Выполнить план' });
+    fireEvent.click(rootOf(desktopSlot).querySelector('[data-action-menu="implement"]') as HTMLButtonElement);
+    const desktopMenu = await desktopSlot.findByRole('menu');
+    assert.equal(within(desktopMenu).getAllByRole('menuitem').length, 3);
+    within(desktopMenu).getByText('Продолжит текущий разговор');
+    within(desktopMenu).getByText('Заменит текущий экран');
+    within(desktopMenu).getByText('Откроет второй колонкой');
+  } finally { desktopSlot.lifecycle.unmount(); }
+
+  const prevMatchMedia = window.matchMedia;
+  (window as any).matchMedia = (query: string) => ({
+    matches: query === '(max-width: 767px)',
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  });
+  const calls: any[] = [];
+  const mobileSlot = renderSlot(app.messageDirectives[0], cardProps, { rpc: {
+    status: () => cardData(),
+    run: (input: any) => { calls.push(input); return { sent: true, spawnedThreadId: 'thr_mobile_1', message: 'Запущено' }; },
+  } });
+  try {
+    await mobileSlot.findByRole('button', { name: 'Выполнить план' });
+    fireEvent.click(rootOf(mobileSlot).querySelector('[data-action-menu="implement"]') as HTMLButtonElement);
+    const drawer = document.body.querySelector('[data-persistent-drawer-content]') as HTMLElement;
+    assert.ok(drawer, 'compact viewport must render bottom drawer');
+    within(drawer).getByText('Куда отправить команду');
+    const mobileMenu = within(drawer).getByRole('menu');
+    const items = within(mobileMenu).getAllByRole('menuitem');
+    assert.equal(items.length, 2, 'mobile drawer must show only 2 items without side-by-side split');
+    assert.equal(within(mobileMenu).queryByRole('menuitem', { name: 'В новом чате рядом' }), null);
+    within(mobileMenu).getByText('Чистый чат в этом же разделе');
+    fireEvent.click(within(mobileMenu).getByRole('menuitem', { name: 'В новом чате' }));
+    await waitFor(() => assert.equal(calls.length, 1));
+    assert.equal(calls[0].launchMode, 'new-thread');
+    assert.equal(navCalls(mobileSlot)[0].threadId, 'thr_mobile_1');
+    assert.ok(!navCalls(mobileSlot)[0].options?.split);
+  } finally {
+    mobileSlot.lifecycle.unmount();
+    (window as any).matchMedia = prevMatchMedia;
+  }
+});
