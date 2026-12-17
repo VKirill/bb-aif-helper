@@ -67,7 +67,16 @@ type ProviderInfo = Awaited<ReturnType<PluginBbSdk["providers"]["list"]>>[number
 type ProviderModelsResponse = Awaited<ReturnType<PluginBbSdk["providers"]["models"]>>;
 
 type MockReply =
-  | { type: "ok"; text: string; onTurn?: (ctx: { kind: "spawn" | "send"; promptText: string }) => void }
+  | {
+      type: "ok";
+      text: string;
+      waitBeforeComplete?: Promise<void>;
+      onTurn?: (ctx: { kind: "spawn" | "send"; promptText: string }) => void;
+    }
+  | {
+      type: "hang";
+      onTurn?: (ctx: { kind: "spawn" | "send"; promptText: string }) => void;
+    }
   | { type: "error"; httpStatus?: number; code?: string; message: string };
 
 function makeProvider(id: string): ProviderInfo {
@@ -216,7 +225,7 @@ function setupStageEnv(
   });
   assert.ok(project);
 
-  const pushTurnEvents = (
+  const pushTurnEvents = async (
     threadId: string,
     kind: "spawn" | "send",
     inputBlocks: Array<{ type: string; text?: string; visibility?: string }>,
@@ -234,6 +243,9 @@ function setupStageEnv(
       throw err;
     }
     reply.onTurn?.({ kind, promptText });
+    if (reply.type === "ok" && reply.waitBeforeComplete) {
+      await reply.waitBeforeComplete;
+    }
 
     const existing = childEvents.get(threadId) ?? [];
     const baseSeq = existing.length;
@@ -275,27 +287,31 @@ function setupStageEnv(
         type: "turn/input/accepted",
         data: { clientRequestId: requestId, providerThreadId: "prov_stages_1" },
       },
-      {
-        id: `ev_${threadId}_${baseSeq + 3}`,
-        threadId,
-        seq: baseSeq + 3,
-        createdAt: 10000 + baseSeq + 3,
-        scope: { kind: "turn", turnId },
-        type: "item/completed",
-        data: {
-          providerThreadId: "prov_stages_1",
-          item: { type: "agentMessage", id: `item_${threadId}_${baseSeq + 3}`, text: reply.text },
-        },
-      },
-      {
-        id: `ev_${threadId}_${baseSeq + 4}`,
-        threadId,
-        seq: baseSeq + 4,
-        createdAt: 10000 + baseSeq + 4,
-        scope: { kind: "turn", turnId },
-        type: "turn/completed",
-        data: { status: "completed", providerThreadId: "prov_stages_1" },
-      },
+      ...(reply.type === "ok"
+        ? ([
+            {
+              id: `ev_${threadId}_${baseSeq + 3}`,
+              threadId,
+              seq: baseSeq + 3,
+              createdAt: 10000 + baseSeq + 3,
+              scope: { kind: "turn", turnId },
+              type: "item/completed",
+              data: {
+                providerThreadId: "prov_stages_1",
+                item: { type: "agentMessage", id: `item_${threadId}_${baseSeq + 3}`, text: reply.text },
+              },
+            },
+            {
+              id: `ev_${threadId}_${baseSeq + 4}`,
+              threadId,
+              seq: baseSeq + 4,
+              createdAt: 10000 + baseSeq + 4,
+              scope: { kind: "turn", turnId },
+              type: "turn/completed",
+              data: { status: "completed", providerThreadId: "prov_stages_1" },
+            },
+          ] satisfies ThreadEventRow[])
+        : []),
     ];
     childEvents.set(threadId, [...existing, ...newEvents]);
     return { promptText, agentOnlyText };
@@ -327,7 +343,7 @@ function setupStageEnv(
           text?: string;
           visibility?: string;
         }>;
-        const { promptText, agentOnlyText } = pushTurnEvents(
+        const { promptText, agentOnlyText } = await pushTurnEvents(
           threadId,
           "spawn",
           inputBlocks,
@@ -355,7 +371,7 @@ function setupStageEnv(
           text?: string;
           visibility?: string;
         }>;
-        const { promptText, agentOnlyText } = pushTurnEvents(
+        const { promptText, agentOnlyText } = await pushTurnEvents(
           args.threadId,
           "send",
           inputBlocks,
@@ -1657,4 +1673,266 @@ test("coordinator runs auto-commit and git push before done when UI commitMode i
   assert.ok(current.commitSha && current.commitSha.length >= 7);
   const lastSpawnPrompt = spawnedCalls[spawnedCalls.length - 1]?.promptText ?? "";
   assert.match(lastSpawnPrompt, /git push/, "commit_and_push must run git push even when coder already committed locally");
+});
+
+test("overlapping poll cycles run independent sections/projects concurrently without waiting on each other", async (t) => {
+  let markSectionAInFlight!: () => void;
+  const sectionAInFlight = new Promise<void>((resolve) => {
+    markSectionAInFlight = resolve;
+  });
+  let releaseSectionA!: () => void;
+  const holdSectionA = new Promise<void>((resolve) => {
+    releaseSectionA = resolve;
+  });
+
+  const { project: sectionA } = setupStageEnv(t, [
+    {
+      type: "ok",
+      text: "Section A implemented",
+      waitBeforeComplete: holdSectionA,
+      onTurn: () => {
+        markSectionAInFlight();
+      },
+    },
+    {
+      type: "ok",
+      text: "Section B implemented",
+    },
+  ]);
+
+  const sectionBRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aifh-section-b-"));
+  t.after(() => {
+    fs.rmSync(sectionBRoot, { recursive: true, force: true });
+  });
+  const sectionB = createProject({
+    name: "Clients · Section B",
+    rootPath: sectionBRoot,
+  })!;
+  bindProject({
+    projectId: sectionB.id,
+    hostId: "host-local",
+    rootPath: sectionBRoot,
+    pathFlavor: process.platform === "win32" ? "win32" : "posix",
+    bbProjectId: "bb_proj_stages",
+    bbEnvironmentId: "env_section_b",
+  });
+
+  const taskA = (await createTask({
+    projectId: sectionA.id,
+    title: "Client A rollout",
+    description: "Long stage in section A",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: false,
+    skipReview: true,
+  }))!;
+  handoffTaskExecution({
+    taskId: taskA.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: taskA.ownershipRevision,
+    expectedExecutionOwner: taskA.executionOwner,
+    expectedStatus: taskA.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  fs.mkdirSync(path.join(sectionA.rootPath, ".ai-factory"), { recursive: true });
+  fs.writeFileSync(path.join(sectionA.rootPath, ".ai-factory", "PLAN.md"), "# Plan A\n- [x] Done A\n", "utf8");
+  updateTaskStatus(taskA.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Plan A\n- [ ] Do A",
+  });
+
+  // Start Cycle 1 for Section A (stays in flight inside threads.spawn)
+  const cycle1 = pollAndProcess();
+  await sectionAInFlight;
+
+  // While Section A is blocked in flight, resume/launch Section B in the same BB project
+  const taskB = (await createTask({
+    projectId: sectionB.id,
+    title: "Client B rollout",
+    description: "Parallel stage in section B",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: false,
+    skipReview: true,
+  }))!;
+  handoffTaskExecution({
+    taskId: taskB.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: taskB.ownershipRevision,
+    expectedExecutionOwner: taskB.executionOwner,
+    expectedStatus: taskB.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  fs.mkdirSync(path.join(sectionBRoot, ".ai-factory"), { recursive: true });
+  fs.writeFileSync(path.join(sectionBRoot, ".ai-factory", "PLAN.md"), "# Plan B\n- [x] Done B\n", "utf8");
+  updateTaskStatus(taskB.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Plan B\n- [ ] Do B",
+  });
+
+  // Cycle 2 MUST run Section B immediately to `done` while Section A is still active!
+  await pollAndProcess();
+  assert.equal(
+    findTaskById(taskB.id)?.status,
+    "done",
+    "Section B must complete in parallel without waiting for Section A",
+  );
+  assert.equal(findTaskById(taskA.id)?.status, "implementing");
+
+  releaseSectionA();
+  await cycle1;
+  assert.equal(findTaskById(taskA.id)?.status, "done");
+});
+
+test("stage_timeout resets revert counter when checklist items advance, while 2 zero-progress timeouts still block", async (t) => {
+  let repoRoot = "";
+  const { project } = setupStageEnv(
+    t,
+    [
+      // Hour 1: completes Task 1 on disk, then hits stage timeout
+      {
+        type: "hang",
+        onTurn: () => {
+          fs.writeFileSync(
+            path.join(repoRoot, ".ai-factory", "PLAN.md"),
+            "# Long Plan\n- [x] Step 1\n- [ ] Step 2\n- [ ] Step 3\n",
+            "utf8",
+          );
+        },
+      },
+      // Hour 2: completes Task 2 on disk, then hits stage timeout (would previously trigger MAX_CONSECUTIVE_STAGE_REVERTS=2!)
+      {
+        type: "hang",
+        onTurn: () => {
+          fs.writeFileSync(
+            path.join(repoRoot, ".ai-factory", "PLAN.md"),
+            "# Long Plan\n- [x] Step 1\n- [x] Step 2\n- [ ] Step 3\n",
+            "utf8",
+          );
+        },
+      },
+      // Hour 3: completes Task 3 on disk, then hits stage timeout (3rd consecutive timeout with progress!)
+      {
+        type: "hang",
+        onTurn: () => {
+          fs.writeFileSync(
+            path.join(repoRoot, ".ai-factory", "PLAN.md"),
+            "# Long Plan\n- [x] Step 1\n- [x] Step 2\n- [x] Step 3\n",
+            "utf8",
+          );
+        },
+      },
+      // Hour 4: sees all 3 steps [x] (or finishes final verification) -> done!
+      {
+        type: "ok",
+        text: "All 3 steps complete",
+      },
+      // Stuck Task: Hour 1 with ZERO progress
+      { type: "hang" },
+      // Stuck Task: Hour 2 with ZERO progress -> escalates to blocked_external!
+      { type: "hang" },
+    ],
+    { gitRepo: true },
+  );
+  repoRoot = project.rootPath;
+  configureHandoffEnv({ AGENT_STAGE_RUN_TIMEOUT_MS: 80 });
+
+  fs.mkdirSync(path.join(repoRoot, ".ai-factory"), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoRoot, ".ai-factory", "PLAN.md"),
+    "# Long Plan\n- [ ] Step 1\n- [ ] Step 2\n- [ ] Step 3\n",
+    "utf8",
+  );
+
+  const progressingTask = (await createTask({
+    projectId: project.id,
+    title: "Multi-hour progressing migration",
+    description: "Makes real checklist progress each hour",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: false,
+    skipReview: true,
+  }))!;
+  handoffTaskExecution({
+    taskId: progressingTask.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: progressingTask.ownershipRevision,
+    expectedExecutionOwner: progressingTask.executionOwner,
+    expectedStatus: progressingTask.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(progressingTask.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Long Plan\n- [ ] Step 1\n- [ ] Step 2\n- [ ] Step 3\n",
+  });
+
+  // 3 consecutive timeouts WITH progress must keep status === "implementing" and sync task.plan!
+  await pollAndProcess();
+  assert.equal(findTaskById(progressingTask.id)?.status, "implementing");
+  assert.match(findTaskById(progressingTask.id)?.plan ?? "", /- \[x\] Step 1/);
+
+  await pollAndProcess();
+  assert.equal(
+    findTaskById(progressingTask.id)?.status,
+    "implementing",
+    "2nd timeout WITH checklist progress must NOT escalate to blocked_external",
+  );
+  assert.match(findTaskById(progressingTask.id)?.plan ?? "", /- \[x\] Step 2/);
+
+  await pollAndProcess();
+  assert.equal(
+    findTaskById(progressingTask.id)?.status,
+    "implementing",
+    "3rd timeout WITH checklist progress must NOT escalate to blocked_external",
+  );
+  assert.match(findTaskById(progressingTask.id)?.plan ?? "", /- \[x\] Step 3/);
+
+  // 4th poll completes cleanly -> done!
+  await pollAndProcess();
+  assert.equal(findTaskById(progressingTask.id)?.status, "done");
+
+  // Contrast: a genuinely stuck task with ZERO progress across 2 timeouts MUST escalate to blocked_external
+  fs.writeFileSync(
+    path.join(repoRoot, ".ai-factory", "STUCK.md"),
+    "# Stuck Plan\n- [ ] Unfinished\n",
+    "utf8",
+  );
+  const stuckTask = (await createTask({
+    projectId: project.id,
+    title: "Stuck loop task",
+    description: "Zero progress",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: false,
+    skipReview: true,
+  }))!;
+  handoffTaskExecution({
+    taskId: stuckTask.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: stuckTask.ownershipRevision,
+    expectedExecutionOwner: stuckTask.executionOwner,
+    expectedStatus: stuckTask.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(stuckTask.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/STUCK.md",
+    plan: "# Stuck Plan\n- [ ] Unfinished\n",
+  });
+
+  await pollAndProcess();
+  assert.equal(findTaskById(stuckTask.id)?.status, "implementing");
+  await pollAndProcess();
+  assert.equal(
+    findTaskById(stuckTask.id)?.status,
+    "blocked_external",
+    "2 consecutive timeouts with zero progress must still escalate to blocked_external",
+  );
 });

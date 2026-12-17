@@ -72,7 +72,9 @@ test("handoffEnvSource pins BB invariants and supports configurable overrides", 
     assert.equal(env.AIF_GITHUB_ISSUE_PR_ENABLED, false);
     assert.equal(env.AIF_TASK_WORKTREES_ENABLED, false);
     assert.equal(env.AIF_AGENT_ISOLATED_PROJECT_ADMISSION_ENABLED, false);
-    assert.equal(env.AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED, false);
+    assert.equal(env.AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED, true);
+    assert.equal(env.COORDINATOR_MAX_CONCURRENT_TASKS, 24);
+    assert.equal(env.COORDINATOR_MAX_CONCURRENT_PROJECTS, 10);
     assert.equal(env.AGENT_WAKE_ENABLED, false);
     assert.equal(env.POLL_INTERVAL_MS, 5000);
     assert.equal(env.LOG_LEVEL, "debug");
