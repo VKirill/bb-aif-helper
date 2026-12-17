@@ -33,7 +33,12 @@ import { hwaHandlers } from "../lib/handoff-core/seam/host-handlers.ts";
 import { setHandoffLogSink } from "../lib/handoff-core/seam/log-sink.ts";
 import { setBbRuntimeAdapterDeps } from "../lib/handoff-core/seam/runtime-bootstrap.ts";
 import { unbindDb } from "../lib/handoff-core/shared/db.ts";
-import { listTaskComments } from "../lib/handoff-core/data/index.ts";
+import { createTaskComment, listTaskComments } from "../lib/handoff-core/data/index.ts";
+import { runReviewer } from "../lib/handoff-core/agent/subagents/reviewer.ts";
+import {
+  isTaskEligibleForManualReviewAutoRework,
+  readLatestAutoReviewGateSummary,
+} from "../handoff-server-bridge.ts";
 
 const UPSTREAM_SHA = "ef2170dc22ed2b1714ea92132094e80b81b8d0a4";
 
@@ -137,7 +142,12 @@ function setupReviewGateRuntimeEnv(
       models: async () => makeModelsResponse("gpt-5.4"),
     },
     projects: {
-      commands: async () => ({ commands: [] }),
+      commands: async () => ({
+        commands: [
+          { name: "aif-review", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
+          { name: "aif-security-checklist", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
+        ],
+      }),
     },
     threads: {
       spawn: async (args) => {
@@ -905,4 +915,216 @@ test("parseStructuredReviewComments ignores nested headings inside Raw Code Revi
   assert.equal(gate.status, "request_changes");
   assert.equal(gate.metrics.parserMode, "structured");
   assert.equal(gate.blockingFindings.length, 2);
+});
+
+test("parseStructuredSidecarOutput tolerates trailing summary prose, wrapped bullet lines, and horizontal separators without weakening mixed-none validation", () => {
+  const securityWithTrailingProse = [
+    "## Blocking Findings",
+    "- none",
+    "",
+    "## Advisories",
+    "- Consider restricting permissions on deploy logs",
+    "  Verified: log folder currently inherits 0755 from runtime root.",
+    "- Rotate backup encryption passphrase quarterly",
+    "",
+    "## Previous Findings",
+    "- none",
+    "",
+    "Итог проверки безопасности: секреты не захардкожены, SQL-инъекций и обхода прав не обнаружено.",
+    "Проверены scripts/deploy.sh и docker-compose.yml.",
+  ].join("\n");
+
+  const parsed = parseStructuredSidecarOutput(securityWithTrailingProse, "security_audit", []);
+  assert.ok(parsed, "trailing summary prose after `- none` in Previous Findings must not break structured parsing");
+  assert.deepEqual(parsed.blockingFindings, []);
+  assert.equal(parsed.advisories.length, 2);
+  assert.ok(parsed.advisories[0]!.text.includes("Verified: log folder currently inherits 0755"));
+  assert.deepEqual(parsed.previousFindings, []);
+
+  const withSubheadingSummary = [
+    "## Blocking Findings",
+    "- none",
+    "",
+    "## Advisories",
+    "- none",
+    "",
+    "## Previous Findings",
+    "- [8ffdd6aad92b] resolved | Active image tag rollback now restores only started services",
+    "",
+    "### Summary",
+    "- All checks passed cleanly",
+  ].join("\n");
+  const parsedWithSubheading = parseStructuredSidecarOutput(
+    withSubheadingSummary,
+    "code_review",
+    [{ id: "8ffdd6aad92b", source: "code_review", text: "Old tag rollback bug" }],
+  );
+  assert.ok(parsedWithSubheading);
+  assert.equal(parsedWithSubheading.previousFindings[0]?.status, "resolved");
+
+  // Mixed `- none` + real bullet in Blocking Findings must still fail closed
+  const invalidMixedNone = [
+    "## Blocking Findings",
+    "- none",
+    "- Secret leaked in env",
+    "",
+    "## Advisories",
+    "- none",
+    "",
+    "## Previous Findings",
+    "- none",
+  ].join("\n");
+  assert.equal(parseStructuredSidecarOutput(invalidMixedNone, "security_audit", []), null);
+});
+
+test("runReviewer independently salvages unstructured zero-history Security output via Review Gate SUCCESS without losing resolved Code Review findings", async (t) => {
+  const structuredCodeReview = [
+    "## Blocking Findings",
+    "- none",
+    "",
+    "## Advisories",
+    "- none",
+    "",
+    "## Previous Findings",
+    "- [8ffdd6aad92b] resolved | Rollback tag cleanup fixed in commit f0fbe4002a",
+  ].join("\n");
+  const freeformSecurityOutput =
+    "Проверил изменения в scripts/deploy.sh: утечек секретов, инъекций и опасных прав доступа нет.";
+  // 1st spawn = /aif-review, 2nd spawn = /aif-security-checklist, 3rd spawn = Review Gate salvage -> SUCCESS
+  const { sqlite, project, spawnedCalls } = setupReviewGateRuntimeEnv(t, [
+    structuredCodeReview,
+    freeformSecurityOutput,
+    "SUCCESS",
+  ]);
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Round 6 Convergence",
+    description: "Verify independent sidecar salvage",
+    autoMode: true,
+    useSubagents: false,
+  });
+  assert.ok(task);
+  sqlite.prepare("UPDATE tasks SET status = 'review' WHERE id = ?").run(task.id);
+  setTaskFields(task.id, {
+    reviewIterationCount: 1,
+    maxReviewIterations: 3,
+    autoReviewState: {
+      strategy: "full_re_review",
+      iteration: 1,
+      findings: [
+        {
+          id: "8ffdd6aad92b",
+          source: "code_review",
+          text: "Rollback tag cleanup deletes sha12 tags for unstarted services",
+        },
+      ],
+    },
+  });
+
+  await runReviewer(task.id, project.rootPath);
+  assert.equal(spawnedCalls.length, 3, "only the unstructured security sidecar should trigger 1 salvage call");
+
+  const outcome = await handleAutoReviewGate({
+    taskId: task.id,
+    projectRoot: project.rootPath,
+  });
+  assert.ok(outcome);
+  assert.equal(outcome.status, "accepted", "task must converge to accepted instead of malformed_review_output_fallback");
+  assert.equal(outcome.metrics.parserMode, "structured");
+  assert.equal(outcome.metrics.totalBlockingCount, 0);
+});
+
+test("isTaskEligibleForManualReviewAutoRework blocks auto-rework on malformed_review_output_fallback and zero-blocker summaries", async (t) => {
+  const { sqlite, project } = setupReviewGateRuntimeEnv(t, []);
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS aifh_thread_bridge_state (
+      parent_thread_id TEXT PRIMARY KEY,
+      state TEXT NOT NULL,
+      stop_requested INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+  sqlite
+    .prepare("INSERT INTO aifh_thread_bridge_state (parent_thread_id, state, stop_requested) VALUES ('thr_parent_rg', 'active', 0)")
+    .run();
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Malformed Fallback Eligibility",
+    description: "Do not auto-rework parser fallback",
+    autoMode: true,
+  });
+  assert.ok(task);
+  const handoff = handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "human",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: "ai",
+    actor: { kind: "system", id: "coordinator", displayNameSnapshot: "Coordinator" },
+    reason: "manual_review_required",
+  });
+  assert.equal(handoff.ok, true);
+  sqlite.prepare("UPDATE tasks SET status = 'review' WHERE id = ?").run(task.id);
+  setTaskFields(task.id, {
+    manualReviewRequired: true,
+    paused: false,
+    autoReviewState: {
+      strategy: "full_re_review",
+      iteration: 2,
+      findings: [{ id: "8ffdd6aad92b", source: "code_review", text: "Resurrected prior finding" }],
+    },
+  });
+
+  createTaskComment({
+    taskId: task.id,
+    author: "agent",
+    message: [
+      "## Auto Review Gate Summary",
+      "- Outcome: manual_review_required",
+      "- Strategy: full_re_review",
+      "- Parser mode: fallback",
+      "- Review iteration: 2/3",
+      "- Total blocking findings: 1",
+      "- Handoff reason: malformed_review_output_fallback",
+      "",
+      "## Blocking Findings",
+      "- [8ffdd6aad92b] (code_review) Resurrected prior finding",
+    ].join("\n"),
+  });
+
+  const summary = readLatestAutoReviewGateSummary(sqlite, task.id);
+  assert.deepEqual(summary, {
+    handoffReason: "malformed_review_output_fallback",
+    totalBlockingFindings: 1,
+  });
+
+  const refreshed = findTaskById(task.id);
+  assert.equal(
+    isTaskEligibleForManualReviewAutoRework(sqlite, refreshed, "thr_parent_rg", "active"),
+    false,
+    "malformed_review_output_fallback must NEVER arm automatic rework",
+  );
+
+  // Real max_iterations summary with >= 1 blocking finding IS eligible
+  createTaskComment({
+    taskId: task.id,
+    author: "agent",
+    message: [
+      "## Auto Review Gate Summary",
+      "- Outcome: manual_review_required",
+      "- Strategy: closure_first",
+      "- Parser mode: structured",
+      "- Review iteration: 3/3",
+      "- Total blocking findings: 1",
+      "- Handoff reason: max_iterations",
+      "",
+      "## Blocking Findings",
+      "- [8ffdd6aad92b] (code_review) Genuine unresolved finding",
+    ].join("\n"),
+  });
+  assert.equal(
+    isTaskEligibleForManualReviewAutoRework(sqlite, findTaskById(task.id), "thr_parent_rg", "active"),
+    true,
+    "max_iterations with real open findings remains eligible for auto-rework",
+  );
 });

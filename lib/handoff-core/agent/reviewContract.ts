@@ -65,6 +65,10 @@ function collectSections(
   return sections;
 }
 
+function isNoneListToken(value: string): boolean {
+  return value.trim().replace(/[.।]+$/, "").toLowerCase() === "none";
+}
+
 function normalizeListSection(lines: string[] | undefined): string[] | null {
   if (!lines) return null;
 
@@ -82,6 +86,108 @@ function normalizeListSection(lines: string[] | undefined): string[] | null {
   }
 
   return null;
+}
+
+function normalizeSidecarListSection(
+  lines: string[] | undefined,
+  options?: { allowTrailingProse?: boolean },
+): string[] | null {
+  if (!lines) return null;
+
+  const items: string[] = [];
+  let sawBlankSinceBullet = false;
+  let sawTrailingProse = false;
+  let fenceMarker: string | null = null;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const markerChar = fenceMatch[1]![0]!;
+      if (!fenceMarker) {
+        if (items.length === 0) {
+          return null;
+        }
+        if (sawBlankSinceBullet && options?.allowTrailingProse) {
+          sawTrailingProse = true;
+        }
+        fenceMarker = markerChar;
+      } else if (fenceMarker === markerChar) {
+        fenceMarker = null;
+      }
+      continue;
+    }
+
+    if (fenceMarker) {
+      if (
+        !sawTrailingProse &&
+        !sawBlankSinceBullet &&
+        items.length > 0 &&
+        !isNoneListToken(items[items.length - 1]!) &&
+        trimmed.length > 0
+      ) {
+        items[items.length - 1] = `${items[items.length - 1]} ${trimmed}`;
+      }
+      continue;
+    }
+
+    if (trimmed.length === 0) {
+      if (items.length > 0) {
+        sawBlankSinceBullet = true;
+      }
+      continue;
+    }
+
+    if (items.length > 0 && (/^[-*_]{3,}$/.test(trimmed) || /^#{1,6}\s+/.test(trimmed))) {
+      if (options?.allowTrailingProse) {
+        break;
+      }
+      return null;
+    }
+
+    const bulletMatch = /^[-*]\s+(.*)$/.exec(trimmed);
+    if (bulletMatch) {
+      if (sawTrailingProse) {
+        return null;
+      }
+      items.push(bulletMatch[1]!.trim());
+      sawBlankSinceBullet = false;
+      continue;
+    }
+
+    if (items.length === 0) {
+      return null;
+    }
+
+    const isIndentedContinuation = /^(?: {2,}|\t+)\S/.test(rawLine);
+    const currentItem = items[items.length - 1]!;
+    if (
+      !sawTrailingProse &&
+      !isNoneListToken(currentItem) &&
+      (!sawBlankSinceBullet || isIndentedContinuation)
+    ) {
+      items[items.length - 1] = `${currentItem} ${trimmed}`;
+      sawBlankSinceBullet = false;
+      continue;
+    }
+
+    if (options?.allowTrailingProse) {
+      sawTrailingProse = true;
+      continue;
+    }
+
+    return null;
+  }
+
+  if (items.length === 0) return [];
+  if (items.length === 1 && isNoneListToken(items[0]!)) {
+    return [];
+  }
+  if (items.some((item) => item.trim().length === 0 || isNoneListToken(item))) {
+    return null;
+  }
+  return items;
 }
 
 export function normalizeFindingText(text: string): string {
@@ -111,9 +217,11 @@ export function parseStructuredSidecarOutput(
   previousFindingsInput: AutoReviewFinding[] = [],
 ): ParsedStructuredSidecarOutput | null {
   const sections = collectSections(resultText);
-  const blockingItems = normalizeListSection(sections.get("Blocking Findings"));
-  const advisoryItems = normalizeListSection(sections.get("Advisories"));
-  const previousItems = normalizeListSection(sections.get("Previous Findings") ?? []);
+  const blockingItems = normalizeSidecarListSection(sections.get("Blocking Findings"));
+  const advisoryItems = normalizeSidecarListSection(sections.get("Advisories"));
+  const previousItems = normalizeSidecarListSection(sections.get("Previous Findings") ?? [], {
+    allowTrailingProse: true,
+  });
 
   if (!blockingItems || !advisoryItems || previousItems === null) {
     return null;

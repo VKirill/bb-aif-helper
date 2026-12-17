@@ -8105,7 +8105,13 @@ export default async function plugin(bb: BbPluginApi) {
           }
           if (input.event === 'retry_from_blocked') {
             clearTaskRuntimeLimitSnapshot(liveTask.id);
-            setTaskFields(liveTask.id, { paused: false, updatedAt: new Date().toISOString() });
+            setTaskFields(liveTask.id, {
+              paused: false,
+              autoReviewState: liveTask.autoReviewState,
+              reviewIterationCount: liveTask.reviewIterationCount,
+              reworkRequested: liveTask.reworkRequested,
+              updatedAt: new Date().toISOString(),
+            });
           } else if (
             input.event === 'start_implementation' ||
             input.event === 'request_replanning' ||
@@ -8124,10 +8130,17 @@ export default async function plugin(bb: BbPluginApi) {
                     autoQueueCommitCompletedAt: null,
                   }
                 : {};
+            const preserveReviewLedger =
+              input.event === 'request_review_changes' &&
+              liveTask.autoReviewState &&
+              liveTask.autoReviewState.findings.length > 0
+                ? { autoReviewState: liveTask.autoReviewState }
+                : {};
             setTaskFields(liveTask.id, {
               paused: false,
               manualReviewRequired: false,
               ...resetCommit,
+              ...preserveReviewLedger,
               updatedAt: new Date().toISOString(),
             });
           }
@@ -10084,7 +10097,13 @@ export default async function plugin(bb: BbPluginApi) {
         });
         if (res.ok) {
           clearTaskRuntimeLimitSnapshot(blockedTask.id);
-          setTaskFields(blockedTask.id, { paused: false, updatedAt: new Date().toISOString() });
+          setTaskFields(blockedTask.id, {
+            paused: false,
+            autoReviewState: blockedTask.autoReviewState,
+            reviewIterationCount: blockedTask.reviewIterationCount,
+            reworkRequested: blockedTask.reworkRequested,
+            updatedAt: new Date().toISOString(),
+          });
           return true;
         }
         return false;
@@ -10701,7 +10720,19 @@ export default async function plugin(bb: BbPluginApi) {
                 author: 'agent',
                 message: 'Автоматическая доработка по таймеру после лимита итераций ревью: исправь все оставшиеся блокирующие замечания.',
               });
-              setTaskFields(task.id, { paused: false, manualReviewRequired: false, updatedAt: new Date().toISOString() });
+              const preservedAutoReviewState = task.autoReviewState;
+              const focusedReviewIterationBase = Math.max(0, (task.maxReviewIterations ?? 3) - 1);
+              setTaskFields(task.id, {
+                paused: false,
+                manualReviewRequired: false,
+                ...(preservedAutoReviewState && preservedAutoReviewState.findings.length > 0
+                  ? {
+                      autoReviewState: preservedAutoReviewState,
+                      reviewIterationCount: focusedReviewIterationBase,
+                    }
+                  : {}),
+                updatedAt: new Date().toISOString(),
+              });
             })();
           } catch (txErr) {
             if (txErr instanceof AutoReworkAbortError) {

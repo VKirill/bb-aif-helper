@@ -511,6 +511,51 @@ export interface ManualReviewTimerState {
   autoReworkCancelled: boolean;
 }
 
+export interface ParsedAutoReviewGateSummary {
+  handoffReason: HandoffManualReviewInfo['handoffReason'];
+  totalBlockingFindings: number | null;
+}
+
+export function readLatestAutoReviewGateSummary(
+  db: Database.Database,
+  taskId: string,
+): ParsedAutoReviewGateSummary | null {
+  if (!tableExists(db, 'task_comments')) return null;
+  const row = db
+    .prepare(
+      `SELECT message FROM task_comments
+       WHERE task_id = ? AND message LIKE '## Auto Review Gate Summary%'
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 1`,
+    )
+    .get(taskId) as { message: string } | undefined;
+  if (!row?.message) return null;
+
+  let handoffReason: HandoffManualReviewInfo['handoffReason'] = null;
+  let totalBlockingFindings: number | null = null;
+  for (const rawLine of row.message.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith('- Handoff reason: ')) {
+      const value = line.slice('- Handoff reason: '.length).trim();
+      if (
+        value === 'max_iterations' ||
+        value === 'new_blockers_after_rework' ||
+        value === 'malformed_review_output_fallback'
+      ) {
+        handoffReason = value;
+      }
+    } else if (line.startsWith('- Total blocking findings: ')) {
+      const parsed = Number.parseInt(line.slice('- Total blocking findings: '.length).trim(), 10);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        totalBlockingFindings = parsed;
+      }
+    }
+    if (line === '## Blocking Findings') break;
+  }
+
+  return { handoffReason, totalBlockingFindings };
+}
+
 export function isTaskEligibleForManualReviewAutoRework(
   db: Database.Database,
   task: HydratedTaskRow | null | undefined,
@@ -524,6 +569,16 @@ export function isTaskEligibleForManualReviewAutoRework(
     task.paused ||
     task.executionOwner !== 'human' ||
     bridgeMode !== 'active'
+  ) {
+    return false;
+  }
+  if (task.autoReviewState && task.autoReviewState.findings.length === 0) {
+    return false;
+  }
+  const latestGate = readLatestAutoReviewGateSummary(db, task.id);
+  if (
+    latestGate?.handoffReason === 'malformed_review_output_fallback' ||
+    latestGate?.totalBlockingFindings === 0
   ) {
     return false;
   }
@@ -2406,14 +2461,16 @@ export async function buildHandoffRunView(input: {
     const autoState = task.autoReviewState;
     const maxReviewIters = Math.max(1, task.maxReviewIterations ?? 3);
     const findingsCount = autoState?.findings.length ?? 0;
+    const latestGate = readLatestAutoReviewGateSummary(db, task.id);
     const handoffReason =
-      autoState?.iteration && autoState.iteration >= maxReviewIters
+      latestGate?.handoffReason ??
+      (autoState?.iteration && autoState.iteration >= maxReviewIters
         ? 'max_iterations'
         : task.reviewIterationCount > 0 && findingsCount > 0
           ? 'new_blockers_after_rework'
           : findingsCount === 0
             ? 'malformed_review_output_fallback'
-            : null;
+            : null);
     // Re-read live DB state AFTER async child-thread listing so a delayed handoffStatus never re-arms
     // an auto-rework timer on a task that was stopped, paused, AI-owned, or running calls/recovery in the meantime.
     const liveTask = findTaskById(task.id);
