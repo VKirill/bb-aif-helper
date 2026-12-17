@@ -15,6 +15,7 @@ import plugin from '../src/server.ts';
 import { cleanRpcObject } from '../src/model.ts';
 import { unbindDb } from '../lib/handoff-core/shared/db.ts';
 import { resetHandoffEnv } from '../lib/handoff-core/seam/env-source.ts';
+import { pollAndProcess } from '../lib/handoff-core/agent/coordinator.ts';
 
 function runGit(cwd: string, args: string[]): string {
   return execFileSync('git', args, {
@@ -1422,4 +1423,115 @@ test('E2E Scenario 5: done -> request_changes spawns rework in new child thread;
 
   const stoppedMode = await env.rpc('handoffMode', { threadId: env.defaultThreadId });
   assert.equal(stoppedMode.mode, 'stopped');
+});
+
+// ---------------------------------------------------------------------------
+// Scenario 6: runPostVerify=true preserves reviewIterationCount across Verify
+// ---------------------------------------------------------------------------
+
+test('E2E Scenario 6: runPostVerify=true with maxReviewIterations=2 preserves reviewIterationCount and stops at manual review', async (t) => {
+  const { repoDir, cleanup } = await createTempGitRepo();
+  let implAttempts = 0;
+
+  const env = await createE2EHarness({
+    t,
+    repoDir,
+    tmpRootCleanup: cleanup,
+    onSpawn: async (call) => {
+      if (call.workflowKind === 'planner') {
+        return {
+          kind: 'complete',
+          text: '# Verify Review Counter Plan\n\n- [ ] Step 1: Build module\n',
+        };
+      }
+      if (call.workflowKind === 'plan-checker') {
+        return { kind: 'complete', text: 'Plan looks complete and accurate.' };
+      }
+      if (call.workflowKind === 'implementer') {
+        implAttempts += 1;
+        assert.ok(implAttempts <= 3, `Expected loop to stop after maxReviewIterations=2, got implementer attempt ${implAttempts}`);
+        const relPlan = extractPlanPathFromPrompt(call.prompt) ?? '.ai-factory/PLAN.md';
+        const absPlan = path.join(repoDir, relPlan);
+        await fs.mkdir(path.dirname(absPlan), { recursive: true });
+        await fs.writeFile(absPlan, '# Verify Review Counter Plan\n\n- [x] Step 1: Build module\n', 'utf8');
+        await fs.writeFile(path.join(repoDir, 'mod.ts'), `export const attempt = ${implAttempts};\n`, 'utf8');
+        return { kind: 'complete', text: `Implementation attempt ${implAttempts} complete.` };
+      }
+      if (call.workflowKind === 'verifier') {
+        return {
+          kind: 'complete',
+          text: [
+            'Verification passed.',
+            '```aif-gate-result',
+            JSON.stringify({ status: 'pass', blocking: false, blockers: [], summary: 'OK' }),
+            '```',
+          ].join('\n'),
+        };
+      }
+      if (call.workflowKind === 'reviewer' || call.workflowKind === 'review-security') {
+        return {
+          kind: 'complete',
+          text: `## Blocking Findings\n- [B-${implAttempts}] Missing guard in mod.ts (round ${implAttempts})\n\n## Advisories\n- none\n\n## Previous Findings\n- none`,
+        };
+      }
+      if (call.workflowKind === 'review-gate') {
+        return { kind: 'complete', text: `- Resolve B-${implAttempts} missing guard in mod.ts (round ${implAttempts})` };
+      }
+      throw new Error(`Unexpected stage spawn in Scenario 6: ${call.workflowKind}`);
+    },
+  });
+
+  await env.rpc('setHandoffSettings', {
+    projectId: env.projectId,
+    scope: 'project',
+    patch: {
+      autoMode: true,
+      explore: false,
+      planMode: 'full',
+      runPlanImprove: false,
+      runPostVerify: true,
+      skipReview: false,
+      maxReviewIterations: 2,
+    },
+  });
+
+  await env.rpc('enableHandoff', { threadId: env.defaultThreadId, previous: null });
+  await env.pushUserTurn('Build module');
+
+  // First pass: planner -> implementer (1) -> verifier (1) -> review (1, negative) -> implementing
+  const midView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  assert.equal(midView.status, 'implementing');
+  assert.equal(midView.reviewIterationCount, 1);
+
+  // Second pass: implementer (2) -> verifier (2) -> review (2, negative) -> manual review pause
+  await pollAndProcess();
+  // Third poll must be a no-op because task is now handed off to human review
+  await pollAndProcess();
+
+  const finalView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  assert.equal(
+    finalView.status,
+    'review',
+    `Expected manual review pause, got ${finalView.status} (spawns=${JSON.stringify(env.spawnedCalls.map((c) => c.workflowKind))})`,
+  );
+  assert.equal(finalView.reviewIterationCount, 2);
+  assert.ok(finalView.manualReview, 'manualReview block must be present after maxReviewIterations');
+
+  const taskRow = env.db
+    .prepare('SELECT status, execution_owner, manual_review_required, review_iteration_count FROM tasks WHERE id = ?')
+    .get(finalView.id) as {
+      status: string;
+      execution_owner: string;
+      manual_review_required: number;
+      review_iteration_count: number;
+    };
+  assert.equal(taskRow.status, 'review');
+  assert.equal(taskRow.execution_owner, 'human');
+  assert.equal(taskRow.manual_review_required, 1);
+  assert.equal(taskRow.review_iteration_count, 2);
+
+  const count = (kind: string) => env.spawnedCalls.filter((c) => c.workflowKind === kind).length;
+  assert.equal(count('implementer'), 2, 'implementer should run exactly twice');
+  assert.equal(count('verifier'), 2, 'verifier should run exactly twice');
+  assert.equal(count('review-gate'), 2, 'review-gate should run exactly twice');
 });
