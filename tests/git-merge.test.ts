@@ -538,3 +538,129 @@ test('mergeBranchToBase refuses overwriting local gitignored file on pre-merge c
   assert.equal(readFileSync(path.join(repoDir, 'settings.local'), 'utf8'), localCallerBytes);
   assert.equal(git(repoDir, ['rev-parse', 'refs/heads/main']), mainHeadBefore);
 });
+
+test('mergeBranchToBase refuses overwriting local gitignored file on diverged 3-way ort merge in separate base worktree while allowing unrelated ignored files', async t => {
+  const { baseTmp, repoDir, originDir } = makeRepoWithOrigin(t);
+  writeFileSync(path.join(repoDir, '.gitignore'), 'settings.local\nlocal-cache.ignored\n', 'utf8');
+  git(repoDir, ['add', '.gitignore']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'chore: ignore local files']);
+
+  // Branch feature in a linked worktree and force-track settings.local
+  const wtDir = path.join(baseTmp, 'wt-diverged-ignored');
+  git(repoDir, ['worktree', 'add', '-b', 'feature/diverged-ignored', wtDir, 'main']);
+  writeFileSync(path.join(wtDir, 'settings.local'), 'from-feature\n', 'utf8');
+  git(wtDir, ['add', '-f', 'settings.local']);
+  git(wtDir, ['commit', '--no-verify', '-m', 'feat: track settings.local']);
+
+  // Advance main independently so Git uses 3-way ort strategy (where --no-overwrite-ignore alone is bypassed by Git!)
+  writeFileSync(path.join(repoDir, 'base.txt'), 'advance-main\n', 'utf8');
+  git(repoDir, ['add', 'base.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'main: advance main']);
+  git(repoDir, ['push', 'origin', 'main']);
+  const mainHeadBefore = git(repoDir, ['rev-parse', 'refs/heads/main']);
+  const originMainBefore = git(originDir, ['rev-parse', 'refs/heads/main']);
+
+  // Create colliding gitignored settings.local AND non-colliding gitignored + untracked files in base worktree
+  const localOnlyBytes = 'local-only-diverged-worktree\n';
+  writeFileSync(path.join(repoDir, 'settings.local'), localOnlyBytes, 'utf8');
+  writeFileSync(path.join(repoDir, 'local-cache.ignored'), 'keep-ignored-cache\n', 'utf8');
+  writeFileSync(path.join(repoDir, 'scratch.untracked'), 'keep-untracked\n', 'utf8');
+
+  const blocked = await mergeBranchToBase({
+    root: wtDir,
+    baseBranch: 'main',
+    push: true,
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.merged, false);
+  assert.equal(blocked.pushed, false);
+  assert.equal(readFileSync(path.join(repoDir, 'settings.local'), 'utf8'), localOnlyBytes);
+  assert.equal(git(repoDir, ['rev-parse', 'refs/heads/main']), mainHeadBefore);
+  assert.equal(git(originDir, ['rev-parse', 'refs/heads/main']), originMainBefore);
+  assert.equal(git(wtDir, ['branch', '--show-current']), 'feature/diverged-ignored');
+  assert.equal(git(repoDir, ['branch', '--show-current']), 'main');
+
+  // Removing only colliding settings.local allows diverged merge while preserving other ignored/untracked files
+  rmSync(path.join(repoDir, 'settings.local'));
+  const allowed = await mergeBranchToBase({
+    root: wtDir,
+    baseBranch: 'main',
+    push: false,
+  });
+  assert.equal(allowed.ok, true, allowed.error ?? undefined);
+  assert.equal(allowed.merged, true);
+  assert.equal(readFileSync(path.join(repoDir, 'settings.local'), 'utf8'), 'from-feature\n');
+  assert.equal(readFileSync(path.join(repoDir, 'local-cache.ignored'), 'utf8'), 'keep-ignored-cache\n');
+  assert.equal(readFileSync(path.join(repoDir, 'scratch.untracked'), 'utf8'), 'keep-untracked\n');
+});
+
+test('mergeBranchToBase refuses overwriting local gitignored file on diverged 3-way ort merge in single working copy (on main and from another branch) and preserves active branch', async t => {
+  const { repoDir, originDir } = makeRepoWithOrigin(t);
+  writeFileSync(path.join(repoDir, '.gitignore'), 'settings.local\nother.ignored\n', 'utf8');
+  git(repoDir, ['add', '.gitignore']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'chore: ignore local files']);
+
+  // Feature branch force-tracks settings.local
+  git(repoDir, ['switch', '-c', 'feature/diverged-single']);
+  writeFileSync(path.join(repoDir, 'settings.local'), 'from-feature\n', 'utf8');
+  git(repoDir, ['add', '-f', 'settings.local']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'feat: track settings.local']);
+
+  // Advance main independently so merge requires 3-way ort
+  git(repoDir, ['switch', 'main']);
+  writeFileSync(path.join(repoDir, 'base.txt'), 'advance-main\n', 'utf8');
+  git(repoDir, ['add', 'base.txt']);
+  git(repoDir, ['commit', '--no-verify', '-m', 'main: advance main']);
+  git(repoDir, ['push', 'origin', 'main']);
+  const mainHeadBefore = git(repoDir, ['rev-parse', 'refs/heads/main']);
+  const originMainBefore = git(originDir, ['rev-parse', 'refs/heads/main']);
+
+  // Case A: Single checkout currently on `main` (exact reproduction from review)
+  const localMainBytes = 'local-only-on-main\n';
+  writeFileSync(path.join(repoDir, 'settings.local'), localMainBytes, 'utf8');
+  writeFileSync(path.join(repoDir, 'other.ignored'), 'keep-other-ignored\n', 'utf8');
+
+  const blockedOnMain = await mergeBranchToBase({
+    root: repoDir,
+    sourceBranch: 'feature/diverged-single',
+    baseBranch: 'main',
+    push: true,
+  });
+  assert.equal(blockedOnMain.ok, false);
+  assert.equal(blockedOnMain.merged, false);
+  assert.equal(blockedOnMain.pushed, false);
+  assert.equal(git(repoDir, ['branch', '--show-current']), 'main');
+  assert.equal(readFileSync(path.join(repoDir, 'settings.local'), 'utf8'), localMainBytes);
+  assert.equal(git(repoDir, ['rev-parse', 'refs/heads/main']), mainHeadBefore);
+  assert.equal(git(originDir, ['rev-parse', 'refs/heads/main']), originMainBefore);
+
+  // Case B: Single checkout currently on a separate caller branch `helper/active`
+  git(repoDir, ['switch', '-c', 'helper/active', 'main']);
+  const blockedFromHelper = await mergeBranchToBase({
+    root: repoDir,
+    sourceBranch: 'feature/diverged-single',
+    baseBranch: 'main',
+    push: true,
+  });
+  assert.equal(blockedFromHelper.ok, false);
+  assert.equal(blockedFromHelper.merged, false);
+  assert.equal(blockedFromHelper.pushed, false);
+  assert.equal(git(repoDir, ['branch', '--show-current']), 'helper/active');
+  assert.equal(readFileSync(path.join(repoDir, 'settings.local'), 'utf8'), localMainBytes);
+  assert.equal(git(repoDir, ['rev-parse', 'refs/heads/main']), mainHeadBefore);
+  assert.equal(git(originDir, ['rev-parse', 'refs/heads/main']), originMainBefore);
+
+  // Removing colliding settings.local while keeping unrelated other.ignored allows diverged merge
+  rmSync(path.join(repoDir, 'settings.local'));
+  const allowed = await mergeBranchToBase({
+    root: repoDir,
+    sourceBranch: 'feature/diverged-single',
+    baseBranch: 'main',
+    push: false,
+  });
+  assert.equal(allowed.ok, true, allowed.error ?? undefined);
+  assert.equal(allowed.merged, true);
+  assert.equal(git(repoDir, ['branch', '--show-current']), 'main');
+  assert.equal(readFileSync(path.join(repoDir, 'settings.local'), 'utf8'), 'from-feature\n');
+  assert.equal(readFileSync(path.join(repoDir, 'other.ignored'), 'utf8'), 'keep-other-ignored\n');
+});
