@@ -505,6 +505,8 @@ test("C3-08: bringBack handles canonical path aliases and rejects symlinks/broke
   execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
   execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "ignore" });
   execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
+  // This test checks path isolation, so keep its exact file bytes independent of the runner's Git settings.
+  execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: repoDir, stdio: "ignore" });
   fs.writeFileSync(path.join(repoDir, "app.txt"), "v1\n", "utf8");
   execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "ignore" });
   execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });

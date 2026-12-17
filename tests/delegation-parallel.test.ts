@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, access } from 'node:fs/promises';
+import fs, { mkdtemp, readFile, writeFile, access } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
 import { snapshot, threadRuntime } from './fixtures.ts';
@@ -176,16 +178,45 @@ test('a block saved by an older version is rewritten on read; the owner text and
   assert.equal(await readFile(file, 'utf8'), again, 'a current block is not rewritten');
 });
 
-test('reads and saves of one project folder run one at a time; other folders do not wait', async () => {
-  const log: string[] = [];
-  const job = (name: string, ms: number) => () => new Promise<string>(resolve => {
-    log.push(`${name}:start`); setTimeout(() => { log.push(`${name}:end`); resolve(name); }, ms);
+test('reads and saves of one project folder run one at a time; other folders do not wait', async (t) => {
+  const root = await project(null);
+  const otherRoot = await project(null);
+  t.after(() => Promise.all([root, otherRoot].map(path => fs.rmdir(path))));
+  const alias = root + sep;
+  const realpath = fs.realpath;
+  const canonical = await realpath(root);
+
+  // The first lookup finishes after the second even though both paths name the same folder.
+  t.mock.method(fs, 'realpath', async (path: Parameters<typeof realpath>[0]) => {
+    if (path === root) await setImmediate();
+    return path === root || path === alias ? canonical : realpath(path);
   });
-  await Promise.all([serialByRoot('/p', job('refresh', 30)), serialByRoot('/p', job('save', 1)), serialByRoot('/q', job('other', 1))]);
-  assert.deepEqual(log.filter(e => !e.startsWith('other')), ['refresh:start', 'refresh:end', 'save:start', 'save:end']);
-  assert.ok(log.indexOf('other:end') < log.indexOf('refresh:end'), 'another folder is not queued behind this one');
-  await assert.rejects(serialByRoot('/p', async () => { throw new Error('boom'); }));
-  assert.equal(await serialByRoot('/p', async () => 'after a failure'), 'after a failure');
+  syncBuiltinESMExports();
+
+  const log: string[] = [];
+  let releaseRefresh!: () => void;
+  const otherFinished = new Promise<void>(resolve => { releaseRefresh = resolve; });
+  try {
+    await Promise.all([
+      serialByRoot(root, async () => {
+        log.push('refresh:start');
+        await otherFinished;
+        log.push('refresh:end');
+      }),
+      serialByRoot(alias, async () => { log.push('save:start', 'save:end'); }),
+      serialByRoot(otherRoot, async () => {
+        log.push('other:end');
+        releaseRefresh();
+      }),
+    ]);
+    assert.deepEqual(log.filter(e => !e.startsWith('other')), ['refresh:start', 'refresh:end', 'save:start', 'save:end']);
+    assert.ok(log.indexOf('other:end') < log.indexOf('refresh:end'), 'another folder is not queued behind this one');
+    await assert.rejects(serialByRoot(root, async () => { throw new Error('boom'); }));
+    assert.equal(await serialByRoot(alias, async () => 'after a failure'), 'after a failure');
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });
 
 test('the refresh keeps CRLF files CRLF, updates the research block, and never fails a read', async () => {
