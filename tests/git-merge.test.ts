@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { inspectMergeTargets, mergeBranchToBase } from '../src/workspace/git-merge.ts';
@@ -663,4 +663,45 @@ test('mergeBranchToBase refuses overwriting local gitignored file on diverged 3-
   assert.equal(git(repoDir, ['branch', '--show-current']), 'main');
   assert.equal(readFileSync(path.join(repoDir, 'settings.local'), 'utf8'), 'from-feature\n');
   assert.equal(readFileSync(path.join(repoDir, 'other.ignored'), 'utf8'), 'keep-other-ignored\n');
+});
+
+test('mergeBranchToBase detects diverged 3-way ort collisions across sibling subdirectories when input.root is a repo subdirectory', async t => {
+  const { repoDir, originDir } = makeRepoWithOrigin(t);
+  git(repoDir, ['config', 'diff.relative', 'true']);
+  mkdirSync(path.join(repoDir, 'packages', 'app'), { recursive: true });
+  mkdirSync(path.join(repoDir, 'packages', 'other'), { recursive: true });
+  writeFileSync(path.join(repoDir, '.gitignore'), 'packages/other/local-secret.txt\n', 'utf8');
+  writeFileSync(path.join(repoDir, 'packages', 'app', 'index.ts'), 'export const v = 1;\n', 'utf8');
+  git(repoDir, ['add', '.gitignore', 'packages/app/index.ts']);
+  git(repoDir, ['commit', '-m', 'monorepo layout']);
+  git(repoDir, ['push', 'origin', 'main']);
+
+  git(repoDir, ['checkout', '-b', 'feature/sub-diverged']);
+  writeFileSync(path.join(repoDir, 'packages', 'other', 'local-secret.txt'), 'from-feature-branch\n', 'utf8');
+  git(repoDir, ['add', '-f', 'packages/other/local-secret.txt']);
+  git(repoDir, ['commit', '-m', 'force-add sibling ignored file']);
+
+  git(repoDir, ['checkout', 'main']);
+  writeFileSync(path.join(repoDir, 'packages', 'app', 'index.ts'), 'export const v = 2;\n', 'utf8');
+  git(repoDir, ['add', 'packages/app/index.ts']);
+  git(repoDir, ['commit', '-m', 'diverge main']);
+  git(repoDir, ['push', 'origin', 'main']);
+
+  const siblingSecretPath = path.join(repoDir, 'packages', 'other', 'local-secret.txt');
+  mkdirSync(path.dirname(siblingSecretPath), { recursive: true });
+  writeFileSync(siblingSecretPath, 'keep-my-sibling-secret\n', 'utf8');
+  const mainHeadBefore = git(repoDir, ['rev-parse', 'refs/heads/main']);
+
+  const blocked = await mergeBranchToBase({
+    root: path.join(repoDir, 'packages', 'app'),
+    sourceBranch: 'feature/sub-diverged',
+    baseBranch: 'main',
+    push: true,
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.merged, false);
+  assert.equal(blocked.pushed, false);
+  assert.equal(readFileSync(siblingSecretPath, 'utf8'), 'keep-my-sibling-secret\n');
+  assert.equal(git(repoDir, ['rev-parse', 'refs/heads/main']), mainHeadBefore);
+  assert.equal(git(originDir, ['rev-parse', 'refs/heads/main']), mainHeadBefore);
 });
