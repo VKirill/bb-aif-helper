@@ -2552,3 +2552,49 @@ test('HandoffCheckoutBlockerBanner in error mode calls release and WorkflowCard 
     window.sessionStorage.clear();
   }
 });
+
+test('HandoffRunCard on compact mobile viewport keeps stepper pinned outside overflow-y-auto body with shrink-0 so tall recovery blocks never squash stage labels', async () => {
+  const prevMatchMedia = window.matchMedia;
+  (window as any).matchMedia = (query: string) => ({
+    matches: query === '(max-width: 767px)',
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  });
+  const blockedVerifyRun = makeRun({
+    status: 'blocked_external',
+    checklistProgress: { completed: 1, total: 18 },
+    permittedActions: ['retry_from_blocked', 'request_verify_rework'],
+    block: makeBlock({
+      errorCategory: 'verify_remediation_failed',
+      blockedFromStatus: 'verify',
+      failedStage: 'verify-fix',
+      failedRole: 'fixerModel',
+      blockedReason: 'Verify remediation failed. The working tree may contain partial changes; inspect it before retrying. Automatic retry is disabled.',
+    }),
+  });
+  const slot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_run_mobile_stepper') },
+    rpc: baseComposerRpc(() => blockedVerifyRun, () => makeMode({ mode: 'active' })),
+  });
+  try {
+    const region = await slot.findByRole('region', { name: 'Run Handoff' });
+    const stepper = await within(region).findByRole('list', { name: 'Этапы Handoff' });
+    await within(region).findByText('Автоисправление на Verify завершилось с ошибкой');
+    assert.ok(stepper.className.includes('shrink-0'), 'stepper list must carry shrink-0');
+    assert.ok(stepper.className.includes('overflow-y-hidden'), 'compact horizontal stepper must hide vertical overflow');
+    const scrollBody = region.querySelector('.overflow-y-auto') as HTMLElement | null;
+    assert.ok(scrollBody, 'expanded HandoffRunCard must render an overflow-y-auto scroll body');
+    assert.equal(scrollBody!.contains(stepper), false, 'stepper must render outside overflow-y-auto so scroll/flex-shrink never clips stage text');
+    assert.ok(scrollBody!.className.includes('[&>*]:shrink-0'), 'scroll body must prevent flex-shrinking direct children');
+    assertAllRpcCallsClean(slot);
+  } finally {
+    slot.lifecycle.unmount();
+    (window as any).matchMedia = prevMatchMedia;
+  }
+});

@@ -6698,7 +6698,64 @@ function HandoffRunCard() {
       </div>
 
       {expanded && (
-        <div className={cn('flex min-w-0 flex-col gap-1.5', compact ? 'max-h-[46dvh] overflow-y-auto overscroll-contain pt-0.5' : 'max-h-[48dvh] overflow-y-auto overscroll-contain')}>
+        <>
+          {run && pipeline && pipeline.steps.length > 0 && (
+            <ol
+              aria-label="Этапы Handoff"
+              className={cn(
+                'm-0 flex shrink-0 list-none items-center gap-1 p-0 text-[11px]',
+                compact ? 'flex-nowrap overflow-x-auto overflow-y-hidden pb-0.5' : 'flex-wrap',
+              )}
+            >
+              {pipeline.steps.map((step, i) => {
+                const done = pipeline.allDone || i < pipeline.activeIndex;
+                const activeStep = !pipeline.allDone && i === pipeline.activeIndex;
+                const stepSuffix =
+                  step.id === 'implement' && run.checklistProgress && run.checklistProgress.total > 0 && (activeStep || done)
+                    ? ` · ${run.checklistProgress.completed}/${run.checklistProgress.total}`
+                    : step.id === 'review' && activeStep && isReviewAttention && (run.manualReview?.blockingFindings.length ?? 0) > 0
+                      ? ` · ${run.manualReview!.blockingFindings.length}`
+                      : '';
+                const isAmberStep = activeStep && (isReviewAttention || run.status === 'blocked_external' || isPausedStage || commitFailed);
+                return (
+                  <li
+                    key={step.id}
+                    aria-current={activeStep ? 'step' : undefined}
+                    className="inline-flex shrink-0 items-center gap-1"
+                  >
+                    {i > 0 && <span className="text-muted-foreground/45 select-none" aria-hidden="true">›</span>}
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-full px-2 py-0.5 leading-tight tabular-nums',
+                        activeStep
+                          ? isAmberStep
+                            ? 'border border-amber-500/40 bg-amber-500/12 font-semibold text-amber-700 dark:text-amber-400'
+                            : run.status === 'stopped'
+                              ? 'bg-muted font-medium text-muted-foreground'
+                              : 'border border-primary/25 bg-primary/12 font-semibold text-primary'
+                          : done
+                            ? 'text-muted-foreground'
+                            : 'text-muted-foreground/50',
+                      )}
+                    >
+                      {done && <span className="text-emerald-600 dark:text-emerald-400" aria-hidden="true">✓</span>}
+                      {activeStep && isAmberStep && <Icon name="AlertTriangle" className="size-3 shrink-0" aria-hidden="true" />}
+                      {activeStep && !isAmberStep && isRunningInBg && (
+                        <span className="inline-block size-1.5 animate-pulse rounded-full bg-primary motion-reduce:animate-none" aria-hidden="true" />
+                      )}
+                      <span>{step.label}{stepSuffix}</span>
+                    </span>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+
+          {run && progressPct !== null && (
+            <Progress aria-label="Прогресс Handoff" value={progressPct} className="h-1 shrink-0 bg-muted" />
+          )}
+
+          <div className={cn('flex min-w-0 flex-col gap-1.5 [&>*]:shrink-0', compact ? 'max-h-[42dvh] overflow-y-auto overscroll-contain pt-0.5' : 'max-h-[45dvh] overflow-y-auto overscroll-contain')}>
           {mode?.reason && !grillingGuidance && !blockGuidance && (
             <span className="break-words text-xs text-muted-foreground">{mode.reason}</span>
           )}
@@ -6767,62 +6824,6 @@ function HandoffRunCard() {
 
           {run && (
             <>
-              {pipeline && pipeline.steps.length > 0 && (
-                <ol
-                  aria-label="Этапы Handoff"
-                  className={cn(
-                    'm-0 flex list-none items-center gap-1 p-0 text-[11px]',
-                    compact ? 'flex-nowrap overflow-x-auto pb-0.5' : 'flex-wrap',
-                  )}
-                >
-                  {pipeline.steps.map((step, i) => {
-                    const done = pipeline.allDone || i < pipeline.activeIndex;
-                    const activeStep = !pipeline.allDone && i === pipeline.activeIndex;
-                    const stepSuffix =
-                      step.id === 'implement' && run.checklistProgress && run.checklistProgress.total > 0 && (activeStep || done)
-                        ? ` · ${run.checklistProgress.completed}/${run.checklistProgress.total}`
-                        : step.id === 'review' && activeStep && isReviewAttention && (run.manualReview?.blockingFindings.length ?? 0) > 0
-                          ? ` · ${run.manualReview!.blockingFindings.length}`
-                          : '';
-                    const isAmberStep = activeStep && (isReviewAttention || run.status === 'blocked_external' || isPausedStage || commitFailed);
-                    return (
-                      <li
-                        key={step.id}
-                        aria-current={activeStep ? 'step' : undefined}
-                        className="inline-flex shrink-0 items-center gap-1"
-                      >
-                        {i > 0 && <span className="text-muted-foreground/45 select-none" aria-hidden="true">›</span>}
-                        <span
-                          className={cn(
-                            'inline-flex items-center gap-1 rounded-full px-2 py-0.5 leading-tight tabular-nums',
-                            activeStep
-                              ? isAmberStep
-                                ? 'border border-amber-500/40 bg-amber-500/12 font-semibold text-amber-700 dark:text-amber-400'
-                                : run.status === 'stopped'
-                                  ? 'bg-muted font-medium text-muted-foreground'
-                                  : 'border border-primary/25 bg-primary/12 font-semibold text-primary'
-                              : done
-                                ? 'text-muted-foreground'
-                                : 'text-muted-foreground/50',
-                          )}
-                        >
-                          {done && <span className="text-emerald-600 dark:text-emerald-400" aria-hidden="true">✓</span>}
-                          {activeStep && isAmberStep && <Icon name="AlertTriangle" className="size-3 shrink-0" aria-hidden="true" />}
-                          {activeStep && !isAmberStep && isRunningInBg && (
-                            <span className="inline-block size-1.5 animate-pulse rounded-full bg-primary motion-reduce:animate-none" aria-hidden="true" />
-                          )}
-                          <span>{step.label}{stepSuffix}</span>
-                        </span>
-                      </li>
-                    );
-                  })}
-                </ol>
-              )}
-
-              {progressPct !== null && (
-                <Progress aria-label="Прогресс Handoff" value={progressPct} className="h-1 bg-muted" />
-              )}
-
               {run.stopping && (
                 <p className="m-0 text-xs text-muted-foreground">Останавливаю активных исполнителей…</p>
               )}
@@ -6891,7 +6892,7 @@ function HandoffRunCard() {
               {run.activeWorkers.length > 0 && (
                 <ol
                   aria-label="Активные исполнители"
-                  className="m-0 flex list-none flex-col divide-y divide-border/70 overflow-hidden rounded-lg border border-border/80 bg-background/60 p-0"
+                  className="m-0 flex shrink-0 list-none flex-col divide-y divide-border/70 overflow-hidden rounded-lg border border-border/80 bg-background/60 p-0"
                 >
                   {run.activeWorkers.map((w, flatIndex) => {
                     const { label, title } = formatWorkerChipPresentation(w, flatIndex, run.activeWorkers);
@@ -7821,7 +7822,7 @@ function HandoffRunCard() {
                 {timelineOpen && totalStepsCount > 0 && (() => {
                   const timelineRows = buildHandoffTimelineRows(run);
                   return (
-                    <div className="overflow-hidden rounded-lg border border-border/80 bg-background/70">
+                    <div className="shrink-0 overflow-hidden rounded-lg border border-border/80 bg-background/70">
                       <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-muted/25 px-3 py-1.5">
                         <strong className="text-xs font-semibold text-foreground">Хронология шагов Handoff</strong>
                         {elapsedLabel && (
@@ -8021,7 +8022,8 @@ function HandoffRunCard() {
           )}
 
           {(error || queryError) && <Callout tone="error" role="alert">{error || queryError}</Callout>}
-        </div>
+          </div>
+        </>
       )}
     </section>
   );
