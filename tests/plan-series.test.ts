@@ -854,3 +854,172 @@ test('UI renders positive GitHub push toggle, multi-part series launch split but
     runSlot.lifecycle.unmount();
   }
 });
+
+test('UI highlights Handoff config lock callout in burgundy with padlock icon and deduplicates Handoff planElsewhere + checkoutBlocker banners into one card', async () => {
+  const blocker = {
+    taskId: 'task_hoff_part2',
+    parentThreadId: 'thr_hoff_99',
+    parentState: 'live' as const,
+    title: 'Implementation Plan: Clean OVH Production (Part 2 of 3)',
+    status: 'in_progress',
+    paused: false,
+    commitStatus: null,
+    reasons: ['pipeline' as const],
+    updatedAt: '2026-12-17T19:58:00Z',
+    worktreePath: null,
+    bridgeState: 'active',
+    intakeState: 'task_created',
+    revision: '2',
+    canRelease: true,
+  };
+
+  // 1. Burgundy lock banner in `Настройки AI Factory` (no raw backticks, padlock SVG, burgundy border)
+  const workflowTab = app.tabs.find(t => t.id === 'workflow')!;
+  const settingsSlot = renderSlot(
+    workflowTab,
+    { threadId: 'thr_1', projectId: 'proj_test', environmentId: 'env_1' } as any,
+    {
+      rpc: {
+        status: () => snapshot(),
+        delegation: () => ({
+          choice: { mode: 'self' },
+          research: { mode: 'self' },
+          research2: { mode: 'self' },
+          research3: { mode: 'self' },
+          verify: { mode: 'self' },
+          review: { mode: 'self' },
+          configured: true,
+          foreign: null,
+          error: null,
+          providers: [],
+          children: [],
+          checkerToggle: { verify: true, review: true },
+        }),
+        handoffSettings: () =>
+          handoffSettingsViewSchema.parse({
+            effective: DEFAULT_HANDOFF_SETTINGS,
+            overrides: {},
+            inheritedVerify: 'normal',
+            inheritedGit: DEFAULT_PROJECT_GIT,
+            gitInherited: true,
+            issues: [],
+            permissions: {
+              canEditRoles: false,
+              canEditPlanMode: false,
+              canEditCycle: false,
+              lockReason: 'Цикл Handoff активен — параметры заблокированы до завершения.',
+            },
+          }),
+        aifProjectConfig: () => ({
+          exists: true,
+          configured: true,
+          trackedInGit: true,
+          gitIgnored: false,
+          untouchedDefault: false,
+          activeHandoffLock: true,
+          config: DEFAULT_AIF_PROJECT_CONFIG,
+          error: null,
+        }),
+        handoffDefaults: () => ({ savedAt: null, handoff: null, config: null, providers: [] }),
+        workflowMode: () => ({
+          projectId: 'proj_test',
+          mode: 'aif',
+          scopeKey: 'project:proj_test',
+          scopeLevel: 'project',
+          scopeLabel: 'demo',
+          inherited: false,
+          projectMode: 'aif',
+        }),
+        chipScoring: () => ({ enabled: true, mode: 'local', source: 'default', model: null }),
+        handoffMode: () => ({
+          mode: 'off',
+          activation: null,
+          interview: false,
+          research: null,
+          reason: null,
+          planner: null,
+          previous: null,
+          localAif: null,
+        }),
+        handoffCheckoutBlockers: () => ({ hostId: 'host_1', rootPath: '/project', blockers: [blocker] }),
+      },
+    },
+  );
+  try {
+    fireEvent.click(await settingsSlot.findByRole('tab', { name: /Настройки/ }));
+    const badge = await settingsSlot.findByText('Заблокировано на время Handoff');
+    assert.match(badge.className, /#881337/);
+    const lockText = await settingsSlot.findByText(/Пока идёт цикл Handoff, правка/);
+    const lockCallout = lockText.closest('[role="status"]');
+    assert.ok(lockCallout);
+    assert.match(lockCallout.className, /border-l-\[#881337\]/);
+    assert.ok(lockCallout.querySelector('svg'), 'lock callout must render padlock icon');
+    assert.equal(lockCallout.textContent?.includes('`'), false, 'no raw markdown backticks in JSX');
+    // Must not render a second separate yellow HandoffCheckoutBlockerBanner inside AI Factory settings
+    assert.equal(settingsSlot.queryByText('Рабочая папка занята запуском Handoff'), null);
+  } finally {
+    settingsSlot.lifecycle.unmount();
+  }
+
+  // 2. WorkflowCard deduplicates `planActiveElsewhere` + `checkoutBlockers` into ONE unified card
+  const cardId = '22222222-2222-4222-8222-222222222222';
+  const busySnap = snapshot({
+    planActiveElsewhere: {
+      threadId: 'thr_hoff_99',
+      title: 'Implementation Plan: Clean OVH Production (Part 2 of 3)',
+      kind: 'handoff',
+      workerCount: 1,
+    },
+  });
+  busySnap.actions = workflowActions(busySnap);
+  const cardSlot = renderSlot(
+    app.messageDirectives[0],
+    {
+      attributes: { phase: 'plan', card: cardId },
+      source: `::aif-chat{phase="plan" card="${cardId}"}`,
+      message: { id: 'msg_2', threadId: 'thr_1', turnId: 'turn_1', projectId: 'proj_test' },
+      openWorkspaceFile: null,
+    } as any,
+    {
+      rpc: {
+        status: () => busySnap,
+        delegation: () => ({
+          choice: { mode: 'self' },
+          research: { mode: 'self' },
+          research2: { mode: 'self' },
+          research3: { mode: 'self' },
+          verify: { mode: 'self' },
+          review: { mode: 'self' },
+          configured: true,
+          foreign: null,
+          error: null,
+          providers: [],
+          children: [],
+          checkerToggle: { verify: true, review: true },
+        }),
+        handoffMode: () => ({
+          mode: 'off',
+          activation: null,
+          interview: false,
+          research: null,
+          reason: null,
+          planner: null,
+          previous: null,
+          localAif: null,
+        }),
+        handoffCheckoutBlockers: () => ({ hostId: 'host_1', rootPath: '/project', blockers: [blocker] }),
+      },
+    },
+  );
+  try {
+    await cardSlot.findByText('Рабочая папка занята запуском Handoff');
+    assert.equal(
+      cardSlot.queryByLabelText('План занят в другом чате'),
+      null,
+      'duplicate upper planElsewhereBanner must be suppressed when HandoffCheckoutBlockerBanner already covers it',
+    );
+    assert.equal(cardSlot.getAllByRole('button', { name: 'Открыть чат' }).length, 1);
+  } finally {
+    cardSlot.lifecycle.unmount();
+  }
+});

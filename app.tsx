@@ -668,7 +668,14 @@ function HandoffCheckoutBlockerBanner({ threadId, blockers, compact = false, onR
             && confirmTarget.parentThreadId === blocker.parentThreadId
             && confirmTarget.revision === blocker.revision;
           return (
-            <li key={blocker.taskId} className="flex min-w-0 flex-col gap-1.5 rounded-md border border-amber-500/25 bg-background/60 px-2 py-1.5">
+            <li
+              key={blocker.taskId}
+              className={
+                blockers.length > 1
+                  ? 'flex min-w-0 flex-col gap-1.5 rounded-md border border-amber-500/25 bg-background/60 px-2 py-1.5'
+                  : 'flex min-w-0 flex-col gap-1.5 pl-3.5'
+              }
+            >
               <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
                 <span className="min-w-0 break-words font-medium text-foreground">{displayTitle}</span>
                 <span className="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400">{statusLabel}</span>
@@ -1522,7 +1529,13 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
           ? `Сейчас: ${stateText}`
           : '',
   ].filter(Boolean).join('\n');
-  const planElsewhereBanner = planActiveElsewhere ? (
+  const planElsewhereCoveredByCheckoutBlocker = Boolean(
+    planActiveElsewhere &&
+      checkoutBlockers.length > 0 &&
+      (planActiveElsewhere.kind === 'handoff' ||
+        checkoutBlockers.some(b => b.parentThreadId && b.parentThreadId === planActiveElsewhere.threadId)),
+  );
+  const planElsewhereBanner = planActiveElsewhere && !planElsewhereCoveredByCheckoutBlocker ? (
     <div
       aria-label="План занят в другом чате"
       className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/8 px-2.5 py-2 text-xs text-foreground"
@@ -3312,7 +3325,7 @@ function HandoffSettingsForm({
       className="flex min-w-0 flex-col gap-3"
     >
       {permissions.lockReason && (
-        <Callout tone="info" role="status">{permissions.lockReason}</Callout>
+        <Callout tone="lock" role="status">{permissions.lockReason}</Callout>
       )}
       <div className="min-w-0 divide-y divide-border">
         <SettingGuideRow
@@ -3747,6 +3760,7 @@ function AifProjectConfigSection({
   showHints?: boolean;
 }) {
   const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
   const formId = useId();
   const scopeInput = resolveSettingsInput(threadId, target);
   const queryInput = cleanRpcObject(scopeInput);
@@ -3830,32 +3844,53 @@ function AifProjectConfigSection({
       : [{ value: current, label: current }, ...AIF_LANG_OPTIONS]
   );
 
+  const firstBlockerThreadId =
+    checkoutBlockers.find(b => b.parentThreadId && b.parentState !== 'deleted')?.parentThreadId ?? null;
+
   return (
     <Section
       label="Настройки AI Factory (config.yaml)"
       title="Настройки AI Factory"
-      aside={<span className="text-[11px] text-muted-foreground">{gitStatusBadge}</span>}
+      aside={
+        data.activeHandoffLock ? (
+          <span className="rounded-full border border-[#881337]/40 bg-[#881337]/10 px-2 py-0.5 text-[11px] font-medium text-[#881337] dark:border-rose-400/40 dark:bg-rose-950/50 dark:text-rose-200">
+            {gitStatusBadge}
+          </span>
+        ) : (
+          <span className="text-[11px] text-muted-foreground">{gitStatusBadge}</span>
+        )
+      }
     >
       <div className="flex min-w-0 flex-col gap-2">
         {showHints && (
           <p className="m-0 text-xs text-muted-foreground">
-            Прямое редактирование `.ai-factory/config.yaml` с сохранением комментариев (влияет на ручной режим и Handoff).
+            Прямое редактирование{' '}
+            <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground/85">.ai-factory/config.yaml</code>{' '}
+            с сохранением комментариев (влияет на ручной режим и Handoff).
           </p>
         )}
         {data.activeHandoffLock && (
-          <>
-            <Callout tone="info" role="status">
-              Пока идёт цикл Handoff, правка `.ai-factory/config.yaml` заблокирована, чтобы не создавать незакоммиченные изменения.
-            </Callout>
-            {threadId && checkoutBlockers.length > 0 && (
-              <HandoffCheckoutBlockerBanner
-                threadId={threadId}
-                blockers={checkoutBlockers}
-                compact
-                onReleased={async () => { await Promise.all([query.refetch(), checkoutBlockersQuery.refetch()]); }}
-              />
-            )}
-          </>
+          <Callout tone="lock" role="status">
+            <span className="flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Пока идёт цикл Handoff, правка{' '}
+                <code className="rounded bg-[#881337]/12 px-1 py-0.5 font-mono text-[11px] dark:bg-rose-950/60">
+                  .ai-factory/config.yaml
+                </code>{' '}
+                заблокирована, чтобы не создавать незакоммиченные изменения.
+              </span>
+              {firstBlockerThreadId && (
+                <button
+                  type="button"
+                  onClick={() => navigate.toThread(firstBlockerThreadId, { split: true })}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border border-[#881337]/35 bg-background/80 px-2 py-0.5 text-[11px] font-medium text-[#881337] hover:bg-background dark:border-rose-400/40 dark:text-rose-200"
+                >
+                  <Icon name="ExternalLink" className="size-3 shrink-0" aria-hidden="true" />
+                  Открыть чат
+                </button>
+              )}
+            </span>
+          </Callout>
         )}
         {data.error && <Callout tone="error" role="alert">{data.error}</Callout>}
         {error && <Callout tone="error" role="alert">{error}</Callout>}
@@ -4160,7 +4195,10 @@ function AifProjectConfigSection({
 
         {data.trackedInGit === true && (
           <p className="m-0 text-[11px] text-muted-foreground">
-            Файл `.ai-factory/config.yaml` отслеживается Git — изменения появятся в `git diff`.
+            Файл{' '}
+            <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground/85">.ai-factory/config.yaml</code>{' '}
+            отслеживается Git — изменения появятся в{' '}
+            <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground/85">git diff</code>.
           </p>
         )}
       </div>
