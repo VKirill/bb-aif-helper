@@ -319,11 +319,17 @@ export const handoffRpcContract = defineRpcContract({
       planTitle: z.string().max(300).optional(),
       planKind: z.enum(['fast', 'full', 'fix', 'classic']).optional(),
       verifyOnly: z.boolean().optional(),
+      queuePlans: z.array(z.object({
+        planPath: z.string().min(1).max(1000),
+        planTitle: z.string().max(300).optional(),
+        partNumber: z.number().int().positive().optional(),
+      }).strict()).max(30).optional(),
     }).strict(),
     output: z.object({
       threadId: z.string(),
       taskId: z.string(),
       status: z.string(),
+      queuedCount: z.number().int().positive().optional(),
     }),
   },
   handoffMode: {

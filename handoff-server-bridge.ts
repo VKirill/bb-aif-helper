@@ -212,10 +212,209 @@ export function ensureHandoffServerTables(db: Database.Database): void {
       ON aifh_thread_links (origin_thread_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_aifh_thread_links_task
       ON aifh_thread_links (task_id);
+    CREATE TABLE IF NOT EXISTS aifh_plan_series_queue (
+      handoff_thread_id TEXT PRIMARY KEY,
+      origin_thread_id TEXT,
+      host_id TEXT NOT NULL,
+      root_key TEXT NOT NULL,
+      current_index INTEGER NOT NULL DEFAULT 0,
+      total_count INTEGER NOT NULL DEFAULT 1,
+      items_json TEXT NOT NULL,
+      verify_only INTEGER NOT NULL DEFAULT 0,
+      state TEXT NOT NULL DEFAULT 'active',
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_aifh_plan_series_queue_scope
+      ON aifh_plan_series_queue (host_id, root_key, state);
   `);
   ensureColumnExists(db, 'aif_active_plan_workers', 'origin_thread_id', 'TEXT');
   ensureColumnExists(db, 'aifh_manual_review_timers', 'review_entered_at', 'TEXT');
   ensureColumnExists(db, 'aifh_manual_review_timers', 'delay_minutes', 'INTEGER');
+}
+
+export interface StoredPlanSeriesItem {
+  planPath: string;
+  planTitle: string;
+  isFix: boolean;
+  partNumber: number | null;
+}
+
+export interface PlanSeriesQueueState {
+  handoffThreadId: string;
+  originThreadId: string | null;
+  hostId: string;
+  rootKey: string;
+  currentIndex: number;
+  totalCount: number;
+  items: StoredPlanSeriesItem[];
+  verifyOnly: boolean;
+  state: 'active' | 'completed' | 'stopped';
+  updatedAt: string;
+}
+
+export function savePlanSeriesQueue(
+  db: Database.Database,
+  input: {
+    handoffThreadId: string;
+    originThreadId: string | null;
+    hostId: string;
+    rootPath: string;
+    items: StoredPlanSeriesItem[];
+    verifyOnly: boolean;
+  },
+): void {
+  ensureHandoffServerTables(db);
+  const now = new Date().toISOString();
+  const rootKey = canonicalCheckoutKey(input.rootPath);
+  db.prepare(
+    `INSERT INTO aifh_plan_series_queue (
+      handoff_thread_id, origin_thread_id, host_id, root_key, current_index, total_count, items_json, verify_only, state, updated_at
+    ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'active', ?)
+    ON CONFLICT(handoff_thread_id) DO UPDATE SET
+      origin_thread_id = excluded.origin_thread_id,
+      host_id = excluded.host_id,
+      root_key = excluded.root_key,
+      current_index = 0,
+      total_count = excluded.total_count,
+      items_json = excluded.items_json,
+      verify_only = excluded.verify_only,
+      state = 'active',
+      updated_at = excluded.updated_at`,
+  ).run(
+    input.handoffThreadId,
+    input.originThreadId,
+    input.hostId,
+    rootKey,
+    input.items.length,
+    JSON.stringify(input.items),
+    input.verifyOnly ? 1 : 0,
+    now,
+  );
+}
+
+export function getPlanSeriesQueue(
+  db: Database.Database,
+  handoffThreadId: string,
+): PlanSeriesQueueState | null {
+  if (!tableExists(db, 'aifh_plan_series_queue')) return null;
+  const row = db
+    .prepare('SELECT * FROM aifh_plan_series_queue WHERE handoff_thread_id = ?')
+    .get(handoffThreadId) as
+    | {
+        handoff_thread_id: string;
+        origin_thread_id: string | null;
+        host_id: string;
+        root_key: string;
+        current_index: number;
+        total_count: number;
+        items_json: string;
+        verify_only: number;
+        state: string;
+        updated_at: string;
+      }
+    | undefined;
+  if (!row) return null;
+  let items: StoredPlanSeriesItem[] = [];
+  try {
+    const parsed = JSON.parse(row.items_json) as unknown;
+    if (Array.isArray(parsed)) {
+      items = parsed.filter(
+        (item): item is StoredPlanSeriesItem =>
+          Boolean(item && typeof item === 'object' && typeof (item as StoredPlanSeriesItem).planPath === 'string'),
+      );
+    }
+  } catch {
+    return null;
+  }
+  if (items.length < 2) return null;
+  const state =
+    row.state === 'completed' || row.state === 'stopped' ? row.state : 'active';
+  return {
+    handoffThreadId: row.handoff_thread_id,
+    originThreadId: row.origin_thread_id ?? null,
+    hostId: row.host_id,
+    rootKey: row.root_key,
+    currentIndex: Math.max(0, Math.min(row.current_index, items.length - 1)),
+    totalCount: items.length,
+    items,
+    verifyOnly: row.verify_only === 1,
+    state,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function advancePlanSeriesQueueIndex(
+  db: Database.Database,
+  handoffThreadId: string,
+  expectedCurrentIndex: number,
+  nextState: 'active' | 'completed',
+): boolean {
+  if (!tableExists(db, 'aifh_plan_series_queue')) return false;
+  const now = new Date().toISOString();
+  const nextIndex = nextState === 'completed' ? expectedCurrentIndex : expectedCurrentIndex + 1;
+  const res = db
+    .prepare(
+      `UPDATE aifh_plan_series_queue
+       SET current_index = ?, state = ?, updated_at = ?
+       WHERE handoff_thread_id = ? AND current_index = ? AND state = 'active'`,
+    )
+    .run(nextIndex, nextState, now, handoffThreadId, expectedCurrentIndex);
+  return res.changes > 0;
+}
+
+export function rollbackAndStopPlanSeriesQueue(
+  db: Database.Database,
+  handoffThreadId: string,
+  restoredIndex: number,
+): void {
+  if (!tableExists(db, 'aifh_plan_series_queue')) return;
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE aifh_plan_series_queue
+     SET current_index = ?, state = 'stopped', updated_at = ?
+     WHERE handoff_thread_id = ?`,
+  ).run(Math.max(0, restoredIndex), now, handoffThreadId);
+}
+
+export function stopPlanSeriesQueue(db: Database.Database, handoffThreadId: string): void {
+  if (!tableExists(db, 'aifh_plan_series_queue')) return;
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE aifh_plan_series_queue SET state = 'stopped', updated_at = ?
+     WHERE handoff_thread_id = ? AND state = 'active'`,
+  ).run(now, handoffThreadId);
+}
+
+export function deletePlanSeriesQueue(db: Database.Database, handoffThreadId: string): void {
+  if (!tableExists(db, 'aifh_plan_series_queue')) return;
+  db.prepare('DELETE FROM aifh_plan_series_queue WHERE handoff_thread_id = ?').run(handoffThreadId);
+}
+
+export function buildPlanSeriesView(
+  db: Database.Database,
+  handoffThreadId: string,
+  uiStatus: HandoffUiStatus,
+): NonNullable<HandoffRunView['series']> | null {
+  const queue = getPlanSeriesQueue(db, handoffThreadId);
+  if (!queue) return null;
+  const allCompleted =
+    queue.state === 'completed' && (uiStatus === 'done' || uiStatus === 'verified');
+  return {
+    currentIndex: queue.currentIndex,
+    totalCount: queue.totalCount,
+    state: queue.state,
+    items: queue.items.map((item, idx) => ({
+      planPath: item.planPath,
+      planTitle: item.planTitle,
+      partNumber: item.partNumber ?? null,
+      status:
+        allCompleted || idx < queue.currentIndex
+          ? 'completed'
+          : idx === queue.currentIndex
+            ? 'active'
+            : 'queued',
+    })),
+  };
 }
 
 export interface HandoffThreadLinkRow {
@@ -1391,9 +1590,18 @@ export function listActiveHandoffPlansOnCheckout(
   }
   // Shares the exact stopped-zombie `pending` commit guard with
   // `listActiveHandoffRunsOnCheckout` by delegating to it, then attaches the
-  // stored plan path per blocking task.
+  // stored plan path per blocking task plus any remaining queued parts in an active plan series.
   const runs = listActiveHandoffRunsOnCheckout(db, hostId, rootPath);
   const out: Array<{ planPath: string; threadId: string; title: string | null }> = [];
+  const seenPaths = new Set<string>();
+  const pushPlan = (planPath: string, threadId: string, title: string | null) => {
+    const trimmed = planPath.trim();
+    if (!trimmed) return;
+    const norm = trimmed.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (seenPaths.has(norm)) return;
+    seenPaths.add(norm);
+    out.push({ planPath: trimmed, threadId, title });
+  };
   for (const run of runs) {
     if (!run.parentThreadId || run.parentThreadId === excludeParentThreadId) continue;
     let planPath: string | null = null;
@@ -1405,8 +1613,57 @@ export function listActiveHandoffPlansOnCheckout(
     } catch {
       continue;
     }
-    if (!planPath || planPath.trim() === '') continue;
-    out.push({ planPath, threadId: run.parentThreadId, title: run.title });
+    if (planPath) {
+      pushPlan(planPath, run.parentThreadId, run.title);
+    }
+    const series = getPlanSeriesQueue(db, run.parentThreadId);
+    if (series && series.state === 'active') {
+      for (let i = Math.max(0, series.currentIndex); i < series.items.length; i++) {
+        const item = series.items[i];
+        if (item?.planPath) {
+          pushPlan(item.planPath, run.parentThreadId, item.planTitle || run.title);
+        }
+      }
+    }
+  }
+  // Also protect upcoming queued parts while the current part is paused at `done` waiting for manual `approve_done`.
+  if (tableExists(db, 'aifh_plan_series_queue') && tableExists(db, 'aifh_thread_bridge_state')) {
+    try {
+      const rootKey = canonicalCheckoutKey(rootPath);
+      const activeQueues = db
+        .prepare(
+          "SELECT handoff_thread_id FROM aifh_plan_series_queue WHERE host_id = ? AND root_key = ? AND state = 'active'",
+        )
+        .all(hostId, rootKey) as Array<{ handoff_thread_id: string }>;
+      for (const qRow of activeQueues) {
+        if (!qRow.handoff_thread_id || qRow.handoff_thread_id === excludeParentThreadId) continue;
+        const series = getPlanSeriesQueue(db, qRow.handoff_thread_id);
+        if (!series || series.state !== 'active' || series.currentIndex + 1 >= series.items.length) continue;
+        const bridge = db
+          .prepare(
+            `SELECT s.state AS bridge_state, i.state AS intake_state, t.status AS task_status
+             FROM aifh_thread_bridge_state s
+             JOIN aifh_thread_intake i ON i.id = s.active_intake_id
+             JOIN tasks t ON t.id = i.task_id
+             WHERE s.parent_thread_id = ?
+             LIMIT 1`,
+          )
+          .get(qRow.handoff_thread_id) as
+          | { bridge_state: string; intake_state: string; task_status: string }
+          | undefined;
+        if (!bridge || bridge.bridge_state === 'stopped' || bridge.intake_state === 'stopped') continue;
+        if (bridge.task_status === 'done') {
+          for (let i = series.currentIndex + 1; i < series.items.length; i++) {
+            const item = series.items[i];
+            if (item?.planPath) {
+              pushPlan(item.planPath, qRow.handoff_thread_id, item.planTitle);
+            }
+          }
+        }
+      }
+    } catch {
+      // Best-effort queued series lookup
+    }
   }
   return out;
 }
@@ -2592,6 +2849,7 @@ export async function buildHandoffRunView(input: {
     grillingAwaitingReply: false,
     commit,
     recentError: bridgeView.mode === 'error' ? (bridgeView.errorText ?? null) : null,
+    series: buildPlanSeriesView(db, threadId, uiStatus),
   });
 }
 
