@@ -1147,3 +1147,70 @@ test('handoff mention provider resolves draft context accurately for direct, sil
     await h.harness.lifecycle.dispose();
   }
 });
+
+test('manual AI Factory starter pills resolve one-shot context (with embedded grilling-text.json), stay out of @ search, and never pollute Turn 2+ agents.configure', async () => {
+  const { makeMessageDispatchHookContext } = await import('@get-bb/plugin-sdk/testing');
+  const { default: bundledGrillingText } = await import('../lib/grilling-text.json', { with: { type: 'json' } });
+  const h = await setup();
+  try {
+    const mention = h.harness.inspection.registrations.mentionProviders.find(p => p.id === 'aif-mode')!;
+    const hook = h.harness.inspection.registrations.hooks['message.dispatch']!;
+    const provider = h.harness.inspection.registrations.agentConfigurationProvider!;
+
+    // 1) @ search never lists internal starter IDs.
+    for (const q of ['', 'aif', 'start', 'explore', 'plan', 'прожарка']) {
+      const rows = await Promise.resolve(mention.search(mentionSearchContext({ query: q, projectId: 'proj_test', threadId: 'thr_test' })));
+      assert.equal(rows.some(r => r.id.startsWith('start/')), false, `starter IDs must not appear in @ search for "${q}"`);
+    }
+
+    // 2) Resolve starter IDs for Explore, Explore + Grilling, and Plan.
+    const exploreSlash = await Promise.resolve(mention.resolve('start/explore:slash'));
+    assert.match(exploreSlash.context, /\/aif-explore\b/);
+    assert.doesNotMatch(exploreSlash.context, /--grilling/);
+    assert.match(exploreSlash.context, /\.ai-factory\/skill-context\/global-skill-context\.md/);
+
+    const exploreGrillDollar = await Promise.resolve(mention.resolve('start/explore+grilling:dollar'));
+    assert.match(exploreGrillDollar.context, /\$aif-explore --grilling\b/);
+    assert.ok(exploreGrillDollar.context.includes(bundledGrillingText.trim()), 'real lib/grilling-text.json must be embedded');
+
+    const planSlash = await Promise.resolve(mention.resolve('start/plan:slash'));
+    assert.match(planSlash.context, /\/aif-plan\b/);
+    assert.doesNotMatch(planSlash.context, /--parallel/);
+    assert.match(planSlash.context, /\.ai-factory\/skill-context\/global-skill-context\.md/);
+
+    assert.throws(() => mention.resolve('start/invalid'), /Неизвестное упоминание AI Factory/);
+
+    // 3) message.dispatch accepts starter pill markers and Turn 2 agents.configure stays free of starter instructions.
+    await h.harness.behavior.callRpc('setAifMode', { projectId: 'proj_test', on: true });
+    const starterResource = {
+      kind: 'plugin' as const,
+      pluginId: 'aif-chat',
+      itemId: 'aif-mode:start/explore+grilling:slash',
+      label: 'Explore · Прожарка',
+    };
+    const decision = await hook(makeMessageDispatchHookContext({
+      thread: { id: 'thr_starter_1', sectionId: null, status: 'pending' },
+      project: { id: 'proj_test' },
+      initiator: 'user',
+      input: {
+        text: '@Explore · Прожарка ускорить загрузку',
+        blocks: [{
+          type: 'text',
+          text: '@Explore · Прожарка ускорить загрузку',
+          mentions: [{ start: 0, end: 19, resource: starterResource }],
+        }],
+      },
+    }));
+    assert.equal(decision.action, 'proceed');
+
+    const turn2Cfg = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_test' },
+      thread: { id: 'thr_starter_1', parentThreadId: null },
+    }));
+    assert.match(turn2Cfg.instructions ?? '', /## AI Factory mode/);
+    assert.doesNotMatch(turn2Cfg.instructions ?? '', /--grilling/);
+    assert.doesNotMatch(turn2Cfg.instructions ?? '', /Дополнение aif-ext-grilling/);
+  } finally {
+    await h.harness.lifecycle.dispose();
+  }
+});

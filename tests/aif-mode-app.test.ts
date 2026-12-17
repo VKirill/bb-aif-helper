@@ -1164,3 +1164,301 @@ test('NewThreadSetupCard stays hidden when workflowMode handoff is not armed', a
     assert.equal(slot.queryByRole('button', { name: 'Инициализировать и спланировать' }), null);
   } finally { slot.lifecycle.unmount(); }
 });
+
+test('NewAifStarterCard renders only in manual new-thread AIF mode and excludes thread, Off, Handoff draft, and NewThreadSetupCard', async () => {
+  const banner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
+  const mkRpc = (on: boolean, configured: boolean | null) => ({
+    aifMode: () => ({ projectId: 'proj_starter_vis', on, configured }),
+    workflowMode: () => workflowView(on ? 'aif' : 'off', 'proj_starter_vis'),
+    handoffDraft: () => null,
+    cancelHandoffDraft: () => ({ ok: true }),
+  });
+
+  // 1) Visible on new-thread with configured: true and configured: null
+  for (const configured of [true, null] as const) {
+    const slot = renderSlot(banner, {}, {
+      pluginId: 'aif-chat',
+      composer: { scope: { kind: 'new-thread', projectId: 'proj_starter_vis' } },
+      rpc: mkRpc(true, configured),
+    });
+    try {
+      const region = await slot.findByRole('region', { name: 'Старт AI Factory' });
+      within(region).getByText('AI Factory · Старт');
+      within(region).getByRole('button', { name: 'Обычный чат' });
+      within(region).getByRole('button', { name: 'Explore' });
+      within(region).getByRole('button', { name: 'План' });
+      assert.equal(within(region).queryByLabelText('Прожарка (Grilling)'), null);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  }
+
+  // 2) Hidden on existing thread scope
+  const threadSlot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_existing') },
+    rpc: { ...mkRpc(true, true), handoffMode: () => handoffModeView('off'), handoffStatus: () => null },
+  });
+  try {
+    await act(async () => {});
+    assert.equal(threadSlot.queryByRole('region', { name: 'Старт AI Factory' }), null);
+  } finally {
+    threadSlot.lifecycle.unmount();
+  }
+
+  // 3) Hidden when mode is Off
+  const offSlot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'new-thread', projectId: 'proj_starter_vis' } },
+    rpc: mkRpc(false, true),
+  });
+  try {
+    await act(async () => {});
+    assert.equal(offSlot.queryByRole('region', { name: 'Старт AI Factory' }), null);
+  } finally {
+    offSlot.lifecycle.unmount();
+  }
+
+  // 4) Hidden when configured === false (NewThreadSetupCard takes precedence)
+  const setupSlot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'new-thread', projectId: 'proj_starter_vis' } },
+    rpc: mkRpc(true, false),
+  });
+  try {
+    await setupSlot.findByRole('region', { name: 'Установка AI Factory' });
+    assert.equal(setupSlot.queryByRole('region', { name: 'Старт AI Factory' }), null);
+  } finally {
+    setupSlot.lifecycle.unmount();
+  }
+
+  // 5) Hidden when Handoff draft is active (NewHandoffCard takes precedence)
+  const draftId = '33333333-3333-4333-8333-333333333333';
+  const handoffSlot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: {
+      scope: { kind: 'new-thread', projectId: 'proj_starter_vis' },
+      text: '@Handoff задача',
+      mentions: [{ from: 0, to: 8, kind: 'plugin', pluginId: 'aif-chat', provider: 'handoff', id: `draft/${draftId}`, label: 'Handoff' }],
+    },
+    rpc: {
+      ...mkRpc(true, true),
+      handoffDraft: () => ({
+        id: draftId,
+        projectId: 'proj_starter_vis',
+        research: { explore: true, grilling: false, exploreModel: null },
+        offered: true,
+        previous: null,
+        selected: { providerId: 'codex', model: 'm', reasoningLevel: 'high', serviceTier: null },
+      }),
+      handoffSettings: () => handoffSettingsView(),
+    },
+  });
+  try {
+    await handoffSlot.findByRole('region', { name: 'Run Handoff' });
+    assert.equal(handoffSlot.queryByRole('region', { name: 'Старт AI Factory' }), null);
+  } finally {
+    handoffSlot.lifecycle.unmount();
+  }
+});
+
+test('NewAifStarterCard synchronizes pills across modes, providers, attachments, foreign mentions, explicit commands, submit reset, and scope transitions', async () => {
+  const { createElement } = await import('react');
+  const { useComposer } = await import('@get-bb/plugin-sdk/app');
+  const banner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
+  const pillStripper = app.composerCustomizations.find(c => c.id === 'aif-mode-pill')!.banners![0];
+
+  let liveComposer!: ReturnType<typeof useComposer>;
+  function CombinedHarness() {
+    liveComposer = useComposer();
+    return createElement(
+      'div',
+      null,
+      createElement(modeAction.component, {}),
+      createElement(banner.component, {}),
+      createElement(pillStripper.component, {}),
+    );
+  }
+
+  let aifOn = true;
+  let wfMode: 'off' | 'aif' | 'handoff' = 'aif';
+  let currentDraft: any = null;
+  const starterMentions = (draft: { mentions: readonly any[] }) =>
+    draft.mentions.filter(m => m.kind === 'plugin' && m.provider === 'aif-mode' && String(m.id).startsWith('start/'));
+
+  // 1) Empty draft keeps selection armed without inserting pill; foreign mentions rebase across Explore -> Grilling -> Plan -> Chat; explicit command overrides without loop; successful submit resets to Chat.
+  const foreignThread = { kind: 'thread' as const, threadId: 'thr_prev', label: 'prev', from: 9, to: 14 };
+  const slot = renderSlot({ component: CombinedHarness }, {}, {
+    pluginId: 'aif-chat',
+    experimental_rpcContract: rpcContract,
+    composer: {
+      scope: { kind: 'new-thread', projectId: 'proj_starter_1' },
+      selection: { providerId: 'claude-code', model: 'claude-opus-5-5' },
+    },
+    rpc: {
+      aifMode: ({ projectId }: any) => ({ projectId: projectId ?? 'proj_starter_1', on: aifOn, configured: true }),
+      setAifMode: ({ projectId, on }: any) => {
+        aifOn = Boolean(on);
+        wfMode = aifOn ? 'aif' : 'off';
+        return { projectId: projectId ?? 'proj_starter_1', on: aifOn, configured: true };
+      },
+      workflowMode: ({ projectId }: any) => workflowView(wfMode, projectId ?? 'proj_starter_1'),
+      setWorkflowMode: ({ projectId, mode }: any) => {
+        wfMode = mode ?? 'off';
+        aifOn = wfMode === 'aif';
+        return workflowView(wfMode, projectId ?? 'proj_starter_1');
+      },
+      handoffDraft: () => currentDraft,
+      prepareHandoffDraft: ({ projectId }: any) => {
+        currentDraft = {
+          id: '44444444-4444-4444-8444-444444444444',
+          projectId: projectId ?? 'proj_starter_1',
+          research: { explore: true, grilling: false, exploreModel: null },
+          offered: true,
+          previous: null,
+          selected: { providerId: 'claude-code', model: 'claude-opus-5-5', reasoningLevel: null, serviceTier: null },
+        };
+        return currentDraft;
+      },
+      cancelHandoffDraft: () => {
+        currentDraft = null;
+        return { ok: true };
+      },
+      handoffSettings: () => handoffSettingsView(),
+    },
+  });
+  try {
+    const region = await slot.findByRole('region', { name: 'Старт AI Factory' });
+    fireEvent.click(within(region).getByRole('button', { name: 'Explore' }));
+    await act(async () => {});
+    assert.equal(slot.inspection.composer.draft.text, '', 'empty draft stays pill-free while Explore is armed');
+    assert.equal(starterMentions(slot.inspection.composer.draft).length, 0);
+
+    // Grilling checkbox & info toggle appear only in Explore
+    const grillingCheckbox = within(region).getByLabelText('Прожарка (Grilling)') as HTMLInputElement;
+    assert.equal(grillingCheckbox.checked, false);
+    const helpBtn = within(region).getByRole('button', { name: 'Что такое Grilling?' });
+    fireEvent.click(helpBtn);
+    within(region).getByText(/короткое интервью по спорным решениям/);
+
+    // Seed text + foreign mention -> @Explore prepends and rebases foreign mention accurately
+    await act(async () => {
+      liveComposer.replace({ text: 'ускорить @prev', mentions: [foreignThread] });
+    });
+    await waitFor(() => assert.equal(slot.inspection.composer.draft.text, '@Explore ускорить @prev'));
+    assert.equal(starterMentions(slot.inspection.composer.draft)[0].id, 'start/explore:slash');
+    const rebasedExplore = slot.inspection.composer.draft.mentions.find((m: any) => m.kind === 'thread')!;
+    assert.equal(slot.inspection.composer.draft.text.slice(rebasedExplore.from, rebasedExplore.to), '@prev');
+
+    // Enable Grilling -> @Explore · Прожарка
+    fireEvent.click(grillingCheckbox);
+    await waitFor(() => assert.equal(slot.inspection.composer.draft.text, '@Explore · Прожарка ускорить @prev'));
+    assert.equal(starterMentions(slot.inspection.composer.draft)[0].id, 'start/explore+grilling:slash');
+    const rebasedGrill = slot.inspection.composer.draft.mentions.find((m: any) => m.kind === 'thread')!;
+    assert.equal(slot.inspection.composer.draft.text.slice(rebasedGrill.from, rebasedGrill.to), '@prev');
+
+    // Switch to Plan -> Grilling checkbox hides and @План replaces starter pill cleanly
+    fireEvent.click(within(region).getByRole('button', { name: 'План' }));
+    assert.equal(within(region).queryByLabelText('Прожарка (Grilling)'), null);
+    await waitFor(() => assert.equal(slot.inspection.composer.draft.text, '@План ускорить @prev'));
+    assert.equal(starterMentions(slot.inspection.composer.draft)[0].id, 'start/plan:slash');
+    const rebasedPlan = slot.inspection.composer.draft.mentions.find((m: any) => m.kind === 'thread')!;
+    assert.equal(slot.inspection.composer.draft.text.slice(rebasedPlan.from, rebasedPlan.to), '@prev');
+
+    // Switch back to Chat -> starter pill and separator space removed, foreign mention back at 9..14
+    fireEvent.click(within(region).getByRole('button', { name: 'Обычный чат' }));
+    await waitFor(() => assert.equal(slot.inspection.composer.draft.text, 'ускорить @prev'));
+    assert.equal(starterMentions(slot.inspection.composer.draft).length, 0);
+    const restoredThread = slot.inspection.composer.draft.mentions.find((m: any) => m.kind === 'thread')!;
+    assert.equal(restoredThread.from, 9);
+    assert.equal(restoredThread.to, 14);
+
+    // Explicit typed /aif-explore overrides armed Plan without reinsertion loop
+    fireEvent.click(within(region).getByRole('button', { name: 'План' }));
+    await waitFor(() => assert.equal(slot.inspection.composer.draft.text, '@План ускорить @prev'));
+    await slot.behavior.setComposerText('/aif-explore @План проверить логи');
+    await waitFor(() => assert.equal(starterMentions(slot.inspection.composer.draft).length, 0));
+    assert.match(slot.inspection.composer.draft.text, /^\/aif-explore /);
+    within(region).getByText(/Явная команда в поле ввода имеет приоритет/);
+
+    // Plain text again -> @План attaches; successful submit resets card to Обычный чат
+    await slot.behavior.setComposerText('собрать план кэширования');
+    await waitFor(() => assert.equal(slot.inspection.composer.draft.text, '@План собрать план кэширования'));
+    await act(async () => {
+      await liveComposer.submit();
+    });
+    await waitFor(() =>
+      assert.equal(within(region).getByRole('button', { name: 'Обычный чат' }).getAttribute('aria-pressed'), 'true'),
+    );
+
+    // Switching mode aif -> handoff -> off -> aif hides starter card, strips starter pill, and resets state to Обычный чат
+    await slot.behavior.setComposerText('новая задача');
+    fireEvent.click(within(region).getByRole('button', { name: 'Explore' }));
+    await waitFor(() => assert.equal(slot.inspection.composer.draft.text, '@Explore новая задача'));
+    const modeBtn = await slot.findByRole('button', { name: 'Режим работы AI Factory' });
+    fireEvent.click(modeBtn); // aif -> handoff
+    await slot.findByRole('region', { name: 'Run Handoff' });
+    assert.equal(slot.queryByRole('region', { name: 'Старт AI Factory' }), null);
+    assert.equal(starterMentions(slot.inspection.composer.draft).length, 0);
+
+    fireEvent.click(modeBtn); // handoff -> off
+    await waitFor(() => assert.equal(modeBtn.getAttribute('data-mode'), 'off'));
+    assert.equal(slot.queryByRole('region', { name: 'Старт AI Factory' }), null);
+    assert.equal(starterMentions(slot.inspection.composer.draft).length, 0);
+
+    fireEvent.click(modeBtn); // off -> aif
+    const reopened = await slot.findByRole('region', { name: 'Старт AI Factory' });
+    assert.equal(within(reopened).getByRole('button', { name: 'Обычный чат' }).getAttribute('aria-pressed'), 'true');
+
+    // Switching project scope resets starter state to Обычный чат and strips starter pill
+    fireEvent.click(within(reopened).getByRole('button', { name: 'Explore' }));
+    await waitFor(() => assert.equal(slot.inspection.composer.draft.text, '@Explore новая задача'));
+    await slot.behavior.setComposerScope({ kind: 'new-thread', projectId: 'proj_starter_2' });
+    const nextProjRegion = await slot.findByRole('region', { name: 'Старт AI Factory' });
+    await waitFor(() =>
+      assert.equal(within(nextProjRegion).getByRole('button', { name: 'Обычный чат' }).getAttribute('aria-pressed'), 'true'),
+    );
+    await waitFor(() => assert.equal(starterMentions(slot.inspection.composer.draft).length, 0));
+  } finally {
+    slot.lifecycle.unmount();
+  }
+
+  // 2) Codex provider ($ prefix), attachment-only draft, and failed send preserving selection
+  const codexSlot = renderSlot({ component: CombinedHarness }, {}, {
+    pluginId: 'aif-chat',
+    composer: {
+      scope: { kind: 'new-thread', projectId: 'proj_codex_att' },
+      attachmentCount: 1,
+      selection: { providerId: 'codex', model: 'gpt-6.3-astra' },
+      submittingBlockedReason: 'Network offline',
+    },
+    rpc: {
+      aifMode: () => ({ projectId: 'proj_codex_att', on: true, configured: true }),
+      workflowMode: () => workflowView('aif', 'proj_codex_att'),
+      handoffDraft: () => null,
+      cancelHandoffDraft: () => ({ ok: true }),
+    },
+  });
+  try {
+    const region = await codexSlot.findByRole('region', { name: 'Старт AI Factory' });
+    fireEvent.click(within(region).getByRole('button', { name: 'Explore' }));
+    await waitFor(() => assert.equal(codexSlot.inspection.composer.draft.text, '@Explore'));
+    assert.equal(starterMentions(codexSlot.inspection.composer.draft)[0].id, 'start/explore:dollar');
+    within(region).getByText(/\$aif-explore с разведчиками/);
+
+    fireEvent.click(within(region).getByLabelText('Прожарка (Grilling)'));
+    await waitFor(() => assert.equal(codexSlot.inspection.composer.draft.text, '@Explore · Прожарка'));
+    assert.equal(starterMentions(codexSlot.inspection.composer.draft)[0].id, 'start/explore+grilling:dollar');
+
+    // Failed submit must preserve Explore + Grilling selection
+    await assert.rejects(async () => {
+      await act(async () => {
+        await liveComposer.submit();
+      });
+    }, /Network offline/);
+    assert.equal(within(region).getByRole('button', { name: 'Explore' }).getAttribute('aria-pressed'), 'true');
+    assert.equal((within(region).getByLabelText('Прожарка (Grilling)') as HTMLInputElement).checked, true);
+  } finally {
+    codexSlot.lifecycle.unmount();
+  }
+});
