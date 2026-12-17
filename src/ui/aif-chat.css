@@ -500,7 +500,9 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  flex: none;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
 }
 [data-bb-plugin="aif-chat"] .aif-context-banner-action {
   height: 24px;
@@ -524,6 +526,11 @@
   }
 }
 [data-bb-plugin="aif-chat"] .aif-context-banner-error {
+  min-width: 0;
+  max-width: 11rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--destructive);
   font-size: 11px;
   line-height: 14px;

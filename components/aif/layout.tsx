@@ -233,11 +233,11 @@ export function DisclosureRow({
           <span className="text-[11px] leading-snug text-primary/80">{hint}</span>
         )}
       </span>
-      <span className="flex shrink-0 items-center gap-1.5">
+      <span className="flex min-w-0 max-w-[55%] shrink items-center gap-1.5">
         {summary !== undefined && summary !== null && summary !== false && summary !== '' && (
           <span
             className={cn(
-              'whitespace-nowrap text-xs font-medium',
+              'min-w-0 truncate text-xs font-medium',
               summaryAccent ? 'text-primary' : 'text-muted-foreground',
             )}
           >
