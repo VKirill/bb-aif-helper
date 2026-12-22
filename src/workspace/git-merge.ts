@@ -59,7 +59,8 @@ function runGit(cwd: string, args: string[]): Promise<string> {
       },
       (error, stdout, stderr) => {
         if (error) {
-          reject(new Error((stderr || stdout || error.message).trim().slice(0, 1500)));
+          const message = (stderr || stdout || error.message).trim().slice(0, 1500);
+          reject(Object.assign(new Error(message), { code: error.code }));
         } else {
           resolve(stdout);
         }
@@ -198,7 +199,7 @@ async function isOwnInProgressMerge(
 async function verifyActiveBaseBranch(
   cwd: string,
   baseBranch: string,
-): Promise<{ ok: true } | { ok: false; error: string }> {
+): Promise<{ ok: true; sha: string } | { ok: false; error: string }> {
   const activeBranch = (await tryGit(cwd, ['branch', '--show-current'])) ?? '';
   if (activeBranch !== baseBranch) {
     return {
@@ -214,7 +215,7 @@ async function verifyActiveBaseBranch(
       error: `HEAD рабочей копии (${cwd}) не совпадает с refs/heads/${baseBranch} перед слиянием.`,
     };
   }
-  return { ok: true };
+  return { ok: true, sha: headSha };
 }
 
 async function verifyMergedIntoBase(
@@ -254,20 +255,36 @@ async function trackedDirtyFiles(cwd: string): Promise<string[]> {
   return parseTrackedDirtyPaths(out);
 }
 
-/**
- * Git's `ort` merge strategy only honors `--no-overwrite-ignore` during fast-forward merges
- * and silently overwrites gitignored local files during 3-way merges on diverged branches.
- * Inspect all paths touched between merge-base(HEAD, sourceSha) and sourceSha before running
- * `git merge` and refuse if any non-tracked path in `targetCwd` collides with a local
- * gitignored or untracked file/directory on disk.
- */
+// A directory rename on the base can move incoming files to paths absent
+// from the source diff. Even aborting an ort conflict can delete ignored data.
 async function checkLocalMergeCollisions(
   targetCwd: string,
   sourceSha: string,
   baseBranch: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  const base = await verifyActiveBaseBranch(targetCwd, baseBranch);
+  if (!base.ok) return base;
   try {
     const worktreeTop = (await runGit(targetCwd, ['rev-parse', '--show-toplevel'])).trim() || targetCwd;
+    // Fast-forwards already have a known result, including on older Git versions.
+    let resultTree = sourceSha;
+    if (await tryGit(worktreeTop, ['merge-base', '--is-ancestor', base.sha, sourceSha]) === null) {
+      try {
+        resultTree = (await runGit(worktreeTop, ['merge-tree', '--write-tree', base.sha, sourceSha])).trim();
+      } catch (err) {
+        if (err instanceof Error && 'code' in err && err.code === 1) {
+          return { ok: false, error: `Конфликт слияния в ${baseBranch}. Решите конфликт вручную. Слияние не начато.` };
+        }
+        throw err;
+      }
+      if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(resultTree)) {
+        throw new Error('Git не вернул дерево результата слияния.');
+      }
+    }
+
+    const diffRaw = await runGit(worktreeTop, [
+      'diff', '--name-only', '--no-relative', '-z', '--no-renames', base.sha, resultTree, '--',
+    ]);
     const ignoreCaseCfg = (await tryGit(worktreeTop, ['config', '--bool', 'core.ignorecase']))?.toLowerCase();
     const ignoreCase =
       ignoreCaseCfg === 'true' ||
@@ -277,33 +294,11 @@ async function checkLocalMergeCollisions(
       return ignoreCase ? posix.toLowerCase() : posix;
     };
 
-    const mergeBasesRaw = await tryGit(worktreeTop, ['merge-base', '--all', 'HEAD', sourceSha]);
-    const mergeBases = (mergeBasesRaw ?? '')
-      .split(/\r?\n/)
-      .map(line => line.trim())
-      .filter(Boolean);
-
     const incomingByKey = new Map<string, string>();
-    const addIncomingFromZ = (raw: string) => {
-      for (const entry of raw.split('\0')) {
-        if (!entry) continue;
-        const key = norm(entry);
-        if (key && !incomingByKey.has(key)) incomingByKey.set(key, entry);
-      }
-    };
-
-    if (mergeBases.length > 0) {
-      for (const mb of mergeBases) {
-        const diffRaw = await runGit(worktreeTop, ['diff', '--name-only', '--no-relative', '-z', '--no-renames', mb, sourceSha]);
-        addIncomingFromZ(diffRaw);
-      }
-    } else {
-      const treeRaw = await runGit(worktreeTop, ['ls-tree', '-r', '--full-tree', '--name-only', '-z', sourceSha]);
-      addIncomingFromZ(treeRaw);
-    }
-
-    if (incomingByKey.size === 0) {
-      return { ok: true };
+    for (const entry of diffRaw.split('\0')) {
+      if (!entry) continue;
+      const key = norm(entry);
+      if (key && !incomingByKey.has(key)) incomingByKey.set(key, entry);
     }
 
     const trackedRaw = await runGit(worktreeTop, ['ls-files', '--full-name', '-z']);
@@ -401,6 +396,12 @@ async function checkLocalMergeCollisions(
       };
     }
 
+    // The preview is valid only for the exact base commit we inspected.
+    const current = await verifyActiveBaseBranch(targetCwd, baseBranch);
+    if (!current.ok) return current;
+    if (current.sha !== base.sha) {
+      return { ok: false, error: `Ветка ${baseBranch} изменилась во время проверки. Повторите слияние.` };
+    }
     return { ok: true };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -836,19 +837,6 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
         error: `В рабочей копии ветки ${baseBranch} (${baseWorktree.path}) уже выполняется незавершённая операция git: ${existingOp}. Завершите или отмените её вручную.`,
       };
     }
-    // Check active branch & HEAD === refs/heads/<baseBranch> IMMEDIATELY before git merge (after status & op checks).
-    const preMergeBranchCheck = await verifyActiveBaseBranch(baseWorktree.path, baseBranch);
-    if (!preMergeBranchCheck.ok) {
-      return {
-        ok: false,
-        merged: false,
-        pushed: false,
-        sourceBranch,
-        baseBranch,
-        mergeCommitSha: null,
-        error: preMergeBranchCheck.error,
-      };
-    }
     const baseCollisions = await checkLocalMergeCollisions(baseWorktree.path, sourceSha, baseBranch);
     if (!baseCollisions.ok) {
       return {
@@ -961,21 +949,6 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
       baseBranch,
       mergeCommitSha: null,
       error: `В рабочей копии выполняется незавершённая операция git: ${postSwitchOp}. Завершите или отмените её вручную.`,
-    };
-  }
-  const switchedBranchCheck = await verifyActiveBaseBranch(input.root, baseBranch);
-  if (!switchedBranchCheck.ok) {
-    if (currentBranch && currentBranch !== baseBranch) {
-      await tryGit(input.root, ['switch', '--no-overwrite-ignore', currentBranch]);
-    }
-    return {
-      ok: false,
-      merged: false,
-      pushed: false,
-      sourceBranch,
-      baseBranch,
-      mergeCommitSha: null,
-      error: switchedBranchCheck.error,
     };
   }
   const singleCollisions = await checkLocalMergeCollisions(normalizedRootTop, sourceSha, baseBranch);

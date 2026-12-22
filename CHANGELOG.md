@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Кнопка «Слить» теперь проверяет конечные пути файлов после переименования каталогов. При конфликте или риске перезаписи локального файла плагин останавливается до запуска слияния. Для разошедшихся веток нужен Git с поддержкой `merge-tree --write-tree`.
+
 - **Графовый аудит SQLite, серверных блокировок, безопасности путей, Handoff-швов и мобильной вёрстки (`tests/call-graph-invariants.test.ts`):**
   - **Защита локальных игнорируемых файлов при 3-стороннем `ort`-слиянии (`src/workspace/git-merge.ts` + синхронизация с [#9](https://github.com/ichinya/bb-aif-helper/pull/9) / [#11](https://github.com/ichinya/bb-aif-helper/pull/11)):** добавлена предпроверка `checkLocalMergeCollisions` с нормализацией корня worktree (`--show-toplevel`, `--no-relative`, `--full-name`), отклоняющая слияние на разошедшихся ветках до перезаписи локальных `.gitignore`- и неотслеживаемых файлов как в отдельной рабочей копии, так и в одном каталоге.
   - **Сброс кеша, межчатовые блокировки планов и жизненный цикл на сервере (`src/server.ts`, `src/handoff/handoff-server-bridge.ts`, `src/project/snapshot-cache.ts`):** исправлена SQL-колонка `bb_thread_id` в `isKnownNonRecoveryChild`, исправлен разбор JSON-ключей `watchers` в `invalidateCheckoutWatchers` и инвалидации `updating-versions` (с записью `origin_thread_id` в `aif_active_plan_workers`), закрыты обходы блокировок плана/папки в `run`/`runSuggestion`/`mergeToBase`, сужен блок `'uncertain'` в `deliveries:*`, обёрнуты в транзакции переходы `commitAutoRework` и `handoffTaskEvent`, устранены дедлоки осиротевших `aifh_recovery_fixes` после перезапуска и утечки `aifh_thread_links` / `handoff-previous:*` / `handoff-draft-meta:*`.

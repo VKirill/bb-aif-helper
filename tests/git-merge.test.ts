@@ -705,3 +705,58 @@ test('mergeBranchToBase detects diverged 3-way ort collisions across sibling sub
   assert.equal(git(repoDir, ['rev-parse', 'refs/heads/main']), mainHeadBefore);
   assert.equal(git(originDir, ['rev-parse', 'refs/heads/main']), mainHeadBefore);
 });
+
+for (const separate of [false, true]) {
+  for (const directoryRenames of ['conflict', 'true']) {
+    const mode = separate ? 'linked worktree' : 'single checkout';
+    test(`mergeBranchToBase protects ignored files after directory rename (${mode}, merge.directoryRenames=${directoryRenames})`, async t => {
+      const { repoDir, originDir, baseTmp } = makeRepoWithOrigin(t);
+      git(repoDir, ['config', 'merge.directoryRenames', directoryRenames]);
+      mkdirSync(path.join(repoDir, 'old'));
+      writeFileSync(path.join(repoDir, 'old/tracked.txt'), 'tracked\n');
+      writeFileSync(path.join(repoDir, '.gitignore'), 'settings.local\n');
+      git(repoDir, ['add', 'old', '.gitignore']);
+      git(repoDir, ['commit', '-m', 'track original directory']);
+
+      git(repoDir, ['switch', '-c', 'feature']);
+      writeFileSync(path.join(repoDir, 'old/settings.local'), 'incoming\n');
+      git(repoDir, ['add', '-f', 'old/settings.local']);
+      git(repoDir, ['commit', '-m', 'add settings at original path']);
+      git(repoDir, ['switch', 'main']);
+      git(repoDir, ['mv', 'old', 'new']);
+      git(repoDir, ['commit', '-m', 'rename directory on main']);
+      git(repoDir, ['push', 'origin', 'main']);
+      const before = git(repoDir, ['rev-parse', 'main']);
+
+      const root = separate ? path.join(baseTmp, 'caller') : repoDir;
+      if (separate) git(repoDir, ['worktree', 'add', root, 'feature']);
+      else git(repoDir, ['switch', '-c', 'helper']);
+      const destination = path.join(repoDir, 'new/settings.local');
+      const local = Buffer.from([0, 255, 13, 10, 42]);
+      writeFileSync(destination, local);
+
+      const input = { root, baseBranch: 'main', sourceBranch: 'feature', push: true };
+      const result = await mergeBranchToBase(input);
+      assert.equal(result.ok, false);
+      assert.equal(result.merged, false);
+      assert.equal(result.pushed, false);
+      assert.deepEqual(readFileSync(destination), local);
+      assert.equal(git(repoDir, ['rev-parse', 'main']), before);
+      assert.equal(git(originDir, ['rev-parse', 'refs/heads/main']), before);
+      assert.equal(git(root, ['branch', '--show-current']), separate ? 'feature' : 'helper');
+      assert.equal(git(repoDir, ['branch', '--show-current']), separate ? 'main' : 'helper');
+      assert.equal(git(repoDir, ['status', '--porcelain']), '');
+      assert.equal(existsSync(path.join(repoDir, '.git/MERGE_HEAD')), false);
+
+      if (directoryRenames === 'true') {
+        assert.match(result.error ?? '', /new\/settings\.local/);
+        rmSync(destination);
+        const retry = await mergeBranchToBase({ ...input, push: false });
+        assert.equal(retry.merged, true, retry.error ?? undefined);
+        assert.equal(readFileSync(destination, 'utf8'), 'incoming\n');
+      } else {
+        assert.match(result.error ?? '', /Конфликт слияния/);
+      }
+    });
+  }
+}
