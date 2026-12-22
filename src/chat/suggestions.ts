@@ -1,8 +1,8 @@
 // These are literal agent messages, never shell commands. Markdown delimiters
 // and subsequent commands/shell statements do not belong to the invocation.
 import { blockedByGate, parseReplyGate } from '../checks/gate.ts';
-import { briefCommands } from '../plans/session-brief.ts';
-import { gateEvidenceCommands } from '../checks/gate-evidence-command.ts';
+import { SESSION_BRIEF_COMMAND, briefCommands } from '../plans/session-brief.ts';
+import { GATE_EVIDENCE_COMMAND, gateEvidenceCommands } from '../checks/gate-evidence-command.ts';
 import { confirmationProse } from './confirmation.ts';
 import { PLUGIN_SKILLS, type Action, type Snapshot, type Suggestions } from '../model.ts';
 
@@ -125,7 +125,13 @@ export function analyzeReply(text: string) {
 // empty draft right away and only edits a non-empty one.
 export const TOPIC_COMMANDS = new Set(['aif-explore', 'aif-plan', 'aif-fix', 'aif-scout']);
 // Standalone maintenance/finalization chips never absorb unrelated user draft text from the composer.
-export const STANDALONE_CHIP_COMMANDS = new Set(['aif-commit', 'aif-archive', 'aif-done']);
+export const STANDALONE_CHIP_COMMANDS = new Set([
+  'aif-commit',
+  'aif-archive',
+  'aif-done',
+  SESSION_BRIEF_COMMAND,
+  GATE_EVIDENCE_COMMAND,
+]);
 
 /** A bare topic command takes the gate's reason as its topic, so its chip can send at once. */
 export function withTopic(command: string, id: string, topic: string | null | undefined): string {
@@ -140,17 +146,20 @@ const stripRanges = (text: string, ranges: readonly { from: number; to: number }
   return out + text.slice(pos);
 };
 
-const isModePill = (m: { kind?: string; provider?: string; id?: string }) =>
-  m.kind === 'plugin' && m.provider === 'aif-mode' && m.id === 'aif-mode';
+const isModePill = (m: { kind?: string; pluginId?: string; provider?: string; id?: string }) =>
+  m.kind === 'plugin' && (
+    (m.provider === 'aif-mode' && m.id === 'aif-mode') ||
+    ((!m.pluginId || m.pluginId === 'aif-chat') && m.provider === 'handoff' && Boolean(m.id?.startsWith('factory/')))
+  );
 
 /** True when the draft text, ignoring the AI Factory pill, starts with a `/aif-…` or `$aif-…` command. */
-export function isCommandDraft(draft: { text: string; mentions: readonly { from: number; to: number; kind?: string; provider?: string; id?: string }[] }): boolean {
+export function isCommandDraft(draft: { text: string; mentions: readonly { from: number; to: number; kind?: string; pluginId?: string; provider?: string; id?: string }[] }): boolean {
   const pills = draft.mentions.filter(isModePill).sort((a, b) => a.from - b.from);
   // Only an AI Factory command takes the rest of the draft as its arguments; `/tmp contains …` and `$20` are plain text.
   return /^[/$]aif[\w-]*(\s|$)/i.test(stripRanges(draft.text, pills).trimStart());
 }
 
-export function chipDraft<M extends { from: number; to: number; kind?: string; provider?: string; id?: string }>(
+export function chipDraft<M extends { from: number; to: number; kind?: string; pluginId?: string; provider?: string; id?: string }>(
   draft: { text: string; mentions: readonly M[] },
   command: string,
   id: string,

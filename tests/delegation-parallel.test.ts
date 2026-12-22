@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../src/server.ts';
-import { snapshot } from './fixtures.ts';
+import { snapshot, threadRuntime } from './fixtures.ts';
 import { workflowActions } from '../src/workflow/workflow.ts';
 import {
   CONTEXT_PATH, PLAN_CONTEXT_PATH, RESEARCH_PATH, contextBlock, modelSpec, parseResearch, parseSpec, researchBlock,
@@ -118,7 +118,7 @@ async function setup() {
   const state: DelegationState = { choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' }, verify: { mode: 'self' }, review: { mode: 'self' }, configured: true, foreign: null, error: null };
   const hostCalls: { method: string; input: any }[] = [];
   const value = snapshot(); value.actions = workflowActions(value);
-  const thread = makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: { displayStatus: 'idle' } });
+  const thread = makeThreadResponse({ id: 'thr_test', projectId: 'proj_test', environmentId: 'env_test', status: 'idle', runtime: threadRuntime('idle') });
   const h = createFakePluginHost({ pluginId: 'aif-chat', agentSkillIds: ['aif-chat', 'aif-scout'], experimental_hostEntry: true,
     sdk: {
       threads: { get: async () => thread, list: async () => [] },
@@ -343,4 +343,14 @@ test('saving delegation preserves a dangling relative sibling link in the detach
   assert.match(await readFile(join(b, CONTEXT_PATH), 'utf8'), /model-b/);
   assert.match(await readFile(join(a, CONTEXT_PATH), 'utf8'), /model-a/);
   for (const dir of [dirA, dirB]) assert.equal(await readlink(join(dir, 'notes.md')), 'missing-note.md');
+});
+
+test('contextBlock includes Handoff rework/fix bypass so escalated fixers edit directly', () => {
+  const one = contextBlock({ mode: 'bb', providerId: 'codex', model: 'gpt-6.2-sol', reasoning: 'high' });
+  const par = contextBlock({ mode: 'bb', providerId: 'codex', model: 'gpt-6.2-sol', reasoning: 'high', parallel: 4 });
+  for (const text of [one, par]) {
+    assert.match(text, /REWORK REQUEST/);
+    assert.match(text, /ignore this delegation block/i);
+    assert.match(text, /never hand the work back to the base model/i);
+  }
 });

@@ -1,10 +1,12 @@
-import type { Action, Snapshot } from '../model.ts';
+import { PLUGIN_SKILLS, type Action, type Snapshot } from '../model.ts';
 import { basicActions, basicPrompt, usesBasicWorkflow } from './basic-workflow.ts';
 import { supportsAif222 } from '../project/aif222.ts';
 import { compileBriefCommand, sessionBriefBlocked, sessionBriefCommandAvailable } from '../plans/session-brief.ts';
 import { preparationCommands } from './project-preparation.ts';
 
 /** Task progress guides navigation without declaring an active agent invocation. */
+export const EVOLVE_PATCH_THRESHOLD = 5;
+
 export const planExecutionStarted = (s: Snapshot) => !!s.target && (
   s.target.tasks.some(t => t.done) || ['implement', 'verify', 'fix', 'done'].includes(s.phase)
 );
@@ -43,6 +45,15 @@ export function workflowActions(s: Snapshot): Action[] {
   addSetup('build-setup', 'Команды сборки', 'aif-build-automation', 'Makefile, Taskfile или Justfile');
   addSetup('docker-setup', 'Docker', 'aif-dockerize', 'Dockerfile и compose');
   addSetup('archive-plans', 'Архив планов', 'aif-archive', 'Убрать выполненные планы в архив');
+  addSetup('roadmap-next', 'Следующая веха', 'aif-roadmap-next', 'Взять ближайшую открытую веху из ROADMAP.md и собрать план');
+  addSetup('evolve-skills', 'Обучить навыки', 'aif-evolve', 'Перенести накопленные уроки из патчей в правила навыков');
+  {
+    const unprocessedPatches = s.maintenance?.unprocessedPatches ?? 0;
+    if (unprocessedPatches >= EVOLVE_PATCH_THRESHOLD && s.skills.includes('aif-evolve')) {
+      const evolve = maintenance.find(a => a.id === 'evolve-skills');
+      if (evolve) evolve.reason = `Накопилось ${unprocessedPatches} новых патчей — пора обновить правила навыков`;
+    }
+  }
   if (s.extensions.length) maintenance.push({ id: 'update-extensions', label: 'Обновить расширения', command: 'ai-factory extension update', group: 'maintenance',
     reason: 'Сначала обновить AI Factory и установку проекта, затем зарегистрированные расширения и проверить версии/команды; без --force', available: s.configured });
   if (s.configured && supportsAif222(s.versions.installed)) maintenance.push({ id: 'check-worktree', label: 'Проверить ресурсы worktree', command: 'ai-factory worktree-check --json', group: 'check',
@@ -67,7 +78,7 @@ export function workflowActions(s: Snapshot): Action[] {
     : briefBlocked ? 'SessionBrief заблокирован по отчёту из чата; сначала восстановите контекст выбранного change' : null;
   const arg = s.target ? ` ${JSON.stringify(s.target.kind === 'openspec' || s.target.kind === 'classic' ? s.target.id : '@' + s.target.path)}` : '';
   const add = (id: string, label: string, skill: string, group: Action['group'], reason: string, target = arg) => {
-    const available = s.skills.includes(skill);
+    const available = s.skills.includes(skill) || (PLUGIN_SKILLS as readonly string[]).includes(skill);
     const blocked = id === 'implement' ? contextBlock : null;
     result.push({ id, label, command: `${prefix}${skill}${target}`, group,
       reason: blocked ?? (available ? reason : `${reason} · skill не установлен для ${s.runtime}`),
@@ -75,8 +86,12 @@ export function workflowActions(s: Snapshot): Action[] {
   };
   const allDone = !!s.target?.tasks.length && s.target.tasks.every(t => t.done);
   const verify = s.checks.find(c => c.id === 'verify');
-  const failed = s.checks.some(c => c.state === 'fail');
-  const hasFindings = s.checks.some(c => c.state === 'fail');
+  const failed = s.checks.some(c => c.state === 'fail' || c.chat?.result.blocking || c.chat?.result.status === 'fail');
+  const hasFindings = failed;
+  const offerUncommittedCommit = s.worktree.hasUncommitted === true && !commitNavigationDeferred(s);
+  // Keep `commit` first only when there is no active plan or the finished plan is in `done` without blocking FAILs.
+  // During `fix`, active findings, or unfinished plans, the phase/gate owner must stay the primary card button.
+  const commitLeadsWorkflow = offerUncommittedCommit && (!s.target || (allDone && !failed && s.phase === 'done'));
   if (s.rulesSync) {
     result.push({ id: 'rules-sync', label: 'Синхронизировать правила', command: s.rulesSync.command, group: 'next',
       available: !!s.versions.globalCli && s.extensions.some(extension => extension.name === 'aifhub-extension'
@@ -88,14 +103,17 @@ export function workflowActions(s: Snapshot): Action[] {
     result.push({ id: 'context-compile', label: 'Пересобрать SessionBrief', command: compileBriefCommand(s.target.id), group: 'next',
       available: sessionBriefCommandAvailable(s), reason: 'После sync собрать контекст только выбранного change; успешный запуск не означает PASS реализации' });
   }
-  if (s.worktree.hasUncommitted === true && !commitNavigationDeferred(s)) {
+  if (commitLeadsWorkflow) {
     add('commit', 'Подготовить коммит', 'aif-commit', 'next', 'В текущем проекте есть незакоммиченные файлы; сначала проверить diff и состав коммита', '');
   }
   if (!s.target) {
     add('plan', 'Составить план', 'aif-plan', 'next', 'Подготовить план новой задачи', hub ? ' full' : '');
+    if ((s.maintenance?.openRoadmapMilestones ?? 0) > 0 && s.skills.includes('aif-roadmap-next')) {
+      add('roadmap-next', 'Следующая веха', 'aif-roadmap-next', 'next', 'Взять ближайшую открытую веху из ROADMAP.md', '');
+    }
     if (!hub && s.phase === 'explore') add('fix-new', 'Исправить проблему', 'aif-fix', 'next', 'Для исследованного дефекта; команда уточнит fix-now / plan-first', '');
     add('explore', 'Продолжить исследование', 'aif-explore', 'next', 'Уточнить требования до реализации', '');
-    return [...result, ...maintenance];
+    return [...result, ...maintenance].filter((v, i, a) => a.findIndex(x => x.id === v.id) === i);
   }
   if (s.target.kind === 'fix') {
     add('execute-fix', 'Выполнить исправление', 'aif-fix', 'next', 'Fix-план выполняет владелец aif-fix');
@@ -111,6 +129,9 @@ export function workflowActions(s: Snapshot): Action[] {
       add('done', 'Проверить готовность и завершить', 'aif-done', 'next', 'Verify и done readiness различаются; финализатор проверит актуальность evidence');
     } else add('verify', 'Проверить реализацию', 'aif-verify', 'next', 'Проверить завершённые задачи и обязательные gates');
     if (!hub && !commitNavigationDeferred(s)) add('commit', 'Подготовить коммит', 'aif-commit', 'next', 'Verify необязателен в upstream; project-required checks сохраняются', '');
+    if (!failed && (s.worktree.hasTrackedUncommitted ?? s.worktree.hasUncommitted) !== true && (s.target.kind === 'full' || s.target.kind === 'ultra') && s.skills.includes('aif-archive') && (!hub || s.profile !== 'aifhub-ultra')) {
+      add('archive-plan', 'Архивировать план', 'aif-archive', 'next', 'Убрать завершённый план в архив .ai-factory/archive/plans/', ` ${JSON.stringify(s.target.id)}`);
+    }
   } else {
     // Improvement can be repeated, and an unrelated phase cannot attest that it
     // has or has not happened. Keep both owners reachable for an unfinished plan.
@@ -122,7 +143,10 @@ export function workflowActions(s: Snapshot): Action[] {
   if (s.phase === 'done' && s.profile !== 'aifhub-ultra') {
     // A declared phase is not proof of archive success. These are explicit owner actions.
     if (hub) add('sync', 'Синхронизировать артефакты', 'aif-mode', 'next', 'Синхронизация после подтверждённой финализации', ' sync');
-    if (!commitNavigationDeferred(s)) add('commit', 'Подготовить коммит', 'aif-commit', 'next', 'Коммит выполняется отдельно от done', '');
+    if (!commitNavigationDeferred(s) && !failed) add('commit', 'Подготовить коммит', 'aif-commit', 'next', 'Коммит выполняется отдельно от done', '');
+  }
+  if (offerUncommittedCommit && !commitLeadsWorkflow && !failed) {
+    add('commit', 'Подготовить коммит', 'aif-commit', 'next', 'В текущем проекте есть незакоммиченные файлы; сначала проверить diff и состав коммита', '');
   }
   add('check-verify', 'Соответствие плану', 'aif-verify', 'check', 'Авторитетная проверка реализации');
   add('check-rules', 'Правила проекта', 'aif-rules-check', 'check', 'Rules gate; при необходимости сохранить durable evidence', s.profile === 'aifhub-openspec' ? arg : '');
@@ -135,7 +159,6 @@ export function workflowActions(s: Snapshot): Action[] {
   add('qa-run', 'Пройти QA-сценарии', 'aif-qa-check', 'check', 'Выбрать human/agent режим; записать результаты сценариев', '');
   add('quality', 'Качество кода', 'aif-quality-setup', 'check', 'Read-only аудит стека и существующих проверок; команды не запускаются автоматически', ' audit');
   add('ci', 'Посмотреть CI', 'aif-chat', 'check', 'Проверить существующий CI для нужного SHA; не генерировать конфигурацию', ' ci');
-  result[result.length - 1].available = true; // bundled plugin skill, not an AI Factory installation record
   return [...result, ...maintenance].filter((v, i, a) => a.findIndex(x => x.id === v.id) === i);
 }
 
@@ -157,6 +180,8 @@ export function actionPrompt(s: Snapshot, action: Action): string {
     'После операции обнови карточку через aif_chat_status с принудительным чтением. Не запускай реализацию или проверки приложения.',
   ].join('\n');
   if (action.id === 'setup-context' || action.group === 'setup') return `${action.command}\n\nПользователь выбрал отдельный шаг подготовки проекта или другую команду на вкладке AI Factory («${action.label}»). Примени именно ${action.command} по установленному skill-контракту. Не выполняй план и не начинай реализацию. Выбранный план не является аргументом команды. После шага обнови карточку через aif_chat_status.`;
+  if (action.id === 'archive-plan') return `${action.command}\n\nАрхивируй завершённый план через /aif-archive: ${JSON.stringify(s.target?.id ?? s.target?.path ?? '')}. Не запускай реализацию, проверки или коммит. После архивации обнови карточку через aif_chat_status.`;
+  if (action.id === 'roadmap-next') return `${action.command}\n\nВозьми ближайшую открытую веху из ROADMAP.md и собери план через установленный aif-roadmap-next. Не подставляй текущий выбранный план как аргумент команды. Не запускай реализацию. После шага обнови карточку через aif_chat_status.`;
   if (action.id === 'commit') return `${action.command}\n\nКонтекст кнопки AI Factory: ${JSON.stringify({ target: s.target?.path ?? null, profile: s.profile, expectedFingerprint: s.fingerprint })}.\nПользователь выбрал подготовку коммита. Примени установленный aif-commit в текущем проекте: сначала перечитай правила, git status и diff, определи относящиеся к задаче изменения и сообщение коммита. Незакоммиченные файлы не означают, что все они согласованы для включения: сохрани несвязанные изменения и не добавляй все файлы автоматически. Соблюдай действующие gates и разрешения на коммит; не выполняй push или публикацию без отдельного разрешения. Активный план может отсутствовать после архивации. После действия обнови карточку через aif_chat_status.`;
   const readiness = action.id === 'implement'
     ? '\nНаличие кнопки не подтверждает прохождение improve, sync или готовность к выполнению. Проверь обязательные handoff, артефакты и условия установленного aif-implement/AIFHub. Сохрани действующие blockers; не обходи отсутствующие обязательные условия и не запускай повторное улучшение только из-за неизвестного этапа карточки.' : '';

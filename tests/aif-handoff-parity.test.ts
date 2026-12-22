@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -263,6 +265,106 @@ test("UPSTREAM.lock.json class V files match upstreamSha256 byte-for-byte", () =
   }
 
   assert.ok(verifiedV >= 60, `Expected >= 60 class V files, verified ${verifiedV}`);
+});
+
+test("UPSTREAM.lock.json patches parse cleanly with git apply and round-trip to upstreamSha256", () => {
+  const lock = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8")) as UpstreamLockFile;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aif-patch-parity-"));
+  const failures: string[] = [];
+  let verifiedPatches = 0;
+
+  try {
+    for (const [rel, entry] of Object.entries(lock.files)) {
+      if (!entry.patch) continue;
+      const patchPath = path.join(HANDOFF_CORE_ROOT, "patches", entry.patch);
+      const localAbs = path.join(HANDOFF_CORE_ROOT, rel);
+
+      // 1. Validate raw patch file parses cleanly with standard `git apply --numstat`.
+      try {
+        execFileSync("git", ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", "--numstat", patchPath], {
+          cwd: REPO_ROOT,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? (err as { stderr?: string }).stderr || err.message : String(err);
+        failures.push(`${entry.patch} (${rel}): git apply --numstat failed: ${msg.trim()}`);
+        continue;
+      }
+
+      // 2. Rewrite only the two file header paths for temp-dir reverse/forward verification.
+      const rawPatch = fs.readFileSync(patchPath, "utf8").replace(/\r\n/g, "\n");
+      const lines = rawPatch.split("\n");
+      let sawMinus = false;
+      let sawPlus = false;
+      const normalizedLines = lines.map((line) => {
+        if (!sawMinus && line.startsWith("--- ")) {
+          sawMinus = true;
+          return `--- a/${rel}`;
+        }
+        if (sawMinus && !sawPlus && line.startsWith("+++ ")) {
+          sawPlus = true;
+          return `+++ b/${rel}`;
+        }
+        return line;
+      });
+      const normalizedPatch = normalizedLines.join("\n");
+
+      const workFile = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(workFile), { recursive: true });
+      const localBytes = fs.readFileSync(localAbs, "utf8").replace(/\r\n/g, "\n");
+      fs.writeFileSync(workFile, localBytes, "utf8");
+
+      const tempPatch = path.join(tmpDir, `${entry.patch}.norm`);
+      fs.writeFileSync(tempPatch, normalizedPatch, "utf8");
+
+      try {
+        execFileSync("git", ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", "--reverse", "--whitespace=nowarn", tempPatch], {
+          cwd: tmpDir,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? (err as { stderr?: string }).stderr || err.message : String(err);
+        failures.push(`${entry.patch} (${rel}): reverse apply failed against vendored file: ${msg.trim()}`);
+        continue;
+      }
+
+      const reconstructedSha = sha256File(workFile);
+      if (reconstructedSha !== entry.upstreamSha256) {
+        failures.push(
+          `${entry.patch} (${rel}): reverse-applied sha256 ${reconstructedSha} !== upstreamSha256 ${entry.upstreamSha256}`,
+        );
+        continue;
+      }
+
+      // 3. Forward apply must reproduce the vendored file byte-for-byte (LF line endings).
+      try {
+        execFileSync("git", ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", "--whitespace=nowarn", tempPatch], {
+          cwd: tmpDir,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? (err as { stderr?: string }).stderr || err.message : String(err);
+        failures.push(`${entry.patch} (${rel}): forward apply failed: ${msg.trim()}`);
+        continue;
+      }
+
+      const forwardBytes = fs.readFileSync(workFile, "utf8").replace(/\r\n/g, "\n");
+      if (forwardBytes !== localBytes) {
+        failures.push(`${entry.patch} (${rel}): forward-applied file differs from vendored file`);
+        continue;
+      }
+
+      verifiedPatches += 1;
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  assert.deepEqual(failures, [], `Vendored handoff-core patches failed parity check:\n${failures.join("\n")}`);
+  assert.ok(verifiedPatches >= 20, `Expected >= 20 verified patches, got ${verifiedPatches}`);
 });
 
 test("AST audit: async host proxy calls are awaited, transactions have no await, and server files avoid node:fs/node:path", () => {

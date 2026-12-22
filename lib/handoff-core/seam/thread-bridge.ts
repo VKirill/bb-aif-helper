@@ -8,6 +8,7 @@ import { getActiveStageAbortController } from "../agent/stageAbort.js";
 import {
   createProject,
   createTask,
+  deleteTask,
   findProjectById,
   findTaskById,
   setTaskFields,
@@ -20,6 +21,7 @@ import {
   bindProject,
   findExactProjectBinding,
   getProjectBinding,
+  normalizeBindingRootKey,
   unbindProject,
   type PathFlavor,
 } from "./bindings.js";
@@ -47,6 +49,13 @@ import {
 import { writeHandoffLog } from "./log-sink.js";
 
 const LOG_PREFIX = "[handoff:intake]";
+
+/** True when `environmentId` is missing or a synthetic pre-thread draft placeholder (`env:<host>:<path>`). */
+export function isSyntheticEnvironmentId(environmentId: string | null | undefined): boolean {
+  if (!environmentId) return true;
+  const trimmed = environmentId.trim();
+  return trimmed.length === 0 || trimmed.startsWith("env:");
+}
 
 const NON_NATIVE_QUESTION_HINT =
   "Когда задаёшь пользователю вопросы с вариантами выбора, вызывай MCP-тул `bb-bridge:AskUserQuestion` (если доступен), вместо встроенного `ask_question` или нумерованного текстового списка.";
@@ -118,6 +127,9 @@ export interface EnableHandoffInput {
   autoMode?: boolean;
   plannerMode?: "fast" | "full";
   providerId?: string | null;
+  forceNew?: boolean;
+  /** Optional bridge generation captured by the caller before pre-enable async lookups. */
+  expectedGeneration?: number;
 }
 
 export interface StartDraftInput {
@@ -139,6 +151,7 @@ export interface StartDraftInput {
 
 export interface DraftLocatorInput {
   draftId?: string;
+  id?: string;
   projectId?: string;
   environmentId?: string;
   threadId?: string;
@@ -182,6 +195,7 @@ export interface HandoffThreadBridgeView {
   route: string | null;
   taskId: string | null;
   taskStatus: TaskStatus | null;
+  grillingTurnHasQuestion?: boolean;
   grillingStallKind: GrillingStallKind | null;
   brief: HandoffBrief | null;
   errorText: string | null;
@@ -210,6 +224,17 @@ export interface ThreadBridgeDeps {
     | Promise<IntakeSettings | null>
     | IntakeSettings
     | null;
+  serializeCheckoutMutation?: <T>(
+    hostId: string,
+    rootPath: string,
+    fn: () => Promise<T>,
+  ) => Promise<T>;
+  hasActiveCheckoutRun?: (
+    hostId: string,
+    rootPath: string,
+    excludeTaskId?: string,
+  ) => boolean;
+  confirmExtraTaskWorkStopped?: (taskId: string) => Promise<boolean>;
   now?: () => number;
 }
 
@@ -525,23 +550,39 @@ export function classifyPlanReference(text: string): PlanReferenceClassification
   return { kind: "ordinary" };
 }
 
-export function extractHandoffBrief(
-  text: string,
-):
-  | { kind: "none" }
-  | { kind: "valid"; brief: HandoffBrief }
-  | { kind: "invalid"; reason: string } {
-  const fenceRegex = /```handoff-brief\s*\n([\s\S]*?)```/g;
-  let lastMatch: RegExpExecArray | null = null;
-  let match: RegExpExecArray | null;
-  while ((match = fenceRegex.exec(text)) !== null) {
-    lastMatch = match;
-  }
-  if (!lastMatch) return { kind: "none" };
+const BRIEF_SIGNATURE_OPTIONAL_KEYS = [
+  "constraints",
+  "outOfScope",
+  "decisions",
+  "references",
+  "facts",
+  "proposals",
+  "unknowns",
+  "research",
+  "reconciliation",
+] as const;
 
+function hasHandoffBriefSignature(candidate: unknown): boolean {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return false;
+  }
+  const obj = candidate as Record<string, unknown>;
+  if (!("slug" in obj) || !("goal" in obj) || !("criteria" in obj)) {
+    return false;
+  }
+  let optionalHits = 0;
+  for (const key of BRIEF_SIGNATURE_OPTIONAL_KEYS) {
+    if (key in obj) optionalHits += 1;
+  }
+  return optionalHits >= 3;
+}
+
+function parseAndValidateHandoffBriefJson(
+  rawJson: string,
+): { kind: "valid"; brief: HandoffBrief } | { kind: "invalid"; reason: string } {
   let parsedJson: unknown;
   try {
-    parsedJson = JSON.parse(lastMatch[1]!.trim());
+    parsedJson = JSON.parse(rawJson);
   } catch (err) {
     return {
       kind: "invalid",
@@ -560,6 +601,117 @@ export function extractHandoffBrief(
   }
 
   return { kind: "valid", brief: parsed.data };
+}
+
+export function extractHandoffBrief(
+  text: string,
+):
+  | { kind: "none" }
+  | { kind: "valid"; brief: HandoffBrief }
+  | { kind: "invalid"; reason: string } {
+  const briefHeadingRe =
+    /^[ \t]*(?:#{1,6}[ \t]+|\*{1,2})?`?handoff-brief`?(?:\*{1,2})?[ \t]*:?[ \t]*$/i;
+  const openFenceRe = /^[ \t]*((`|~)\2{2,})[ \t]*([^\r\n]*)$/;
+  const closeFenceRe = /^[ \t]*((`|~)\2{2,})[ \t]*$/;
+
+  const fencedBlocks: Array<{
+    info: string;
+    precededByBriefHeading: boolean;
+    body: string;
+  }> = [];
+
+  let openFence: {
+    char: string;
+    length: number;
+    info: string;
+    precededByBriefHeading: boolean;
+    bodyLines: string[];
+  } | null = null;
+  let lastNonBlankLine = "";
+
+  for (const line of text.split(/\r?\n/)) {
+    if (openFence === null) {
+      const openMatch = openFenceRe.exec(line);
+      if (openMatch) {
+        const fenceRun = openMatch[1]!;
+        const fenceChar = openMatch[2]!;
+        const info = (openMatch[3] ?? "").trim();
+        // Per CommonMark, a backtick code fence's info string cannot contain backticks.
+        if (!(fenceChar === "`" && info.includes("`"))) {
+          openFence = {
+            char: fenceChar,
+            length: fenceRun.length,
+            info,
+            precededByBriefHeading: briefHeadingRe.test(lastNonBlankLine),
+            bodyLines: [],
+          };
+          continue;
+        }
+      }
+      if (line.trim().length > 0) {
+        lastNonBlankLine = line;
+      }
+    } else {
+      const closeMatch = closeFenceRe.exec(line);
+      if (
+        closeMatch &&
+        closeMatch[2] === openFence.char &&
+        closeMatch[1]!.length >= openFence.length
+      ) {
+        fencedBlocks.push({
+          info: openFence.info,
+          precededByBriefHeading: openFence.precededByBriefHeading,
+          body: openFence.bodyLines.join("\n").trim(),
+        });
+        openFence = null;
+        lastNonBlankLine = "";
+      } else {
+        openFence.bodyLines.push(line);
+      }
+    }
+  }
+
+  // 1. Canonical ```handoff-brief fenced block (last match wins)
+  for (let i = fencedBlocks.length - 1; i >= 0; i -= 1) {
+    const block = fencedBlocks[i]!;
+    if (/^handoff-brief$/i.test(block.info)) {
+      return parseAndValidateHandoffBriefJson(block.body);
+    }
+  }
+
+  // 2. Explicit Markdown heading/label `## handoff-brief` followed by a ```json or ``` code block
+  for (let i = fencedBlocks.length - 1; i >= 0; i -= 1) {
+    const block = fencedBlocks[i]!;
+    if (block.precededByBriefHeading && /^(?:jsonc?)?$/i.test(block.info)) {
+      const result = parseAndValidateHandoffBriefJson(block.body);
+      writeHandoffLog("info", LOG_PREFIX, "[FIX] Extracted handoff-brief from heading-prefixed JSON fence", {
+        resultKind: result.kind,
+      });
+      return result;
+    }
+  }
+
+  // 3. Fallback: ```json fence carrying the unmistakable handoff-brief object signature
+  for (let i = fencedBlocks.length - 1; i >= 0; i -= 1) {
+    const block = fencedBlocks[i]!;
+    if (!/^jsonc?$/i.test(block.info)) continue;
+    let parsedCandidate: unknown;
+    try {
+      parsedCandidate = JSON.parse(block.body);
+    } catch {
+      continue;
+    }
+    if (!hasHandoffBriefSignature(parsedCandidate)) {
+      continue;
+    }
+    const result = parseAndValidateHandoffBriefJson(block.body);
+    writeHandoffLog("info", LOG_PREFIX, "[FIX] Extracted handoff-brief from signature-matched JSON fence", {
+      resultKind: result.kind,
+    });
+    return result;
+  }
+
+  return { kind: "none" };
 }
 
 function extractVisibleTextAndAttachments(
@@ -781,8 +933,9 @@ export async function confirmRuntimeCallStop(input: {
     // Proceed to stop
   }
 
+  let stopResult: Awaited<ReturnType<typeof sdk.threads.stop>> | undefined;
   try {
-    await sdk.threads.stop({ threadId: bbThreadId });
+    stopResult = await sdk.threads.stop({ threadId: bbThreadId });
   } catch (err) {
     const details = readSdkErrorDetails(err);
     writeHandoffLog("warn", LOG_PREFIX, "threads.stop failed; keeping stop_pending", {
@@ -791,6 +944,65 @@ export async function confirmRuntimeCallStop(input: {
       bbThreadId,
       httpStatus: details.httpStatus,
       error: details.message,
+    });
+    updateRuntimeCall(sqlite, call.callId, {
+      state: "stop_pending",
+      stopRequested: true,
+      now: nowIso,
+    });
+    return false;
+  }
+
+  if (
+    stopResult?.progress === "complete" &&
+    (stopResult.status === "idle" || stopResult.status === "error")
+  ) {
+    let queuedRows: Awaited<ReturnType<ThreadBridgeSdk["threads"]["queuedMessages"]["list"]>>;
+    try {
+      queuedRows = await sdk.threads.queuedMessages.list({ threadId: bbThreadId });
+    } catch (queueErr) {
+      const details = readSdkErrorDetails(queueErr);
+      writeHandoffLog("warn", LOG_PREFIX, "queuedMessages.list after stop().progress=complete failed; keeping stop_pending", {
+        callId: call.callId,
+        taskId: call.taskId,
+        bbThreadId,
+        httpStatus: details.httpStatus,
+        error: details.message,
+      });
+      updateRuntimeCall(sqlite, call.callId, {
+        state: details.httpStatus === 404 ? "uncertain" : "stop_pending",
+        stopRequested: true,
+        now: nowIso,
+      });
+      return false;
+    }
+
+    const hasOwnedLiveQueue = queuedRows.some(
+      (row) => isLiveQueuedRow(row) && isOwnedQueuedRow(row, knownRequestIds, call.marker),
+    );
+    if (!hasOwnedLiveQueue) {
+      writeHandoffLog("info", LOG_PREFIX, "Fast-confirmed child stop via stop().progress", {
+        callId: call.callId,
+        taskId: call.taskId,
+        bbThreadId,
+        progress: stopResult.progress,
+        status: stopResult.status,
+      });
+      updateRuntimeCall(sqlite, call.callId, {
+        state: "cancelled",
+        stopRequested: true,
+        now: nowIso,
+      });
+      return true;
+    }
+
+    writeHandoffLog("warn", LOG_PREFIX, "Child stop().progress=complete but owned queued messages remain; keeping stop_pending", {
+      callId: call.callId,
+      taskId: call.taskId,
+      bbThreadId,
+      progress: stopResult.progress,
+      status: stopResult.status,
+      hasOwnedLiveQueue,
     });
     updateRuntimeCall(sqlite, call.callId, {
       state: "stop_pending",
@@ -879,6 +1091,7 @@ export interface LaunchFromPlanInput {
   branchName?: string | null;
   autoMode?: boolean;
   plannerMode?: "fast" | "full";
+  originContext?: string | null;
   rootRequestId?: string;
   seq?: number;
 }
@@ -901,15 +1114,44 @@ export interface HandoffThreadBridge {
   finalizeStopForTask(taskId: string): Promise<boolean>;
   instructions(threadId: string, providerCapabilities?: BridgeProviderCapabilities): string;
   view(threadId: string): HandoffThreadBridgeView;
+  syncEnvironmentId(
+    threadId: string,
+    environmentId: string,
+    options?: { rootPath?: string | null; hostId?: string | null },
+  ): boolean;
   resolveTaskThreadContext(taskId: string): TaskThreadContext | null;
   getParentThreadId(taskId: string): string | null;
+  findResumableTask(threadId: string): { id: string; status: TaskStatus; title: string } | null;
   listActiveParentThreadIds(): string[];
+  getBridgeGeneration(threadId: string): number;
 }
 
 export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThreadBridge {
   const { sqlite, sdk } = deps;
   const nowFn = deps.now ?? Date.now;
   ensureThreadBridgeTables(sqlite);
+
+  const bridgeGenerations = new Map<string, number>();
+  const bumpBridgeGeneration = (threadId: string): number => {
+    const next = (bridgeGenerations.get(threadId) ?? 0) + 1;
+    bridgeGenerations.set(threadId, next);
+    return next;
+  };
+  const getBridgeGeneration = (threadId: string): number => bridgeGenerations.get(threadId) ?? 0;
+
+  const sameCheckout = (
+    hostA: string | null | undefined,
+    pathA: string | null | undefined,
+    hostB: string | null | undefined,
+    pathB: string | null | undefined,
+  ): boolean => {
+    if (!hostA || !hostB || !pathA || !pathB) return false;
+    return (
+      hostA === hostB &&
+      normalizeBindingRootKey(pathA, detectPathFlavor(pathA)) ===
+        normalizeBindingRootKey(pathB, detectPathFlavor(pathB))
+    );
+  };
 
   const actor = {
     kind: "agent" as const,
@@ -950,9 +1192,14 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         });
         return getProjectBinding(created.id)!;
       }
+      const nextBbEnvironmentId =
+        isSyntheticEnvironmentId(input.bbEnvironmentId) &&
+        !isSyntheticEnvironmentId(existing.bbEnvironmentId)
+          ? existing.bbEnvironmentId!
+          : input.bbEnvironmentId;
       if (
         existing.bbProjectId !== input.bbProjectId ||
-        existing.bbEnvironmentId !== input.bbEnvironmentId
+        existing.bbEnvironmentId !== nextBbEnvironmentId
       ) {
         bindProject({
           projectId: existing.projectId,
@@ -960,7 +1207,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
           rootPath: existing.rootPath,
           pathFlavor: existing.pathFlavor,
           bbProjectId: input.bbProjectId,
-          bbEnvironmentId: input.bbEnvironmentId,
+          bbEnvironmentId: nextBbEnvironmentId,
         });
       }
       return getProjectBinding(existing.projectId)!;
@@ -1189,6 +1436,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       route: intake?.route ?? null,
       taskId: intake?.taskId ?? null,
       taskStatus: task?.status ?? null,
+      grillingTurnHasQuestion: row.grilling_turn_has_question === 1,
       grillingStallKind: stallKind,
       brief,
       errorText: row.error_text ?? intake?.errorText ?? null,
@@ -1231,17 +1479,216 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     return { projectId, environmentId, hostId, rootPath, providerId };
   };
 
+  const findResumableStoppedIntake = (
+    threadId: string,
+  ): { intake: ThreadIntakeRecord; task: NonNullable<ReturnType<typeof findTaskById>> } | null => {
+    const intakes = listThreadIntakesByParent(sqlite, threadId);
+    for (let i = intakes.length - 1; i >= 0; i -= 1) {
+      const intake = intakes[i]!;
+      if (!intake.taskId) continue;
+      const task = findTaskById(intake.taskId);
+      if (!task) continue;
+      if (task.status === "verified") return null;
+      return { intake, task };
+    }
+    return null;
+  };
+
+  const findResumableTask = (
+    threadId: string,
+  ): { id: string; status: TaskStatus; title: string } | null => {
+    const row = getBridgeStateRow(sqlite, threadId);
+    if (row && row.state === "active" && row.active_intake_id) return null;
+    const found = findResumableStoppedIntake(threadId);
+    if (!found) return null;
+    const taskBinding = getProjectBinding(found.task.projectId);
+    const taskProject = findProjectById(found.task.projectId);
+    const resumeHostId = taskBinding?.hostId ?? row?.host_id ?? null;
+    const resumeRootPath = taskBinding?.rootPath ?? taskProject?.rootPath ?? row?.root_path ?? null;
+    if (row && !sameCheckout(row.host_id, row.root_path, resumeHostId, resumeRootPath)) {
+      return null;
+    }
+    return {
+      id: found.task.id,
+      status: found.task.status,
+      title: found.task.title,
+    };
+  };
+
   const enable = async (input: EnableHandoffInput): Promise<HandoffThreadBridgeView> => {
+    const initialGeneration = input.expectedGeneration ?? getBridgeGeneration(input.threadId);
     const existing = getBridgeStateRow(sqlite, input.threadId);
-    if (existing && ["armed", "grilling", "stopping"].includes(existing.state)) {
+    if (getBridgeGeneration(input.threadId) !== initialGeneration) {
+      throw new Error(
+        "Включение Handoff отменено: во время подготовки была запрошена остановка или состояние чата изменилось.",
+      );
+    }
+    if (existing && ["grilling", "stopping"].includes(existing.state)) {
       return view(input.threadId);
     }
+    const assertNoActiveWorkOnTask = (task: NonNullable<ReturnType<typeof findTaskById>>) => {
+      const hasRunningCommit =
+        task.autoQueueCommitStatus === "pending" || task.autoQueueCommitStatus === "running";
+      const hasActiveRuntimeCalls = listActiveCallsForTask(sqlite, task.id).length > 0;
+      let hasActiveRecoveryFix = false;
+      try {
+        hasActiveRecoveryFix = Boolean(
+          sqlite
+            .prepare("SELECT 1 FROM aifh_recovery_fixes WHERE task_id = ? AND state IN ('running', 'stopping') LIMIT 1")
+            .get(task.id),
+        );
+      } catch {
+        // Table may not exist in minimal unit tests.
+      }
+      const activeAbort = getActiveStageAbortController(task.id);
+      const hasLiveAbortController = Boolean(activeAbort && !activeAbort.signal.aborted);
+      if (hasRunningCommit || hasActiveRuntimeCalls || hasActiveRecoveryFix || hasLiveAbortController) {
+        if (activeAbort && !activeAbort.signal.aborted) {
+          activeAbort.abort(new Error("owner_stop"));
+        }
+        throw new Error(
+          "Нельзя запустить новый цикл, пока выполняется фоновый коммит или шаг текущей задачи. Остановите Handoff и дождитесь завершения.",
+        );
+      }
+    };
+    const assertNoConcurrentStop = () => {
+      const latestRow = getBridgeStateRow(sqlite, input.threadId);
+      if (
+        getBridgeGeneration(input.threadId) !== initialGeneration ||
+        latestRow?.state === "stopping" ||
+        (latestRow?.stop_requested === 1 && existing?.stop_requested !== 1)
+      ) {
+        throw new Error(
+          "Включение Handoff отменено: во время подготовки была запрошена остановка или состояние чата изменилось.",
+        );
+      }
+    };
+
+    let detachTarget: { intakeId: string | null; taskId: string; pauseIfDone: boolean } | null = null;
     if (existing && existing.state === "active") {
       const activeIntake = getActiveIntake(existing);
       const task = activeIntake?.taskId ? findTaskById(activeIntake.taskId) : undefined;
-      if (task && !["done", "verified"].includes(task.status)) {
+      if (task) {
+        if (task.status !== "verified" && (!input.forceNew || (!task.paused && task.status !== "done"))) {
+          return view(input.threadId);
+        }
+        // Check active background work BEFORE detaching ANY task (including verified tasks with a running commit).
+        assertNoActiveWorkOnTask(task);
+        if (task.status !== "verified") {
+          detachTarget = {
+            intakeId: activeIntake?.id ?? null,
+            taskId: task.id,
+            pauseIfDone: task.status === "done" && !task.paused,
+          };
+        }
+      }
+    }
+
+    if (!input.forceNew) {
+      const resumable = findResumableStoppedIntake(input.threadId);
+      if (resumable && existing && (!existing.active_intake_id || existing.state === "stopped" || existing.state === "off")) {
+        const nowIso = new Date(nowFn()).toISOString();
+        const taskBinding = getProjectBinding(resumable.task.projectId);
+        const taskProject = findProjectById(resumable.task.projectId);
+        const resumeHostId = taskBinding?.hostId ?? existing.host_id ?? input.hostId;
+        const resumeRootPath = taskBinding?.rootPath ?? taskProject?.rootPath ?? existing.root_path ?? input.rootPath;
+        let currentHostId = input.hostId;
+        let currentRootPath = input.rootPath;
+        let currentEnvironmentId = input.environmentId;
+        if (!currentHostId || !currentRootPath) {
+          try {
+            const resolved = await resolveEnvironmentContext(input);
+            currentHostId ??= resolved.hostId;
+            currentRootPath ??= resolved.rootPath;
+            currentEnvironmentId ??= resolved.environmentId;
+          } catch {
+            // Fall back to existing row values only when no live environment context can be resolved.
+          }
+        }
+        assertNoConcurrentStop();
+        if (
+          currentHostId &&
+          currentRootPath &&
+          resumeHostId &&
+          resumeRootPath &&
+          !sameCheckout(currentHostId, currentRootPath, resumeHostId, resumeRootPath)
+        ) {
+          throw new Error(
+            "Рабочая папка чата не совпадает с исходной папкой остановленной задачи. Верните чат в исходную папку или запустите новый цикл Handoff.",
+          );
+        }
+        if (
+          resumeHostId &&
+          resumeRootPath &&
+          deps.hasActiveCheckoutRun?.(resumeHostId, resumeRootPath, resumable.task.id)
+        ) {
+          throw new Error(
+            "На этой рабочей папке уже запущен другой активный цикл Handoff. Дождитесь его завершения или остановите перед возобновлением.",
+          );
+        }
+        const keepPaused = !["done", "blocked_external"].includes(resumable.task.status);
+        setTaskFields(resumable.task.id, {
+          paused: keepPaused,
+          updatedAt: nowIso,
+        });
+        sqlite
+          .prepare(
+            `
+            UPDATE aifh_thread_intake
+            SET state = 'task_created', stop_requested = 0, updated_at = ?
+            WHERE id = ?
+            `,
+          )
+          .run(nowIso, resumable.intake.id);
+        const nextEnvId =
+          currentEnvironmentId && !isSyntheticEnvironmentId(currentEnvironmentId)
+            ? currentEnvironmentId
+            : taskBinding?.bbEnvironmentId && !isSyntheticEnvironmentId(taskBinding.bbEnvironmentId)
+              ? taskBinding.bbEnvironmentId
+              : existing.bb_environment_id;
+        sqlite
+          .prepare(
+            `
+            UPDATE aifh_thread_bridge_state
+            SET project_id = ?,
+                bb_environment_id = ?,
+                host_id = ?,
+                root_path = ?,
+                provider_id = COALESCE(?, provider_id),
+                activation = ?,
+                stop_requested = 0,
+                state = 'active',
+                active_intake_id = ?,
+                error_text = NULL,
+                updated_at = ?
+            WHERE parent_thread_id = ?
+            `,
+          )
+          .run(
+            resumable.task.projectId,
+            nextEnvId,
+            resumeHostId ?? existing.host_id,
+            resumeRootPath ?? existing.root_path,
+            input.providerId ?? null,
+            resumable.intake.activation,
+            resumable.intake.id,
+            nowIso,
+            input.threadId,
+          );
+        bumpBridgeGeneration(input.threadId);
+        deps.invalidateThread?.(input.threadId);
+        writeHandoffLog("info", LOG_PREFIX, "Re-attached stopped Handoff task", {
+          threadId: input.threadId,
+          taskId: resumable.task.id,
+          status: resumable.task.status,
+          paused: keepPaused,
+        });
         return view(input.threadId);
       }
+    }
+
+    if (existing && existing.state === "armed") {
+      return view(input.threadId);
     }
 
     const ctx = await resolveEnvironmentContext(input);
@@ -1262,7 +1709,35 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     ).catch(() => []);
     const sinceSeq = tail[0]?.seq ?? 0;
 
+    // Re-verify generation, concurrent stop, and active task work synchronously AFTER all awaits
+    // so a concurrent stopHandoff can never be overwritten with state='armed' / stop_requested=0.
+    assertNoConcurrentStop();
+    const latestActiveRow = getBridgeStateRow(sqlite, input.threadId);
+    if (latestActiveRow && latestActiveRow.state === "active") {
+      const latestIntake = getActiveIntake(latestActiveRow);
+      const latestTask = latestIntake?.taskId ? findTaskById(latestIntake.taskId) : undefined;
+      if (latestTask) {
+        assertNoActiveWorkOnTask(latestTask);
+      }
+    }
+
     const nowIso = new Date(nowFn()).toISOString();
+    if (detachTarget) {
+      const detachAbort = getActiveStageAbortController(detachTarget.taskId);
+      if (detachAbort && !detachAbort.signal.aborted) {
+        detachAbort.abort(new Error("owner_stop"));
+      }
+      if (detachTarget.intakeId) {
+        sqlite
+          .prepare(
+            "UPDATE aifh_thread_intake SET state = 'stopped', stop_requested = 1, updated_at = ? WHERE id = ?",
+          )
+          .run(nowIso, detachTarget.intakeId);
+      }
+      if (detachTarget.pauseIfDone) {
+        setTaskFields(detachTarget.taskId, { paused: true, updatedAt: nowIso });
+      }
+    }
     const activation = randomUUID();
     const explore = input.explore ?? settings?.explore ?? false;
     const grilling = input.grilling ?? settings?.grilling ?? true;
@@ -1330,6 +1805,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         nowIso,
       );
 
+    bumpBridgeGeneration(input.threadId);
     deps.invalidateThread?.(input.threadId);
     writeHandoffLog("info", LOG_PREFIX, "Enabled Handoff on parent thread", {
       threadId: input.threadId,
@@ -1376,6 +1852,13 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
+          environment_id = CASE
+            WHEN excluded.environment_id LIKE 'env:%' AND aifh_thread_drafts.environment_id NOT LIKE 'env:%'
+              THEN aifh_thread_drafts.environment_id
+            ELSE excluded.environment_id
+          END,
+          host_id = excluded.host_id,
+          root_path = excluded.root_path,
           explore = excluded.explore,
           grilling = excluded.grilling,
           auto_mode = excluded.auto_mode,
@@ -1480,10 +1963,11 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
 
   const cancelDraft = async (input: DraftLocatorInput): Promise<{ cancelled: boolean }> => {
     let changes = 0;
-    if (input.draftId) {
+    const targetDraftId = input.draftId ?? input.id;
+    if (targetDraftId) {
       changes = sqlite
         .prepare("DELETE FROM aifh_thread_drafts WHERE id = ?")
-        .run(input.draftId).changes;
+        .run(targetDraftId).changes;
     } else if (input.threadId) {
       changes = sqlite
         .prepare("DELETE FROM aifh_thread_drafts WHERE thread_id = ?")
@@ -1499,6 +1983,12 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
           "DELETE FROM aifh_thread_drafts WHERE project_id = ? AND environment_id = ? AND status = 'draft'",
         )
         .run(input.projectId, input.environmentId).changes;
+    } else if (input.projectId) {
+      changes = sqlite
+        .prepare(
+          "DELETE FROM aifh_thread_drafts WHERE project_id = ? AND status = 'draft'",
+        )
+        .run(input.projectId).changes;
     }
     return { cancelled: changes > 0 };
   };
@@ -1583,6 +2073,8 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
   const finalizeStopForThread = async (threadId: string): Promise<boolean> => {
     const row = getBridgeStateRow(sqlite, threadId);
     if (!row) return true;
+    if (row.state === "stopped") return true;
+    if (row.state !== "stopping" && row.stop_requested !== 1) return false;
     const intake = getActiveIntake(row);
 
     let allCallsSettled = true;
@@ -1627,10 +2119,21 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
           const ownTurnActive = await isParentGrillingTurnActive(threadId, grillingTurnIds);
           if (ownTurnActive) {
             try {
-              await sdk.threads.stop({ threadId });
-              const recheck = await sdk.threads.get({ threadId });
-              if (!isThreadSettledStatus(recheck)) {
-                grillingSettled = false;
+              const stopResult = await sdk.threads.stop({ threadId });
+              if (
+                stopResult?.progress === "complete" &&
+                (stopResult.status === "idle" || stopResult.status === "error")
+              ) {
+                writeHandoffLog("info", LOG_PREFIX, "Fast-confirmed parent grilling stop via stop().progress", {
+                  threadId,
+                  progress: stopResult.progress,
+                  status: stopResult.status,
+                });
+              } else {
+                const recheck = await sdk.threads.get({ threadId });
+                if (!isThreadSettledStatus(recheck)) {
+                  grillingSettled = false;
+                }
               }
             } catch (stopErr) {
               const details = readSdkErrorDetails(stopErr);
@@ -1651,7 +2154,16 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       }
     }
 
-    if (allCallsSettled && grillingSettled) {
+    let extraWorkSettled = true;
+    if (intake?.taskId && deps.confirmExtraTaskWorkStopped) {
+      try {
+        extraWorkSettled = await deps.confirmExtraTaskWorkStopped(intake.taskId);
+      } catch {
+        extraWorkSettled = false;
+      }
+    }
+
+    if (allCallsSettled && grillingSettled && extraWorkSettled) {
       const nowIso = new Date(nowFn()).toISOString();
       if (intake) {
         sqlite
@@ -1664,6 +2176,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         stopRequested: true,
         state: "stopped",
       });
+      bumpBridgeGeneration(threadId);
       deps.invalidateThread?.(threadId);
       writeHandoffLog("info", LOG_PREFIX, "Confirmed Handoff stop", {
         threadId,
@@ -1672,11 +2185,14 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       return true;
     }
 
-    updateBridgeState(threadId, {
-      stopRequested: true,
-      state: "stopping",
-    });
-    deps.invalidateThread?.(threadId);
+    if (row.state !== "stopping" || row.stop_requested !== 1) {
+      updateBridgeState(threadId, {
+        stopRequested: true,
+        state: "stopping",
+      });
+      bumpBridgeGeneration(threadId);
+      deps.invalidateThread?.(threadId);
+    }
     return false;
   };
 
@@ -1687,43 +2203,60 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
   };
 
   const stop = async (threadId: string): Promise<HandoffThreadBridgeView> => {
-    const row = getBridgeStateRow(sqlite, threadId);
-    if (!row || row.state === "off" || row.state === "idle") {
+    const initialRow = getBridgeStateRow(sqlite, threadId);
+    if (!initialRow || initialRow.state === "off" || initialRow.state === "idle") {
       return view(threadId);
     }
 
-    const nowIso = new Date(nowFn()).toISOString();
-    const intake = getActiveIntake(row);
+    const markStoppingNow = (row: BridgeStateRow) => {
+      const nowIso = new Date(nowFn()).toISOString();
+      const intake = getActiveIntake(row);
 
-    sqlite
-      .prepare(
-        "UPDATE aifh_thread_intake SET stop_requested = 1, updated_at = ? WHERE parent_thread_id = ? AND activation = ?",
-      )
-      .run(nowIso, threadId, row.activation);
+      sqlite
+        .prepare(
+          "UPDATE aifh_thread_intake SET stop_requested = 1, updated_at = ? WHERE parent_thread_id = ? AND activation = ?",
+        )
+        .run(nowIso, threadId, row.activation);
 
-    updateBridgeState(threadId, {
-      stopRequested: true,
-      state: "stopping",
-    });
+      updateBridgeState(threadId, {
+        stopRequested: true,
+        state: "stopping",
+      });
+      bumpBridgeGeneration(threadId);
 
-    if (intake?.taskId) {
-      setTaskFields(intake.taskId, { paused: true });
-      const activeAbort = getActiveStageAbortController(intake.taskId);
-      if (activeAbort && !activeAbort.signal.aborted) {
-        activeAbort.abort(new Error("owner_stop"));
+      if (intake?.taskId) {
+        setTaskFields(intake.taskId, { paused: true });
+        const activeAbort = getActiveStageAbortController(intake.taskId);
+        if (activeAbort && !activeAbort.signal.aborted) {
+          activeAbort.abort(new Error("owner_stop"));
+        }
+        const activeCalls = listActiveCallsForTask(sqlite, intake.taskId);
+        for (const call of activeCalls) {
+          updateRuntimeCall(sqlite, call.callId, {
+            stopRequested: true,
+            state: call.state === "prepared" ? "prepared" : "stop_pending",
+            now: nowIso,
+          });
+        }
       }
-      const activeCalls = listActiveCallsForTask(sqlite, intake.taskId);
-      for (const call of activeCalls) {
-        updateRuntimeCall(sqlite, call.callId, {
-          stopRequested: true,
-          state: call.state === "prepared" ? "prepared" : "stop_pending",
-          now: nowIso,
-        });
-      }
-    }
+    };
 
-    await finalizeStopForThread(threadId);
-    return view(threadId);
+    // Signal stop_requested synchronously BEFORE waiting on the checkout lock so any in-flight
+    // createAndTransitionTask awaiting settings sees the stop immediately and aborts cleanly.
+    markStoppingNow(initialRow);
+
+    const runFinalize = async (): Promise<HandoffThreadBridgeView> => {
+      const latestRow = getBridgeStateRow(sqlite, threadId);
+      if (latestRow && latestRow.activation === initialRow.activation && latestRow.state !== "off" && latestRow.state !== "idle") {
+        markStoppingNow(latestRow);
+        await finalizeStopForThread(threadId);
+      }
+      return view(threadId);
+    };
+
+    return deps.serializeCheckoutMutation && initialRow.host_id && initialRow.root_path
+      ? deps.serializeCheckoutMutation(initialRow.host_id, initialRow.root_path, runFinalize)
+      : runFinalize();
   };
 
   const recordIntakeError = (input: {
@@ -1778,15 +2311,57 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     brief?: HandoffBrief;
     seq: number;
   }): Promise<void> => {
-    const existing = getThreadIntakeByParentAndRoot(
-      sqlite,
-      input.row.parent_thread_id,
-      input.row.activation,
-      input.rootRequestId,
-    );
-    if (existing?.taskId) {
-      return;
-    }
+    const isBridgeStoppedOrSuperseded = (): boolean => {
+      const latestRow = getBridgeStateRow(sqlite, input.row.parent_thread_id);
+      return (
+        !latestRow ||
+        latestRow.activation !== input.row.activation ||
+        latestRow.state === "stopped" ||
+        latestRow.state === "stopping" ||
+        latestRow.state === "off" ||
+        latestRow.stop_requested === 1
+      );
+    };
+
+    const isCheckoutBusy = (excludeTaskId?: string): boolean =>
+      Boolean(
+        input.row.host_id &&
+          input.row.root_path &&
+          deps.hasActiveCheckoutRun?.(input.row.host_id, input.row.root_path, excludeTaskId),
+      );
+    const markCheckoutBusy = (): null => {
+      const busyMsg =
+        "На этой рабочей папке уже запущен активный цикл Handoff. Дождитесь завершения или остановите текущий запуск.";
+      updateBridgeState(input.row.parent_thread_id, {
+        state: "error",
+        errorText: busyMsg,
+      });
+      deps.invalidateThread?.(input.row.parent_thread_id);
+      return null;
+    };
+
+    const runCreate = async (): Promise<string | null> => {
+      if (isBridgeStoppedOrSuperseded()) {
+        return null;
+      }
+      // Check duplicate intake for the SAME rootRequestId / active intake BEFORE checking checkout occupancy
+      // so two parallel ensureIntake calls on the same accepted message never mark the active bridge as error.
+      const existing = getThreadIntakeByParentAndRoot(
+        sqlite,
+        input.row.parent_thread_id,
+        input.row.activation,
+        input.rootRequestId,
+      );
+      if (existing?.taskId) {
+        return null;
+      }
+      const latestRow = getBridgeStateRow(sqlite, input.row.parent_thread_id);
+      if (latestRow && getActiveIntake(latestRow)?.taskId) {
+        return null;
+      }
+      if (isCheckoutBusy()) {
+        return markCheckoutBusy();
+      }
 
     const binding = ensureProjectBinding({
       bbProjectId: input.row.bb_project_id,
@@ -1799,16 +2374,29 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     const latestSettings = deps.resolveIntakeSettings
       ? await deps.resolveIntakeSettings(input.row.parent_thread_id)
       : null;
+    if (isBridgeStoppedOrSuperseded()) {
+      return null;
+    }
 
     const autoMode = latestSettings?.autoMode ?? (input.row.auto_mode === 1);
     let plannerMode: "fast" | "full" =
       latestSettings?.plannerMode ?? (input.row.planner_mode === "full" ? "full" : "fast");
     if (input.route === "adopt" && input.planPath) {
       const cfg = await getProjectConfig(input.row.root_path);
+      if (isBridgeStoppedOrSuperseded()) {
+        return null;
+      }
       if (input.planPath === cfg.paths.plan && plannerMode === "full") {
         // Avoid `createTask`'s full-mode auto-generation overriding an explicit default `paths.plan`.
         plannerMode = "fast";
       }
+    }
+
+    if (isBridgeStoppedOrSuperseded()) {
+      return null;
+    }
+    if (isCheckoutBusy()) {
+      return markCheckoutBusy();
     }
 
     const created = await createTask({
@@ -1849,6 +2437,14 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     });
     if (!created) {
       throw new Error("Не удалось создать задачу Handoff.");
+    }
+    if (isBridgeStoppedOrSuperseded()) {
+      deleteTask(created.id);
+      return null;
+    }
+    if (isCheckoutBusy(created.id)) {
+      deleteTask(created.id);
+      return markCheckoutBusy();
     }
 
     if (input.route === "adopt" && input.planPath) {
@@ -1939,15 +2535,24 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         : input.route === "grilling"
           ? "grilling_brief"
           : "start_ai";
-    writeHandoffLog("info", LOG_PREFIX, "Created and queued handoff task", {
-      threadId: input.row.parent_thread_id,
-      taskId: created.id,
-      route: input.route,
-      event,
-      autoMode,
-      planPath: freshTask.planPath,
-    });
-    await deps.wake?.(wakeReason);
+      writeHandoffLog("info", LOG_PREFIX, "Created and queued handoff task", {
+        threadId: input.row.parent_thread_id,
+        taskId: created.id,
+        route: input.route,
+        event,
+        autoMode,
+        planPath: freshTask.planPath,
+      });
+      return wakeReason;
+    };
+
+    const wakeReason =
+      deps.serializeCheckoutMutation && input.row.host_id && input.row.root_path
+        ? await deps.serializeCheckoutMutation(input.row.host_id, input.row.root_path, runCreate)
+        : await runCreate();
+    if (wakeReason) {
+      await deps.wake?.(wakeReason);
+    }
   };
 
   const launchFromPlan = async (input: LaunchFromPlanInput): Promise<HandoffThreadBridgeView> => {
@@ -2042,9 +2647,11 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     }
 
     const cleanTitle = input.planTitle.trim() || input.planPath;
-    const description = input.verifyOnly
+    const baseDescription = input.verifyOnly
       ? `Verify and review completed plan: ${input.planPath}`
       : `Implement existing plan: ${input.planPath}`;
+    const originNote = input.originContext?.trim();
+    const description = originNote ? `${baseDescription}\n\n${originNote}` : baseDescription;
 
     await createAndTransitionTask({
       row,
@@ -2071,13 +2678,54 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       return view(threadId);
     }
 
+    if (row.state === "stopped") {
+      return view(threadId);
+    }
+
     if (row.stop_requested === 1 || row.state === "stopping") {
       await finalizeStopForThread(threadId);
       return view(threadId);
     }
 
-    if (row.state === "stopped") {
-      return view(threadId);
+    const syncPreTaskEnvironmentFromLiveThread = async (
+      currentRow: BridgeStateRow,
+    ): Promise<BridgeStateRow> => {
+      if (getActiveIntake(currentRow)?.taskId) {
+        return currentRow;
+      }
+      try {
+        const liveThread = await sdk.threads.get({ threadId });
+        const realEnvId = liveThread?.environmentId?.trim();
+        if (realEnvId && !isSyntheticEnvironmentId(realEnvId)) {
+          let envPath: string | null = null;
+          let envHostId: string | null = null;
+          if (sdk.environments?.get) {
+            const env = await sdk.environments.get({ environmentId: realEnvId }).catch(() => null);
+            if (env?.path) envPath = env.path;
+            if (env?.hostId) envHostId = env.hostId;
+          }
+          if (
+            isSyntheticEnvironmentId(currentRow.bb_environment_id) ||
+            realEnvId !== currentRow.bb_environment_id ||
+            (envPath !== null && envPath !== currentRow.root_path) ||
+            (envHostId !== null && envHostId !== currentRow.host_id)
+          ) {
+            syncEnvironmentId(threadId, realEnvId, {
+              rootPath: envPath,
+              hostId: envHostId,
+            });
+            return getBridgeStateRow(sqlite, threadId) ?? currentRow;
+          }
+        }
+      } catch {
+        // Non-fatal: `BbRuntimeAdapter` also self-heals on stage execution.
+      }
+      return currentRow;
+    };
+
+    // Heal synthetic draft environment ID (`env:...`) or pre-task environment switches from BB.
+    if (!getActiveIntake(row)?.taskId) {
+      row = await syncPreTaskEnvironmentFromLiveThread(row);
     }
 
     // If an intake already created a task, no further parent-thread intake parsing is needed
@@ -2086,7 +2734,49 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       return view(threadId);
     }
 
-    const events = await getParentThreadTurnEvents(threadId, row.cursor_seq);
+    const GRILLING_CONTINUATION_SYSTEM_KINDS = new Set([
+      "tool-result-delivered",
+      "environment-directory-updated",
+      "child-completed",
+      "child-outcome-batch",
+    ]);
+
+    let events = await getParentThreadTurnEvents(threadId, row.cursor_seq);
+    let processedSeq = row.cursor_seq;
+    if (
+      events.length === 0 &&
+      row.state === "grilling" &&
+      currentIntake &&
+      !currentIntake.taskId &&
+      row.cursor_seq > currentIntake.cursorSeq &&
+      row.grilling_stall_kind === "missing_brief_or_question"
+    ) {
+      const candidateEvents = await getParentThreadTurnEvents(threadId, currentIntake.cursorSeq);
+      const existingTurns = new Set(parseTurnIdList(row.grilling_turn_ids_json));
+      const missedReqIds = new Set<string>();
+      for (const ev of candidateEvents) {
+        if (
+          ev.type === "client/turn/requested" &&
+          ev.seq > row.activation_since_seq &&
+          !ev.data.senderThreadId &&
+          ev.data.systemMessageKind &&
+          GRILLING_CONTINUATION_SYSTEM_KINDS.has(ev.data.systemMessageKind)
+        ) {
+          missedReqIds.add(ev.data.requestId);
+        }
+      }
+      const hasMissedGrillingTurn = candidateEvents.some(
+        (ev) =>
+          ev.type === "turn/input/accepted" &&
+          ev.scope.kind === "turn" &&
+          !existingTurns.has(ev.scope.turnId) &&
+          missedReqIds.has(ev.data.clientRequestId),
+      );
+      if (hasMissedGrillingTurn) {
+        events = candidateEvents;
+        processedSeq = currentIntake.cursorSeq;
+      }
+    }
     if (events.length === 0) {
       return view(threadId);
     }
@@ -2155,16 +2845,71 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       return null;
     };
 
+    const resolveGrillingContinuationRequest = (
+      requestId: string,
+    ): Extract<ThreadEventRow, { type: "client/turn/requested" }> | null => {
+      const visited = new Set<string>();
+      let currentId: string | undefined = requestId;
+      while (currentId) {
+        if (visited.has(currentId)) return null;
+        visited.add(currentId);
+        const req = requestsById.get(currentId);
+        if (!req) return null;
+        if (!req.data.retryOfRequestId) {
+          const isContinuation =
+            !req.data.senderThreadId &&
+            req.seq > row!.activation_since_seq &&
+            Boolean(
+              req.data.systemMessageKind &&
+                GRILLING_CONTINUATION_SYSTEM_KINDS.has(req.data.systemMessageKind),
+            );
+          return isContinuation ? req : null;
+        }
+        currentId = req.data.retryOfRequestId;
+      }
+      return null;
+    };
+
     const grillingTurns = new Set<string>(parseTurnIdList(row.grilling_turn_ids_json));
     let turnHasQuestion = row.grilling_turn_has_question === 1;
-    let turnHadInvalidBrief = false;
+    let turnHadInvalidBrief = row.grilling_stall_kind === "invalid_brief_json";
+    const openQuestionInteractionIds = new Set<string>();
+    const acceptedRequestIds = new Set<string>();
+    for (const ev of events) {
+      if (ev.type === "turn/input/accepted" && ev.seq <= processedSeq) {
+        acceptedRequestIds.add(ev.data.clientRequestId);
+      }
+    }
 
     for (const ev of events) {
-      if (ev.seq <= row.cursor_seq) continue;
+      if (ev.seq <= processedSeq) continue;
+      processedSeq = ev.seq;
 
       if (ev.type === "turn/input/accepted") {
+        acceptedRequestIds.add(ev.data.clientRequestId);
         const rootReq = resolveUserRootRequest(ev.data.clientRequestId);
         if (!rootReq) {
+          if (
+            row.state === "grilling" &&
+            ev.scope.kind === "turn" &&
+            resolveGrillingContinuationRequest(ev.data.clientRequestId)
+          ) {
+            grillingTurns.add(ev.scope.turnId);
+            openQuestionInteractionIds.clear();
+            turnHasQuestion = false;
+            turnHadInvalidBrief = false;
+            updateBridgeState(threadId, {
+              cursorSeq: ev.seq,
+              grillingRequestId: ev.data.clientRequestId,
+              grillingTurnIds: [...grillingTurns],
+              grillingTurnHasQuestion: false,
+              grillingStallKind: null,
+              errorText: null,
+            });
+            deps.invalidateThread?.(threadId);
+            row = getBridgeStateRow(sqlite, threadId)!;
+            continue;
+          }
           updateBridgeState(threadId, { cursorSeq: ev.seq });
           row = getBridgeStateRow(sqlite, threadId)!;
           continue;
@@ -2187,15 +2932,18 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         if (row.state === "grilling") {
           if (ev.scope.kind === "turn") {
             grillingTurns.add(ev.scope.turnId);
+            openQuestionInteractionIds.clear();
             turnHasQuestion = false;
             turnHadInvalidBrief = false;
             updateBridgeState(threadId, {
               cursorSeq: ev.seq,
+              grillingRequestId: ev.data.clientRequestId,
               grillingTurnIds: [...grillingTurns],
               grillingTurnHasQuestion: false,
               grillingStallKind: null,
               errorText: null,
             });
+            deps.invalidateThread?.(threadId);
             row = getBridgeStateRow(sqlite, threadId)!;
           }
           continue;
@@ -2241,6 +2989,9 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
 
         if (classification.kind === "adopt") {
           try {
+            if (!getActiveIntake(row)?.taskId) {
+              row = await syncPreTaskEnvironmentFromLiveThread(row);
+            }
             ensureProjectBinding({
               bbProjectId: row.bb_project_id,
               bbEnvironmentId: row.bb_environment_id,
@@ -2342,6 +3093,9 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
 
         // Ordinary request: explore === false -> direct task + start_ai -> planning
         if (row.explore === 0) {
+          if (!getActiveIntake(row)?.taskId) {
+            row = await syncPreTaskEnvironmentFromLiveThread(row);
+          }
           const intakeId = `intake_${randomUUID()}`;
           await createAndTransitionTask({
             row,
@@ -2434,6 +3188,9 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
             }
             const originalReq = row.root_request_text ?? briefResult.brief.goal;
             const description = `${originalReq}\n\nExplore Brief:\n${JSON.stringify(briefResult.brief, null, 2)}`;
+            if (!getActiveIntake(row)?.taskId) {
+              row = await syncPreTaskEnvironmentFromLiveThread(row);
+            }
             await createAndTransitionTask({
               row,
               intakeId: intake.id,
@@ -2477,8 +3234,21 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         ) {
           const payload =
             ev.type === "system/userQuestion/lifecycle" ? ev.data : ev.data.interaction;
-          if (payload.payload.kind === "user_question") {
+          const origin =
+            "origin" in payload && payload.origin && typeof payload.origin === "object"
+              ? (payload.origin as { kind?: unknown; pluginId?: unknown; rendererId?: unknown })
+              : null;
+          const isQuestionInteraction =
+            payload.payload.kind === "user_question" ||
+            (origin?.kind === "plugin" &&
+              (origin.pluginId === "ask-user-question" || origin.rendererId === "ask-user-question"));
+          if (isQuestionInteraction) {
+            const interactionId =
+              "id" in payload && typeof payload.id === "string" && payload.id.trim().length > 0
+                ? payload.id
+                : "default";
             if (payload.status === "pending" || payload.status === "resolving") {
+              openQuestionInteractionIds.add(interactionId);
               turnHasQuestion = true;
               updateBridgeState(threadId, {
                 cursorSeq: ev.seq,
@@ -2490,19 +3260,126 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
               deps.invalidateThread?.(threadId);
               continue;
             }
-          }
-        } else if (ev.type === "turn/completed") {
-          if (ev.data.status === "completed") {
-            if (!turnHasQuestion && !turnHadInvalidBrief) {
+            if (typeof payload.status === "string") {
+              openQuestionInteractionIds.delete(interactionId);
+              const stillOpen = openQuestionInteractionIds.size > 0;
+              turnHasQuestion = stillOpen;
+              writeHandoffLog(
+                "debug",
+                LOG_PREFIX,
+                "[FIX] Question interaction settled during pre-task explore",
+                {
+                  threadId,
+                  interactionId,
+                  status: payload.status,
+                  stillOpen,
+                  seq: ev.seq,
+                },
+              );
+              const nonAnswerTerminalStatuses = new Set([
+                "cancelled",
+                "dismissed",
+                "rejected",
+                "expired",
+              ]);
+              if (
+                !stillOpen &&
+                !turnHadInvalidBrief &&
+                nonAnswerTerminalStatuses.has(payload.status)
+              ) {
+                const hasUnacceptedFollowUpInBatch = events.some(
+                  (later) =>
+                    later.type === "client/turn/requested" &&
+                    !acceptedRequestIds.has(later.data.requestId) &&
+                    (resolveUserRootRequest(later.data.requestId) !== null ||
+                      resolveGrillingContinuationRequest(later.data.requestId) !== null),
+                );
+                let hasActiveGrillingTurn = false;
+                if (!hasUnacceptedFollowUpInBatch && grillingTurns.size > 0) {
+                  const historyEvents = await getParentThreadTurnEvents(
+                    threadId,
+                    row.activation_since_seq,
+                  ).catch(() => events);
+                  const endedTurns = new Set<string>();
+                  let latestAcceptedTurn: string | null = null;
+                  for (const h of historyEvents) {
+                    if (h.seq > ev.seq) break;
+                    if (h.type === "turn/input/accepted" && h.scope.kind === "turn") {
+                      latestAcceptedTurn = h.scope.turnId;
+                    } else if (h.type === "turn/started" && h.scope.kind === "turn") {
+                      latestAcceptedTurn = h.scope.turnId;
+                    } else if (h.type === "turn/completed" && h.scope.kind === "turn") {
+                      endedTurns.add(h.scope.turnId);
+                    } else if (h.type === "system/thread/interrupted" && latestAcceptedTurn) {
+                      endedTurns.add(latestAcceptedTurn);
+                    }
+                  }
+                  hasActiveGrillingTurn = [...grillingTurns].some((tid) => !endedTurns.has(tid));
+                }
+                if (!hasUnacceptedFollowUpInBatch && !hasActiveGrillingTurn) {
+                  const [liveThread, queued] = await Promise.all([
+                    sdk.threads.get({ threadId }).catch(() => null),
+                    sdk.threads.queuedMessages.list({ threadId }).catch(() => []),
+                  ]);
+                  const threadSettled = liveThread ? isThreadSettledStatus(liveThread) : false;
+                  const hasLiveQueuedFollowUp = queued.some(
+                    (q) => isLiveQueuedRow(q) && q.payload.kind !== "retry",
+                  );
+                  if (threadSettled && !hasLiveQueuedFollowUp) {
+                    updateBridgeState(threadId, {
+                      cursorSeq: ev.seq,
+                      grillingTurnHasQuestion: false,
+                      grillingStallKind: "missing_brief_or_question",
+                      errorText:
+                        "Интервью завершилось без вопроса владельцу и без итогового блока handoff-brief.",
+                    });
+                    row = getBridgeStateRow(sqlite, threadId)!;
+                    deps.invalidateThread?.(threadId);
+                    continue;
+                  }
+                }
+              }
               updateBridgeState(threadId, {
                 cursorSeq: ev.seq,
-                grillingStallKind: "missing_brief_or_question",
-                errorText:
-                  "Интервью завершилось без вопроса владельцу и без итогового блока handoff-brief.",
+                grillingTurnHasQuestion: stillOpen,
+                ...(turnHadInvalidBrief ? {} : { grillingStallKind: null, errorText: null }),
               });
               row = getBridgeStateRow(sqlite, threadId)!;
               deps.invalidateThread?.(threadId);
               continue;
+            }
+          }
+        } else if (ev.type === "turn/completed") {
+          if (ev.data.status === "completed") {
+            if (!turnHasQuestion && !turnHadInvalidBrief) {
+              const hasUnacceptedFollowUpInBatch = events.some(
+                (later) =>
+                  later.type === "client/turn/requested" &&
+                  !acceptedRequestIds.has(later.data.requestId) &&
+                  (resolveUserRootRequest(later.data.requestId) !== null ||
+                    resolveGrillingContinuationRequest(later.data.requestId) !== null),
+              );
+              let hasLiveQueuedFollowUp = false;
+              if (!hasUnacceptedFollowUpInBatch) {
+                const queued = await sdk.threads.queuedMessages
+                  .list({ threadId })
+                  .catch(() => []);
+                hasLiveQueuedFollowUp = queued.some(
+                  (q) => isLiveQueuedRow(q) && q.payload.kind !== "retry",
+                );
+              }
+              if (!hasUnacceptedFollowUpInBatch && !hasLiveQueuedFollowUp) {
+                updateBridgeState(threadId, {
+                  cursorSeq: ev.seq,
+                  grillingTurnHasQuestion: false,
+                  grillingStallKind: "missing_brief_or_question",
+                  errorText:
+                    "Интервью завершилось без вопроса владельцу и без итогового блока handoff-brief.",
+                });
+                row = getBridgeStateRow(sqlite, threadId)!;
+                deps.invalidateThread?.(threadId);
+                continue;
+              }
             }
           } else {
             // Check if a retry is already queued before flagging error
@@ -2575,7 +3452,104 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     return "Координатор ведёт задачу в фоне. Ответ владельца передаётся при необходимости; не начинай своё планирование или реализацию.";
   };
 
+  const syncEnvironmentId = (
+    threadId: string,
+    environmentId: string,
+    options?: { rootPath?: string | null; hostId?: string | null },
+  ): boolean => {
+    const trimmed = environmentId.trim();
+    if (!trimmed || isSyntheticEnvironmentId(trimmed)) return false;
+    const row = getBridgeStateRow(sqlite, threadId);
+    if (!row) return false;
+    const nextRootPath = options?.rootPath?.trim() || row.root_path;
+    const nextHostId = options?.hostId?.trim() || row.host_id;
+    const activeIntakeForSync = getActiveIntake(row);
+    const hasLiveTaskBinding =
+      Boolean(activeIntakeForSync?.taskId) &&
+      ["active", "grilling", "stopping"].includes(row.state);
+    if (hasLiveTaskBinding) {
+      const providedCheckout = Boolean(options?.hostId?.trim() && options?.rootPath?.trim());
+      if (
+        (!providedCheckout && !isSyntheticEnvironmentId(row.bb_environment_id)) ||
+        !sameCheckout(nextHostId, nextRootPath, row.host_id, row.root_path)
+      ) {
+        writeHandoffLog("warn", LOG_PREFIX, "Refused unverified or cross-checkout environment sync for active Handoff task", {
+          threadId,
+          previousEnvironmentId: row.bb_environment_id,
+          attemptedEnvironmentId: trimmed,
+          previousRootPath: row.root_path,
+          attemptedRootPath: nextRootPath,
+          providedCheckout,
+        });
+        return false;
+      }
+    }
+    const changed =
+      row.bb_environment_id !== trimmed ||
+      nextRootPath !== row.root_path ||
+      nextHostId !== row.host_id;
+    if (!changed) return false;
+    const prevEnvId = row.bb_environment_id;
+    const prevRootPath = row.root_path;
+    const nowIso = new Date(nowFn()).toISOString();
+
+    let nextProjectId = row.project_id;
+    if (nextRootPath !== prevRootPath || nextHostId !== row.host_id) {
+      try {
+        const rebound = ensureProjectBinding({
+          bbProjectId: row.bb_project_id,
+          bbEnvironmentId: trimmed,
+          hostId: nextHostId,
+          rootPath: nextRootPath,
+          projectName: row.project_name || undefined,
+        });
+        nextProjectId = rebound.projectId;
+      } catch {
+        // Keep existing project binding if root_key is owned by another host.
+      }
+    }
+
+    updateBridgeState(threadId, {
+      projectId: nextProjectId,
+      bbEnvironmentId: trimmed,
+      hostId: nextHostId,
+      rootPath: nextRootPath,
+    });
+    sqlite
+      .prepare(
+        "UPDATE aifh_thread_drafts SET environment_id = ?, host_id = ?, root_path = ?, updated_at = ? WHERE thread_id = ?",
+      )
+      .run(trimmed, nextHostId, nextRootPath, nowIso, threadId);
+
+    const binding = getProjectBinding(nextProjectId);
+    if (
+      binding &&
+      (isSyntheticEnvironmentId(binding.bbEnvironmentId) || binding.bbEnvironmentId === prevEnvId)
+    ) {
+      bindProject({
+        projectId: binding.projectId,
+        hostId: binding.hostId,
+        rootPath: binding.rootPath,
+        pathFlavor: binding.pathFlavor,
+        bbProjectId: binding.bbProjectId ?? row.bb_project_id,
+        bbEnvironmentId: trimmed,
+      });
+    }
+
+    writeHandoffLog("info", LOG_PREFIX, "Healed BB environmentId on thread bridge", {
+      threadId,
+      previousEnvironmentId: prevEnvId,
+      environmentId: trimmed,
+      previousRootPath: prevRootPath,
+      rootPath: nextRootPath,
+    });
+    deps.invalidateThread?.(threadId);
+    return true;
+  };
+
   const resolveTaskThreadContext = (taskId: string): TaskThreadContext | null => {
+    const task = findTaskById(taskId);
+    const binding = task ? getProjectBinding(task.projectId) : null;
     const intakeRow = sqlite
       .prepare(
         `
@@ -2589,20 +3563,34 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     if (intakeRow) {
       const bridge = getBridgeStateRow(sqlite, intakeRow.parent_thread_id);
       if (bridge) {
-        return {
-          projectId: bridge.bb_project_id,
-          parentThreadId: bridge.parent_thread_id,
-          environmentId: bridge.bb_environment_id,
-          hostId: bridge.host_id,
-          rootPath: bridge.root_path,
-          useSubagents: false,
-        };
+        const checkoutMatchesBinding =
+          !binding ||
+          sameCheckout(bridge.host_id, bridge.root_path, binding.hostId, binding.rootPath);
+        if (checkoutMatchesBinding) {
+          return {
+            projectId: bridge.bb_project_id,
+            parentThreadId: bridge.parent_thread_id,
+            environmentId: bridge.bb_environment_id,
+            hostId: bridge.host_id,
+            rootPath: bridge.root_path,
+            useSubagents: false,
+          };
+        }
+        if (binding?.bbProjectId && binding.bbEnvironmentId) {
+          return {
+            projectId: binding.bbProjectId,
+            parentThreadId: bridge.parent_thread_id,
+            environmentId: binding.bbEnvironmentId,
+            hostId: binding.hostId,
+            rootPath: binding.rootPath,
+            useSubagents: false,
+          };
+        }
+        return null;
       }
     }
 
-    const task = findTaskById(taskId);
     if (!task) return null;
-    const binding = getProjectBinding(task.projectId);
     if (!binding || !binding.bbProjectId || !binding.bbEnvironmentId) return null;
     const parentRow = sqlite
       .prepare(
@@ -2656,8 +3644,11 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     finalizeStopForTask,
     instructions,
     view,
+    syncEnvironmentId,
     resolveTaskThreadContext,
     getParentThreadId,
+    findResumableTask,
     listActiveParentThreadIds,
+    getBridgeGeneration,
   };
 }

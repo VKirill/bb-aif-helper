@@ -542,3 +542,53 @@ test('probeWorkspace classifies missing, empty, unconfigured-with-code, and conf
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('collectSnapshot counts maintenance patches through the evolve cursor', async () => {
+  const f = await fixture();
+  try {
+    const missing = await collectSnapshot(input(f.root));
+    assert.deepEqual(missing.maintenance, { unprocessedPatches: 0, totalPatches: 0, openRoadmapMilestones: 0 });
+    assert(!missing.diagnostics.some(d => /patch|roadmap|milestone|cursor|evolution/i.test(d)),
+      'missing patches/roadmap add zero maintenance diagnostics');
+    await f.write('.ai-factory/patches/2026-01-01-a.md', '# A\n');
+    await f.write('.ai-factory/patches/2026-01-02-b.md', '# B\n');
+    await f.write('.ai-factory/patches/2026-01-03-c.md', '# C\n');
+    await f.write('.ai-factory/patches/notes.txt', 'not a patch');
+    const withoutCursor = await collectSnapshot(input(f.root));
+    assert.equal(withoutCursor.maintenance?.totalPatches, 3);
+    assert.equal(withoutCursor.maintenance?.unprocessedPatches, 3);
+    await f.write('.ai-factory/evolutions/patch-cursor.json', { last_processed_patch: '2026-01-02-b.md' });
+    const partial = await collectSnapshot(input(f.root));
+    assert.equal(partial.maintenance?.totalPatches, 3);
+    assert.equal(partial.maintenance?.unprocessedPatches, 1);
+    await f.write('.ai-factory/evolutions/patch-cursor.json', { last_processed_patch: '2026-01-09-deleted.md' });
+    const stale = await collectSnapshot(input(f.root));
+    assert.equal(stale.maintenance?.totalPatches, 3);
+    assert.equal(stale.maintenance?.unprocessedPatches, 3);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('collectSnapshot counts only real open milestones inside ## Milestones', async () => {
+  const f = await fixture();
+  try {
+    await f.write('.ai-factory/ROADMAP.md', [
+      '# Roadmap',
+      '## Milestones',
+      '- [x] Done milestone',
+      '- [ ] Open one',
+      '- [ ] Open two',
+      '```md',
+      '- [ ] Fake inside fence',
+      '```',
+      '## Other',
+      '- [ ] Ignored elsewhere',
+      '',
+    ].join('\n'));
+    const s = await collectSnapshot(input(f.root));
+    assert.equal(s.maintenance?.openRoadmapMilestones, 2);
+  } finally {
+    await f.cleanup();
+  }
+});

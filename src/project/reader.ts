@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -10,6 +11,7 @@ import { BUILD_FILES, DOCKER_FILES, readinessSteps, type ReadinessFacts } from '
 import { BASIC_PLAN_ROOTS, usesBasicWorkflow, isCompletedPlan } from '../workflow/basic-workflow.ts';
 import { planVerification } from '../plans/plan-verification.ts';
 import { planSettings, supportsAif222 } from './aif222.ts';
+import { markdownOutsideFences } from '../plans/markdown-fences.ts';
 
 const exec = promisify(execFile);
 const MAX_FILE = 1024 * 1024;
@@ -226,12 +228,31 @@ async function upstream(repo: string, ref: string, signal?: AbortSignal): Promis
 }
 
 const FALLBACK_SKILL_DIRS = ['.claude/skills', '.agents/skills', '.codex/skills', '.gemini/skills'];
+const USER_HOME_SKILL_DIRS = [
+  '.agents/skills',
+  '.claude/skills',
+  '.codex/skills',
+  '.gemini/skills',
+  '.gemini/antigravity-cli/skills',
+];
 
-/** Locate an installed AI Factory SKILL.md inside the workspace checkout for cross-provider fallback. */
-export async function resolveSkillFile({ root, skill }: { root: string; skill: string }): Promise<{ path: string | null }> {
-  if (!/^aif(?:-[a-z0-9]+)*$/.test(skill)) return { path: null };
-  const checkout = await fs.realpath(root).catch(() => null);
-  if (!checkout) return { path: null };
+async function readSkillContent(filePath: string): Promise<string | null> {
+  try {
+    const st = await fs.stat(filePath);
+    if (!st.isFile() || st.size > MAX_FILE) return null;
+    return await fs.readFile(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+async function scanCheckoutForSkill(
+  baseDir: string,
+  skill: string,
+  inlineAlways: boolean,
+): Promise<{ path: string; content?: string | null } | null> {
+  const checkout = await fs.realpath(baseDir).catch(() => null);
+  if (!checkout) return null;
   const dirs = new Set<string>();
   try {
     const raw = JSON.parse(await fs.readFile(path.join(checkout, '.ai-factory.json'), 'utf8')) as { agents?: Array<{ skillsDir?: unknown }> };
@@ -246,11 +267,57 @@ export async function resolveSkillFile({ root, skill }: { root: string; skill: s
     const candidate = path.join(checkout, clean, skill, 'SKILL.md');
     try {
       const real = await fs.realpath(candidate);
-      const rel = path.relative(checkout, real);
-      if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) continue;
-      if ((await fs.stat(real)).isFile()) return { path: `${clean}/${skill}/SKILL.md` };
+      if (!(await fs.stat(real)).isFile()) continue;
+      const fold = (p: string) => (process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p);
+      const rel = path.relative(fold(checkout), fold(real));
+      const insideCheckout = Boolean(rel) && rel !== '.' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+      if (!insideCheckout) continue;
+      if (!inlineAlways) {
+        return { path: `${clean}/${skill}/SKILL.md` };
+      }
+      const content = await readSkillContent(real);
+      if (content) return { path: `${clean}/${skill}/SKILL.md`, content };
     } catch { /* missing */ }
   }
+  return null;
+}
+
+/**
+ * Locate an installed AI Factory SKILL.md for cross-provider fallback.
+ * Search order: workspace `root` -> `fallbackRoot` (e.g. live BB section checkout)
+ * -> user-home skill dirs -> global `ai-factory` package skills (with inline content).
+ */
+export async function resolveSkillFile(
+  { root, fallbackRoot, skill }: { root: string; fallbackRoot?: string; skill: string },
+): Promise<{ path: string | null; content?: string | null }> {
+  if (!/^aif(?:-[a-z0-9]+)*$/.test(skill)) return { path: null };
+
+  const fromRoot = await scanCheckoutForSkill(root, skill, false);
+  if (fromRoot) return fromRoot;
+
+  if (fallbackRoot && fallbackRoot !== root) {
+    const fromFallback = await scanCheckoutForSkill(fallbackRoot, skill, true);
+    if (fromFallback) return fromFallback;
+  }
+
+  const home = os.homedir();
+  if (home) {
+    for (const relDir of USER_HOME_SKILL_DIRS) {
+      const candidate = path.join(home, relDir, skill, 'SKILL.md');
+      const real = await fs.realpath(candidate).catch(() => null);
+      if (!real) continue;
+      const content = await readSkillContent(real);
+      if (content) return { path: `${relDir}/${skill}/SKILL.md`, content };
+    }
+  }
+
+  const pkg = await globalPackage().catch(() => ({ version: null, source: null }));
+  if (pkg.source) {
+    const pkgSkill = path.join(path.dirname(pkg.source), 'skills', skill, 'SKILL.md');
+    const content = await readSkillContent(pkgSkill);
+    if (content) return { path: `ai-factory/skills/${skill}/SKILL.md`, content };
+  }
+
   return { path: null };
 }
 
@@ -506,11 +573,36 @@ async function collectPreparation(s: Snapshot, read: Reader, config: Record<stri
   return readinessFacts;
 }
 
-async function readGitState(root: string, signal?: AbortSignal) {
+async function readGitState(s: Snapshot, root: string, config: Record<string, any>, signal?: AbortSignal) {
   const branch = await git(root, ['branch', '--show-current'], signal);
   const head = await git(root, ['rev-parse', 'HEAD'], signal);
   const dirtyDiff = await git(root, ['diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', '--', '.'], signal);
   const status = await git(root, ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=all'], signal);
+  s.worktree.hasUncommitted = status === null ? null : status.length > 0;
+  s.worktree.hasTrackedUncommitted = status === null
+    ? null
+    : status.split(/\r?\n/).some(line => line.length >= 2 && !line.startsWith('??') && !line.startsWith('!!'));
+  s.worktree.branch = branch || null;
+  s.worktree.headSha = head || null;
+  let resolvedBaseBranch = str(obj(config.git).base_branch) ?? null;
+  if (!resolvedBaseBranch && branch !== null) {
+    const originHead = await git(root, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], signal);
+    if (originHead && originHead.startsWith('origin/')) {
+      resolvedBaseBranch = originHead.slice('origin/'.length) || null;
+    }
+    if (!resolvedBaseBranch) {
+      if (await git(root, ['rev-parse', '--verify', 'refs/heads/main'], signal)) resolvedBaseBranch = 'main';
+      else if (await git(root, ['rev-parse', '--verify', 'refs/heads/master'], signal)) resolvedBaseBranch = 'master';
+    }
+  }
+  s.worktree.baseBranch = resolvedBaseBranch;
+  if (branch && resolvedBaseBranch && branch !== resolvedBaseBranch) {
+    const aheadText = await git(root, ['rev-list', '--count', `refs/heads/${resolvedBaseBranch}..HEAD`], signal);
+    const parsedAhead = aheadText ? Number.parseInt(aheadText, 10) : Number.NaN;
+    s.worktree.aheadOfBase = Number.isFinite(parsedAhead) && parsedAhead >= 0 ? parsedAhead : null;
+  } else {
+    s.worktree.aheadOfBase = branch && resolvedBaseBranch && branch === resolvedBaseBranch ? 0 : null;
+  }
   return { branch, head, dirtyDiff, status };
 }
 
@@ -765,6 +857,47 @@ async function fingerprintSnapshot(s: Snapshot, read: Reader, gitState: Awaited<
   s.fingerprint = hash(JSON.stringify([s.fingerprint, s.inputsFingerprint, s.preparation]));
 }
 
+async function collectMaintenance(s: Snapshot, read: Reader, paths: PlanLayout['paths']) {
+  try {
+    const patchesDir = configDirectory(paths.patches, '.ai-factory/patches');
+    const evolutionsDir = configDirectory(paths.evolutions, '.ai-factory/evolutions');
+    const roadmapPath = str(paths.roadmap) ?? '.ai-factory/ROADMAP.md';
+    let patchFiles: string[] = [];
+    try {
+      patchFiles = (await read.list(patchesDir))
+        .filter(item => !item.directory && item.name.endsWith('.md'))
+        .map(item => item.name)
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    } catch { patchFiles = []; }
+    const totalPatches = patchFiles.length;
+    let unprocessedPatches = totalPatches;
+    try {
+      const cursorText = await read.read(`${evolutionsDir}/patch-cursor.json`);
+      if (cursorText !== null) {
+        const last = obj(JSON.parse(cursorText)).last_processed_patch;
+        if (typeof last === 'string' && last.length > 0 && patchFiles.includes(last)) {
+          unprocessedPatches = patchFiles.filter(name => name > last).length;
+        }
+      }
+    } catch { unprocessedPatches = totalPatches; }
+    let openRoadmapMilestones = 0;
+    try {
+      const roadmapText = await read.read(roadmapPath);
+      if (roadmapText !== null) {
+        let inMilestones = false;
+        let seenMilestones = false;
+        for (const line of markdownOutsideFences(roadmapText).split(/\r?\n/)) {
+          if (/^##\s+milestones\b/i.test(line)) { inMilestones = true; seenMilestones = true; continue; }
+          if (/^##\s+/.test(line)) { inMilestones = false; continue; }
+          if (inMilestones && /^\s*-\s*\[\s\]/.test(line)) openRoadmapMilestones += 1;
+        }
+        if (!seenMilestones) openRoadmapMilestones = 0;
+      }
+    } catch { openRoadmapMilestones = 0; }
+    s.maintenance = { unprocessedPatches, totalPatches, openRoadmapMilestones };
+  } catch { s.maintenance = { unprocessedPatches: 0, totalPatches: 0, openRoadmapMilestones: 0 }; }
+}
+
 export async function collectSnapshot(input: HostInput, signal?: AbortSignal): Promise<Snapshot> {
   const root = await fs.realpath(input.root);
   if (!(await fs.stat(root)).isDirectory()) throw new Error('Рабочая папка недоступна.');
@@ -785,8 +918,7 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
   const hub = await loadExtensions(s, read, meta, agent);
   const layout = planLayout(s, config, hub);
   const readinessFacts = await collectPreparation(s, read, config, layout.paths);
-  const gitState = await readGitState(root, signal);
-  s.worktree.hasUncommitted = gitState.status === null ? null : gitState.status.length > 0;
+  const gitState = await readGitState(s, root, config, signal);
   await collectPlans(s, read, layout, input.target, gitState.branch);
   await collectProjectChecks(s, read);
   if (s.extensions.some(e => e.name === 'aifhub-extension' && e.state !== 'present')) {
@@ -795,6 +927,7 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
   if (s.versions.globalCli && s.versions.installed && s.versions.globalCli !== s.versions.installed) s.diagnostics.push('Версии глобального CLI и установки проекта различаются. Для обновления нажмите «Обновить AI Factory».');
   await fingerprintSnapshot(s, read, gitState, signal);
   if (!agent && s.skills.length) s.fingerprint = hash(JSON.stringify([s.fingerprint, s.skills]));
+  await collectMaintenance(s, read, layout.paths);
   s.readiness = s.profile === 'invalid' ? [] : readinessSteps(readinessFacts, []);
   s.actions = workflowActions(s);
   return snapshotSchema.parse(s);

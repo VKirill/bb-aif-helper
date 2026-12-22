@@ -13,6 +13,7 @@ import { experimental_createHostEntryHarness } from '@get-bb/plugin-sdk/testing/
 import hostEntry from '../src/host.ts';
 import plugin from '../src/server.ts';
 import { cleanRpcObject } from '../src/model.ts';
+import { threadRuntime } from './fixtures.ts';
 import { unbindDb } from '../lib/handoff-core/shared/db.ts';
 import { resetHandoffEnv } from '../lib/handoff-core/seam/env-source.ts';
 import { pollAndProcess } from '../lib/handoff-core/agent/coordinator.ts';
@@ -159,7 +160,8 @@ export interface E2EHarnessOptions {
   repoDir: string;
   tmpRootCleanup: () => Promise<void>;
   onSpawn?: (call: SpawnedCallRecord) => Promise<SpawnOutcome> | SpawnOutcome;
-  onStop?: (info: { threadId: string; attempt: number }) => Promise<void> | void;
+  onStop?: (info: { threadId: string; attempt: number }) => Promise<{ progress?: 'complete' | 'in-progress'; status?: 'idle' | 'error' | 'stopping' } | void> | { progress?: 'complete' | 'in-progress'; status?: 'idle' | 'error' | 'stopping' } | void;
+  onGet?: (info: { threadId: string }) => void;
 }
 
 async function createE2EHarness(opts: E2EHarnessOptions) {
@@ -251,7 +253,7 @@ async function createE2EHarness(opts: E2EHarnessOptions) {
         environmentId,
         providerId: 'codex',
         status: 'idle',
-        runtime: { displayStatus: 'idle' },
+        runtime: threadRuntime('idle'),
       });
       parentThreads.set(id, t);
     }
@@ -330,6 +332,7 @@ async function createE2EHarness(opts: E2EHarnessOptions) {
   });
 
   h.harness.sdk.stub('threads.get', async ({ threadId }: { threadId: string }) => {
+    opts.onGet?.({ threadId });
     const child = childThreads.get(threadId);
     if (child) return child;
     const parent = parentThreads.get(threadId);
@@ -529,7 +532,7 @@ async function createE2EHarness(opts: E2EHarnessOptions) {
       parentThreadId: args.parentThreadId ?? defaultThreadId,
       providerId: args.providerId ?? 'codex',
       status: childStatus,
-      runtime: { displayStatus },
+      runtime: threadRuntime(displayStatus),
       archivedAt: null,
       deletedAt: null,
       queuedMessageCount: 0,
@@ -553,19 +556,21 @@ async function createE2EHarness(opts: E2EHarnessOptions) {
     stopSeq += 1;
     const attempt = stopSeq;
     try {
-      if (opts.onStop) {
-        await opts.onStop({ threadId, attempt });
-      }
+      const stopOverride = opts.onStop ? await opts.onStop({ threadId, attempt }) : undefined;
       stopCalls.push({ threadId, attempt, ok: true });
       const child = childThreads.get(threadId);
-      if (child) {
+      if (child && stopOverride?.progress !== 'in-progress') {
         childThreads.set(threadId, {
           ...child,
           status: 'idle',
           runtime: { ...child.runtime, displayStatus: 'idle' },
         });
       }
-      return { ok: true };
+      return {
+        ok: true as const,
+        ...(stopOverride?.progress ? { progress: stopOverride.progress } : {}),
+        ...(stopOverride?.status ? { status: stopOverride.status } : {}),
+      };
     } catch (err) {
       stopCalls.push({ threadId, attempt, ok: false });
       throw err;
@@ -681,9 +686,25 @@ async function createE2EHarness(opts: E2EHarnessOptions) {
     });
   };
 
+  const waitForStatus = async (
+    predicate: (view: any) => boolean,
+    options?: { threadId?: string; timeoutMs?: number },
+  ): Promise<any> => {
+    const tid = options?.threadId ?? defaultThreadId;
+    const deadline = Date.now() + (options?.timeoutMs ?? 20_000);
+    let last: any = null;
+    while (Date.now() < deadline) {
+      last = await rpc('handoffStatus', { threadId: tid });
+      if (predicate(last)) return last;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return last;
+  };
+
   return {
     h,
     rpc,
+    waitForStatus,
     db: h.bb.storage.database(),
     projectId,
     environmentId,
@@ -886,7 +907,7 @@ test('E2E Scenario 1: autoMode=true full pipeline (planning -> improve -> plan_r
     ],
   });
 
-  const doneView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  const doneView = await env.waitForStatus((v) => v?.status === 'done');
   assert.equal(
     doneView.status,
     'done',
@@ -895,7 +916,7 @@ test('E2E Scenario 1: autoMode=true full pipeline (planning -> improve -> plan_r
   assert.ok(doneView.branchName?.startsWith('feature/'), `Expected feature/ branch, got ${doneView.branchName}`);
   assert.equal(runGit(repoDir, ['branch', '--show-current']), doneView.branchName);
 
-  // Verify exact sequence of coordinator stages including improve, plan-checker, verify remediation, and review
+  // Verify exact sequence of coordinator stages including improve, plan-checker, verify remediation, and structured review (no fallback review-gate call)
   const kinds = env.spawnedCalls.map((c) => c.workflowKind);
   assert.deepEqual(kinds, [
     'planner',
@@ -907,7 +928,6 @@ test('E2E Scenario 1: autoMode=true full pipeline (planning -> improve -> plan_r
     'verifier',
     'reviewer',
     'review-security',
-    'review-gate',
   ]);
 
   // Verify `.ai-factory/config.yaml` language.artifacts: ru + technical_terms: keep reached every worker prompt 1:1
@@ -1000,8 +1020,8 @@ test('E2E Scenario 2: accept_existing_plan adopts existing file without planner,
   assert.equal(env.spawnedCalls.length, 0);
   assert.ok(readyView.permittedActions.includes('start_implementation'));
 
-  // Explicit start_implementation -> implementing -> review -> done
-  const afterStart = await env.rpc('handoffTaskEvent', {
+  // Explicit start_implementation -> returns immediately as implementing, background coordinator runs to done
+  const immediateStart = await env.rpc('handoffTaskEvent', {
     threadId: env.defaultThreadId,
     taskId: readyView.id,
     revision: readyView.revision,
@@ -1009,6 +1029,8 @@ test('E2E Scenario 2: accept_existing_plan adopts existing file without planner,
     comment: null,
     commitOnApprove: false,
   });
+  assert.ok(immediateStart.status === 'implementing' || immediateStart.status === 'done');
+  const afterStart = await env.waitForStatus((v) => v?.status === 'done');
   assert.equal(afterStart.status, 'done');
   assert.equal(env.spawnedCalls.filter((c) => c.workflowKind === 'planner').length, 0);
   assert.ok(env.spawnedCalls.some((c) => c.workflowKind === 'implementer'));
@@ -1107,7 +1129,7 @@ test('E2E Scenario 3: manual plan_ready supports fast_fix without planner restar
   await env.rpc('enableHandoff', { threadId: env.defaultThreadId, previous: null });
   await env.pushUserTurn('Build manual workflow feature');
 
-  let view = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  let view = await env.waitForStatus((v) => v?.status === 'plan_ready');
   assert.equal(view.status, 'plan_ready');
   assert.equal(env.spawnedCalls.filter((c) => c.workflowKind === 'planner').length, 1);
 
@@ -1127,8 +1149,8 @@ test('E2E Scenario 3: manual plan_ready supports fast_fix without planner restar
   const fastFixDisk = await fs.readFile(path.join(repoDir, view.planPath), 'utf8');
   assert.match(fastFixDisk, /Task C: Edge-case guard/);
 
-  // 2. request_replanning returns to planning with owner comment and restarts planner
-  view = await env.rpc('handoffTaskEvent', {
+  // 2. request_replanning returns to planning with owner comment and restarts planner in background
+  await env.rpc('handoffTaskEvent', {
     threadId: env.defaultThreadId,
     taskId: view.id,
     revision: view.revision,
@@ -1136,14 +1158,17 @@ test('E2E Scenario 3: manual plan_ready supports fast_fix without planner restar
     comment: 'Разбей Task A на два отдельных шага',
     commitOnApprove: false,
   });
+  view = await env.waitForStatus(
+    (v) => v?.status === 'plan_ready' && env.spawnedCalls.filter((c) => c.workflowKind === 'planner').length === 2,
+  );
   assert.equal(view.status, 'plan_ready');
   const plannerSpawns = env.spawnedCalls.filter((c) => c.workflowKind === 'planner');
   assert.equal(plannerSpawns.length, 2);
   assert.match(plannerSpawns[1]!.prompt, /Разбей Task A на два отдельных шага/);
 
-  // 3. start_implementation transitions to implementing and starts implementer
+  // 3. start_implementation transitions to implementing and returns without blocking on implementer
   holdImplementer = true;
-  const startImplPromise = env.rpc('handoffTaskEvent', {
+  const startedView = await env.rpc('handoffTaskEvent', {
     threadId: env.defaultThreadId,
     taskId: view.id,
     revision: view.revision,
@@ -1151,9 +1176,10 @@ test('E2E Scenario 3: manual plan_ready supports fast_fix without planner restar
     comment: null,
     commitOnApprove: false,
   });
+  assert.equal(startedView.status, 'implementing');
 
   // Wait until implementer child is spawned while still active
-  for (let i = 0; i < 40 && !implementerChildId; i += 1) {
+  for (let i = 0; i < 60 && !implementerChildId; i += 1) {
     await new Promise((r) => setTimeout(r, 20));
   }
   assert.ok(implementerChildId, 'implementer child must be spawned');
@@ -1161,13 +1187,13 @@ test('E2E Scenario 3: manual plan_ready supports fast_fix without planner restar
   const implStatus = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
   assert.equal(implStatus.status, 'implementing');
 
-  // Complete implementer child and let pipeline finish
+  // Complete implementer child and let background pipeline finish
   const absPlan = path.join(repoDir, view.planPath);
   const planTxt = await fs.readFile(absPlan, 'utf8');
   await fs.writeFile(absPlan, planTxt.replaceAll('- [ ] ', '- [x] '), 'utf8');
   env.completeActiveChild(implementerChildId, 'Implemented v2 plan.');
 
-  const finishedView = await startImplPromise;
+  const finishedView = await env.waitForStatus((v) => v?.status === 'done');
   assert.equal(
     finishedView.status,
     'done',
@@ -1242,7 +1268,7 @@ test('E2E Scenario 4: dirty_worktree -> handoffRecoveryFix -> auto retry, then H
   await env.pushUserTurn('Implement feature with dirty repo');
 
   // 1. Real Git dirty_worktree block
-  const dirtyBlockView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  const dirtyBlockView = await env.waitForStatus((v) => v?.status === 'blocked_external');
   assert.equal(dirtyBlockView.status, 'blocked_external');
   assert.equal(dirtyBlockView.block?.errorCategory, 'dirty_worktree');
   assert.equal(dirtyBlockView.block?.canSwitchModel, false);
@@ -1276,13 +1302,15 @@ test('E2E Scenario 4: dirty_worktree -> handoffRecoveryFix -> auto retry, then H
       environmentId: env.environmentId,
       parentThreadId: env.defaultThreadId,
       status: 'idle',
-      runtime: { displayStatus: 'idle' },
+      runtime: threadRuntime('idle'),
     }),
     lastAssistantText: 'Committed dirty-wip.ts.',
   });
 
   // 3. Planner succeeded cleanly, then implementer #1 hit HTTP 429 rate_limit
-  const rateLimitView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  const rateLimitView = await env.waitForStatus(
+    (v) => v?.status === 'blocked_external' && v?.block?.errorCategory === 'rate_limit',
+  );
   assert.equal(
     rateLimitView.status,
     'blocked_external',
@@ -1300,7 +1328,7 @@ test('E2E Scenario 4: dirty_worktree -> handoffRecoveryFix -> auto retry, then H
   });
 
   // 5. Retry from blocked -> next implementer threads.spawn gets anthropic / claude-coder and finishes!
-  const resumedView = await env.rpc('handoffTaskEvent', {
+  await env.rpc('handoffTaskEvent', {
     threadId: env.defaultThreadId,
     taskId: rateLimitView.id,
     revision: rateLimitView.revision,
@@ -1308,6 +1336,7 @@ test('E2E Scenario 4: dirty_worktree -> handoffRecoveryFix -> auto retry, then H
     comment: null,
     commitOnApprove: false,
   });
+  const resumedView = await env.waitForStatus((v) => v?.status === 'done');
   assert.equal(resumedView.status, 'done');
 
   const implSpawns = env.spawnedCalls.filter((c) => c.workflowKind === 'implementer');
@@ -1370,7 +1399,7 @@ test('E2E Scenario 5: done -> request_changes spawns rework in new child thread;
   await env.rpc('enableHandoff', { threadId: env.defaultThreadId, previous: null });
   await env.pushUserTurn('Build module');
 
-  const doneView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  const doneView = await env.waitForStatus((v) => v?.status === 'done');
   assert.equal(doneView.status, 'done');
   const firstImplSpawn = env.spawnedCalls.find((c) => c.workflowKind === 'implementer');
   assert.ok(firstImplSpawn, 'First implementer must have spawned');
@@ -1378,7 +1407,7 @@ test('E2E Scenario 5: done -> request_changes spawns rework in new child thread;
   // Request changes from done -> rework in NEW child session (never threads.send into old child)
   holdReworkImplementer = true;
   const sentBefore = env.sentCalls.length;
-  const reworkRpcPromise = env.rpc('handoffTaskEvent', {
+  await env.rpc('handoffTaskEvent', {
     threadId: env.defaultThreadId,
     taskId: doneView.id,
     revision: doneView.revision,
@@ -1387,7 +1416,7 @@ test('E2E Scenario 5: done -> request_changes spawns rework in new child thread;
     commitOnApprove: false,
   });
 
-  for (let i = 0; i < 40 && !reworkChildId; i += 1) {
+  for (let i = 0; i < 60 && !reworkChildId; i += 1) {
     await new Promise((r) => setTimeout(r, 20));
   }
   assert.ok(reworkChildId, 'Rework implementer must spawn a child thread');
@@ -1406,8 +1435,6 @@ test('E2E Scenario 5: done -> request_changes spawns rework in new child thread;
   // Stop while active worker is running; threads.stop fails with HTTP 500 first
   const stoppingMode = await env.rpc('stopHandoff', { threadId: env.defaultThreadId, toAif: false });
   assert.equal(stoppingMode.mode, 'stopping');
-
-  await reworkRpcPromise;
 
   const stoppingView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
   assert.equal(stoppingView.stopping, true, 'handoffStatus must report stopping: true when threads.stop returned 500');
@@ -1499,7 +1526,7 @@ test('E2E Scenario 6: runPostVerify=true with maxReviewIterations=2 preserves re
   await env.pushUserTurn('Build module');
 
   // First pass: planner -> implementer (1) -> verifier (1) -> review (1, negative) -> implementing
-  const midView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  const midView = await env.waitForStatus((v) => v?.status === 'implementing' && v?.reviewIterationCount === 1);
   assert.equal(midView.status, 'implementing');
   assert.equal(midView.reviewIterationCount, 1);
 
@@ -1533,5 +1560,73 @@ test('E2E Scenario 6: runPostVerify=true with maxReviewIterations=2 preserves re
   const count = (kind: string) => env.spawnedCalls.filter((c) => c.workflowKind === kind).length;
   assert.equal(count('implementer'), 2, 'implementer should run exactly twice');
   assert.equal(count('verifier'), 2, 'verifier should run exactly twice');
-  assert.equal(count('review-gate'), 2, 'review-gate should run exactly twice');
+  // Round 1 parses structured sidecar output directly (reviewContract stops before Raw Code Review);
+  // Round 2 omits Previous Findings IDs ("- none" while autoReviewState is preserved), triggering 1 fallback review-gate call.
+  assert.equal(count('review-gate'), 1, 'review-gate fallback should run once on round 2');
+});
+
+test('Scenario 7: BB 0.51 stop().progress=complete fast-settles stopHandoff and experimental_thread.settled wakes server.ts listener', async (t) => {
+  const { repoDir, cleanup } = await createTempGitRepo({
+    configYaml: ['language:', '  artifacts: ru', ''].join('\n'),
+  });
+  let heldChildId: string | null = null;
+
+  const env = await createE2EHarness({
+    t,
+    repoDir,
+    tmpRootCleanup: cleanup,
+    onStop: async () => ({ progress: 'complete', status: 'idle' }),
+    onSpawn: async (call) => {
+      if (call.workflowKind === 'planner') {
+        return { kind: 'complete', text: '# Plan\n\n- [ ] Step 1\n' };
+      }
+      if (call.workflowKind === 'implementer') {
+        heldChildId = call.id;
+        return { kind: 'stay_active' };
+      }
+      throw new Error(`Unexpected stage: ${call.workflowKind}`);
+    },
+  });
+
+  await env.rpc('setHandoffSettings', {
+    projectId: env.projectId,
+    scope: 'project',
+    patch: { autoMode: true, explore: false, planMode: 'fast', runPlanImprove: false, runPostVerify: false, skipReview: true },
+  });
+  await env.rpc('enableHandoff', { threadId: env.defaultThreadId, previous: null });
+  await env.pushUserTurn('Implement scenario 7');
+
+  const implView = await env.waitForStatus((v) => v?.status === 'implementing' && Boolean(heldChildId));
+  assert.equal(implView.status, 'implementing');
+  assert.ok(heldChildId);
+
+  // Deliver experimental_thread.settled event through host harness while child is active
+  await env.h.harness.behavior.emitThreadEvent('experimental_thread.settled', {
+    outcome: 'completed',
+    thread: makeThreadResponse({
+      id: heldChildId,
+      projectId: env.projectId,
+      environmentId: env.environmentId,
+      parentThreadId: env.defaultThreadId,
+      status: 'active',
+      runtime: threadRuntime('active'),
+    }),
+    lastAssistantText: null,
+  } as any);
+  assert.ok(env.h.harness.inspection.logEntries.some(
+    (e) => e.level === 'debug' && e.message.includes('Woke child observer via experimental_thread.settled'),
+  ));
+
+  // Call stopHandoff -> stop().progress='complete' settles immediately without polling "Child thread not yet settled after stop"
+  const stoppedMode = await env.rpc('stopHandoff', { threadId: env.defaultThreadId, toAif: false });
+  assert.equal(stoppedMode.mode, 'stopped');
+  const stoppedView = await env.rpc('handoffStatus', { threadId: env.defaultThreadId });
+  assert.equal(stoppedView.status, 'stopped');
+  assert.ok(env.stopCalls.some((c) => c.threadId === heldChildId && c.ok));
+  assert.ok(env.h.harness.inspection.logEntries.some(
+    (e) => e.level === 'info' && e.message.includes('Fast-confirmed child stop via stop().progress'),
+  ));
+  assert.ok(!env.h.harness.inspection.logEntries.some(
+    (e) => e.message.includes('Child thread not yet settled after stop'),
+  ));
 });

@@ -12,6 +12,7 @@ import {
 } from "@aif/shared";
 import { executeSubagentQuery } from "./subagentQuery.js";
 import { StageManualBlockError } from "./stageErrorHandler.js";
+import { notifyTaskBroadcast } from "./notifier.js";
 import { resolveGitOverride } from "../seam/settings-overlay.js";
 
 const log = logger("auto-queue-commit");
@@ -43,6 +44,7 @@ function recordCommitOutcome(
       ? `[${completedAt}] [auto-queue-commit] Commit verified: ${outcome.commitSha}`
       : `[${completedAt}] [auto-queue-commit] ${outcome.status}`,
   );
+  void notifyTaskBroadcast(taskId, "task:updated", {});
   log.info(
     { taskId, status: outcome.status, commitSha: outcome.commitSha },
     "Auto-queue commit gate completed",
@@ -59,6 +61,7 @@ function blockForCommitFailure(taskId: string, reason: string, err?: unknown): n
     updatedAt: failedAt,
   });
   appendTaskActivityLog(taskId, `[${failedAt}] [auto-queue-commit] Failed: ${reason}`);
+  void notifyTaskBroadcast(taskId, "task:updated", {});
   log.error({ taskId, err, reason }, "Auto-queue commit gate failed");
   throw new StageManualBlockError(reason);
 }
@@ -92,12 +95,25 @@ function reconcileCleanTree(input: {
 export async function ensureAutoQueueTaskCommit(input: {
   taskId: string;
   projectRoot: string;
+  abortSignal?: AbortSignal;
 }): Promise<AutoQueueCommitOutcome> {
+  const throwIfAborted = () => {
+    if (input.abortSignal?.aborted) {
+      const err = new Error("Auto-queue commit aborted because task was stopped.");
+      err.name = "AbortError";
+      throw err;
+    }
+  };
+  throwIfAborted();
   const task = findTaskById(input.taskId);
   if (!task) {
     throw new StageManualBlockError(`Auto-queue commit failed: task ${input.taskId} not found.`);
   }
   if (task.executionOwner !== "ai") {
+    if (task.autoQueueCommitStatus === "pending" || task.autoQueueCommitStatus === "running") {
+      setTaskFields(task.id, { autoQueueCommitStatus: null, updatedAt: new Date().toISOString() });
+      void notifyTaskBroadcast(task.id, "task:updated", {});
+    }
     log.debug(
       { taskId: task.id, executionOwner: task.executionOwner },
       "Auto-queue commit skipped for human-owned task",
@@ -119,7 +135,11 @@ export async function ensureAutoQueueTaskCommit(input: {
     taskId: task.id,
     projectRoot: input.projectRoot,
   });
+  throwIfAborted();
   if (gitOverride && !gitOverride.enabled) {
+    if (task.autoQueueCommitStatus === "pending" || task.autoQueueCommitStatus === "running") {
+      recordCommitOutcome(task.id, { status: "not_applicable", commitSha: null });
+    }
     return { status: "not_applicable", commitSha: null };
   }
   const uiAutoCommit = Boolean(gitOverride && gitOverride.enabled && gitOverride.commitMode !== "none");
@@ -130,9 +150,11 @@ export async function ensureAutoQueueTaskCommit(input: {
 
   const executionRoot = task.worktreePath ?? input.projectRoot;
   if (!(await isGitRepo(executionRoot))) {
+    throwIfAborted();
     recordCommitOutcome(task.id, { status: "not_applicable", commitSha: null });
     return { status: "not_applicable", commitSha: null };
   }
+  throwIfAborted();
 
   if (task.branchName && !task.isFix) {
     await restorePersistedBranch({
@@ -140,22 +162,26 @@ export async function ensureAutoQueueTaskCommit(input: {
       taskId: task.id,
       persistedBranchName: task.branchName,
     });
+    throwIfAborted();
   }
 
   const currentSha = await getHeadCommitSha(executionRoot);
-  const baseSha = task.autoQueueCommitStatus == null ? currentSha : task.autoQueueCommitBaseSha;
-  if (task.autoQueueCommitStatus == null) {
+  throwIfAborted();
+  const baseSha = task.autoQueueCommitBaseSha ?? currentSha;
+  if (task.autoQueueCommitStatus == null || task.autoQueueCommitBaseSha == null) {
     setTaskFields(task.id, {
-      autoQueueCommitStatus: "pending",
+      autoQueueCommitStatus: task.autoQueueCommitStatus ?? "pending",
       autoQueueCommitBaseSha: baseSha,
       commitSha: null,
       autoQueueCommitError: null,
       autoQueueCommitCompletedAt: null,
       updatedAt: new Date().toISOString(),
     });
+    void notifyTaskBroadcast(task.id, "task:updated", {});
   }
 
   const dirtyBefore = await describeDirtyWorkingTree(executionRoot);
+  throwIfAborted();
   log.info(
     {
       taskId: task.id,
@@ -182,6 +208,7 @@ export async function ensureAutoQueueTaskCommit(input: {
     autoQueueCommitError: null,
     updatedAt: new Date().toISOString(),
   });
+  void notifyTaskBroadcast(task.id, "task:updated", {});
 
   const shouldPush = gitOverride?.commitMode === "commit_and_push";
   const prompt = buildCommitPrompt(shouldPush);
@@ -197,6 +224,14 @@ export async function ensureAutoQueueTaskCommit(input: {
   try {
     const executionBoundaryTask = findTaskById(task.id);
     if (!executionBoundaryTask || executionBoundaryTask.executionOwner !== "ai") {
+      if (
+        executionBoundaryTask &&
+        (executionBoundaryTask.autoQueueCommitStatus === "pending" ||
+          executionBoundaryTask.autoQueueCommitStatus === "running")
+      ) {
+        setTaskFields(task.id, { autoQueueCommitStatus: null, updatedAt: new Date().toISOString() });
+        void notifyTaskBroadcast(task.id, "task:updated", {});
+      }
       log.warn(
         {
           taskId: task.id,
@@ -222,11 +257,13 @@ export async function ensureAutoQueueTaskCommit(input: {
   } catch (err) {
     runtimeError = err;
   }
+  throwIfAborted();
 
   if (task.branchName && !task.isFix) {
     try {
       await assertCurrentBranch(executionRoot, task.branchName);
     } catch (err) {
+      throwIfAborted();
       return blockForCommitFailure(
         task.id,
         "Auto-queue commit changed the task branch. Restore the task branch and retry.",
@@ -234,9 +271,11 @@ export async function ensureAutoQueueTaskCommit(input: {
       );
     }
   }
+  throwIfAborted();
 
   const afterSha = await getHeadCommitSha(executionRoot);
   const dirtyAfter = await describeDirtyWorkingTree(executionRoot);
+  throwIfAborted();
   const commitVerified =
     Boolean(afterSha) &&
     !dirtyAfter &&

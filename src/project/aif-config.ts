@@ -57,6 +57,9 @@ export const aifProjectConfigHostResultSchema = z.object({
   configured: z.boolean(),
   trackedInGit: z.boolean().nullable(),
   gitIgnored: z.boolean(),
+  untouchedDefault: z.boolean().optional(),
+  rawSha256: z.string().nullable().optional(),
+  skippedProtected: z.boolean().optional(),
   config: aifProjectConfigDataSchema,
   error: z.string().nullable(),
 }).strict();
@@ -96,6 +99,71 @@ export const DEFAULT_AIF_PROJECT_CONFIG: AifProjectConfigData = {
   },
 };
 
+export function isDefaultAifProjectConfig(config: AifProjectConfigData): boolean {
+  const d = DEFAULT_AIF_PROJECT_CONFIG;
+  return (
+    config.language.ui === d.language.ui &&
+    config.language.artifacts === d.language.artifacts &&
+    config.language.technical_terms === d.language.technical_terms &&
+    config.workflow.explore_mode === d.workflow.explore_mode &&
+    config.workflow.plan_mode === d.workflow.plan_mode &&
+    config.workflow.improve_check === d.workflow.improve_check &&
+    config.workflow.fix_mode === d.workflow.fix_mode &&
+    config.workflow.fix_patch === d.workflow.fix_patch &&
+    config.workflow.auto_create_dirs === d.workflow.auto_create_dirs &&
+    config.workflow.plan_id_format === d.workflow.plan_id_format &&
+    config.workflow.plan_structure === d.workflow.plan_structure &&
+    config.workflow.analyze_updates_architecture === d.workflow.analyze_updates_architecture &&
+    config.workflow.architecture_updates_roadmap === d.workflow.architecture_updates_roadmap &&
+    config.workflow.verify_mode === d.workflow.verify_mode &&
+    config.git.enabled === d.git.enabled &&
+    config.git.base_branch === d.git.base_branch &&
+    config.git.create_branches === d.git.create_branches &&
+    config.git.branch_prefix === d.git.branch_prefix &&
+    config.git.skip_push_after_commit === d.git.skip_push_after_commit &&
+    config.git.strict_base_update === d.git.strict_base_update
+  );
+}
+
+/**
+ * Checks the RAW (pre-normalization) YAML of `.ai-factory/config.yaml` so invalid user values
+ * like `git.base_branch: bad..branch` (which `parseAifProjectConfig` normalizes back to defaults)
+ * are NOT misclassified as an untouched default file.
+ */
+export function isUntouchedDefaultAifConfigYaml(rawYaml: string): boolean {
+  if (rawYaml.trim().length === 0) return true;
+  const { root, error } = readConfigDocument(rawYaml);
+  if (error !== null) return false;
+  if (root === null || root === undefined) return true;
+  if (typeof root !== 'object' || Array.isArray(root)) return false;
+
+  const obj = root as Record<string, unknown>;
+  const checkSection = (rawSection: unknown, defaults: Record<string, unknown>, lowerStrings?: ReadonlySet<string>): boolean => {
+    if (rawSection === undefined || rawSection === null) return true;
+    if (typeof rawSection !== 'object' || Array.isArray(rawSection)) return false;
+    for (const [key, value] of Object.entries(rawSection as Record<string, unknown>)) {
+      if (!(key in defaults)) continue;
+      if (value === undefined || value === null) return false;
+      const expected = defaults[key];
+      if (typeof value !== typeof expected) return false;
+      if (typeof value === 'string') {
+        const trimmed = value.trim();
+        const cmp = lowerStrings?.has(key) ? trimmed.toLowerCase() : trimmed;
+        if (cmp !== expected) return false;
+      } else if (value !== expected) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  return (
+    checkSection(obj.language, DEFAULT_AIF_PROJECT_CONFIG.language as unknown as Record<string, unknown>, new Set(['ui', 'artifacts', 'technical_terms'])) &&
+    checkSection(obj.workflow, DEFAULT_AIF_PROJECT_CONFIG.workflow as unknown as Record<string, unknown>) &&
+    checkSection(obj.git, DEFAULT_AIF_PROJECT_CONFIG.git as unknown as Record<string, unknown>)
+  );
+}
+
 function asObj(v: unknown): Record<string, unknown> {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 }
@@ -131,9 +199,9 @@ function readConfigDocument(yaml: string) {
     const doc = parseDocument(yaml, { uniqueKeys: true, prettyErrors: false });
     if (doc.errors.length) throw doc.errors[0];
     const root: unknown = doc.toJS({ maxAliasCount: 20 });
-    return { doc, root, error: null };
+    return { doc, root, error: null as string | null };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : 'синтаксическая ошибка' };
+    return { doc: null, root: null, error: error instanceof Error ? error.message : 'синтаксическая ошибка' };
   }
 }
 
@@ -203,8 +271,10 @@ export function applyAifConfigYamlPatch(rawYaml: string, patch: AifProjectConfig
   const validated = aifProjectConfigPatchSchema.parse(patch);
   const isEmpty = rawYaml.trim().length === 0;
   const { doc, error } = readConfigDocument(isEmpty ? '{}\n' : rawYaml);
-  if (error !== null) throw new Error(`Невозможно обновить некорректный YAML: ${error}`);
-  if (!doc.contents || !(doc.contents instanceof YAMLMap)) {
+  if (error !== null) {
+    throw new Error(`Невозможно обновить некорректный YAML: ${error}`);
+  }
+  if (!doc?.contents || !(doc.contents instanceof YAMLMap)) {
     throw new Error('Корень .ai-factory/config.yaml должен быть YAML-объектом.');
   }
 

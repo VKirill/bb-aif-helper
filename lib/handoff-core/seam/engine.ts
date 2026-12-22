@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { and, eq, isNull, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import { COORDINATOR_ID, pollAndProcess } from "../agent/coordinator.js";
 import { flushAllActivityQueues } from "../agent/hooks.js";
 import { startPollScheduler, type PollScheduler } from "../agent/pollScheduler.js";
@@ -21,6 +21,7 @@ import {
   createInitialCallReducerState,
   ensureRuntimeJournalTables,
   getRuntimeCallById,
+  hasCompletedCallsForAttempt,
   listActiveCallsForTask,
   listInFlightCalls,
   reduceCallEvents,
@@ -69,7 +70,11 @@ export interface HandoffCoreDeps {
   resolveStageSelection?: BbRuntimeAdapterDeps["resolveStageSelection"];
   resolveSkillFile?: BbRuntimeAdapterDeps["resolveSkillFile"];
   resolveIntakeSettings?: ThreadBridgeDeps["resolveIntakeSettings"];
+  serializeCheckoutMutation?: ThreadBridgeDeps["serializeCheckoutMutation"];
+  hasActiveCheckoutRun?: ThreadBridgeDeps["hasActiveCheckoutRun"];
+  confirmExtraTaskWorkStopped?: ThreadBridgeDeps["confirmExtraTaskWorkStopped"];
   resolveVerifyMaxFixAttempts?: HandoffRuntimeSettingsResolver["resolveVerifyMaxFixAttempts"];
+  resolveReviewSettings?: HandoffRuntimeSettingsResolver["resolveReviewSettings"];
   resolveGitOverride?: HandoffRuntimeSettingsResolver["resolveGitOverride"];
   invalidateThread?: ThreadBridgeDeps["invalidateThread"];
   registerBackgroundService?: (
@@ -81,6 +86,7 @@ export interface HandoffCoreDeps {
   stopConfirmTimeoutMs?: number;
   retryDecisionWaitMs?: number;
   retryDecisionGraceMs?: number;
+  envSwitchContinuationWaitMs?: number;
   autoStart?: boolean;
   now?: () => number;
 }
@@ -97,6 +103,7 @@ export interface ReconcileSummary {
 
 export interface HandoffCoreHandle {
   wake(reason: string): Promise<void>;
+  notifyThreadSettled(event: { threadId: string; outcome?: string }): void;
   stop(): Promise<void>;
   reconcileNow(): Promise<ReconcileSummary>;
   pollOnce(): Promise<ChildArchiverSummary>;
@@ -155,6 +162,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
   }
 
   const nowFn = deps.now ?? Date.now;
+  const envSwitchWaitMs = deps.envSwitchContinuationWaitMs ?? 15_000;
   if (deps.pollIntervalMs !== undefined) {
     configureHandoffEnv({ POLL_INTERVAL_MS: deps.pollIntervalMs });
   }
@@ -180,9 +188,14 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     setHandoffBroadcastHandler(deps.broadcastHandler);
   }
 
-  if (deps.resolveVerifyMaxFixAttempts !== undefined || deps.resolveGitOverride !== undefined) {
+  if (
+    deps.resolveVerifyMaxFixAttempts !== undefined ||
+    deps.resolveReviewSettings !== undefined ||
+    deps.resolveGitOverride !== undefined
+  ) {
     setHandoffRuntimeSettingsResolver({
       resolveVerifyMaxFixAttempts: deps.resolveVerifyMaxFixAttempts,
+      resolveReviewSettings: deps.resolveReviewSettings,
       resolveGitOverride: deps.resolveGitOverride,
     });
   } else {
@@ -192,6 +205,26 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
   let stopped = false;
   let scheduler: PollScheduler | null = null;
   let tickChain: Promise<unknown> = Promise.resolve();
+  const engineShutdownController = new AbortController();
+  const settledListeners = new Map<string, Set<(outcome?: string) => void>>();
+
+  const subscribeThreadSettled = (
+    threadId: string,
+    listener: (outcome?: string) => void,
+  ): (() => void) => {
+    let bucket = settledListeners.get(threadId);
+    if (!bucket) {
+      bucket = new Set();
+      settledListeners.set(threadId, bucket);
+    }
+    bucket.add(listener);
+    return () => {
+      const current = settledListeners.get(threadId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) settledListeners.delete(threadId);
+    };
+  };
 
   const enqueueSerialized = <T>(fn: () => Promise<T>): Promise<T> => {
     const run = tickChain.then(fn, fn);
@@ -199,13 +232,17 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     return run;
   };
 
+  const hasBackgroundService = Boolean(deps.registerBackgroundService || deps.bb?.background);
   let threadBridge!: HandoffThreadBridge;
   threadBridge = createHandoffThreadBridge({
     sqlite,
     sdk,
-    wake: (reason) => wake(reason),
+    wake: deps.autoStart === false && !hasBackgroundService ? undefined : (reason) => wake(reason),
     invalidateThread: deps.invalidateThread,
     resolveIntakeSettings: deps.resolveIntakeSettings,
+    serializeCheckoutMutation: deps.serializeCheckoutMutation,
+    hasActiveCheckoutRun: deps.hasActiveCheckoutRun,
+    confirmExtraTaskWorkStopped: deps.confirmExtraTaskWorkStopped,
     now: nowFn,
   });
 
@@ -214,11 +251,30 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     sqlite,
     resolveStageSelection: deps.resolveStageSelection,
     resolveTaskThreadContext: (taskId) => threadBridge.resolveTaskThreadContext(taskId),
+    syncTaskEnvironmentId: (parentThreadId, environmentId, options) => {
+      threadBridge.syncEnvironmentId(parentThreadId, environmentId, options);
+    },
+    onCallStateChanged: (parentThreadId) => {
+      deps.invalidateThread?.(parentThreadId);
+    },
+    onManualChildStop: (taskId) => {
+      const nowIso = new Date(nowFn()).toISOString();
+      getDb()
+        .update(tasks)
+        .set({ paused: true, updatedAt: nowIso })
+        .where(eq(tasks.id, taskId))
+        .run();
+      const pid = threadBridge.getParentThreadId(taskId);
+      if (pid) deps.invalidateThread?.(pid);
+    },
     resolveSkillFile: deps.resolveSkillFile,
     pollIntervalMs: deps.pollIntervalMs,
     stopConfirmTimeoutMs: deps.stopConfirmTimeoutMs,
     retryDecisionWaitMs: deps.retryDecisionWaitMs,
     retryDecisionGraceMs: deps.retryDecisionGraceMs,
+    envSwitchContinuationWaitMs: deps.envSwitchContinuationWaitMs,
+    subscribeThreadSettled,
+    engineShutdownSignal: engineShutdownController.signal,
     now: nowFn,
   });
 
@@ -262,21 +318,30 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     return result.changes > 0;
   };
 
-  const releaseOrphanedTaskBarrierIfIdle = (taskId: string, stageAttemptId: string): void => {
+  const releaseOrphanedTaskBarrierIfIdle = (
+    taskId: string,
+    expectedStageAttemptId: string,
+    options?: { preserveStageAttemptId?: string | null },
+  ): void => {
     if (!taskId || taskId === "standalone") return;
     if (getActiveStageAbortController(taskId) !== null) return;
     if (listActiveCallsForTask(sqlite, taskId).length > 0) return;
 
+    const patch: { lockedBy: null; lockedUntil: null; stageAttemptId?: string | null } = {
+      lockedBy: null,
+      lockedUntil: null,
+    };
+    if (options?.preserveStageAttemptId !== undefined) {
+      patch.stageAttemptId = options.preserveStageAttemptId;
+    }
+
     getDb()
       .update(tasks)
-      .set({
-        lockedBy: null,
-        lockedUntil: null,
-      })
+      .set(patch)
       .where(
         and(
           eq(tasks.id, taskId),
-          or(isNull(tasks.stageAttemptId), eq(tasks.stageAttemptId, stageAttemptId)),
+          or(isNull(tasks.stageAttemptId), eq(tasks.stageAttemptId, expectedStageAttemptId)),
         ),
       )
       .run();
@@ -348,6 +413,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             bindCallThreadId(sqlite, call.callId, locatedId, nowIso);
             call = getRuntimeCallById(sqlite, call.callId) ?? call;
             summary.reboundDispatchUnknown += 1;
+            if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
             writeHandoffLog("info", LOG_PREFIX, "Rebound dispatch_unknown call to existing child thread", {
               callId: call.callId,
               taskId: call.taskId,
@@ -392,7 +458,12 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             blockInfoJson: JSON.stringify(blockInfo),
             now: nowIso,
           });
-          releaseOrphanedTaskBarrierIfIdle(call.taskId, call.stageAttemptId);
+          releaseOrphanedTaskBarrierIfIdle(call.taskId, call.stageAttemptId, {
+            preserveStageAttemptId: hasCompletedCallsForAttempt(sqlite, call.stageAttemptId)
+              ? call.stageAttemptId
+              : null,
+          });
+          if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
           summary.failedDispatchUnknown += 1;
           writeHandoffLog("warn", LOG_PREFIX, "Marked unlocated dispatch_unknown call as failed for retry", {
             callId: call.callId,
@@ -448,10 +519,43 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           rootRequestId: call.rootRequestId,
           turnId: call.turnId,
           providerThreadId: call.providerThreadId,
+          pendingEnvSwitchContinuationTurnId: call.pendingEnvSwitchTurnId,
         });
 
         // Drain new events if any
         let eventsPolled = false;
+        let hydratedFromZero = call.cursorSeq === 0;
+        const replayChildEventsFromZero = async (): Promise<void> => {
+          hydratedFromZero = true;
+          writeHandoffLog(
+            "debug",
+            LOG_PREFIX,
+            "Replaying child thread events from seq 0 during reconcile",
+            {
+              callId: call.callId,
+              bbThreadId,
+              previousCursorSeq: call.cursorSeq,
+            },
+          );
+          let rebuilt = createInitialCallReducerState({
+            marker: call.marker,
+            bbThreadId,
+          });
+          for (let replayIdx = 0; replayIdx < 50; replayIdx += 1) {
+            const histPage = await sdk.threads.events.list({
+              threadId: bbThreadId,
+              afterSeq: String(rebuilt.cursorSeq),
+              order: "asc",
+              limit: "100",
+            });
+            if (histPage.length === 0) break;
+            const prevReplayCursor = rebuilt.cursorSeq;
+            rebuilt = reduceCallEvents(rebuilt, histPage);
+            if (histPage.length < 100 || rebuilt.cursorSeq <= prevReplayCursor) break;
+          }
+          reducerState = rebuilt;
+        };
+
         try {
           let cursor = call.cursorSeq;
           for (let pageIdx = 0; pageIdx < 50; pageIdx += 1) {
@@ -462,6 +566,39 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
               limit: "100",
             });
             if (page.length === 0) break;
+
+            const needsReplay =
+              !hydratedFromZero &&
+              page.some((ev) => {
+                if (ev.type === "client/turn/requested") {
+                  if (
+                    ev.data.retryOfRequestId &&
+                    !(ev.data.retryOfRequestId in reducerState.requestGraph)
+                  ) {
+                    return true;
+                  }
+                  if (
+                    ev.data.systemMessageKind === "environment-directory-updated" &&
+                    !(ev.data.requestId in reducerState.requestGraph)
+                  ) {
+                    return true;
+                  }
+                }
+                if (
+                  (ev.type === "turn/completed" || ev.type === "item/completed") &&
+                  ev.scope.kind === "turn"
+                ) {
+                  return !reducerState.acceptedTurnIds.includes(ev.scope.turnId);
+                }
+                return false;
+              });
+
+            if (needsReplay) {
+              await replayChildEventsFromZero();
+              cursor = reducerState.cursorSeq;
+              break;
+            }
+
             reducerState = reduceCallEvents(reducerState, page);
             cursor = reducerState.cursorSeq;
             if (page.length < 100) break;
@@ -487,13 +624,15 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           (reducerState.cursorSeq > call.cursorSeq ||
             reducerState.rootRequestId !== call.rootRequestId ||
             reducerState.turnId !== call.turnId ||
-            reducerState.providerThreadId !== call.providerThreadId)
+            reducerState.providerThreadId !== call.providerThreadId ||
+            reducerState.pendingEnvSwitchContinuationTurnId !== call.pendingEnvSwitchTurnId)
         ) {
           updateRuntimeCall(sqlite, call.callId, {
             cursorSeq: reducerState.cursorSeq,
             rootRequestId: reducerState.rootRequestId,
             turnId: reducerState.turnId,
             providerThreadId: reducerState.providerThreadId,
+            pendingEnvSwitchTurnId: reducerState.pendingEnvSwitchContinuationTurnId,
             now: nowIso,
           });
         }
@@ -502,20 +641,25 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         if (reducerState.rootRequestId) knownRequestIds.add(reducerState.rootRequestId);
 
         let threadAlive = false;
+        let threadProvisioningFailed = false;
         let threadError = false;
         let threadDeleted = false;
+        let threadEnvironmentId: string | null = null;
 
         try {
           const [thread, queuedRows] = await Promise.all([
             sdk.threads.get({ threadId: bbThreadId }),
             sdk.threads.queuedMessages.list({ threadId: bbThreadId }),
           ]);
+          threadEnvironmentId = thread.environmentId ?? null;
           if (thread.deletedAt != null) {
             threadDeleted = true;
           } else if (
             isChildThreadAliveForBarrier(thread, queuedRows, knownRequestIds, call.marker)
           ) {
             threadAlive = true;
+          } else if (thread.runtime.failure === "provisioning") {
+            threadProvisioningFailed = true;
           } else if (thread.status === "error") {
             threadError = true;
           }
@@ -540,45 +684,235 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         }
         call = freshAfterGet;
 
-        if (threadAlive || isLocalLiveStageActive(call.taskId)) {
+        const hasLocalLiveStage = isLocalLiveStageActive(call.taskId);
+        if (threadAlive && !hasLocalLiveStage) {
+          const createdMs = Date.parse(call.createdAt);
+          const ageMs = Number.isFinite(createdMs) ? nowFn() - createdMs : 0;
+          if (ageMs >= env.AGENT_STAGE_RUN_TIMEOUT_MS) {
+            writeHandoffLog("warn", LOG_PREFIX, "Stopping timed-out orphaned runtime call", {
+              callId: call.callId,
+              taskId: call.taskId,
+              bbThreadId,
+              ageMs,
+              timeoutMs: env.AGENT_STAGE_RUN_TIMEOUT_MS,
+            });
+            let stopConfirmed = false;
+            try {
+              const stopRes = await sdk.threads.stop({ threadId: bbThreadId });
+              if (stopRes && typeof stopRes === "object" && "progress" in stopRes && stopRes.progress === "complete") {
+                stopConfirmed = true;
+              } else {
+                const postThread = await sdk.threads.get({ threadId: bbThreadId });
+                const postQueued = await sdk.threads.queuedMessages.list({ threadId: bbThreadId });
+                stopConfirmed = !isChildThreadAliveForBarrier(postThread, postQueued, knownRequestIds, call.marker);
+              }
+            } catch {
+              stopConfirmed = false;
+            }
+            const freshAfterStop = isCallStillReconcilable(
+              call.callId,
+              ["running"],
+              call.taskId,
+              call.stageAttemptId,
+            );
+            if (!freshAfterStop) {
+              continue;
+            }
+            call = freshAfterStop;
+            if (!stopConfirmed) {
+              if (holdTaskBarrier(call.taskId, call.stageAttemptId)) {
+                summary.heldBarriers += 1;
+              }
+              continue;
+            }
+            const failure: BbFailure = {
+              op: "turn_completed",
+              providerCode: "stage_timeout",
+              message: `Orphaned BB child thread "${bbThreadId}" exceeded stage timeout (${env.AGENT_STAGE_RUN_TIMEOUT_MS} ms) and was stopped`,
+            };
+            const { blockInfo } = mapBbFailureToRuntimeError(failure, {
+              providerId: call.providerId,
+              nowMs: nowFn(),
+            });
+            updateRuntimeCall(sqlite, call.callId, {
+              state: "failed",
+              errorJson: JSON.stringify(failure),
+              blockInfoJson: JSON.stringify(blockInfo),
+              now: nowIso,
+            });
+            releaseOrphanedTaskBarrierIfIdle(call.taskId, call.stageAttemptId, {
+              preserveStageAttemptId: hasCompletedCallsForAttempt(sqlite, call.stageAttemptId)
+                ? call.stageAttemptId
+                : null,
+            });
+            if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
+            summary.settledOrphaned += 1;
+            continue;
+          }
+        }
+
+        if (threadAlive || hasLocalLiveStage) {
           if (holdTaskBarrier(call.taskId, call.stageAttemptId)) {
             summary.heldBarriers += 1;
           }
           continue;
         }
 
+        const lastObservedEnvId = call.switchedEnvironmentId ?? call.environmentId;
+        const confirmedSwitchCount = Math.max(
+          call.confirmedEnvSwitchCount ?? 0,
+          call.switchedEnvironmentId ? 1 : 0,
+        );
+        if (
+          !hydratedFromZero &&
+          (call.pendingEnvSwitchTurnId != null ||
+            (threadEnvironmentId != null && threadEnvironmentId !== lastObservedEnvId))
+        ) {
+          try {
+            await replayChildEventsFromZero();
+          } catch {
+            // Keep existing reducer state if replay fails
+          }
+        }
+
         // Orphaned call from crashed process that finished while server was offline
         if (reducerState.finalResultTurnId && reducerState.finalResultText !== null) {
+          const pendingByState =
+            reducerState.pendingEnvSwitchContinuationTurnId === reducerState.finalResultTurnId;
+          const pendingByEnvChange =
+            threadEnvironmentId != null &&
+            threadEnvironmentId !== lastObservedEnvId &&
+            reducerState.envSwitchContinuationRequestIds.length <= confirmedSwitchCount;
+
+          if (pendingByState || pendingByEnvChange) {
+            const updatedMs = Date.parse(call.updatedAt);
+            const ageMs = Number.isFinite(updatedMs) ? Math.max(0, nowFn() - updatedMs) : 0;
+            if (ageMs < envSwitchWaitMs) {
+              writeHandoffLog(
+                "debug",
+                LOG_PREFIX,
+                "Holding orphaned call barrier during environment-directory continuation gap",
+                {
+                  callId: call.callId,
+                  taskId: call.taskId,
+                  bbThreadId,
+                  pendingTurnId: reducerState.finalResultTurnId,
+                  ageMs,
+                  waitMs: envSwitchWaitMs,
+                },
+              );
+              holdTaskBarrier(call.taskId, call.stageAttemptId);
+              summary.heldBarriers += 1;
+              continue;
+            }
+            writeHandoffLog(
+              "warn",
+              LOG_PREFIX,
+              "Orphaned call continuation wait expired; completing with settled turn output",
+              {
+                callId: call.callId,
+                taskId: call.taskId,
+                bbThreadId,
+                turnId: reducerState.finalResultTurnId,
+                ageMs,
+                waitMs: envSwitchWaitMs,
+              },
+            );
+          }
+
+          const hasNewSwitchContinuation =
+            reducerState.envSwitchContinuationRequestIds.length > 0;
+          const switchedEnvironmentId =
+            hasNewSwitchContinuation && threadEnvironmentId
+              ? threadEnvironmentId !== call.environmentId
+                ? threadEnvironmentId
+                : null
+              : call.switchedEnvironmentId;
+
           updateRuntimeCall(sqlite, call.callId, {
             state: "completed",
             resultText: reducerState.finalResultText,
             turnId: reducerState.finalResultTurnId,
             providerThreadId: reducerState.providerThreadId,
             cursorSeq: reducerState.cursorSeq,
+            pendingEnvSwitchTurnId: null,
+            switchedEnvironmentId,
+            confirmedEnvSwitchCount: Math.max(
+              confirmedSwitchCount,
+              reducerState.envSwitchContinuationRequestIds.length,
+            ),
             now: nowIso,
           });
-          releaseOrphanedTaskBarrierIfIdle(call.taskId, call.stageAttemptId);
+          releaseOrphanedTaskBarrierIfIdle(call.taskId, call.stageAttemptId, {
+            preserveStageAttemptId: call.stageAttemptId,
+          });
+          if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
           summary.settledOrphaned += 1;
           writeHandoffLog("info", LOG_PREFIX, "Recovered completed orphaned runtime call", {
             callId: call.callId,
             taskId: call.taskId,
             bbThreadId,
             turnId: reducerState.finalResultTurnId,
+            switchedEnvironmentId: switchedEnvironmentId ?? null,
           });
           continue;
         }
 
-        if (threadDeleted || threadError || reducerState.failures.length > 0) {
-          const failure: BbFailure =
-            reducerState.failures.at(-1) ??
-            (threadDeleted
+        // Respect manual-stop on an orphaned child thread: cancel the call and pause the task
+        // instead of treating the owner's stop as a transient failure and spawning a retry.
+        if (reducerState.lastInterruptedReason === "manual-stop") {
+          updateRuntimeCall(sqlite, call.callId, {
+            state: "cancelled",
+            stopRequested: true,
+            now: nowIso,
+          });
+          if (call.taskId && call.taskId !== "standalone") {
+            getDb()
+              .update(tasks)
+              .set({
+                paused: true,
+                lockedBy: null,
+                lockedUntil: null,
+                stageAttemptId: null,
+                updatedAt: nowIso,
+              })
+              .where(
+                and(
+                  eq(tasks.id, call.taskId),
+                  or(isNull(tasks.stageAttemptId), eq(tasks.stageAttemptId, call.stageAttemptId)),
+                ),
+              )
+              .run();
+          }
+          await threadBridge.finalizeStopForTask(call.taskId);
+          if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
+          summary.confirmedStops += 1;
+          writeHandoffLog("info", LOG_PREFIX, "Paused task after manual-stop of orphaned child thread", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId,
+          });
+          continue;
+        }
+
+        if (threadDeleted || threadProvisioningFailed || threadError || reducerState.failures.length > 0) {
+          const latestFailure = reducerState.failures.at(-1);
+          const failure: BbFailure = threadDeleted
+            ? {
+                op: "thread_get",
+                httpStatus: 404,
+                providerCode: "thread_not_found",
+                message: `BB child thread "${bbThreadId}" was deleted while coordinator was offline`,
+              }
+            : threadProvisioningFailed
               ? {
-                  op: "thread_get",
-                  httpStatus: 404,
-                  providerCode: "thread_not_found",
-                  message: `BB child thread "${bbThreadId}" was deleted while coordinator was offline`,
+                  op: "spawn",
+                  providerCode: "environment_provisioning_failed",
+                  message:
+                    latestFailure?.message ??
+                    `BB environment provisioning failed for child thread "${bbThreadId}" while coordinator was offline`,
                 }
-              : {
+              : (latestFailure ?? {
                   op: "turn_completed",
                   message: `BB child thread "${bbThreadId}" ended in error while coordinator was offline`,
                 });
@@ -586,13 +920,26 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             providerId: call.providerId,
             nowMs: nowFn(),
           });
+          if (threadProvisioningFailed) {
+            writeHandoffLog("warn", LOG_PREFIX, "Recovered orphaned runtime call with provisioning failure", {
+              callId: call.callId,
+              taskId: call.taskId,
+              bbThreadId,
+              adapterCode: blockInfo.adapterCode ?? null,
+            });
+          }
           updateRuntimeCall(sqlite, call.callId, {
             state: "failed",
             errorJson: JSON.stringify(failure),
             blockInfoJson: JSON.stringify(blockInfo),
             now: nowIso,
           });
-          releaseOrphanedTaskBarrierIfIdle(call.taskId, call.stageAttemptId);
+          releaseOrphanedTaskBarrierIfIdle(call.taskId, call.stageAttemptId, {
+            preserveStageAttemptId: hasCompletedCallsForAttempt(sqlite, call.stageAttemptId)
+              ? call.stageAttemptId
+              : null,
+          });
+          if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
           summary.settledOrphaned += 1;
           continue;
         }
@@ -604,11 +951,87 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
       }
     }
 
-    // Reconcile any parent threads still in `stopping` state (e.g. grilling-only stop)
+    // 4. Reconcile orphaned or stale `autoQueueCommitStatus` (`pending`/`running`) on `done` tasks.
+    // A `done` task with no live local commit runner and no in-flight `commit` runtime call can be
+    // stuck either from a legacy/stale `pending` flag or from a BB server restart mid-commit.
+    const remainingInFlight = listInFlightCalls(sqlite);
+    const activeCommitTaskIds = new Set(
+      remainingInFlight
+        .filter((c) => c.workflowKind === "commit")
+        .map((c) => c.taskId),
+    );
+    const stuckCommitTasks = getDb()
+      .select({
+        id: tasks.id,
+        autoQueueCommitStatus: tasks.autoQueueCommitStatus,
+      })
+      .from(tasks)
+      .where(
+        and(
+          eq(tasks.status, "done"),
+          inArray(tasks.autoQueueCommitStatus, ["pending", "running"]),
+        ),
+      )
+      .all();
+
+    for (const stuckTask of stuckCommitTasks) {
+      if (
+        getActiveStageAbortController(stuckTask.id) !== null ||
+        activeCommitTaskIds.has(stuckTask.id)
+      ) {
+        continue;
+      }
+      const nowIso = new Date(nowFn()).toISOString();
+      const taskCtx = threadBridge.resolveTaskThreadContext(stuckTask.id);
+      if (stuckTask.autoQueueCommitStatus === "pending") {
+        getDb()
+          .update(tasks)
+          .set({
+            autoQueueCommitStatus: null,
+            autoQueueCommitError: null,
+            updatedAt: nowIso,
+          })
+          .where(eq(tasks.id, stuckTask.id))
+          .run();
+        writeHandoffLog(
+          "warn",
+          LOG_PREFIX,
+          "Cleared stale pending commit status on done task without active commit runner",
+          {
+            taskId: stuckTask.id,
+          },
+        );
+      } else {
+        getDb()
+          .update(tasks)
+          .set({
+            autoQueueCommitStatus: "failed",
+            autoQueueCommitError:
+              "Сервер BB перезапустился во время создания коммита. Проверьте состояние Git и повторите коммит или подтвердите без коммита.",
+            updatedAt: nowIso,
+          })
+          .where(eq(tasks.id, stuckTask.id))
+          .run();
+        writeHandoffLog(
+          "warn",
+          LOG_PREFIX,
+          "Marked orphaned running commit as failed after server restart",
+          {
+            taskId: stuckTask.id,
+          },
+        );
+      }
+      if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
+      summary.settledOrphaned += 1;
+    }
+
+    // Reconcile parent threads still in `stopping` or `grilling` state (e.g. missed events or restart)
     for (const parentThreadId of threadBridge.listActiveParentThreadIds()) {
       const v = threadBridge.view(parentThreadId);
       if (v.mode === "stopping") {
         await threadBridge.finalizeStopForThread(parentThreadId);
+      } else if (v.mode === "grilling") {
+        await threadBridge.ensureIntake(parentThreadId).catch(() => undefined);
       }
     }
 
@@ -652,7 +1075,54 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
   const wake = async (reason: string): Promise<void> => {
     if (stopped) return;
     writeHandoffLog("info", LOG_PREFIX, "Waking handoff coordinator", { reason });
-    await pollOnce();
+    // Trigger an immediate serialized poll tick without blocking callers (RPC / message.dispatch hooks)
+    // for the full duration of long-running Handoff stages.
+    void pollOnce().catch((err) => {
+      writeHandoffLog("warn", LOG_PREFIX, "Background wake poll failed", {
+        reason,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  };
+
+  const notifyThreadSettled = (event: { threadId: string; outcome?: string }): void => {
+    if (stopped || !event.threadId) return;
+    const listeners = settledListeners.get(event.threadId);
+    const hasActiveObserver = Boolean(listeners && listeners.size > 0);
+    const hasStopPending = Boolean(
+      sqlite
+        .prepare("SELECT 1 FROM aifh_runtime_calls WHERE bb_thread_id = ? AND state = 'stop_pending' LIMIT 1")
+        .get(event.threadId) ??
+        sqlite
+          .prepare("SELECT 1 FROM aifh_thread_intake WHERE parent_thread_id = ? AND state = 'stopping' LIMIT 1")
+          .get(event.threadId),
+    );
+    const hasOrphanedRunning = !hasActiveObserver && Boolean(
+      sqlite
+        .prepare("SELECT 1 FROM aifh_runtime_calls WHERE bb_thread_id = ? AND state = 'running' LIMIT 1")
+        .get(event.threadId),
+    );
+    if (hasActiveObserver || hasStopPending || hasOrphanedRunning) {
+      writeHandoffLog("debug", LOG_PREFIX, "Processed experimental_thread.settled wake", {
+        threadId: event.threadId,
+        outcome: event.outcome ?? null,
+        activeObservers: listeners?.size ?? 0,
+        hasStopPending,
+        hasOrphanedRunning,
+      });
+    }
+    if (listeners) {
+      for (const listener of [...listeners]) {
+        try {
+          listener(event.outcome);
+        } catch {
+          // Listener handles its own wakeup safety
+        }
+      }
+    }
+    if (hasStopPending || hasOrphanedRunning) {
+      void wake("experimental_thread.settled");
+    }
   };
 
   const stop = async (): Promise<void> => {
@@ -660,8 +1130,23 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     stopped = true;
     scheduler?.stop();
     scheduler = null;
+    if (!engineShutdownController.signal.aborted) {
+      engineShutdownController.abort(new Error("handoff_engine_stopped"));
+    }
+    // Wait briefly for in-flight observers & subagentQuery finally blocks (clearing heartbeat timers)
+    // to unwind cleanly before BB closes the plugin's SQLite connection.
+    await Promise.race([
+      tickChain.catch(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+    ]);
+    settledListeners.clear();
+    setBbRuntimeAdapterDeps(null);
     setHandoffRuntimeSettingsResolver(null);
-    flushAllActivityQueues();
+    try {
+      flushAllActivityQueues();
+    } catch {
+      // SQLite may already be closing during plugin dispose
+    }
     writeHandoffLog("info", LOG_PREFIX, "Stopped handoff coordinator engine", {
       coordinatorId: COORDINATOR_ID,
     });
@@ -723,6 +1208,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
 
   return {
     wake,
+    notifyThreadSettled,
     stop,
     reconcileNow,
     pollOnce,

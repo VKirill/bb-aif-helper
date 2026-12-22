@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { stopOk, threadRuntime } from "./fixtures.ts";
 import { bootstrapRuntimeRegistry } from "../lib/handoff-core/runtime/bootstrap.ts";
 import { buildLanguageDirective } from "../lib/handoff-core/runtime/languagePolicy.ts";
 import type { RuntimeRegistryLogger } from "../lib/handoff-core/runtime/registry.ts";
@@ -155,7 +156,7 @@ function makeCompletedChildSdk(capturedSpawns: Array<Record<string, unknown>>): 
           environmentId: args.environment?.type === "reuse" ? args.environment.environmentId : null,
           providerId: args.providerId,
           status: "idle",
-          runtime: { displayStatus: "idle" },
+          runtime: threadRuntime("idle"),
         });
       },
       send: async () => {
@@ -169,11 +170,11 @@ function makeCompletedChildSdk(capturedSpawns: Array<Record<string, unknown>>): 
           environmentId: "env_lang",
           providerId: "codex",
           status: "idle",
-          runtime: { displayStatus: "idle" },
+          runtime: threadRuntime("idle"),
         }),
       list: async () => [],
       output: async () => ({ output: null }),
-      stop: async () => ({ ok: true as const }),
+      stop: async () => stopOk(),
       events: {
         list: async ({ threadId, afterSeq }) => {
           const after = Number(afterSeq ?? "0");

@@ -9,7 +9,26 @@
  import {
    logger,
    getEnv,
-@@ -347,39 +347,41 @@ async function ensureCommitBeforeTerminalStatus(task: TaskRow, projectRoot: stri
+@@ -298,7 +298,7 @@ async function runStageWithTimeout(
+     );
+   } catch (err) {
+     if (!abort.signal.aborted) {
+-      abort.abort();
++      abort.abort(new Error("stage_timeout"));
+       log.warn({ taskId, stage: stageLabel }, "Aborted subagent process after stage timeout");
+     }
+     // Verify may be applying a fix when the outer stage timeout interrupts it.
+@@ -317,6 +317,9 @@ async function runStageWithTimeout(
+   }
+ }
+ 
++const MAX_CONSECUTIVE_STAGE_REVERTS = 2;
++const consecutiveStageReverts = new Map<string, number>();
++
+ /** Update task status with optional field overrides and broadcast. */
+ function updateTaskStatus(
+   taskId: string,
+@@ -347,39 +350,41 @@ async function ensureCommitBeforeTerminalStatus(task: TaskRow, projectRoot: stri
    }
  }
  
@@ -62,19 +81,214 @@
    if (!dirtyPreview) {
      return false;
    }
-@@ -801,7 +803,10 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+@@ -644,6 +649,19 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+     }
+     await runStageWithTimeout(stage.runner, task.id, executionRoot, stage.label);
+     assertTaskAttemptCurrent(task.id);
++    const currentTaskAfterRun = findTaskById(task.id);
++    if (!currentTaskAfterRun || currentTaskAfterRun.status !== stage.inProgress) {
++      log.info(
++        {
++          taskId: task.id,
++          stage: stage.label,
++          expectedStatus: stage.inProgress,
++          actualStatus: currentTaskAfterRun?.status ?? null,
++        },
++        "Ignored stage completion after external task status transition",
++      );
++      return false;
++    }
+ 
+     flushActivityQueue(task.id);
+ 
+@@ -658,13 +676,25 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+       clearTaskActiveRuntimeSelection(task.id);
+       clearTaskRuntimeLimitSnapshot(task.id);
+       const doneStatus = shouldRunSkillsModeVerify(task) ? "verify" : "done";
++      const clearStalePendingCommit =
++        doneStatus === "done" && !AUTO_QUEUE_COMMIT_GATE_ENABLED
++          ? { autoQueueCommitStatus: null }
++          : {};
+       if (doneStatus === "done") {
+         await ensureCommitBeforeTerminalStatus(task, project.rootPath);
+       }
+-      updateTaskStatus(task.id, doneStatus, CLEAN_STATE_RESET, {
+-        title: taskTitle,
+-        fromStatus: stage.inProgress,
+-      });
++      updateTaskStatus(
++        task.id,
++        doneStatus,
++        {
++          ...CLEAN_STATE_RESET,
++          ...clearStalePendingCommit,
++        },
++        {
++          title: taskTitle,
++          fromStatus: stage.inProgress,
++        },
++      );
+       log.info(
+         { taskId: task.id, from: stage.inProgress, to: doneStatus },
+         shouldRunSkillsModeVerify(task)
+@@ -742,6 +772,8 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+       if (outcome?.status === "rework_requested") {
+         clearTaskActiveRuntimeSelection(task.id);
+         clearTaskRuntimeLimitSnapshot(task.id);
++        const shouldArmAutoQueueCommit =
++          AUTO_QUEUE_COMMIT_GATE_ENABLED && project.autoQueueMode === true;
+         updateTaskStatus(
+           task.id,
+           "implementing",
+@@ -754,8 +786,10 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+             reviewIterationCount: outcome.currentIteration,
+             manualReviewRequired: false,
+             autoReviewState: outcome.autoReviewState,
+-            autoQueueCommitStatus: "pending",
+-            autoQueueCommitBaseSha: findTaskById(task.id)?.commitSha ?? null,
++            autoQueueCommitStatus: shouldArmAutoQueueCommit ? "pending" : null,
++            autoQueueCommitBaseSha: shouldArmAutoQueueCommit
++              ? (findTaskById(task.id)?.commitSha ?? null)
++              : null,
+             commitSha: null,
+             autoQueueCommitError: null,
+             autoQueueCommitCompletedAt: null,
+@@ -768,6 +802,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+             from: stage.inProgress,
+             to: "implementing",
+             reviewIteration: outcome.currentIteration,
++            armedAutoQueueCommit: shouldArmAutoQueueCommit,
+           },
+           "Auto review gate requested changes, restarting implementing stage",
+         );
+@@ -778,10 +813,18 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+         await ensureCommitBeforeTerminalStatus(task, project.rootPath);
+         clearTaskActiveRuntimeSelection(task.id);
+         clearTaskRuntimeLimitSnapshot(task.id);
+-        updateTaskStatus(task.id, "done", CLEAN_STATE_RESET, {
+-          title: taskTitle,
+-          fromStatus: stage.inProgress,
+-        });
++        updateTaskStatus(
++          task.id,
++          "done",
++          {
++            ...CLEAN_STATE_RESET,
++            ...(!AUTO_QUEUE_COMMIT_GATE_ENABLED ? { autoQueueCommitStatus: null } : {}),
++          },
++          {
++            title: taskTitle,
++            fromStatus: stage.inProgress,
++          },
++        );
+         log.info(
+           { taskId: task.id, from: stage.inProgress, to: "done" },
+           "Auto review gate accepted review, moving to done",
+@@ -794,14 +837,22 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+     if (successStatus === "done" || successStatus === "verified") {
+       await ensureCommitBeforeTerminalStatus(task, project.rootPath);
+     }
++    consecutiveStageReverts.delete(`${task.id}:${stage.inProgress}`);
+     clearTaskActiveRuntimeSelection(task.id);
+     clearTaskRuntimeLimitSnapshot(task.id);
++    const preserveAutoReview =
++      (stage.label === "implementer" || stage.label === "verifier") &&
++      (successStatus === "verify" || successStatus === "review");
+     updateTaskStatus(
+       task.id,
        successStatus,
        {
          ...CLEAN_STATE_RESET,
 -        reviewIterationCount: stage.label === "implementer" ? (task.reviewIterationCount ?? 0) : 0,
-+        reviewIterationCount:
-+          stage.label === "implementer" || stage.label === "verifier"
-+            ? (task.reviewIterationCount ?? 0)
-+            : 0,
++        ...(successStatus === "done" && !AUTO_QUEUE_COMMIT_GATE_ENABLED
++          ? { autoQueueCommitStatus: null }
++          : {}),
++        reviewIterationCount: preserveAutoReview ? (task.reviewIterationCount ?? 0) : 0,
++        autoReviewState: preserveAutoReview ? undefined : null,
        },
        { title: taskTitle, fromStatus: stage.inProgress },
      );
-@@ -896,7 +901,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+@@ -812,6 +863,9 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+     );
+     return true;
+   } catch (err) {
++    if (err instanceof RuntimeExecutionError && err.adapterCode === "bb_engine_stopped") {
++      throw err;
++    }
+     if (!isTaskAttemptCurrent(task.id)) {
+       log.info(
+         { taskId: task.id, stage: stage.label },
+@@ -819,6 +873,19 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+       );
+       return false;
+     }
++    const currentTaskForErr = findTaskById(task.id);
++    if (!currentTaskForErr || currentTaskForErr.status !== stage.inProgress) {
++      log.info(
++        {
++          taskId: task.id,
++          stage: stage.label,
++          expectedStatus: stage.inProgress,
++          actualStatus: currentTaskForErr?.status ?? null,
++        },
++        "Ignored stage error after external task status transition",
++      );
++      return false;
++    }
+     const recovery = classifyStageError({
+       taskId: task.id,
+       stageLabel: stage.label,
+@@ -871,15 +938,42 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
+         );
+         break;
+ 
+-      case "revert":
++      case "revert": {
+         clearTaskRuntimeLimitSnapshot(task.id);
+-        updateTaskStatus(
+-          task.id,
+-          stage.inProgress,
+-          {},
+-          { title: taskTitle, fromStatus: stage.inProgress },
+-        );
++        const revertKey = `${task.id}:${stage.inProgress}`;
++        const revertCount = (consecutiveStageReverts.get(revertKey) ?? 0) + 1;
++        consecutiveStageReverts.set(revertKey, revertCount);
++        if (revertCount >= MAX_CONSECUTIVE_STAGE_REVERTS) {
++          consecutiveStageReverts.delete(revertKey);
++          const rawReason = err instanceof Error ? err.message : String(err);
++          const blockedReason = rawReason.trim()
++            ? `Этап «${stage.label}» завершился ошибкой ${revertCount} раза подряд: ${rawReason.trim().slice(0, 220)}`
++            : `Этап «${stage.label}» завершился ошибкой ${revertCount} раза подряд. Требуется проверка перед повтором.`;
++          log.warn(
++            { taskId: task.id, stage: stage.label, revertCount },
++            "Escalating repeated stage revert to blocked_external to prevent infinite loop",
++          );
++          updateTaskStatus(
++            task.id,
++            "blocked_external",
++            {
++              blockedReason,
++              blockedFromStatus: stage.inProgress,
++              retryAfter: null,
++              retryCount: (task.retryCount ?? 0) + 1,
++            },
++            { title: taskTitle, fromStatus: stage.inProgress },
++          );
++        } else {
++          updateTaskStatus(
++            task.id,
++            stage.inProgress,
++            {},
++            { title: taskTitle, fromStatus: stage.inProgress },
++          );
++        }
+         break;
++      }
+     }
+ 
+     flushActivityQueue(task.id);
+@@ -896,7 +990,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
   * as the human `start_ai` event). Clears `scheduledAt` atomically, records an
   * activity-log entry, and broadcasts `task:scheduled_fired`.
   */
@@ -83,7 +297,7 @@
    const nowIso = new Date().toISOString();
    const due = listDueScheduledTasks(nowIso);
    if (due.length === 0) {
-@@ -910,12 +915,12 @@ export function processDueScheduledTasks(): number {
+@@ -910,12 +1004,12 @@ export function processDueScheduledTasks(): number {
    for (const task of due) {
      try {
        const project = findProjectById(task.projectId);
@@ -98,7 +312,7 @@
            : undefined;
        // CAS-style claim: only proceed if the row is still backlog+unpaused
        // at the moment of the write. Prevents racing with auto-queue or with
-@@ -947,6 +952,13 @@ export function processDueScheduledTasks(): number {
+@@ -947,6 +1041,13 @@ export function processDueScheduledTasks(): number {
          "Scheduled task fired",
        );
      } catch (err) {
@@ -112,7 +326,7 @@
        log.error({ taskId: task.id, err }, "Failed to fire scheduled task");
      }
    }
-@@ -971,7 +983,7 @@ export function processDueScheduledTasks(): number {
+@@ -971,7 +1072,7 @@ export function processDueScheduledTasks(): number {
   * blocked_external). Terminal = done/verified. Backlog itself is the source
   * pool and doesn't count.
   */
@@ -121,7 +335,7 @@
    const projects = listAutoQueueProjects();
    if (projects.length === 0) {
      log.debug("No projects with auto-queue mode enabled");
-@@ -980,124 +992,138 @@ export function processAutoQueueAdvance(): number {
+@@ -980,124 +1081,138 @@ export function processAutoQueueAdvance(): number {
  
    let advanced = 0;
    for (const project of projects) {
@@ -363,7 +577,7 @@
      }
    }
  
-@@ -1136,16 +1162,16 @@ function isolatedWorktreePath(worktreePath: string | null, projectRoot: string):
+@@ -1136,16 +1251,16 @@ function isolatedWorktreePath(worktreePath: string | null, projectRoot: string):
    }
  }
  
@@ -383,7 +597,7 @@
      activeTasks.length >= env.COORDINATOR_MAX_CONCURRENT_TASKS_PER_PROJECT
    )
      return null;
-@@ -1186,17 +1212,17 @@ function findRunnableProjectCandidates(
+@@ -1186,17 +1301,17 @@ function findRunnableProjectCandidates(
    }
  }
  
@@ -405,7 +619,7 @@
    if (!canRun) return false;
    return PIPELINE.some(
      (stage) =>
-@@ -1262,9 +1288,9 @@ async function runPollCycle(
+@@ -1262,9 +1377,9 @@ async function runPollCycle(
  
    releaseDueBlockedTasks();
    recoverStaleInProgressTasks();
@@ -417,7 +631,7 @@
  
    const maxProjectLanes = env.COORDINATOR_MAX_CONCURRENT_PROJECTS;
    const globalMaxTasks = env.COORDINATOR_MAX_CONCURRENT_TASKS;
-@@ -1276,13 +1302,17 @@ async function runPollCycle(
+@@ -1276,13 +1391,17 @@ async function runPollCycle(
    // Legacy branch-bound tasks without worktreePath still mutate one shared
    // projectRoot, so those projects stay serial until the legacy task drains.
    const projectConcurrencyCache = new Map<string, { parallel: boolean; max: number }>();
@@ -437,7 +651,7 @@
        cached = {
          parallel: configuredParallel && !requiresSerialExecution,
          max:
-@@ -1304,9 +1334,14 @@ async function runPollCycle(
+@@ -1304,9 +1423,14 @@ async function runPollCycle(
    // Exclude busy projects before the SQL limit so they cannot hide an idle lane.
    // The isolated-admission rollout permits only work that can run in a distinct
    // task worktree; shared checkouts preserve project-local stage order.
@@ -455,7 +669,7 @@
    const projectIds = listCoordinatorActionableProjectIds(maxProjectLanes, { excludeProjectIds });
    if (projectIds.length === 0) {
      log.debug({ overlapping: options.overlapping }, "No actionable project lanes");
-@@ -1325,13 +1360,13 @@ async function runPollCycle(
+@@ -1325,13 +1449,13 @@ async function runPollCycle(
  
    async function processProjectLane(projectId: string): Promise<void> {
      for (const stage of PIPELINE) {
@@ -471,7 +685,18 @@
        const candidates = canRun
          ? findRunnableProjectCandidates(
              projectId,
-@@ -1432,7 +1467,7 @@ async function runPollCycle(
+@@ -1390,8 +1514,9 @@ async function runPollCycle(
+           let claimOutcomeUncertain = false;
+           let cleanupOwnedByTaskPromise = false;
+ 
+-          const releaseOwnedResources = (): void => {
++          const releaseOwnedResources = (skipDbRelease = false): void => {
+             try {
++              if (skipDbRelease) return;
+               const taskIdToRelease =
+                 claimedTask?.id ?? (claimOutcomeUncertain ? task.id : undefined);
+               if (taskIdToRelease) {
+@@ -1432,7 +1557,7 @@ async function runPollCycle(
  
              // Re-read isolation after waiting for capacity; queued candidates may have changed.
              const currentTask = isIsolatedProjectAdmissionEnabled() ? findTaskById(task.id) : task;
@@ -480,3 +705,32 @@
              if (!currentTask || !canRunNow || !canRunNow(currentTask, stage)) {
                log.debug(
                  { taskId: task.id, projectId, stage: stage.label },
+@@ -1489,18 +1614,27 @@ async function runPollCycle(
+                   execute,
+                 )
+               : execute();
++            let detachedOnEngineStop = false;
+             const taskPromise = execution
+               .then((success) => {
+                 if (!success) failedInCycle.add(executionTask.id);
+               })
+               .catch((err) => {
++                if (err instanceof RuntimeExecutionError && err.adapterCode === "bb_engine_stopped") {
++                  detachedOnEngineStop = true;
++                  log.info(
++                    { taskId: executionTask.id, stage: stage.label },
++                    "Detached active stage cleanly during Handoff engine shutdown",
++                  );
++                  return;
++                }
+                 failedInCycle.add(executionTask.id);
+                 log.error(
+                   { taskId: executionTask.id, stage: stage.label, err },
+                   "Unexpected error in task processing",
+                 );
+               })
+-              .finally(releaseOwnedResources);
++              .finally(() => releaseOwnedResources(detachedOnEngineStop));
+ 
+             spawned.push(taskPromise);
+             cleanupOwnedByTaskPromise = true;

@@ -1,7 +1,49 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import type { PluginBbSdk, PluginMentionSearchContext } from '@get-bb/plugin-sdk';
 import { snapshotSchema, type Snapshot } from '../src/model.ts';
+
+type ThreadDto = Awaited<ReturnType<PluginBbSdk['threads']['get']>>;
+export type ThreadDisplayStatus = ThreadDto['runtime']['displayStatus'];
+export type ThreadRuntimeFailure = ThreadDto['runtime']['failure'];
+export type ThreadStopStatus = ThreadDto['status'];
+export type ThreadStopProgress = 'in-progress' | 'complete';
+
+export function threadRuntime(
+  displayStatus: ThreadDisplayStatus = 'idle',
+  failure: ThreadRuntimeFailure = null,
+): ThreadDto['runtime'] {
+  return { displayStatus, failure };
+}
+
+export function stopOk(
+  status: ThreadStopStatus = 'idle',
+  progress: ThreadStopProgress = 'complete',
+) {
+  return { ok: true as const, progress, status };
+}
+
+export function mentionSearchContext(
+  patch: Partial<PluginMentionSearchContext> = {},
+): PluginMentionSearchContext {
+  return {
+    trigger: '@',
+    query: '',
+    projectId: null,
+    threadId: null,
+    experimental_signal: new AbortController().signal,
+    ...patch,
+  };
+}
+
+export function threadScope(
+  threadId: string,
+  projectId = 'proj_test',
+  environmentId: string | null = null,
+) {
+  return { kind: 'thread' as const, threadId, projectId, environmentId };
+}
 export const skills = ['aif', 'aif-plan', 'aif-explore', 'aif-improve', 'aif-implement', 'aif-verify', 'aif-fix', 'aif-done', 'aif-rules-check', 'aif-security-checklist', 'aif-review', 'aif-qa', 'aif-qa-check', 'aif-quality-setup', 'aif-ci', 'aif-mode', 'aif-commit'];
 export function snapshot(patch: Partial<Snapshot> = {}): Snapshot {
   return snapshotSchema.parse({ schemaVersion: 'aif-chat/v1', collectedAt: '2026-11-02T00:00:00Z', fingerprint: 'a'.repeat(64), root: '/project', runtime: 'codex-app', configured: true,

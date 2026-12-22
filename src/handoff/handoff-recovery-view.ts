@@ -139,14 +139,176 @@ function reworkAction(label: string, primary: boolean): HandoffRecoveryAction {
   };
 }
 
+function localizeBranchIsolationReason(
+  trimmed: string,
+  category: HandoffErrorCategory,
+  block: HandoffBlockInfo,
+): string {
+  if (
+    category === 'dirty_worktree' ||
+    trimmed.startsWith('Branch isolation failure (dirty_worktree)')
+  ) {
+    return 'В рабочем дереве обнаружены незакоммиченные изменения, мешающие изоляции ветки. Сохраните или откатите их перед продолжением.';
+  }
+  if (
+    category === 'branch_drift' ||
+    trimmed.startsWith('Branch isolation failure (branch_drift)')
+  ) {
+    if (block.branch) {
+      const actualLabel = block.branch.actual ?? 'detached HEAD';
+      return `Ожидалась ветка «${block.branch.expected}», текущая — «${actualLabel}».`;
+    }
+    return 'Текущая ветка Git не совпадает с рабочей веткой задачи. Восстановите ветку задачи и повторите шаг.';
+  }
+  if (
+    category === 'branch_missing' ||
+    trimmed.startsWith('Branch isolation failure (branch_missing)')
+  ) {
+    if (block.branch) {
+      const actualLabel = block.branch.actual ?? 'detached HEAD';
+      return `Ожидалась ветка «${block.branch.expected}», текущая — «${actualLabel}».`;
+    }
+    return 'Ожидаемая рабочая ветка задачи не найдена в репозитории. Восстановите ветку и повторите шаг.';
+  }
+  if (
+    category === 'base_branch_unavailable' ||
+    trimmed.startsWith('Branch isolation failure (base_branch_unavailable)')
+  ) {
+    return 'Базовая ветка недоступна в репозитории. Проверьте наличие базовой ветки и повторите шаг.';
+  }
+  if (
+    category === 'base_update_failed' ||
+    trimmed.startsWith('Branch isolation failure (base_update_failed)')
+  ) {
+    return 'Не удалось обновить базовую ветку перед стартом этапа. Проверьте состояние Git и повторите шаг.';
+  }
+  if (
+    category === 'git_checkout_or_create_failed' ||
+    trimmed.startsWith('Branch isolation failure (checkout_failed)') ||
+    trimmed.startsWith('Branch isolation failure (git_checkout_or_create_failed)')
+  ) {
+    return 'Не удалось создать или переключить рабочую ветку Git. Проверьте состояние репозитория и повторите шаг.';
+  }
+  if (
+    category === 'git_repo_invalid' ||
+    trimmed.startsWith('Branch isolation failure (git_repo_invalid)')
+  ) {
+    return 'Рабочая папка не является корректным репозиторием Git или HEAD повреждён. Проверьте состояние Git и повторите шаг.';
+  }
+  return 'Нарушена изоляция рабочей ветки Git. Проверьте состояние репозитория и повторите шаг.';
+}
+
+export function localizeHandoffBlockedReason(
+  reason: string,
+  category: HandoffErrorCategory,
+  block: HandoffBlockInfo,
+): string {
+  const trimmed = reason.trim();
+  if (!trimmed) return reason;
+
+  if (trimmed.startsWith('Verify remediation failed')) {
+    return 'Автоисправление не устранило проблему. В рабочей папке могли остаться частичные правки — проверьте их перед повтором.';
+  }
+  if (trimmed.startsWith('Verification failed after remediation')) {
+    return 'Повторная верификация после автоисправления не прошла. Проверьте изменения в рабочей папке перед повтором.';
+  }
+  if (trimmed.startsWith('Verify stage timed out')) {
+    return 'Превышено время ожидания на этапе Verify. В рабочей папке могли остаться частичные правки — проверьте их перед повтором.';
+  }
+  if (trimmed.startsWith('Verify stage did not return a valid final aif-gate-result')) {
+    return 'Верификатор завершился без итогового блока aif-gate-result. Проверьте лог проверки и повторите шаг.';
+  }
+  if (trimmed.startsWith('Verify stage returned a blocking gate result')) {
+    if (trimmed.includes('Remediation limit')) {
+      return 'Лимит попыток автоисправления исчерпан. Отправьте задачу на доработку кодеру или перезапустите проверку.';
+    }
+    return 'Верификация завершилась с блокирующими замечаниями. Отправьте задачу на доработку кодеру или перезапустите проверку.';
+  }
+  if (trimmed.startsWith('Coordinator pre-start runtime gate:')) {
+    return 'Запуск отложен из-за лимита квоты выбранной модели. Дождитесь окна сброса или смените модель роли.';
+  }
+  if (trimmed.startsWith('Runtime usage limit reached')) {
+    return 'Достигнут лимит использования модели. Задача продолжит работу после сброса квоты или смены модели.';
+  }
+  if (trimmed.startsWith('Runtime authentication failed')) {
+    return 'Ошибка авторизации у провайдера модели. Проверьте подключение аккаунта или выберите другую модель.';
+  }
+  if (trimmed.startsWith('Runtime permissions blocked this task')) {
+    return 'Выполнение остановлено ограничением прав доступа провайдера. Проверьте настройки разрешений или смените профиль.';
+  }
+  if (trimmed.startsWith('Runtime capability check failed')) {
+    return 'Выбранный провайдер не поддерживает требуемый режим для этого этапа. Выберите другую модель.';
+  }
+  if (trimmed.startsWith('Configured model was not found')) {
+    return 'Выбранная модель не найдена у провайдера. Укажите доступную модель для этой роли и повторите шаг.';
+  }
+  if (trimmed.startsWith('Request exceeded the model context limit')) {
+    return 'Запрос превысил допустимый размер контекста модели. Смените модель или уточните область задачи.';
+  }
+  if (trimmed.startsWith('Request blocked by provider content policy')) {
+    return 'Ответ заблокирован фильтром безопасности провайдера. Скорректируйте формулировку или смените модель.';
+  }
+  if (trimmed.startsWith('Runtime request timed out')) {
+    return 'Время ожидания ответа от модели истекло. Повторите шаг или выберите другую модель.';
+  }
+  if (trimmed.startsWith('Runtime stream failed')) {
+    return 'Поток ответа модели оборвался до завершения шага. Повторите шаг.';
+  }
+  if (
+    trimmed.startsWith('Provider temporarily unavailable') ||
+    trimmed.startsWith('Runtime request failed')
+  ) {
+    return 'Провайдер модели временно недоступен или вернул ошибку запроса. Повторите шаг.';
+  }
+  if (trimmed.startsWith('Watchdog: task stale in ')) {
+    return 'Этап превысил допустимое время без ответа и исчерпал автоматические перезапуски. Проверьте состояние и повторите шаг.';
+  }
+  if (trimmed.startsWith('Auto-queue commit changed the task branch')) {
+    return 'Во время автокоммита сменилась рабочая ветка. Восстановите ветку задачи и повторите.';
+  }
+  if (trimmed.startsWith('Auto-queue commit left uncommitted changes')) {
+    return 'После автокоммита в рабочей папке остались незаписанные изменения. Проверьте файлы и повторите.';
+  }
+  if (
+    trimmed.startsWith('Auto-queue commit runtime failed') ||
+    trimmed.startsWith('Auto-queue commit did not create exactly one commit') ||
+    trimmed.startsWith('Auto-queue commit failed:')
+  ) {
+    return 'Не удалось автоматически создать чистый коммит. Проверьте рабочую папку и повторите попытку.';
+  }
+  if (trimmed.startsWith('Branch isolation failure (')) {
+    return localizeBranchIsolationReason(trimmed, category, block);
+  }
+  if (
+    trimmed.includes('without producing a non-empty plan') ||
+    trimmed.includes('No plan was generated')
+  ) {
+    return 'Планировщик завершился, но файл плана пуст или не был создан. Повторите планирование или смените модель.';
+  }
+
+  return reason;
+}
+
 function branchSummary(block: HandoffBlockInfo): string {
-  if (!block.branch) return block.blockedReason;
+  if (!block.branch) {
+    return localizeHandoffBlockedReason(block.blockedReason, block.errorCategory, block);
+  }
   const actualLabel = block.branch.actual ?? 'detached HEAD';
-  return `Ожидалась ветка «${block.branch.expected}», текущая — «${actualLabel}». ${block.blockedReason}`.trim();
+  const head = `Ожидалась ветка «${block.branch.expected}», текущая — «${actualLabel}».`;
+  if (block.blockedReason.trim().startsWith('Branch isolation failure (')) {
+    return head;
+  }
+  const localized = localizeHandoffBlockedReason(block.blockedReason, block.errorCategory, block);
+  return `${head} ${localized}`.trim();
 }
 
 export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuidance {
   const roleLabel = roleNames[block.failedRole];
+  const localizedSummary = localizeHandoffBlockedReason(
+    block.blockedReason,
+    block.errorCategory,
+    block,
+  );
   const base = {
     errorCategory: block.errorCategory,
     roleLabel,
@@ -162,7 +324,7 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
       return {
         ...base,
         title: 'Достигнут лимит провайдера',
-        summary: block.blockedReason,
+        summary: localizedSummary,
         showCountdown: block.retryAfter !== null,
         highlightRolePicker: true,
         expandRolePicker: false,
@@ -186,7 +348,7 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
             : block.errorCategory === 'stream'
               ? 'Обрыв потока выполнения'
               : 'Сетевой сбой транспорта провайдера',
-        summary: block.blockedReason,
+        summary: localizedSummary,
         showCountdown: block.retryAfter !== null,
         highlightRolePicker: false,
         expandRolePicker: false,
@@ -207,7 +369,7 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
           block.errorCategory === 'auth'
             ? 'Ошибка авторизации провайдера'
             : 'Выбранная модель недоступна',
-        summary: block.blockedReason,
+        summary: localizedSummary,
         showCountdown: false,
         highlightRolePicker: true,
         expandRolePicker: true,
@@ -224,7 +386,7 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
       return {
         ...base,
         title: 'Провайдер отклонил запуск фонового треда',
-        summary: block.blockedReason,
+        summary: localizedSummary,
         showCountdown: false,
         highlightRolePicker: true,
         expandRolePicker: true,
@@ -241,12 +403,12 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
       return {
         ...base,
         title: 'Превышен размер контекста модели',
-        summary: block.blockedReason,
+        summary: localizedSummary,
         showCountdown: false,
         highlightRolePicker: true,
         expandRolePicker: true,
         showCommentInput: true,
-        commentPlaceholder: 'Комментарий или уточнение области задачи (необязательно)',
+        commentPlaceholder: 'Уточните область задачи…',
         actions: [
           ...(block.canSwitchModel ? [switchModelAction(`Сменить модель роли (${roleLabel}) и повторить`, true)] : []),
           retryAction('Повторить с комментарием', !block.canSwitchModel),
@@ -262,12 +424,12 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
           block.errorCategory === 'permission'
             ? 'Операция заблокирована правами доступа'
             : 'Ответ заблокирован фильтром политики провайдера',
-        summary: block.blockedReason,
+        summary: localizedSummary,
         showCountdown: false,
         highlightRolePicker: false,
         expandRolePicker: false,
         showCommentInput: true,
-        commentPlaceholder: 'Уточнение для повторного запуска (необязательно)',
+        commentPlaceholder: 'Пояснение (необязательно)',
         actions: [
           retryAction('Повторить с комментарием', true),
           ...(block.canSwitchModel ? [switchModelAction(`Сменить модель роли (${roleLabel})`)] : []),
@@ -280,7 +442,7 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
       return {
         ...base,
         title: 'В рабочем дереве есть незакоммиченные изменения',
-        summary: block.blockedReason,
+        summary: localizedSummary,
         showCountdown: false,
         highlightRolePicker: false,
         expandRolePicker: false,
@@ -328,7 +490,7 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
       return {
         ...base,
         title: 'Состояние Git требует восстановления',
-        summary: block.blockedReason,
+        summary: localizedSummary,
         showCountdown: false,
         highlightRolePicker: false,
         expandRolePicker: false,
@@ -350,8 +512,8 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
             ? 'Фоновый воркер не отвечает'
             : 'Фоновый тред воркера был удалён',
         summary: block.hungCommand
-          ? `${block.blockedReason} Зависшая команда: ${block.hungCommand}`.trim()
-          : block.blockedReason,
+          ? `${localizedSummary} Зависшая команда: ${block.hungCommand}`.trim()
+          : localizedSummary,
         showCountdown: false,
         highlightRolePicker: false,
         expandRolePicker: false,
@@ -368,12 +530,12 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
       return {
         ...base,
         title: 'Верификация обнаружила блокирующие замечания',
-        summary: block.blockedReason,
+        summary: localizedSummary,
         showCountdown: false,
         highlightRolePicker: false,
         expandRolePicker: false,
         showCommentInput: true,
-        commentPlaceholder: 'Дополнительный комментарий для кодера (необязательно)',
+        commentPlaceholder: 'Комментарий кодеру…',
         actions: [
           reworkAction('Отправить в доработку кодеру', true),
           retryAction('Перезапустить Verify', false),
@@ -389,12 +551,12 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
           block.errorCategory === 'verify_invalid_gate'
             ? 'Верификатор не вернул валидный отчёт гейта'
             : 'Автоисправление на Verify завершилось с ошибкой',
-        summary: block.blockedReason,
+        summary: localizedSummary,
         showCountdown: false,
         highlightRolePicker: false,
         expandRolePicker: false,
         showCommentInput: true,
-        commentPlaceholder: 'Пояснение перед повторным запуском или доработкой (необязательно)',
+        commentPlaceholder: 'Пояснение (необязательно)',
         actions: [
           retryAction('Проверить и перезапустить Verify', true),
           ...(block.canSwitchModel ? [switchModelAction('Сменить модель верификатора или фиксера')] : []),
@@ -407,12 +569,12 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
       return {
         ...base,
         title: 'Файл плана не найден или некорректен',
-        summary: block.blockedReason,
+        summary: localizedSummary,
         showCountdown: false,
         highlightRolePicker: false,
         expandRolePicker: false,
         showCommentInput: true,
-        commentPlaceholder: 'Уточнение пути или структуры плана (необязательно)',
+        commentPlaceholder: 'Уточнение к плану…',
         actions: [
           retryAction('Повторить планирование', true),
           ...(block.canSwitchModel ? [switchModelAction(`Сменить модель роли (${roleLabel})`)] : []),
@@ -424,12 +586,12 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
       return {
         ...base,
         title: 'Предварительное интервью прервано',
-        summary: block.blockedReason,
+        summary: localizedSummary,
         showCountdown: false,
         highlightRolePicker: false,
         expandRolePicker: false,
         showCommentInput: true,
-        commentPlaceholder: 'Ответ или уточнение для продолжения интервью',
+        commentPlaceholder: 'Ответ для интервью…',
         actions: [
           retryAction('Продолжить интервью', true),
           STOP_ACTION,
@@ -440,12 +602,12 @@ export function handoffBlockGuidance(block: HandoffBlockInfo): HandoffBlockGuida
       return {
         ...base,
         title: 'Выполнение поставлено на паузу',
-        summary: block.blockedReason,
+        summary: localizedSummary,
         showCountdown: false,
         highlightRolePicker: false,
         expandRolePicker: false,
         showCommentInput: true,
-        commentPlaceholder: 'Комментарий к повторному запуску (необязательно)',
+        commentPlaceholder: 'Пояснение (необязательно)',
         actions: [
           ...(block.canRetry ? [retryAction('Повторить шаг', true)] : []),
           ...(block.canSwitchModel ? [switchModelAction(`Сменить модель роли (${roleLabel})`, !block.canRetry)] : []),

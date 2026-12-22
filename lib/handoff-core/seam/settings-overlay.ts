@@ -1,6 +1,14 @@
 import type { AifProjectGit } from "../shared/projectConfig.js";
+import type { AutoReviewStrategy } from "../shared/types.js";
 
 export type HandoffCommitMode = "none" | "commit" | "commit_and_push";
+
+export type HandoffReviewStrategy = AutoReviewStrategy | "search_then_close";
+
+export interface HandoffReviewSettingsOverride {
+  reviewStrategy?: HandoffReviewStrategy;
+  runSecurityAudit?: boolean;
+}
 
 export interface HandoffGitOverride {
   enabled: boolean;
@@ -13,6 +21,9 @@ export interface HandoffGitOverride {
 
 export interface HandoffRuntimeSettingsResolver {
   resolveVerifyMaxFixAttempts?: (taskId: string) => Promise<number | null> | number | null;
+  resolveReviewSettings?: (
+    taskId: string,
+  ) => Promise<HandoffReviewSettingsOverride | null> | HandoffReviewSettingsOverride | null;
   resolveGitOverride?: (input: {
     taskId?: string;
     projectRoot: string;
@@ -36,6 +47,38 @@ export async function resolveVerifyMaxFixAttemptsOverride(
     return null;
   }
   return Math.min(10, value);
+}
+
+export async function resolveReviewSettingsOverride(
+  taskId: string,
+): Promise<HandoffReviewSettingsOverride | null> {
+  if (!activeResolver?.resolveReviewSettings) return null;
+  const value = await activeResolver.resolveReviewSettings(taskId);
+  if (!value || typeof value !== "object") return null;
+  const out: HandoffReviewSettingsOverride = {};
+  if (
+    value.reviewStrategy === "closure_first" ||
+    value.reviewStrategy === "search_then_close" ||
+    value.reviewStrategy === "full_re_review"
+  ) {
+    out.reviewStrategy = value.reviewStrategy;
+  }
+  if (typeof value.runSecurityAudit === "boolean") {
+    out.runSecurityAudit = value.runSecurityAudit;
+  }
+  return out.reviewStrategy !== undefined || out.runSecurityAudit !== undefined ? out : null;
+}
+
+export function resolveEffectiveAutoReviewStrategy(
+  configured: HandoffReviewStrategy | undefined,
+  fallback: AutoReviewStrategy,
+  iteration: number,
+  maxIterations: number,
+): AutoReviewStrategy {
+  if (configured === "search_then_close") {
+    return iteration >= Math.max(1, maxIterations) ? "closure_first" : "full_re_review";
+  }
+  return configured ?? fallback;
 }
 
 export async function resolveGitOverride(input: {

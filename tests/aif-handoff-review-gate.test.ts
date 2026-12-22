@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { stopOk, threadRuntime } from "./fixtures.ts";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
 import {
   createProject,
@@ -213,7 +214,7 @@ function setupReviewGateRuntimeEnv(
           environmentId: args.environment?.type === "reuse" ? args.environment.environmentId : null,
           providerId: args.providerId,
           status: "idle",
-          runtime: { displayStatus: "idle" },
+          runtime: threadRuntime("idle"),
         });
       },
       send: async (args) => {
@@ -227,11 +228,11 @@ function setupReviewGateRuntimeEnv(
           parentThreadId: "thr_parent_rg",
           environmentId: "env_rg",
           status: "idle",
-          runtime: { displayStatus: "idle" },
+          runtime: threadRuntime("idle"),
         }),
       list: async () => [],
       output: async () => ({ output: null }),
-      stop: async () => ({ ok: true as const }),
+      stop: async () => stopOk(),
       events: {
         list: async ({ threadId, afterSeq }) => {
           const after = Number(afterSeq ?? "0");
@@ -836,4 +837,72 @@ test("handleAutoReviewGate handles accepted, rework_requested, and manual_review
       "Handoff reason: malformed_review_output_fallback",
     ),
   );
+});
+
+test("parseStructuredReviewComments ignores nested headings inside Raw Code Review, Raw Security Audit, and Verification", async (t) => {
+  const { project } = setupReviewGateRuntimeEnv(t, []);
+  const task = await createTask({
+    projectId: project.id,
+    title: "Structured Roundtrip With Raw Headings",
+    description: "Desc",
+    autoMode: true,
+  });
+  assert.ok(task);
+
+  const rawCodeReview = [
+    "## Blocking Findings",
+    "- Export allows invalid XML characters",
+    "",
+    "## Advisories",
+    "- Consider caching parsed rows",
+    "",
+    "## Previous Findings",
+    "- none",
+  ].join("\n");
+  const rawSecurityAudit = [
+    "## Blocking Findings",
+    "- CSV import replaces invalid UTF-8 bytes silently",
+    "",
+    "## Advisories",
+    "- none",
+    "",
+    "## Previous Findings",
+    "- none",
+  ].join("\n");
+
+  const parsedCode = parseStructuredSidecarOutput(rawCodeReview, "code_review");
+  const parsedSec = parseStructuredSidecarOutput(rawSecurityAudit, "security_audit");
+  assert.ok(parsedCode);
+  assert.ok(parsedSec);
+
+  const combined =
+    buildStructuredReviewComments({
+      strategy: "closure_first",
+      iteration: 1,
+      codeReview: parsedCode,
+      securityAudit: parsedSec,
+      rawCodeReview,
+      rawSecurityAudit,
+    }) + "\n\n## Verification\n\n## Blocking Findings\n- Verification noise";
+
+  const parsed = parseStructuredReviewComments(combined);
+  assert.ok(parsed, "canonical sections must parse even when raw sidecar blocks repeat ## headings");
+  assert.equal(parsed.strategy, "closure_first");
+  assert.equal(parsed.iteration, 1);
+  assert.equal(parsed.blockingFindings.length, 2);
+  assert.equal(parsed.advisories.length, 1);
+  assert.deepEqual(parsed.previousFindings, []);
+
+  // Structured parsing succeeds without spawning a fallback review-gate call.
+  const gate = await evaluateReviewCommentsForAutoMode({
+    taskId: task.id,
+    projectRoot: project.rootPath,
+    reviewComments: combined,
+    strategy: "closure_first",
+    iteration: 1,
+    previousFindings: [],
+  });
+  assert.equal(gate.status, "request_changes");
+  assert.equal(gate.metrics.parserMode, "structured");
+  assert.equal(gate.blockingFindings.length, 2);
 });

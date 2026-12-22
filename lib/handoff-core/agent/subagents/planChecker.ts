@@ -17,24 +17,85 @@ export function hasChecklistItems(text: string): boolean {
   return /^\s*[-*]\s+\[(?: |x|X)\]\s+/m.test(text);
 }
 
+const TASKS_SECTION_RE =
+  /^#{1,6}\s+(?:Tasks|Task List|Implementation Tasks|Задачи|План выполнения)\s*$/i;
+const NON_TASK_SECTION_RE =
+  /^#{1,6}\s+(?:Settings|Original Request|Roadmap Linkage|Research Context|Requirements Reconciliation|Commit Plan|Настройки|План коммитов)\s*$/i;
+
+function computeConvertibleLineIndexes(text: string): Set<number> {
+  const lines = text.split("\n");
+  const tasksHeaderIdx = lines.findIndex((line) => TASKS_SECTION_RE.test(line.trim()));
+  const tasksHeaderLevel =
+    tasksHeaderIdx >= 0 ? (lines[tasksHeaderIdx]!.match(/^#+/)?.[0].length ?? 2) : 0;
+  const alreadyHasCheckboxes = hasChecklistItems(text);
+  // In structured AI Factory plans (with a Tasks heading) or mixed plans that already have checkboxes,
+  // only top-level (0-indent) bullets are task items; indented bullets are task descriptions/sub-notes.
+  const requireTopLevelIndent = tasksHeaderIdx >= 0 || alreadyHasCheckboxes;
+
+  const result = new Set<number>();
+  let fence = "";
+  let inSkippedSection = false;
+  const start = tasksHeaderIdx >= 0 ? tasksHeaderIdx + 1 : 0;
+
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      if (!fence) fence = fenceMatch[1]!;
+      else if (fenceMatch[1]![0] === fence[0] && fenceMatch[1]!.length >= fence.length) fence = "";
+      continue;
+    }
+    if (fence) continue;
+
+    const headingMatch = line.match(/^(#{1,6})\s+/);
+    if (headingMatch) {
+      const level = headingMatch[1]!.length;
+      if (tasksHeaderIdx >= 0 && level <= tasksHeaderLevel) {
+        break;
+      }
+      if (tasksHeaderIdx < 0) {
+        inSkippedSection = NON_TASK_SECTION_RE.test(trimmed);
+      }
+      continue;
+    }
+    if (inSkippedSection) continue;
+
+    const bulletRe = requireTopLevelIndent
+      ? /^([-*])\s+(?!\[(?: |x|X)\])/
+      : /^(\s*)([-*])\s+(?!\[(?: |x|X)\])/;
+    if (bulletRe.test(line)) {
+      result.add(i);
+    }
+  }
+
+  return result;
+}
+
 /** Count plain bullet items that could be converted to checkboxes. */
 export function countConvertibleBullets(text: string): number {
   const lines = text.split("\n");
+  const candidateIndexes = computeConvertibleLineIndexes(text);
   let count = 0;
-  for (const line of lines) {
-    // Plain bullet that is NOT already a checkbox
-    if (/^\s*[-*]\s+(?!\[(?: |x|X)\])/.test(line)) {
-      // Skip lines that look like headings/context (too short or no actionable verb)
-      const content = line.replace(/^\s*[-*]\s+/, "").trim();
-      if (content.length > 3) count++;
-    }
+  for (const idx of candidateIndexes) {
+    const content = lines[idx]!.replace(/^\s*[-*]\s+/, "").trim();
+    if (content.length > 3) count++;
   }
   return count;
 }
 
 /** Convert plain bullet items to checkboxes locally (no LLM needed). */
 export function convertBulletsToCheckboxes(text: string): string {
-  return text.replace(/^(\s*)([-*])\s+(?!\[(?: |x|X)\])/gm, "$1$2 [ ] ");
+  const candidateIndexes = computeConvertibleLineIndexes(text);
+  if (candidateIndexes.size === 0) return text;
+  return text
+    .split("\n")
+    .map((line, idx) =>
+      candidateIndexes.has(idx)
+        ? line.replace(/^(\s*)([-*])\s+(?!\[(?: |x|X)\])/, "$1$2 [ ] ")
+        : line,
+    )
+    .join("\n");
 }
 
 /** Check if the plan already uses checklist format throughout. */

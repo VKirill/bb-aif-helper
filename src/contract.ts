@@ -1,6 +1,7 @@
 import type { defineRpcContract as DefineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import {
+  aifProjectConfigDataSchema,
   aifProjectConfigHostResultSchema,
   aifProjectConfigPatchSchema,
   aifProjectConfigViewSchema,
@@ -8,6 +9,7 @@ import {
 import {
   handoffSettingsViewSchema,
   profileSchema,
+  providerDisplaySchema,
   researchSchema,
   scopeSchema,
   selectionSchema,
@@ -20,11 +22,14 @@ import {
   delegationDefaultsSchema,
   delegationRoleSchema,
   delegationStateSchema,
+  handoffLinkedRunViewSchema,
   handoffRecoveryFixKindSchema,
   handoffRunViewSchema,
+  mergeToBaseResultSchema,
+  sidebarThreadStatusBadgeSchema,
   systemOneConnectionSchema,
 } from './model.ts';
-import { requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
+import { phaseSchema, requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
 import { SKIPPABLE_STEPS } from './workflow/readiness.ts';
 import { WORKFLOW_MODES } from './workflow/aif-mode.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './project/live-updates.ts';
@@ -39,8 +44,12 @@ export const delegationViewSchema = delegationStateSchema.extend({
     fallback: z.object({ from: z.string(), to: z.string(), reason: z.string() }).nullable(),
     mismatch: z.string().nullable() })),
   defaults: delegationDefaultsSchema.nullable(),
+  handoffDefaults: profileSchema.nullable().optional(),
+  aifConfigDefaults: aifProjectConfigDataSchema.nullable().optional(),
+  workflowModeDefault: z.enum(WORKFLOW_MODES).nullable().optional(),
   appliedDefaults: z.string().nullable(),
   checkersEnabled: checkerToggleSchema,
+  providerDisplay: z.record(z.string(), providerDisplaySchema).optional(),
 });
 export const workspaceProbeSchema = z.object({
   exists: z.boolean(),
@@ -93,14 +102,29 @@ const chipScoringInput = z.object({
 export type ChipScoringInput = z.infer<typeof chipScoringInput>;
 const rootInput = z.object({ root: z.string().min(1).max(4096) }).strict();
 export const hostContract = defineRpcContract({
-  resolveSkillFile: { input: z.object({ root: z.string().min(1).max(4096), skill: z.string().regex(/^aif(?:-[a-z0-9]+)*$/) }).strict(),
-    output: z.object({ path: z.string().nullable() }), experimental_retryable: true },
+  resolveSkillFile: {
+    input: z.object({
+      root: z.string().min(1).max(4096),
+      fallbackRoot: z.string().min(1).max(4096).optional(),
+      skill: z.string().regex(/^aif(?:-[a-z0-9]+)*$/),
+    }).strict(),
+    output: z.object({ path: z.string().nullable(), content: z.string().nullable().optional() }),
+    experimental_retryable: true,
+  },
   collect: { input: hostInputSchema, output: snapshotSchema, experimental_retryable: true },
   probeWorkspace: { input: rootInput, output: workspaceProbeSchema, experimental_retryable: true },
   delegation: { input: z.object({ root: z.string().min(1).max(4096), readOnly: z.boolean().optional() }).strict(), output: delegationStateSchema, experimental_retryable: true },
   setDelegation: { input: z.object({ root: z.string().min(1).max(4096), choice: delegationChoiceSchema, role: delegationRoleSchema.optional() }).strict(), output: delegationStateSchema },
   readAifConfig: { input: rootInput, output: aifProjectConfigHostResultSchema, experimental_retryable: true },
-  writeAifConfig: { input: z.object({ root: z.string().min(1).max(4096), patch: aifProjectConfigPatchSchema }).strict(), output: aifProjectConfigHostResultSchema },
+  writeAifConfig: {
+    input: z.object({
+      root: z.string().min(1).max(4096),
+      patch: aifProjectConfigPatchSchema,
+      onlyIfUntouchedDefault: z.boolean().optional(),
+      expectedRawSha256: z.string().nullable().optional(),
+    }).strict(),
+    output: aifProjectConfigHostResultSchema,
+  },
   watch: { input: z.object({ root: z.string().min(1).max(4096) }).strict(), output: z.object({ ok: z.literal(true) }) },
   unwatch: { input: z.object({ root: z.string().min(1).max(4096) }).strict(), output: z.object({ ok: z.literal(true) }) },
   savePlan: { input: z.object({ root: z.string().min(1).max(4096), threadId: z.string().regex(/^[\w-]{1,200}$/),
@@ -108,13 +132,64 @@ export const hostContract = defineRpcContract({
     output: z.object({ path: z.string() }), experimental_retryable: true },
   markPlanVerified: { input: z.object({ root: z.string().min(1).max(4096), target: z.string().min(1).max(1000), expectedHash: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
     output: z.object({ path: z.string(), verified: z.literal(true) }), experimental_retryable: false },
-  createWorktree: { input: z.object({ basePath: z.string().min(1).max(4096), name: z.string().regex(/^[A-Za-z0-9._-]{1,120}$/), ref: z.string().max(200).optional(), seed: z.boolean().optional() }).strict(),
-    output: z.object({ root: z.string(), path: z.string(), sha: z.string() }), experimental_retryable: false },
-  removeWorktree: { input: z.object({ basePath: z.string().min(1).max(4096), root: z.string().min(1).max(4096) }).strict(),
-    output: z.object({ removed: z.literal(true) }), experimental_retryable: true },
+  createWorktree: {
+    input: z.object({
+      basePath: z.string().min(1).max(4096),
+      name: z.string().regex(/^[A-Za-z0-9._-]{1,120}$/),
+      ref: z.string().max(200).optional(),
+      seed: z.boolean().optional(),
+      pathKey: z.string().trim().min(1).max(500).optional(),
+    }).strict(),
+    output: z.object({
+      root: z.string(),
+      path: z.string(),
+      sha: z.string(),
+      reused: z.boolean().optional(),
+    }),
+    experimental_retryable: false,
+  },
+  removeWorktree: {
+    input: z.object({
+      basePath: z.string().trim().min(1).max(4096).optional(),
+      root: z.string().trim().min(1).max(4096).optional(),
+      pathKey: z.string().trim().min(1).max(500).optional(),
+    }).strict().refine(
+      value => Boolean(value.pathKey || (value.basePath && value.root)),
+      'Either pathKey or both basePath and root are required',
+    ),
+    output: z.object({ removed: z.literal(true) }),
+    experimental_retryable: true,
+  },
   headCommit: { input: rootInput, output: z.object({ sha: z.string() }), experimental_retryable: true },
   bringBack: { input: z.object({ root: z.string().min(1).max(4096), copy: z.string().min(1).max(4096) }).strict(),
     output: z.object({ applied: z.boolean(), empty: z.boolean().optional(), partial: z.boolean().optional(), files: z.array(z.string()), error: z.string().optional() }), experimental_retryable: false },
+  inspectMergeTargets: {
+    input: z.object({
+      root: z.string().min(1).max(4096),
+      sourceBranch: z.string().min(1).max(250).optional(),
+      baseBranch: z.string().min(1).max(250),
+    }).strict(),
+    output: z.object({
+      ok: z.boolean(),
+      rootTop: z.string().nullable(),
+      baseWorktreePath: z.string().nullable(),
+      sourceSha: z.string().nullable().optional(),
+      error: z.string().nullable(),
+    }),
+    experimental_retryable: true,
+  },
+  mergeToBase: {
+    input: z.object({
+      root: z.string().min(1).max(4096),
+      sourceBranch: z.string().min(1).max(250).optional(),
+      baseBranch: z.string().min(1).max(250),
+      push: z.boolean().default(true),
+      expectedBaseWorktreePath: z.string().min(1).max(4096).nullable().optional(),
+      expectedSourceSha: z.string().regex(/^[0-9a-f]{7,64}$/i).optional(),
+    }).strict(),
+    output: mergeToBaseResultSchema,
+    experimental_retryable: false,
+  },
   readBrief: { input: z.object({ path: z.string().min(1).max(4096), root: z.string().min(1).max(4096).optional() }).strict(), output: z.object({ text: z.string() }), experimental_retryable: true },
   ...hwaHostContract,
 });
@@ -151,6 +226,11 @@ export const handoffModeViewSchema = z.object({
   planner: selectionSchema.nullable(),
   previous: selectionSchema.nullable(),
   localAif: z.boolean().nullable(),
+  resumableTask: z.object({
+    id: z.string(),
+    status: z.string(),
+    title: z.string(),
+  }).nullable().optional(),
 });
 export const handoffModeView = handoffModeViewSchema;
 export type HandoffModeView = z.infer<typeof handoffModeViewSchema>;
@@ -173,12 +253,33 @@ export const handoffRpcContract = defineRpcContract({
     output: handoffRunViewSchema.nullable(),
     tags: input => [threadTag(input.threadId)],
   },
+  handoffOriginLink: {
+    input: suggestionRequestSchema,
+    output: handoffLinkedRunViewSchema.nullable(),
+    tags: input => [threadTag(input.threadId)],
+  },
+  sidebarThreadStatuses: {
+    input: z.object({ threadIds: z.array(z.string().min(1)).max(200) }),
+    output: z.record(z.string(), sidebarThreadStatusBadgeSchema.nullable()),
+    tags: () => ['handoff-sidebar'],
+  },
+  handoffImportSummary: {
+    input: z.object({
+      threadId: z.string().min(1).max(200),
+      handoffThreadId: z.string().min(1).max(200),
+    }).strict(),
+    output: z.object({
+      ok: z.literal(true),
+      sent: z.boolean(),
+      importedAt: z.string(),
+    }),
+  },
   handoffTaskEvent: {
     input: z.object({
       threadId: z.string().min(1).max(200),
       taskId: z.string().min(1).max(200),
       revision: z.number().int().nonnegative(),
-      event: z.enum(TASK_EVENTS),
+      event: z.enum([...TASK_EVENTS, 'resume_paused', 'request_verify_rework'] as const),
       comment: z.string().max(16000).nullable().default(null),
       commitOnApprove: z.boolean().default(false),
     }).strict(),
@@ -199,6 +300,7 @@ export const handoffRpcContract = defineRpcContract({
       threadId: z.string().min(1).max(200),
       taskId: z.string().min(1).max(200),
       revision: z.number().int().nonnegative(),
+      fixId: z.string().min(1).max(200).optional(),
     }).strict(),
     output: handoffRunViewSchema,
   },
@@ -229,6 +331,7 @@ export const handoffRpcContract = defineRpcContract({
     input: suggestionRequestSchema.extend({
       previous: selectionSchema.nullable(),
       remember: z.boolean().optional(),
+      forceNew: z.boolean().optional(),
     }).strict(),
     output: handoffModeViewSchema,
   },
@@ -252,6 +355,8 @@ export const handoffRpcContract = defineRpcContract({
       projectId: z.string().min(1).max(200),
       hostId: z.string().min(1).max(200).optional(),
       environmentId: z.string().min(1).max(200).optional(),
+      folderId: z.string().min(1).max(200).optional(),
+      path: z.string().min(1).max(4096).optional(),
       previous: selectionSchema.nullable(),
       research: researchSchema.partial().optional(),
       system: z.boolean().optional(),
@@ -332,5 +437,18 @@ export const rpcContract = defineRpcContract({
   aifProjectConfig: { input: workflowModeScopeInput, output: aifProjectConfigViewSchema, experimental_retryable: true,
     tags: input => ['aif-project-config', ...(input.threadId ? [threadTag(input.threadId)] : input.projectId ? [projectTag(input.projectId)] : [])] },
   setAifProjectConfig: { input: workflowModeScopeInput.extend({ patch: aifProjectConfigPatchSchema }).strict(), output: aifProjectConfigViewSchema },
+  mergeToBase: {
+    input: z.object({
+      threadId: z.string().min(1).max(200),
+      sourceBranch: z.string().min(1).max(250).optional(),
+      baseBranch: z.string().min(1).max(250).optional(),
+      target: z.string().max(1000).optional(),
+      phase: phaseSchema.optional(),
+      fingerprint: z.string().min(1).max(200).optional(),
+      push: z.boolean().default(true),
+    }).strict(),
+    output: mergeToBaseResultSchema,
+    experimental_retryable: false,
+  },
   ...handoffRpcContract,
 });

@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import type { PluginBbSdk } from "@get-bb/plugin-sdk";
+import { experimental_BbHttpError, type PluginBbSdk } from "@get-bb/plugin-sdk";
 import {
   listCallsForTask,
   listUnarchivedFinishedCalls,
@@ -8,6 +8,7 @@ import {
   type RuntimeCallRecord,
 } from "./call-journal.js";
 import { writeHandoffLog } from "./log-sink.js";
+import { isManagedWorktreeEnvironment, isWorktreeEnvironment } from "../../../src/workspace/worktree-provider.js";
 
 const LOG_PREFIX = "[handoff:archiver]";
 
@@ -64,7 +65,32 @@ export function readSdkErrorDetails(err: unknown): {
       message: typeof err === "string" ? err : String(err ?? "Unknown error"),
     };
   }
+  const readCode = (v: unknown): string | null =>
+    typeof v === "string" && v.trim() ? v.trim() : null;
   const rec = err as Record<string, unknown>;
+  const bodyRec =
+    rec.body && typeof rec.body === "object" ? (rec.body as Record<string, unknown>) : null;
+  const fallbackCode =
+    readCode(rec.code) ??
+    readCode(rec.serverCode) ??
+    readCode(rec.reason) ??
+    readCode(bodyRec?.code) ??
+    readCode(bodyRec?.reason);
+
+  if (err instanceof experimental_BbHttpError) {
+    const httpStatus = typeof err.status === "number" ? err.status : null;
+    const code = readCode(err.code) ?? fallbackCode;
+    writeHandoffLog("debug", LOG_PREFIX, "Classified SDK experimental_BbHttpError", {
+      httpStatus,
+      code,
+    });
+    return {
+      httpStatus,
+      code,
+      message: err.message,
+    };
+  }
+
   const httpStatus =
     typeof rec.status === "number"
       ? rec.status
@@ -73,19 +99,13 @@ export function readSdkErrorDetails(err: unknown): {
         : typeof rec.statusCode === "number"
           ? rec.statusCode
           : null;
-  const code =
-    typeof rec.code === "string" && rec.code.trim()
-      ? rec.code.trim()
-      : typeof rec.serverCode === "string" && rec.serverCode.trim()
-        ? rec.serverCode.trim()
-        : null;
   const message =
     err instanceof Error
       ? err.message
       : typeof rec.message === "string"
         ? rec.message
         : String(err);
-  return { httpStatus, code, message };
+  return { httpStatus, code: fallbackCode, message };
 }
 
 export function isThreadSettledStatus(thread: ThreadResponse): boolean {
@@ -136,7 +156,10 @@ export async function archiveFinishedHandoffChildren(
   };
 
   const processedThreads = new Map<string, "archived" | "skip_permanent" | "skip_transient">();
-  const envProvisionCache = new Map<string, string | null>();
+  const envInfoCache = new Map<
+    string,
+    Awaited<ReturnType<NonNullable<NonNullable<ChildArchiverSdk["environments"]>["get"]>>>
+  >();
 
   for (const call of candidates) {
     const threadId = call.bbThreadId;
@@ -211,6 +234,7 @@ export async function archiveFinishedHandoffChildren(
         taskId: call.taskId,
         bbThreadId: threadId,
         httpStatus: details.httpStatus,
+        code: details.code,
         error: details.message,
       });
       processedThreads.set(threadId, "skip_transient");
@@ -229,12 +253,16 @@ export async function archiveFinishedHandoffChildren(
       ? await getTaskEnvironmentId(call.taskId, call)
       : null;
 
-    if (
-      child.parentThreadId !== expectedParentThreadId ||
-      !child.projectId ||
-      child.environmentId !== call.environmentId ||
-      (expectedTaskEnvId && child.environmentId !== expectedTaskEnvId)
-    ) {
+    const hasVerifiedEnvSwitch =
+      Boolean(call.switchedEnvironmentId) &&
+      child.environmentId === call.switchedEnvironmentId;
+
+    const hasEnvMismatch = hasVerifiedEnvSwitch
+      ? Boolean(expectedTaskEnvId && call.environmentId !== expectedTaskEnvId)
+      : child.environmentId !== call.environmentId ||
+        Boolean(expectedTaskEnvId && child.environmentId !== expectedTaskEnvId);
+
+    if (child.parentThreadId !== expectedParentThreadId || !child.projectId || hasEnvMismatch) {
       writeHandoffLog("warn", LOG_PREFIX, "Skipped archive due to thread identity or environment mismatch", {
         callId: call.callId,
         taskId: call.taskId,
@@ -244,6 +272,7 @@ export async function archiveFinishedHandoffChildren(
         expectedEnvironmentId: call.environmentId,
         actualEnvironmentId: child.environmentId,
         expectedTaskEnvId: expectedTaskEnvId ?? null,
+        switchedEnvironmentId: call.switchedEnvironmentId ?? null,
         projectId: child.projectId,
       });
       markCallArchiveSkipped(sqlite, call.callId, new Date(nowFn()).toISOString());
@@ -252,21 +281,64 @@ export async function archiveFinishedHandoffChildren(
       continue;
     }
 
-    // Never auto-archive a managed worktree environment without explicit transfer/release proof
+    // Never auto-archive a worktree environment without explicit transfer/release proof
+    if (hasVerifiedEnvSwitch && (!sdk.environments?.get || !child.environmentId)) {
+      writeHandoffLog("warn", LOG_PREFIX, "Skipped archive on switched environment: environments.get unavailable", {
+        callId: call.callId,
+        taskId: call.taskId,
+        bbThreadId: threadId,
+        environmentId: child.environmentId,
+        originalEnvironmentId: call.environmentId,
+        switchedEnvironmentId: call.switchedEnvironmentId,
+      });
+      processedThreads.set(threadId, "skip_transient");
+      summary.skipped += 1;
+      continue;
+    }
+
     if (sdk.environments?.get && child.environmentId) {
       try {
-        let provisionType = envProvisionCache.get(child.environmentId);
-        if (provisionType === undefined) {
-          const envInfo = await sdk.environments.get({ environmentId: child.environmentId });
-          provisionType = (envInfo as { workspaceProvisionType?: string }).workspaceProvisionType ?? null;
-          envProvisionCache.set(child.environmentId, provisionType);
+        let envInfo = envInfoCache.get(child.environmentId);
+        if (envInfo === undefined) {
+          envInfo = await sdk.environments.get({ environmentId: child.environmentId });
+          envInfoCache.set(child.environmentId, envInfo);
         }
-        if (provisionType === "managed-worktree") {
-          writeHandoffLog("warn", LOG_PREFIX, "Skipped archive on managed-worktree environment", {
+        if (hasVerifiedEnvSwitch) {
+          if (isManagedWorktreeEnvironment(envInfo)) {
+            writeHandoffLog("warn", LOG_PREFIX, "Skipped archive on worktree environment", {
+              callId: call.callId,
+              taskId: call.taskId,
+              bbThreadId: threadId,
+              environmentId: child.environmentId,
+              originalEnvironmentId: call.environmentId,
+              switchedEnvironmentId: call.switchedEnvironmentId,
+              managed: envInfo.managed ?? null,
+              environmentProviderId: envInfo.environmentProviderId ?? null,
+              isWorktree: envInfo.isWorktree ?? null,
+            });
+            markCallArchiveSkipped(sqlite, call.callId, new Date(nowFn()).toISOString());
+            processedThreads.set(threadId, "skip_permanent");
+            summary.skipped += 1;
+            continue;
+          }
+          writeHandoffLog("debug", LOG_PREFIX, "Accepted verified switched unmanaged environment for archive", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId: threadId,
+            originalEnvironmentId: call.environmentId,
+            switchedEnvironmentId: call.switchedEnvironmentId,
+            managed: envInfo.managed ?? null,
+            isWorktree: envInfo.isWorktree ?? null,
+            environmentProviderId: envInfo.environmentProviderId ?? null,
+          });
+        } else if (isWorktreeEnvironment(envInfo)) {
+          writeHandoffLog("warn", LOG_PREFIX, "Skipped archive on worktree environment", {
             callId: call.callId,
             taskId: call.taskId,
             bbThreadId: threadId,
             environmentId: child.environmentId,
+            environmentProviderId: envInfo.environmentProviderId ?? null,
+            isWorktree: envInfo.isWorktree ?? null,
           });
           markCallArchiveSkipped(sqlite, call.callId, new Date(nowFn()).toISOString());
           processedThreads.set(threadId, "skip_permanent");
@@ -394,6 +466,7 @@ export async function archiveFinishedHandoffChildren(
         taskId: call.taskId,
         bbThreadId: threadId,
         httpStatus: details.httpStatus,
+        code: details.code,
         error: details.message,
       });
       processedThreads.set(threadId, "skip_transient");

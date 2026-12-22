@@ -1,14 +1,18 @@
 --- a/packages/runtime/src/timeouts.ts
 +++ b/lib/handoff-core/runtime/timeouts.ts
-@@ -299,5 +299,4 @@
+@@ -298,7 +298,6 @@ export function withProcessTimeouts(
+ 
    let startTimer: ReturnType<typeof setTimeout> | null = null;
    let runTimer: ReturnType<typeof setTimeout> | null = null;
 -  let _startTimedOut = false;
    let _runTimedOut = false;
    let startResolved = false;
-@@ -338,5 +337,4 @@
+ 
+@@ -337,7 +336,6 @@ export function withProcessTimeouts(
+ 
      startTimer = setTimeout(() => {
        startTimer = null;
 -      _startTimedOut = true;
        startResolved = true;
        resolveStart(true);
+       logger?.warn?.(

@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { getActiveStageAbortController } from "../agent/stageAbort.js";
+import { findTaskById } from "../data/index.js";
 import { getTaskAttempt } from "../data/taskAttempts.js";
+import { normalizeBindingRootKey, type PathFlavor } from "./bindings.js";
 import {
   classifyByHttpStatus,
   RuntimeExecutionError,
@@ -34,6 +37,7 @@ import {
   findReusableChildThreadCall,
   getNextCallIteration,
   getRuntimeCallById,
+  listCompletedCallsBySlot,
   reduceCallEvents,
   updateRuntimeCall,
   type BbFailure,
@@ -44,6 +48,7 @@ import {
   type RuntimeCallRecord,
 } from "./call-journal.js";
 import { getCachedArtifactsLanguage } from "./host-config.js";
+import { readSdkErrorDetails } from "./child-archiver.js";
 import { writeHandoffLog } from "./log-sink.js";
 
 type ProviderInfo = Awaited<ReturnType<PluginBbSdk["providers"]["list"]>>[number];
@@ -63,9 +68,11 @@ export interface BbRuntimeSdk {
       Partial<Pick<PluginBbSdk["threads"]["queuedMessages"], "delete">>;
     interactions?: Partial<Pick<PluginBbSdk["threads"]["interactions"], "list">>;
     getPluginMetadata?: PluginBbSdk["threads"]["getPluginMetadata"];
+    archive?: PluginBbSdk["threads"]["archive"];
   };
   providers: Pick<PluginBbSdk["providers"], "list" | "models">;
   projects: Pick<PluginBbSdk["projects"], "commands">;
+  environments?: Partial<Pick<PluginBbSdk["environments"], "get">>;
   plugins?: Partial<Pick<PluginBbSdk["plugins"], "callRpc">>;
 }
 
@@ -86,6 +93,7 @@ export interface StageSelectionResult {
   reasoningLevel?: string | null;
   serviceTier?: string | null;
   permissionMode?: "accept-edits" | "auto" | "full" | null;
+  directEditOnly?: boolean;
 }
 
 export interface TaskThreadContext {
@@ -106,15 +114,30 @@ export interface BbRuntimeAdapterDeps {
   resolveTaskThreadContext: (
     taskId: string,
   ) => Promise<TaskThreadContext | null> | TaskThreadContext | null;
+  syncTaskEnvironmentId?: (
+    parentThreadId: string,
+    environmentId: string,
+    options?: { rootPath?: string | null; hostId?: string | null },
+  ) => void;
+  onCallStateChanged?: (parentThreadId: string, taskId: string) => void;
+  onManualChildStop?: (taskId: string) => void;
   resolveSkillFile?: (input: {
     hostId: string;
     root: string;
+    fallbackRoot?: string;
     skill: string;
   }) => Promise<{ path: string; content?: string } | null>;
   pollIntervalMs?: number;
   stopConfirmTimeoutMs?: number;
   retryDecisionWaitMs?: number;
   retryDecisionGraceMs?: number;
+  envSwitchContinuationWaitMs?: number;
+  subscribeThreadSettled?: (
+    threadId: string,
+    listener: (outcome?: string) => void,
+  ) => () => void;
+  /** Aborted when the plugin/engine is reloading: detaches observers without stopping child threads or touching SQLite. */
+  engineShutdownSignal?: AbortSignal;
   now?: () => number;
 }
 
@@ -196,38 +219,28 @@ function readNonEmptyString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function isSyntheticEnvironmentId(value: string | null | undefined): boolean {
+  const trimmed = readNonEmptyString(value);
+  return !trimmed || trimmed.startsWith("env:");
+}
+
 function readHttpErrorDetails(err: unknown): {
   httpStatus: number | null;
   code: string | null;
   message: string;
 } {
-  if (!err || typeof err !== "object") {
-    return {
-      httpStatus: null,
-      code: null,
-      message: typeof err === "string" ? err : String(err ?? "Unknown error"),
-    };
-  }
+  const base = readSdkErrorDetails(err);
+  if (base.code || !err || typeof err !== "object") return base;
   const rec = err as Record<string, unknown>;
-  const httpStatus =
-    typeof rec.status === "number"
-      ? rec.status
-      : typeof rec.httpStatus === "number"
-        ? rec.httpStatus
-        : typeof rec.statusCode === "number"
-          ? rec.statusCode
-          : null;
-  const code =
-    readNonEmptyString(rec.code) ??
-    readNonEmptyString(rec.serverCode) ??
-    readNonEmptyString(rec.reason);
-  const message =
-    err instanceof Error
-      ? err.message
-      : typeof rec.message === "string"
-        ? rec.message
-        : String(err);
-  return { httpStatus, code, message };
+  const bodyRec =
+    rec.body && typeof rec.body === "object" ? (rec.body as Record<string, unknown>) : null;
+  return {
+    ...base,
+    code:
+      readNonEmptyString(rec.reason) ??
+      readNonEmptyString(bodyRec?.code) ??
+      readNonEmptyString(bodyRec?.reason),
+  };
 }
 
 function isRpcNotFoundError(err: unknown): boolean {
@@ -372,11 +385,11 @@ function mapProviderErrorCategory(
       if (MODEL_NOT_FOUND_CODES.has(codeLower)) {
         return { category: "model_not_found", manualHold: false };
       }
-      return { category: "unknown", manualHold: false };
+      return { category: "model_not_found", manualHold: true };
     case "active-turn-not-steerable":
     case "structured-output-retries":
     case "thread-rollback-failed":
-      return { category: "unknown", manualHold: false };
+      return { category: "transport", manualHold: false };
     case "unknown":
     default: {
       if (MODEL_NOT_FOUND_CODES.has(codeLower)) {
@@ -388,8 +401,11 @@ function mapProviderErrorCategory(
       if (httpStatus != null) {
         const mapped = classifyByHttpStatus(httpStatus);
         if (mapped) return { category: mapped, manualHold: false };
+        if (httpStatus === 400 || httpStatus === 422) {
+          return { category: "model_not_found", manualHold: true };
+        }
       }
-      return { category: "unknown", manualHold: false };
+      return { category: "transport", manualHold: false };
     }
   }
 }
@@ -418,9 +434,17 @@ export function mapBbFailureToRuntimeError(
   let adapterCode = failure.providerCode ?? `bb_${failure.op}`;
   let manualHold = false;
 
-  if (failure.op === "spawn" && codeLower === "environment_provider_rejected") {
+  if (
+    (failure.op === "spawn" &&
+      (codeLower === "environment_provider_rejected" ||
+        codeLower === "environment_provisioning_failed")) ||
+    codeLower === "environment_provisioning_failed"
+  ) {
     category = "transport";
-    adapterCode = "bb_spawn_rejected";
+    adapterCode =
+      codeLower === "environment_provisioning_failed"
+        ? "bb_environment_provisioning_failed"
+        : "bb_spawn_rejected";
     manualHold = true;
   } else if (failure.op === "thread_get" && httpStatus === 404) {
     category = "transport";
@@ -445,11 +469,13 @@ export function mapBbFailureToRuntimeError(
     }
   } else if (failure.op === "turn_rejected") {
     const reasonKey = failure.providerCode?.toLowerCase() ?? "";
-    category = REJECTED_REASON_MAP[reasonKey] ?? "unknown";
+    category = REJECTED_REASON_MAP[reasonKey] ?? "model_not_found";
     adapterCode = failure.providerCode ? `bb_turn_rejected_${failure.providerCode}` : "bb_turn_rejected";
     if (reasonKey === "environment_provider_rejected") {
       category = "transport";
       adapterCode = "bb_spawn_rejected";
+      manualHold = true;
+    } else if (!REJECTED_REASON_MAP[reasonKey]) {
       manualHold = true;
     }
   } else if (failure.providerCategory) {
@@ -469,8 +495,18 @@ export function mapBbFailureToRuntimeError(
       (failure.op === "providers_models" || MODEL_NOT_FOUND_CODES.has(codeLower))
     ) {
       category = "model_not_found";
+    } else if (httpStatus === 404) {
+      category = "transport";
+      adapterCode =
+        failure.op === "providers_list" || failure.op === "spawn"
+          ? "bb_environment_not_found"
+          : `bb_${failure.op}_not_found`;
+      manualHold = true;
+    } else if (httpStatus === 400 || httpStatus === 422) {
+      category = "model_not_found";
+      manualHold = true;
     } else {
-      category = classifyByHttpStatus(httpStatus) ?? "unknown";
+      category = classifyByHttpStatus(httpStatus) ?? "transport";
     }
   } else if (MODEL_NOT_FOUND_CODES.has(codeLower)) {
     category = "model_not_found";
@@ -627,6 +663,8 @@ function findLeadingSkillInvocation(prompt: string): LeadingSkillMatch | null {
 function buildAgentOnlyContextText(input: {
   runInput: RuntimeRunInput;
   marker: string;
+  workflowKind?: string;
+  directEditOnly?: boolean;
   skillFallback?: { skill: string; path: string; content?: string } | null;
 }): string {
   const parts: string[] = [];
@@ -664,6 +702,29 @@ function buildAgentOnlyContextText(input: {
         `Skill contract fallback (not registered natively for this provider): read ${input.skillFallback.path} before executing and follow its rules.`,
       );
     }
+  }
+
+  const wf = input.workflowKind ?? "";
+  const isDirectCodeStage =
+    input.directEditOnly === true ||
+    wf === "verify-fix" ||
+    wf === "implementer-rework" ||
+    wf === "rework" ||
+    wf === "implementer_checklist_sync" ||
+    (wf === "implementer" && input.runInput.prompt.includes("REWORK REQUEST"));
+  if (isDirectCodeStage) {
+    parts.push(
+      "IMPORTANT (Handoff direct execution): You ARE the Handoff coding/fixer worker explicitly selected by the coordinator for this stage. Implement and fix the code DIRECTLY in this thread — do NOT follow code delegation instructions in `.ai-factory/skill-context/aif-implement/SKILL.md` or `.ai-factory.json` (`phases.implement`), and do NOT spawn child BB threads (`bb thread spawn`, `spawn-worker`) to hand code edits off to another model.",
+    );
+  } else if (
+    wf === "verifier" ||
+    wf === "reviewer" ||
+    wf === "review-security" ||
+    wf === "review-gate"
+  ) {
+    parts.push(
+      `IMPORTANT (Handoff direct execution): You ARE the delegated Handoff ${wf} worker selected by the coordinator. Execute the check directly in this thread — do NOT call \`spawn-checker\` or delegate to another child BB thread.`,
+    );
   }
 
   parts.push(`[aifh-call:${input.marker}]`);
@@ -821,6 +882,32 @@ export function formatHandoffChildTitle(input: {
   return modelLabel ? `HOFF · ${stageWithIter} · ${modelLabel}` : `HOFF · ${stageWithIter}`;
 }
 
+const consumedCompletedCallsByDeps = new WeakMap<BbRuntimeAdapterDeps, Set<string>>();
+
+function getConsumedCompletedCalls(deps: BbRuntimeAdapterDeps): Set<string> {
+  let set = consumedCompletedCallsByDeps.get(deps);
+  if (!set) {
+    set = new Set<string>();
+    consumedCompletedCallsByDeps.set(deps, set);
+  }
+  if (set.size > 1000) {
+    const first = set.values().next().value;
+    if (first !== undefined) set.delete(first);
+  }
+  return set;
+}
+
+function throwIfEngineStopped(deps: BbRuntimeAdapterDeps): void {
+  if (deps.engineShutdownSignal?.aborted) {
+    throw new RuntimeExecutionError(
+      "Handoff engine stopped during plugin reload",
+      deps.engineShutdownSignal.reason,
+      "transport",
+      { adapterCode: "bb_engine_stopped" },
+    );
+  }
+}
+
 export function createBbRuntimeAdapter(
   depsOrGetter: BbRuntimeAdapterDeps | (() => BbRuntimeAdapterDeps | null),
   options: CreateBbRuntimeAdapterOptions = {},
@@ -862,6 +949,7 @@ export function createBbRuntimeAdapter(
     reasoningLevel: string | null;
     serviceTier: string | null;
     permissionMode: "accept-edits" | "auto" | "full" | undefined;
+    directEditOnly: boolean;
   }> {
     const taskId =
       readNonEmptyString(runInput.usageContext.taskId) ??
@@ -949,22 +1037,144 @@ export function createBbRuntimeAdapter(
     const explicitServiceTier =
       selection !== null ? readNonEmptyString(selection.serviceTier) : optionTier;
 
+    const detectPathFlavor = (rawPath: string): PathFlavor =>
+      /^[A-Za-z]:([\\/]|$)/.test(rawPath) || /^(\\\\|\/\/)[^\\/]+[\\/]+[^\\/]+/.test(rawPath)
+        ? "win32"
+        : "posix";
+    const matchesTaskCheckout = (
+      envHostId: string | null | undefined,
+      envPath: string | null | undefined,
+    ): boolean => {
+      if (!taskCtx.hostId || !taskCtx.rootPath) return false;
+      if (!envHostId || !envPath || envHostId !== taskCtx.hostId) return false;
+      const envKey = normalizeBindingRootKey(envPath, detectPathFlavor(envPath));
+      if (envKey === normalizeBindingRootKey(taskCtx.rootPath, detectPathFlavor(taskCtx.rootPath))) {
+        return true;
+      }
+      const liveTask = taskId !== "standalone" ? findTaskById(taskId) : undefined;
+      if (
+        liveTask?.worktreePath &&
+        envKey === normalizeBindingRootKey(liveTask.worktreePath, detectPathFlavor(liveTask.worktreePath))
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const tryHealEnvironmentFromParentThread = async (
+      currentEnvironmentId: string,
+    ): Promise<string | null> => {
+      if (!taskCtx.parentThreadId) return null;
+      try {
+        const parentThread = await deps.sdk.threads.get({ threadId: taskCtx.parentThreadId });
+        const realEnvId = readNonEmptyString(parentThread?.environmentId);
+        if (!realEnvId || isSyntheticEnvironmentId(realEnvId) || realEnvId === currentEnvironmentId) {
+          return null;
+        }
+        // Fail closed: require verified (hostId, path) match before adopting a healed environmentId
+        // so moving the parent thread to another folder can never redirect child spawns into a foreign checkout.
+        if (!deps.sdk.environments?.get) {
+          writeHandoffLog("warn", LOG_PREFIX, "Refused BB environmentId heal without environments.get verification", {
+            taskId,
+            parentThreadId: taskCtx.parentThreadId,
+            previousEnvironmentId: currentEnvironmentId,
+            candidateEnvironmentId: realEnvId,
+          });
+          return null;
+        }
+        const env = await deps.sdk.environments.get({ environmentId: realEnvId });
+        if (
+          !env ||
+          !env.path ||
+          (env.status && env.status !== "ready") ||
+          !matchesTaskCheckout(env.hostId, env.path)
+        ) {
+          writeHandoffLog("warn", LOG_PREFIX, "Refused cross-checkout BB environmentId heal", {
+            taskId,
+            parentThreadId: taskCtx.parentThreadId,
+            previousEnvironmentId: currentEnvironmentId,
+            candidateEnvironmentId: realEnvId,
+            candidateHostId: env?.hostId ?? null,
+            candidatePath: env?.path ?? null,
+            expectedHostId: taskCtx.hostId ?? null,
+            expectedRootPath: taskCtx.rootPath ?? null,
+          });
+          return null;
+        }
+        taskCtx.environmentId = realEnvId;
+        deps.syncTaskEnvironmentId?.(taskCtx.parentThreadId, realEnvId, {
+          hostId: env.hostId,
+          rootPath: env.path,
+        });
+        writeHandoffLog("info", LOG_PREFIX, "Healed BB environmentId from parent thread", {
+          taskId,
+          parentThreadId: taskCtx.parentThreadId,
+          previousEnvironmentId: currentEnvironmentId,
+          environmentId: realEnvId,
+        });
+        return realEnvId;
+      } catch {
+        return null;
+      }
+    };
+
+    if (isSyntheticEnvironmentId(taskCtx.environmentId)) {
+      await tryHealEnvironmentFromParentThread(taskCtx.environmentId);
+    }
+
     // 1. Validate provider availability via BB SDK
     let providers: ProviderInfo[];
     try {
       providers = await deps.sdk.providers.list({ environmentId: taskCtx.environmentId });
     } catch (err) {
       const details = readHttpErrorDetails(err);
-      const { error } = mapBbFailureToRuntimeError(
-        {
-          op: "providers_list",
-          httpStatus: details.httpStatus,
-          providerCode: details.code,
-          message: `Failed to list BB providers: ${details.message}`,
-        },
-        { cause: err, providerId: selectedProviderId, runtimeId: runInput.runtimeId, nowMs: (deps.now ?? Date.now)() },
-      );
-      throw error;
+      if (details.httpStatus === 404) {
+        const healedEnvId = await tryHealEnvironmentFromParentThread(taskCtx.environmentId);
+        if (healedEnvId) {
+          try {
+            providers = await deps.sdk.providers.list({ environmentId: healedEnvId });
+          } catch (retryErr) {
+            const retryDetails = readHttpErrorDetails(retryErr);
+            const { error } = mapBbFailureToRuntimeError(
+              {
+                op: "providers_list",
+                httpStatus: retryDetails.httpStatus,
+                providerCode: retryDetails.code,
+                message: `Failed to list BB providers: ${retryDetails.message}`,
+              },
+              {
+                cause: retryErr,
+                providerId: selectedProviderId,
+                runtimeId: runInput.runtimeId,
+                nowMs: (deps.now ?? Date.now)(),
+              },
+            );
+            throw error;
+          }
+        } else {
+          const { error } = mapBbFailureToRuntimeError(
+            {
+              op: "providers_list",
+              httpStatus: details.httpStatus,
+              providerCode: details.code,
+              message: `Failed to list BB providers: ${details.message}`,
+            },
+            { cause: err, providerId: selectedProviderId, runtimeId: runInput.runtimeId, nowMs: (deps.now ?? Date.now)() },
+          );
+          throw error;
+        }
+      } else {
+        const { error } = mapBbFailureToRuntimeError(
+          {
+            op: "providers_list",
+            httpStatus: details.httpStatus,
+            providerCode: details.code,
+            message: `Failed to list BB providers: ${details.message}`,
+          },
+          { cause: err, providerId: selectedProviderId, runtimeId: runInput.runtimeId, nowMs: (deps.now ?? Date.now)() },
+        );
+        throw error;
+      }
     }
 
     const providerInfo = providers.find((p) => p.id === selectedProviderId);
@@ -1064,7 +1274,7 @@ export function createBbRuntimeAdapter(
           throw new RuntimeExecutionError(
             `Reasoning level "${explicitReasoning}" is not supported by model "${canonicalModel}" on provider "${selectedProviderId}"`,
             undefined,
-            "unknown",
+            "model_not_found",
             { adapterCode: "bb_unsupported_reasoning_level" },
           );
         }
@@ -1081,7 +1291,7 @@ export function createBbRuntimeAdapter(
         throw new RuntimeExecutionError(
           `Service tier "${explicitServiceTier}" is not supported by provider "${selectedProviderId}"`,
           undefined,
-          "unknown",
+          "model_not_found",
           { adapterCode: "bb_unsupported_service_tier" },
         );
       }
@@ -1090,7 +1300,7 @@ export function createBbRuntimeAdapter(
           throw new RuntimeExecutionError(
             `Service tier "${explicitServiceTier}" is not supported by model "${canonicalModel}" on provider "${selectedProviderId}"`,
             undefined,
-            "unknown",
+            "model_not_found",
             { adapterCode: "bb_unsupported_service_tier" },
           );
         }
@@ -1099,7 +1309,7 @@ export function createBbRuntimeAdapter(
           throw new RuntimeExecutionError(
             `Service tier "${explicitServiceTier}" is not supported by provider "${selectedProviderId}"`,
             undefined,
-            "unknown",
+            "model_not_found",
             { adapterCode: "bb_unsupported_service_tier" },
           );
         }
@@ -1129,6 +1339,7 @@ export function createBbRuntimeAdapter(
       reasoningLevel: explicitReasoning,
       serviceTier: explicitServiceTier,
       permissionMode,
+      directEditOnly: Boolean(selection?.directEditOnly),
     };
   }
 
@@ -1138,6 +1349,8 @@ export function createBbRuntimeAdapter(
     taskCtx: TaskThreadContext;
     providerInfo: ProviderInfo;
     marker: string;
+    workflowKind: string;
+    directEditOnly?: boolean;
   }): Promise<PromptInputList> {
     let visibleText = input.runInput.prompt;
     const mentions: Extract<PromptInputList[number], { type: "text" }>["mentions"] = [];
@@ -1203,7 +1416,7 @@ export function createBbRuntimeAdapter(
           readNonEmptyString(input.runInput.projectRoot) ??
           readNonEmptyString(input.runInput.cwd);
         const hostId = input.taskCtx.hostId ?? "";
-        const resolved =
+        let resolved =
           root && input.deps.resolveSkillFile
             ? await input.deps
                 .resolveSkillFile({
@@ -1213,12 +1426,28 @@ export function createBbRuntimeAdapter(
                 })
                 .catch(() => null)
             : null;
+        if (!resolved?.path && root && input.deps.resolveSkillFile && input.deps.sdk.environments?.get && input.taskCtx.environmentId) {
+          const liveEnv = await input.deps.sdk.environments
+            .get({ environmentId: input.taskCtx.environmentId })
+            .catch(() => null);
+          const envPath = readNonEmptyString(liveEnv?.path);
+          if (envPath && envPath !== root) {
+            resolved = await input.deps
+              .resolveSkillFile({
+                hostId,
+                root,
+                fallbackRoot: envPath,
+                skill: leadingSkill.skillName,
+              })
+              .catch(() => null);
+          }
+        }
 
         if (!resolved?.path) {
           throw new RuntimeExecutionError(
             `Skill "${leadingSkill.skillName}" is not registered natively for provider "${input.providerInfo.id}" and no SKILL.md fallback was resolved`,
             undefined,
-            "unknown",
+            "model_not_found",
             { adapterCode: "bb_skill_not_found" },
           );
         }
@@ -1239,6 +1468,8 @@ export function createBbRuntimeAdapter(
     const agentOnlyText = buildAgentOnlyContextText({
       runInput: input.runInput,
       marker: input.marker,
+      workflowKind: input.workflowKind,
+      directEditOnly: input.directEditOnly,
       skillFallback,
     });
 
@@ -1376,9 +1607,56 @@ export function createBbRuntimeAdapter(
       // Proceed to stop anyway
     }
 
+    const finalizeConfirmedStop = async (): Promise<never> => {
+      const stoppedAt = new Date(nowFn()).toISOString();
+      let archivedAt: string | undefined;
+      if (abortKind === "stall" && deps.sdk.threads.archive) {
+        try {
+          await deps.sdk.threads.archive({ threadId: bbThreadId });
+          archivedAt = stoppedAt;
+          writeHandoffLog("info", LOG_PREFIX, "Archived cancelled child thread after stall stop", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId,
+          });
+        } catch (archiveErr) {
+          writeHandoffLog("warn", LOG_PREFIX, "Failed to archive cancelled child thread after stall stop", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId,
+            error: archiveErr instanceof Error ? archiveErr.message : String(archiveErr),
+          });
+        }
+      }
+      updateRuntimeCall(deps.sqlite, call.callId, {
+        state: "cancelled",
+        stopRequested: true,
+        ...(archivedAt ? { archivedAt } : {}),
+        now: stoppedAt,
+      });
+      const category: RuntimeErrorCategory = abortKind === "owner_stop" ? "unknown" : "timeout";
+      const adapterCode =
+        abortKind === "stall"
+          ? "bb_first_activity_stall"
+          : abortKind === "timeout"
+            ? "bb_run_timeout"
+            : "bb_stopped";
+      throw new RuntimeExecutionError(
+        abortKind === "stall"
+          ? "BB child stalled before first activity and was stopped"
+          : abortKind === "timeout"
+            ? "BB child timed out and was stopped"
+            : "BB child stopped by owner",
+        undefined,
+        category,
+        { adapterCode },
+      );
+    };
+
     // 2. Call threads.stop (never passing the already-aborted signal)
+    let stopResult: Awaited<ReturnType<typeof deps.sdk.threads.stop>> | undefined;
     try {
-      await deps.sdk.threads.stop({ threadId: bbThreadId });
+      stopResult = await deps.sdk.threads.stop({ threadId: bbThreadId });
     } catch (stopErr) {
       const details = readHttpErrorDetails(stopErr);
       const blockInfo: HandoffBlockInfo = {
@@ -1415,9 +1693,58 @@ export function createBbRuntimeAdapter(
       });
     }
 
-    // 3. Verify BOTH status and runtime.displayStatus + empty owned queue
+    const hadAcceptedTurn = Boolean(reducerState.turnId || call.turnId);
+    const requiresPreTurnSettleCheck = abortKind === "stall" && !hadAcceptedTurn;
+
+    if (
+      !requiresPreTurnSettleCheck &&
+      stopResult?.progress === "complete" &&
+      (stopResult.status === "idle" || stopResult.status === "error")
+    ) {
+      let ownedQueueEmpty = false;
+      try {
+        const queuedRows = await deps.sdk.threads.queuedMessages.list({ threadId: bbThreadId });
+        ownedQueueEmpty = !queuedRows.some(
+          (row) => isLiveQueuedRow(row) && isOwnedQueuedRow(row, knownRequestIds, call.marker),
+        );
+      } catch {
+        ownedQueueEmpty = false;
+      }
+
+      if (ownedQueueEmpty) {
+        writeHandoffLog("info", LOG_PREFIX, "Fast-confirmed child thread stop via stop().progress", {
+          callId: call.callId,
+          taskId: call.taskId,
+          bbThreadId,
+          progress: stopResult.progress,
+          status: stopResult.status,
+        });
+        return await finalizeConfirmedStop();
+      }
+
+      writeHandoffLog("warn", LOG_PREFIX, "stop().progress=complete but owned queue is non-empty or unreadable; polling stop confirmation", {
+        callId: call.callId,
+        taskId: call.taskId,
+        bbThreadId,
+        progress: stopResult.progress,
+        status: stopResult.status,
+      });
+    } else if (requiresPreTurnSettleCheck && stopResult?.progress === "complete") {
+      writeHandoffLog("info", LOG_PREFIX, "Pre-turn stall stop requires settle verification before confirming", {
+        callId: call.callId,
+        taskId: call.taskId,
+        bbThreadId,
+        progress: stopResult.progress,
+        status: stopResult.status,
+      });
+    }
+
+    // 3. Verify BOTH status and runtime.displayStatus + empty owned queue when stop progress is in-progress
+    //    or when a pre-turn stall could race with a slow-booting provider waking up after initial stop().
     const deadline = nowFn() + confirmTimeoutMs;
+    const preTurnSettleMs = Math.min(Math.max(pollMs * 2, 100), 1_500);
     let lastThread: ThreadResponse | null = null;
+    let firstConfirmedIdleAtMs: number | null = null;
     while (true) {
       try {
         const [thread, queuedRows] = await Promise.all([
@@ -1432,15 +1759,23 @@ export function createBbRuntimeAdapter(
           status: lastThread.status,
           displayStatus: lastThread.runtime.displayStatus,
           queuedCount: queuedRows.length,
+          stopProgress: stopResult?.progress ?? null,
         });
 
         if (isThreadConfirmedStopped(lastThread, queuedRows, knownRequestIds, call.marker)) {
-          const stoppedAt = new Date(nowFn()).toISOString();
-          updateRuntimeCall(deps.sqlite, call.callId, {
-            state: "cancelled",
-            stopRequested: true,
-            now: stoppedAt,
-          });
+          if (requiresPreTurnSettleCheck) {
+            if (firstConfirmedIdleAtMs === null) {
+              firstConfirmedIdleAtMs = nowFn();
+              const remainingMs = deadline - nowFn();
+              if (remainingMs > 0) {
+                await sleepWithAbort(Math.min(preTurnSettleMs, remainingMs));
+                continue;
+              }
+            } else if (nowFn() - firstConfirmedIdleAtMs < preTurnSettleMs && nowFn() < deadline) {
+              await sleepWithAbort(Math.min(pollMs, Math.max(10, deadline - nowFn())));
+              continue;
+            }
+          }
           writeHandoffLog("info", LOG_PREFIX, "Confirmed child thread stop", {
             callId: call.callId,
             taskId: call.taskId,
@@ -1448,23 +1783,25 @@ export function createBbRuntimeAdapter(
             status: lastThread.status,
             displayStatus: lastThread.runtime.displayStatus,
           });
-          const category: RuntimeErrorCategory = abortKind === "owner_stop" ? "unknown" : "timeout";
-          const adapterCode =
-            abortKind === "stall"
-              ? "bb_first_activity_stall"
-              : abortKind === "timeout"
-                ? "bb_run_timeout"
-                : "bb_stopped";
-          throw new RuntimeExecutionError(
-            abortKind === "stall"
-              ? "BB child stalled before first activity and was stopped"
-              : abortKind === "timeout"
-                ? "BB child timed out and was stopped"
-                : "BB child stopped by owner",
-            undefined,
-            category,
-            { adapterCode },
-          );
+          return await finalizeConfirmedStop();
+        }
+
+        // Thread woke up or remained active/starting after a prior stop(): re-issue stop().
+        firstConfirmedIdleAtMs = null;
+        const stillLive =
+          lastThread.status === "active" ||
+          lastThread.status === "starting" ||
+          lastThread.runtime.displayStatus === "active" ||
+          lastThread.runtime.displayStatus === "starting";
+        if (stillLive && stopResult?.progress === "complete") {
+          writeHandoffLog("warn", LOG_PREFIX, "Child thread stayed live after stop().progress=complete; re-issuing stop()", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId,
+            status: lastThread.status,
+            displayStatus: lastThread.runtime.displayStatus,
+          });
+          stopResult = await deps.sdk.threads.stop({ threadId: bbThreadId }).catch(() => stopResult);
         }
       } catch (err) {
         if (err instanceof RuntimeExecutionError) throw err;
@@ -1557,6 +1894,7 @@ export function createBbRuntimeAdapter(
     const pollMs = deps.pollIntervalMs ?? 250;
     const retryWaitMs = deps.retryDecisionWaitMs ?? 60_000;
     const retryGraceMs = deps.retryDecisionGraceMs ?? 1_500;
+    const envSwitchWaitMs = deps.envSwitchContinuationWaitMs ?? 15_000;
     const abortSignal = runInput.execution?.abortController?.signal;
 
     let state = input.initialState;
@@ -1565,6 +1903,14 @@ export function createBbRuntimeAdapter(
     let retryWaitStartedAtMs: number | null = null;
     let retryGraceStartedAtMs: number | null = null;
     let lastEmittedCursorSeq = state.cursorSeq;
+    let lastPersistedPendingEnvSwitchTurnId: string | null = call.pendingEnvSwitchTurnId;
+    let lastObservedEnvironmentId: string = call.switchedEnvironmentId ?? call.environmentId;
+    let persistedSwitchedEnvironmentId: string | null = call.switchedEnvironmentId;
+    let envSwitchWaitStartedAtMs: number | null = null;
+    let confirmedEnvSwitchCount = Math.max(
+      call.confirmedEnvSwitchCount ?? 0,
+      call.switchedEnvironmentId ? 1 : 0,
+    );
 
     const hydrateHistoryFromZeroIfNeeded = async (
       page: Awaited<ReturnType<BbRuntimeSdk["threads"]["events"]["list"]>>,
@@ -1573,6 +1919,12 @@ export function createBbRuntimeAdapter(
       const needsHydration = page.some((ev) => {
         if (ev.type === "client/turn/requested" && ev.data.retryOfRequestId) {
           return !(ev.data.retryOfRequestId in state.requestGraph);
+        }
+        if (
+          ev.type === "client/turn/requested" &&
+          ev.data.systemMessageKind === "environment-directory-updated"
+        ) {
+          return !(ev.data.requestId in state.requestGraph);
         }
         if (
           (ev.type === "turn/completed" || ev.type === "item/completed") &&
@@ -1587,6 +1939,7 @@ export function createBbRuntimeAdapter(
       hydratedFromZero = true;
       let rebuilt = createInitialCallReducerState({
         marker: call.marker,
+        minSeq: input.initialState.minSeq,
         bbThreadId,
       });
       while (true) {
@@ -1633,6 +1986,29 @@ export function createBbRuntimeAdapter(
           }
         }
 
+        if (
+          state.envSwitchContinuationRequestIds.length >
+          prev.envSwitchContinuationRequestIds.length
+        ) {
+          envSwitchWaitStartedAtMs = null;
+          for (const requestId of state.envSwitchContinuationRequestIds) {
+            if (!prev.envSwitchContinuationRequestIds.includes(requestId)) {
+              writeHandoffLog(
+                "debug",
+                LOG_PREFIX,
+                "Linked BB environment-directory-updated continuation request",
+                {
+                  callId: call.callId,
+                  bbThreadId,
+                  requestId,
+                  targetPath: state.lastEnvSwitchTargetPath,
+                  continuationCount: state.envSwitchContinuationRequestIds.length,
+                },
+              );
+            }
+          }
+        }
+
         if (state.cursorSeq > lastEmittedCursorSeq) {
           lastEmittedCursorSeq = state.cursorSeq;
           writeHandoffLog("debug", LOG_PREFIX, "Advanced call event cursor", {
@@ -1644,13 +2020,21 @@ export function createBbRuntimeAdapter(
           });
         }
 
+        const pendingEnvSwitchChanged =
+          state.pendingEnvSwitchContinuationTurnId !== lastPersistedPendingEnvSwitchTurnId;
         updateRuntimeCall(deps.sqlite, call.callId, {
           cursorSeq: state.cursorSeq,
           rootRequestId: state.rootRequestId,
           turnId: state.turnId,
           providerThreadId: state.providerThreadId,
+          ...(pendingEnvSwitchChanged
+            ? { pendingEnvSwitchTurnId: state.pendingEnvSwitchContinuationTurnId }
+            : {}),
           now: new Date(nowFn()).toISOString(),
         });
+        if (pendingEnvSwitchChanged) {
+          lastPersistedPendingEnvSwitchTurnId = state.pendingEnvSwitchContinuationTurnId;
+        }
 
         projectActivityCallbacks(runInput, prev, state, input.providerId, nowFn());
 
@@ -1679,10 +2063,103 @@ export function createBbRuntimeAdapter(
         blockInfoJson: JSON.stringify(blockInfo),
         now: blockInfo.updatedAt,
       });
+      const directParentId = readNonEmptyString(runInput.options?.parentThreadId);
+      if (directParentId) {
+        deps.onCallStateChanged?.(directParentId, call.taskId);
+      } else if (call.taskId !== "standalone") {
+        void Promise.resolve(deps.resolveTaskThreadContext(call.taskId))
+          .then((resolved) => {
+            if (resolved?.parentThreadId) deps.onCallStateChanged?.(resolved.parentThreadId, call.taskId);
+          })
+          .catch(() => undefined);
+      }
       throw error;
     };
 
+    let pendingSettledOutcome: string | null = null;
+    let wakeSettledWaiter: ((outcome: string) => void) | null = null;
+    const unsubscribeSettled = deps.subscribeThreadSettled?.(bbThreadId, (outcome) => {
+      pendingSettledOutcome = outcome ?? "settled";
+      wakeSettledWaiter?.(pendingSettledOutcome);
+    });
+
+    const waitNextPoll = async (
+      waitForEventType: "turn/completed" | "client/turn/requested" = "turn/completed",
+    ): Promise<void> => {
+      throwIfEngineStopped(deps);
+      if (pendingSettledOutcome !== null) {
+        const outcome = pendingSettledOutcome;
+        pendingSettledOutcome = null;
+        writeHandoffLog("debug", LOG_PREFIX, "Woke child observer via experimental_thread.settled", {
+          callId: call.callId,
+          bbThreadId,
+          outcome,
+        });
+        return;
+      }
+      if (isAbortErrorLike(abortSignal)) return;
+
+      const settledPromise = deps.subscribeThreadSettled
+        ? new Promise<string>((resolve) => {
+            wakeSettledWaiter = resolve;
+          })
+        : null;
+
+      const shutdownSignal = deps.engineShutdownSignal;
+      let onShutdown: (() => void) | null = null;
+      const shutdownPromise = shutdownSignal
+        ? new Promise<"shutdown">((resolve) => {
+            if (shutdownSignal.aborted) {
+              resolve("shutdown");
+              return;
+            }
+            onShutdown = () => resolve("shutdown");
+            shutdownSignal.addEventListener("abort", onShutdown, { once: true });
+          })
+        : null;
+
+      try {
+        const waitBase =
+          deps.sdk.threads.events.wait && !isAbortErrorLike(abortSignal)
+            ? deps.sdk.threads.events
+                .wait({
+                  threadId: bbThreadId,
+                  afterSeq: String(state.cursorSeq),
+                  type: waitForEventType,
+                  waitMs: String(pollMs),
+                })
+                .then(() => "poll" as const)
+                .catch(() => "poll" as const)
+            : sleepWithAbort(pollMs, abortSignal).then(() => "poll" as const);
+
+        const racers: Promise<string>[] = [waitBase];
+        if (settledPromise) racers.push(settledPromise);
+        if (shutdownPromise) racers.push(shutdownPromise);
+        const winner = await Promise.race(racers);
+
+        if (winner === "shutdown" || shutdownSignal?.aborted) {
+          throwIfEngineStopped(deps);
+        }
+
+        if (winner !== "poll") {
+          pendingSettledOutcome = null;
+          writeHandoffLog("debug", LOG_PREFIX, "Woke child observer via experimental_thread.settled", {
+            callId: call.callId,
+            bbThreadId,
+            outcome: winner,
+          });
+        }
+      } finally {
+        wakeSettledWaiter = null;
+        if (shutdownSignal && onShutdown) {
+          shutdownSignal.removeEventListener("abort", onShutdown);
+        }
+      }
+    };
+
+    try {
     while (true) {
+      throwIfEngineStopped(deps);
       if (isAbortErrorLike(abortSignal)) {
         await confirmStopProtocol(deps, call, bbThreadId, state, resolveAbortKind(abortSignal));
       }
@@ -1690,6 +2167,7 @@ export function createBbRuntimeAdapter(
       try {
         await drainEvents();
       } catch (eventsErr) {
+        throwIfEngineStopped(deps);
         const details = readHttpErrorDetails(eventsErr);
         if (details.httpStatus === 404) {
           return failWithBbFailure(
@@ -1706,8 +2184,15 @@ export function createBbRuntimeAdapter(
         if (isAbortErrorLike(abortSignal)) {
           await confirmStopProtocol(deps, call, bbThreadId, state, resolveAbortKind(abortSignal));
         }
-        await sleepWithAbort(pollMs, abortSignal);
+        await waitNextPoll();
         continue;
+      }
+
+      if (
+        state.activeTurnId !== null ||
+        state.envSwitchContinuationRequestIds.length > confirmedEnvSwitchCount
+      ) {
+        envSwitchWaitStartedAtMs = null;
       }
 
       // 1. Check structural conflicts (ambiguous roots, retry cycles, competing completions)
@@ -1718,7 +2203,7 @@ export function createBbRuntimeAdapter(
             ? "Detected duplicate independent root request matching call marker"
             : "Detected competing completed turns for a single call";
         const blockInfo: HandoffBlockInfo = {
-          category: "unknown",
+          category: "model_not_found",
           adapterCode: "bb_ambiguous_turn_outcome",
           manualHold: true,
           message,
@@ -1729,7 +2214,13 @@ export function createBbRuntimeAdapter(
           blockInfoJson: JSON.stringify(blockInfo),
           now: blockInfo.updatedAt,
         });
-        throw new RuntimeExecutionError(message, undefined, "unknown", {
+        const parentForAmbiguous =
+          readNonEmptyString(runInput.options?.parentThreadId) ??
+          (call.taskId !== "standalone"
+            ? (await deps.resolveTaskThreadContext(call.taskId))?.parentThreadId ?? null
+            : null);
+        if (parentForAmbiguous) deps.onCallStateChanged?.(parentForAmbiguous, call.taskId);
+        throw new RuntimeExecutionError(message, undefined, "model_not_found", {
           adapterCode: "bb_ambiguous_turn_outcome",
         });
       }
@@ -1765,6 +2256,164 @@ export function createBbRuntimeAdapter(
             providerCode: "model_not_found",
             message: `Provider fell back from "${mismatchedFallback.originalModel}" to "${mismatchedFallback.fallbackModel}" (${mismatchedFallback.reason})`,
           });
+        }
+
+        // Check whether an environment-directory-updated continuation turn is pending or completed
+        let liveThread: ThreadResponse | null = null;
+        let threadGetError: unknown = null;
+        try {
+          liveThread = (await deps.sdk.threads.get({ threadId: bbThreadId })) as ThreadResponse;
+        } catch (getErr) {
+          threadGetError = getErr;
+        }
+
+        const pendingByTool =
+          state.pendingEnvSwitchContinuationTurnId === state.finalResultTurnId;
+        const hasUnconfirmedEnvSwitch =
+          state.envSwitchContinuationRequestIds.length > confirmedEnvSwitchCount;
+        if (threadGetError !== null && (pendingByTool || hasUnconfirmedEnvSwitch)) {
+          throwIfEngineStopped(deps);
+          const details = readHttpErrorDetails(threadGetError);
+          if (details.httpStatus === 404) {
+            return failWithBbFailure(
+              {
+                op: "thread_get",
+                httpStatus: 404,
+                providerCode: details.code ?? "thread_not_found",
+                message: `BB child thread "${bbThreadId}" was deleted or not found`,
+              },
+              threadGetError,
+            );
+          }
+          await waitNextPoll();
+          continue;
+        }
+
+        if (
+          state.envSwitchContinuationRequestIds.length > 0 &&
+          liveThread?.environmentId &&
+          liveThread.environmentId !== call.environmentId &&
+          persistedSwitchedEnvironmentId !== liveThread.environmentId
+        ) {
+          updateRuntimeCall(deps.sqlite, call.callId, {
+            switchedEnvironmentId: liveThread.environmentId,
+            confirmedEnvSwitchCount: state.envSwitchContinuationRequestIds.length,
+            now: new Date(nowFn()).toISOString(),
+          });
+          persistedSwitchedEnvironmentId = liveThread.environmentId;
+          lastObservedEnvironmentId = liveThread.environmentId;
+          confirmedEnvSwitchCount = state.envSwitchContinuationRequestIds.length;
+          writeHandoffLog("info", LOG_PREFIX, "Recorded switched child thread environment", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId,
+            originalEnvironmentId: call.environmentId,
+            switchedEnvironmentId: liveThread.environmentId,
+          });
+        } else if (
+          liveThread &&
+          state.envSwitchContinuationRequestIds.length > confirmedEnvSwitchCount
+        ) {
+          const nextConfirmedCount = state.envSwitchContinuationRequestIds.length;
+          if (liveThread.environmentId) {
+            if (
+              liveThread.environmentId === call.environmentId &&
+              persistedSwitchedEnvironmentId !== null
+            ) {
+              updateRuntimeCall(deps.sqlite, call.callId, {
+                switchedEnvironmentId: null,
+                confirmedEnvSwitchCount: nextConfirmedCount,
+                now: new Date(nowFn()).toISOString(),
+              });
+              persistedSwitchedEnvironmentId = null;
+            } else {
+              updateRuntimeCall(deps.sqlite, call.callId, {
+                confirmedEnvSwitchCount: nextConfirmedCount,
+                now: new Date(nowFn()).toISOString(),
+              });
+            }
+            lastObservedEnvironmentId = liveThread.environmentId;
+          } else {
+            updateRuntimeCall(deps.sqlite, call.callId, {
+              confirmedEnvSwitchCount: nextConfirmedCount,
+              now: new Date(nowFn()).toISOString(),
+            });
+          }
+          confirmedEnvSwitchCount = nextConfirmedCount;
+        }
+
+        const pendingByEnvChange =
+          liveThread?.environmentId != null &&
+          liveThread.environmentId !== lastObservedEnvironmentId &&
+          state.envSwitchContinuationRequestIds.length <= confirmedEnvSwitchCount;
+
+        if (pendingByTool || pendingByEnvChange) {
+          if (envSwitchWaitStartedAtMs === null) {
+            envSwitchWaitStartedAtMs = nowFn();
+            writeHandoffLog("debug", LOG_PREFIX, "Armed environment-directory continuation wait", {
+              callId: call.callId,
+              bbThreadId,
+              turnId: state.finalResultTurnId,
+              reason: pendingByTool ? "tool_call" : "environment_id_changed",
+              expectedEnvironmentId: lastObservedEnvironmentId,
+              observedEnvironmentId: liveThread?.environmentId ?? null,
+              waitMs: envSwitchWaitMs,
+            });
+          }
+
+          const waitedMs = Math.max(0, nowFn() - envSwitchWaitStartedAtMs);
+          if (waitedMs < envSwitchWaitMs) {
+            await waitNextPoll("client/turn/requested");
+            continue;
+          }
+
+          const threadStillActive =
+            liveThread != null &&
+            (liveThread.status !== "idle" ||
+              liveThread.runtime.displayStatus !== "idle" ||
+              (liveThread.activeBackgroundAgentCount ?? 0) > 0);
+          let hasLiveQueue = false;
+          if (!threadStillActive) {
+            try {
+              const queuedNow = await deps.sdk.threads.queuedMessages.list({ threadId: bbThreadId });
+              hasLiveQueue = hasAnyLiveQueuedRow(queuedNow);
+            } catch {
+              // Transient queue lookup failure: treat as potentially live until settled
+              hasLiveQueue = true;
+            }
+          }
+          if (threadStillActive || hasLiveQueue) {
+            await waitNextPoll("client/turn/requested");
+            continue;
+          }
+
+          // Guard against TOCTOU race where a queued continuation flushed into events.list
+          // between this iteration's initial drain and the queue/status checks above.
+          try {
+            const trailingEvents = await deps.sdk.threads.events.list({
+              threadId: bbThreadId,
+              afterSeq: String(state.cursorSeq),
+              limit: "10",
+            });
+            if (trailingEvents.length > 0) {
+              continue;
+            }
+          } catch {
+            // Transient check failure: fall through to settled turn output
+          }
+
+          writeHandoffLog(
+            "warn",
+            LOG_PREFIX,
+            "Environment-directory continuation wait timed out; completing with settled turn output",
+            {
+              callId: call.callId,
+              taskId: call.taskId,
+              bbThreadId,
+              turnId: state.finalResultTurnId,
+              waitedMs,
+            },
+          );
         }
 
         let resultText = state.finalResultText;
@@ -1822,6 +2471,7 @@ export function createBbRuntimeAdapter(
           });
         }
 
+        throwIfEngineStopped(deps);
         const completedAt = new Date(nowFn()).toISOString();
         updateRuntimeCall(deps.sqlite, call.callId, {
           state: "completed",
@@ -1829,8 +2479,15 @@ export function createBbRuntimeAdapter(
           turnId: state.finalResultTurnId,
           providerThreadId: state.providerThreadId,
           cursorSeq: state.cursorSeq,
+          pendingEnvSwitchTurnId: null,
           now: completedAt,
         });
+        const parentForComplete =
+          readNonEmptyString(runInput.options?.parentThreadId) ??
+          (call.taskId !== "standalone"
+            ? (await deps.resolveTaskThreadContext(call.taskId))?.parentThreadId ?? null
+            : null);
+        if (parentForComplete) deps.onCallStateChanged?.(parentForComplete, call.taskId);
 
         writeHandoffLog("info", LOG_PREFIX, "Completed BB runtime call", {
           callId: call.callId,
@@ -1865,6 +2522,7 @@ export function createBbRuntimeAdapter(
         thread = t as ThreadResponse;
         queuedRows = q;
       } catch (getErr) {
+        throwIfEngineStopped(deps);
         const details = readHttpErrorDetails(getErr);
         if (details.httpStatus === 404) {
           return failWithBbFailure(
@@ -1877,7 +2535,7 @@ export function createBbRuntimeAdapter(
             getErr,
           );
         }
-        await sleepWithAbort(pollMs, abortSignal);
+        await waitNextPoll();
         continue;
       }
 
@@ -1891,6 +2549,9 @@ export function createBbRuntimeAdapter(
       }
 
       if (state.lastInterruptedReason === "manual-stop") {
+        if (call.taskId && call.taskId !== "standalone") {
+          deps.onManualChildStop?.(call.taskId);
+        }
         await confirmStopProtocol(deps, call, bbThreadId, state, "owner_stop");
       }
 
@@ -1916,10 +2577,12 @@ export function createBbRuntimeAdapter(
       const latestReqRejected =
         latestReqId != null && state.rejectedRequestIds.includes(latestReqId);
 
+      const isProvisioningFailure = thread.runtime.failure === "provisioning";
       const isFailureSignal =
         !state.activeTurnId &&
         liveOwnedQueue.length === 0 &&
-        (thread.status === "error" ||
+        (isProvisioningFailure ||
+          thread.status === "error" ||
           hasNewFailure ||
           latestReqRejected ||
           exhaustedOwnedQueue);
@@ -1929,6 +2592,24 @@ export function createBbRuntimeAdapter(
         await drainEvents();
         if (state.finalResultTurnId || state.activeTurnId) {
           continue;
+        }
+
+        if (isProvisioningFailure) {
+          writeHandoffLog("warn", LOG_PREFIX, "Child thread failed environment provisioning", {
+            callId: call.callId,
+            taskId: call.taskId,
+            bbThreadId,
+            status: thread.status,
+            displayStatus: thread.runtime.displayStatus,
+            runtimeFailure: thread.runtime.failure,
+          });
+          return failWithBbFailure({
+            op: "spawn",
+            providerCode: "environment_provisioning_failed",
+            message:
+              latestFailure?.message ??
+              `BB environment provisioning failed for child thread "${bbThreadId}"`,
+          });
         }
 
         if (exhaustedOwnedQueue) {
@@ -2043,19 +2724,11 @@ export function createBbRuntimeAdapter(
         retryGraceStartedAtMs = null;
       }
 
-      // Use `events.wait` if provided and idle/waiting, otherwise sleep `pollMs`
-      if (deps.sdk.threads.events.wait && !isAbortErrorLike(abortSignal)) {
-        await deps.sdk.threads.events
-          .wait({
-            threadId: bbThreadId,
-            afterSeq: String(state.cursorSeq),
-            type: "turn/completed",
-            waitMs: String(pollMs),
-          })
-          .catch(() => undefined);
-      } else {
-        await sleepWithAbort(pollMs, abortSignal);
-      }
+      // Use `events.wait` if provided and idle/waiting (accelerated by `experimental_thread.settled`), otherwise sleep `pollMs`
+      await waitNextPoll();
+    }
+    } finally {
+      unsubscribeSettled?.();
     }
   }
 
@@ -2089,6 +2762,7 @@ export function createBbRuntimeAdapter(
     });
 
     if (existingInFlight) {
+      getConsumedCompletedCalls(deps).add(existingInFlight.callId);
       writeHandoffLog("info", LOG_PREFIX, "Reattaching to existing in-flight BB runtime call", {
         callId: existingInFlight.callId,
         taskId: existingInFlight.taskId,
@@ -2138,6 +2812,7 @@ export function createBbRuntimeAdapter(
         rootRequestId: existingInFlight.rootRequestId,
         turnId: existingInFlight.turnId,
         providerThreadId: existingInFlight.providerThreadId,
+        pendingEnvSwitchContinuationTurnId: existingInFlight.pendingEnvSwitchTurnId,
       });
 
       if (existingInFlight.stopRequested || existingInFlight.state === "stop_pending" || isAbortErrorLike(abortSignal)) {
@@ -2173,11 +2848,45 @@ export function createBbRuntimeAdapter(
       });
     }
 
-    if (isAbortErrorLike(abortSignal)) {
+    throwIfEngineStopped(deps);
+
+    if (!prelimStageAttemptId.startsWith("standalone:")) {
+      const consumed = getConsumedCompletedCalls(deps);
+      const completedCalls = listCompletedCallsBySlot(deps.sqlite, {
+        stageAttemptId: prelimStageAttemptId,
+        workflowKind: prelimWorkflowKind,
+        logicalSlot: prelimLogicalSlot,
+      });
+      const recoveredCompleted = completedCalls.find(
+        (candidate) => candidate.resultText !== null && !consumed.has(candidate.callId),
+      );
+      if (recoveredCompleted) {
+        consumed.add(recoveredCompleted.callId);
+        writeHandoffLog("info", LOG_PREFIX, "Replaying recovered completed BB runtime call without respawning child thread", {
+          callId: recoveredCompleted.callId,
+          taskId: recoveredCompleted.taskId,
+          stageAttemptId: recoveredCompleted.stageAttemptId,
+          workflowKind: recoveredCompleted.workflowKind,
+          logicalSlot: recoveredCompleted.logicalSlot,
+          bbThreadId: recoveredCompleted.bbThreadId,
+          turnId: recoveredCompleted.turnId,
+        });
+        return {
+          outputText: recoveredCompleted.resultText ?? "",
+          sessionId: recoveredCompleted.bbThreadId ?? undefined,
+          usage: null,
+        };
+      }
+    }
+
+    if (isAbortErrorLike(abortSignal) || getActiveStageAbortController(prelimTaskId)?.signal.aborted) {
+      const effectiveSignal = isAbortErrorLike(abortSignal)
+        ? abortSignal
+        : getActiveStageAbortController(prelimTaskId)?.signal;
       throw new RuntimeExecutionError(
         "Stage aborted before BB dispatch",
-        abortSignal?.reason,
-        resolveAbortKind(abortSignal) === "owner_stop" ? "unknown" : "timeout",
+        effectiveSignal?.reason ?? new Error("owner_stop"),
+        effectiveSignal ? (resolveAbortKind(effectiveSignal) === "owner_stop" ? "unknown" : "timeout") : "unknown",
         { adapterCode: "bb_aborted_before_dispatch" },
       );
     }
@@ -2196,6 +2905,8 @@ export function createBbRuntimeAdapter(
       taskCtx: ctx.taskCtx,
       providerInfo: ctx.providerInfo,
       marker,
+      workflowKind: ctx.workflowKind,
+      directEditOnly: ctx.directEditOnly,
     });
 
     // 2. Determine whether `resume_if_available` can safely reuse an existing child thread
@@ -2226,8 +2937,8 @@ export function createBbRuntimeAdapter(
             : [];
 
           const isCleanIdle =
-            !thread.deletedAt &&
-            !thread.archivedAt &&
+            thread.deletedAt === null &&
+            thread.archivedAt === null &&
             thread.parentThreadId === ctx.taskCtx.parentThreadId &&
             thread.projectId === ctx.taskCtx.projectId &&
             thread.environmentId === ctx.taskCtx.environmentId &&
@@ -2268,11 +2979,42 @@ export function createBbRuntimeAdapter(
       }
     }
 
-    if (isAbortErrorLike(abortSignal)) {
+    const isTaskBridgeStoppedNow = (): boolean => {
+      if (ctx.taskId === "standalone") return false;
+      const stageAbort = getActiveStageAbortController(ctx.taskId);
+      if (stageAbort?.signal.aborted) return true;
+      try {
+        const bridgeRow = deps.sqlite
+          .prepare("SELECT state, stop_requested FROM aifh_thread_bridge_state WHERE parent_thread_id = ?")
+          .get(ctx.taskCtx.parentThreadId) as { state: string; stop_requested: number } | undefined;
+        if (
+          bridgeRow &&
+          (bridgeRow.stop_requested === 1 ||
+            bridgeRow.state === "stopping" ||
+            bridgeRow.state === "stopped" ||
+            bridgeRow.state === "off")
+        ) {
+          return true;
+        }
+        const intakeRow = deps.sqlite
+          .prepare("SELECT state, stop_requested FROM aifh_thread_intake WHERE task_id = ? ORDER BY updated_at DESC LIMIT 1")
+          .get(ctx.taskId) as { state: string; stop_requested: number } | undefined;
+        if (intakeRow && (intakeRow.stop_requested === 1 || intakeRow.state === "stopped")) {
+          return true;
+        }
+      } catch {
+        // Tables may not exist in standalone BbRuntimeAdapter unit tests.
+      }
+      return false;
+    };
+
+    if (isAbortErrorLike(abortSignal) || isTaskBridgeStoppedNow()) {
+      const activeAbort = getActiveStageAbortController(ctx.taskId);
+      const effectiveSignal = isAbortErrorLike(abortSignal) ? abortSignal : activeAbort?.signal;
       throw new RuntimeExecutionError(
         "Stage aborted before BB dispatch",
-        abortSignal?.reason,
-        resolveAbortKind(abortSignal) === "owner_stop" ? "unknown" : "timeout",
+        effectiveSignal?.reason ?? new Error("owner_stop"),
+        effectiveSignal ? (resolveAbortKind(effectiveSignal) === "owner_stop" ? "unknown" : "timeout") : "unknown",
         { adapterCode: "bb_aborted_before_dispatch" },
       );
     }
@@ -2294,6 +3036,8 @@ export function createBbRuntimeAdapter(
       cursorSeq: resumeMinSeq,
       now: new Date(nowFn()).toISOString(),
     });
+    getConsumedCompletedCalls(deps).add(call.callId);
+    deps.onCallStateChanged?.(ctx.taskCtx.parentThreadId, ctx.taskId);
 
     writeHandoffLog("info", LOG_PREFIX, "Starting BB runtime call", {
       callId: call.callId,
@@ -2336,6 +3080,7 @@ export function createBbRuntimeAdapter(
           });
         }
         bindCallThreadId(deps.sqlite, call.callId, bbThreadId, new Date(nowFn()).toISOString());
+        deps.onCallStateChanged?.(ctx.taskCtx.parentThreadId, ctx.taskId);
       } catch (sendErr) {
         const details = readHttpErrorDetails(sendErr);
         const failure: BbFailure = {
@@ -2483,6 +3228,7 @@ export function createBbRuntimeAdapter(
       const spawnedThreadId = spawned.id;
       bbThreadId = spawnedThreadId;
       bindCallThreadId(deps.sqlite, call.callId, spawnedThreadId, new Date(nowFn()).toISOString());
+      deps.onCallStateChanged?.(ctx.taskCtx.parentThreadId, ctx.taskId);
 
       // Verify spawned child matches parent/project/environment
       const envMismatch =

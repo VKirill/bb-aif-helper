@@ -27,7 +27,14 @@ export const snapshotSchema = z.object({
   versionsCheckedAt: z.string().optional(),
   cache: z.object({ source: z.enum(['live', 'memory', 'saved']), refreshing: z.boolean(), refreshError: z.boolean() }).optional(),
   root: z.string(), runtime: z.string(), configured: z.boolean(),
-  worktree: z.object({ hasUncommitted: z.boolean().nullable() }).default({ hasUncommitted: null }),
+  worktree: z.object({
+    hasUncommitted: z.boolean().nullable(),
+    hasTrackedUncommitted: z.boolean().nullable().optional(),
+    branch: z.string().nullable().optional(),
+    baseBranch: z.string().nullable().optional(),
+    aheadOfBase: z.number().int().nonnegative().nullable().optional(),
+    headSha: z.string().nullable().optional(),
+  }).default({ hasUncommitted: null }),
   profile: z.enum(['none', 'upstream', 'aifhub-classic', 'aifhub-openspec', 'aifhub-ultra', 'invalid']),
   selectionReset: z.boolean().optional(),
   threadState: z.string(),
@@ -49,7 +56,13 @@ export const snapshotSchema = z.object({
   })).optional(),
   preparationVisible: z.boolean().optional(),
   skills: z.array(z.string()), candidates: z.array(z.object({ path: z.string(), title: z.string(), kind: z.string(), closed: z.boolean().optional(),
-    progress: z.object({ completed: z.number().int().nonnegative(), total: z.number().int().nonnegative(), verified: z.boolean() }).optional() })),
+    progress: z.object({ completed: z.number().int().nonnegative(), total: z.number().int().nonnegative(), verified: z.boolean() }).optional(),
+    activeElsewhere: z.object({
+      threadId: z.string(),
+      title: z.string().nullable(),
+      kind: z.enum(['worker', 'handoff']),
+      workerCount: z.number().int().positive(),
+    }).optional() })),
   target: z.object({ path: z.string(), title: z.string(), id: z.string(), kind: z.enum(['fast', 'full', 'fix', 'ultra', 'classic', 'openspec', 'basic']),
     verification: z.object({ contentHash: z.string().length(64), verified: z.boolean() }).optional(),
     settings: z.object({ commitStrategy: z.enum(['incremental', 'incremental-at-end', 'single-commit']).nullable(),
@@ -61,6 +74,22 @@ export const snapshotSchema = z.object({
       result: z.lazy(() => gateResultSchema), freshness: z.enum(['unknown', 'unchanged', 'changed']),
       inputFingerprint: z.string().length(64).optional(), observedAt: z.string().optional() }).optional() })),
   actions: z.array(actionSchema), readiness: z.array(readinessStepSchema).default([]), diagnostics: z.array(z.string()),
+  maintenance: z.object({
+    unprocessedPatches: z.number().int().nonnegative(),
+    totalPatches: z.number().int().nonnegative(),
+    openRoadmapMilestones: z.number().int().nonnegative(),
+  }).optional(),
+  activeChildren: z.array(z.object({
+    id: z.string(),
+    title: z.string(),
+    status: z.string(),
+  })).optional(),
+  planActiveElsewhere: z.object({
+    threadId: z.string(),
+    title: z.string().nullable(),
+    kind: z.enum(['worker', 'handoff']),
+    workerCount: z.number().int().positive(),
+  }).nullable().optional(),
 });
 export type Snapshot = z.infer<typeof snapshotSchema>;
 export type Action = z.infer<typeof actionSchema>;
@@ -238,6 +267,7 @@ export const handoffFailedStageSchema = z.enum([
   'security-sidecar',
   'review-gate',
   'fast-fix',
+  'commit',
 ]);
 export type HandoffFailedStage = z.infer<typeof handoffFailedStageSchema>;
 
@@ -282,6 +312,20 @@ export const handoffBlockInfoSchema = z.object({
 });
 export type HandoffBlockInfo = z.infer<typeof handoffBlockInfoSchema>;
 
+export const mergeToBaseResultSchema = z.object({
+  ok: z.boolean(),
+  merged: z.boolean(),
+  pushed: z.boolean(),
+  alreadyUpToDate: z.boolean().optional(),
+  checkedOutBaseBranch: z.boolean().optional(),
+  sourceBranch: z.string(),
+  baseBranch: z.string(),
+  mergeCommitSha: z.string().nullable(),
+  pushError: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+export type MergeToBaseResult = z.infer<typeof mergeToBaseResultSchema>;
+
 export const handoffWorkerChipSchema = z.object({
   attemptId: z.string(),
   stage: z.string(),
@@ -290,6 +334,9 @@ export const handoffWorkerChipSchema = z.object({
   parentThreadId: z.string().nullable().optional(),
   state: z.enum(['reserved', 'sent', 'completed', 'failed', 'cancelled']),
   modelLabel: z.string().nullable(),
+  providerId: z.string().nullable().optional(),
+  modelId: z.string().nullable().optional(),
+  worktree: z.boolean().optional(),
   taskLabel: z.string().nullable(),
   round: z.number().int().nullable(),
   reason: z.string().nullable(),
@@ -321,6 +368,7 @@ export const handoffManualReviewInfoSchema = z.object({
 export type HandoffManualReviewInfo = z.infer<typeof handoffManualReviewInfoSchema>;
 
 export const handoffRecoveryFixViewSchema = z.object({
+  id: z.string().optional(),
   threadId: z.string(),
   fixKind: handoffRecoveryFixKindSchema,
   label: z.string(),
@@ -335,6 +383,25 @@ export const handoffGrillingStallKindSchema = z.enum([
 ]);
 export type HandoffGrillingStallKind = z.infer<typeof handoffGrillingStallKindSchema>;
 
+export const handoffCommitStatusSchema = z.enum([
+  'idle',
+  'pending',
+  'running',
+  'committed',
+  'no_changes',
+  'not_applicable',
+  'failed',
+]);
+export type HandoffCommitStatus = z.infer<typeof handoffCommitStatusSchema>;
+
+export const handoffCommitInfoSchema = z.object({
+  status: handoffCommitStatusSchema,
+  sha: z.string().nullable(),
+  error: z.string().nullable(),
+  defaultOnApprove: z.boolean(),
+});
+export type HandoffCommitInfo = z.infer<typeof handoffCommitInfoSchema>;
+
 export const handoffPermittedActionSchema = z.enum([
   'start_ai',
   'accept_existing_plan',
@@ -346,6 +413,8 @@ export const handoffPermittedActionSchema = z.enum([
   'approve_done',
   'request_changes',
   'retry_from_blocked',
+  'resume_paused',
+  'request_verify_rework',
 ]);
 export type HandoffPermittedAction = z.infer<typeof handoffPermittedActionSchema>;
 
@@ -363,6 +432,9 @@ export const handoffRunViewSchema = z.object({
   plannerMode: z.enum(['fast', 'full']),
   planPath: z.string(),
   branchName: z.string().nullable(),
+  baseBranch: z.string().nullable().optional(),
+  aheadOfBase: z.number().int().nonnegative().nullable().optional(),
+  startedAt: z.number().int().nullable().optional(),
   reworkRequested: z.boolean(),
   runPlanImprove: z.boolean(),
   runPostVerify: z.boolean(),
@@ -385,8 +457,52 @@ export const handoffRunViewSchema = z.object({
   recoveryFix: handoffRecoveryFixViewSchema.nullable(),
   activeWorkers: z.array(handoffWorkerChipSchema),
   completedSources: z.array(handoffWorkerChipSchema),
+  originThreadId: z.string().nullable().optional(),
+  paused: z.boolean().optional(),
+  verifyOnly: z.boolean().optional(),
+  planChecking: z.boolean().optional(),
+  grillingAwaitingReply: z.boolean().optional(),
+  commit: handoffCommitInfoSchema.nullable().optional(),
+  recentError: z.string().nullable().optional(),
 });
 export type HandoffRunView = z.infer<typeof handoffRunViewSchema>;
+
+export const handoffLinkedRunViewSchema = z.object({
+  originThreadId: z.string(),
+  handoffThreadId: z.string(),
+  taskId: z.string(),
+  planPath: z.string(),
+  planTitle: z.string(),
+  verifyOnly: z.boolean(),
+  status: handoffUiStatusSchema,
+  stopping: z.boolean(),
+  branchName: z.string().nullable(),
+  checklistProgress: z.object({
+    completed: z.number().int().nonnegative(),
+    total: z.number().int().nonnegative(),
+  }).nullable(),
+  reviewIterationCount: z.number().int().nonnegative(),
+  maxReviewIterations: z.number().int().positive(),
+  needsAttention: z.boolean(),
+  attentionReason: z.string().nullable(),
+  blockingCount: z.number().int().nonnegative(),
+  summary: z.string().nullable(),
+  importedAt: z.string().nullable(),
+  canImportSummary: z.boolean(),
+  updatedAt: z.string(),
+  paused: z.boolean().optional(),
+  commitStatus: handoffCommitStatusSchema.nullable().optional(),
+  modeError: z.string().nullable().optional(),
+});
+export type HandoffLinkedRunView = z.infer<typeof handoffLinkedRunViewSchema>;
+
+export const sidebarThreadStatusBadgeSchema = z.object({
+  kind: z.enum(['handoff', 'linked']),
+  tone: z.enum(['live', 'warning', 'accent', 'muted']),
+  label: z.string().min(1),
+  needsAttention: z.boolean(),
+});
+export type SidebarThreadStatusBadge = z.infer<typeof sidebarThreadStatusBadgeSchema>;
 
 /** Recursively strips keys whose value is `undefined` from plain objects so RPC outputs pass `normalizeRpcJsonResult`. */
 export function cleanRpcObject<T>(value: T): T {

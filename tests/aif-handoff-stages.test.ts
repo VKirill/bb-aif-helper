@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { stopOk, threadRuntime } from "./fixtures.ts";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
 import {
   createProject,
@@ -13,8 +14,13 @@ import {
   createTaskComment,
   findTaskById,
   handoffTaskExecution,
+  listTaskComments,
   setTaskFields,
+  updateTaskStatus,
 } from "../lib/handoff-core/data/index.ts";
+import { pollAndProcess } from "../lib/handoff-core/agent/coordinator.ts";
+import { computePermittedActionsForTask } from "../src/handoff/handoff-server-bridge.ts";
+import { handleAutoReviewGate } from "../lib/handoff-core/agent/autoReviewHandler.ts";
 import {
   computePendingPlanLayers,
   computePlanLayers,
@@ -31,6 +37,10 @@ import {
 import { runImplementer } from "../lib/handoff-core/agent/subagents/implementer.ts";
 import { runVerifier } from "../lib/handoff-core/agent/subagents/verifier.ts";
 import { runReviewer } from "../lib/handoff-core/agent/subagents/reviewer.ts";
+import {
+  createAutoReviewFindingId,
+  parseStructuredReviewComments,
+} from "../lib/handoff-core/agent/reviewContract.ts";
 import { isBranchIsolationError } from "../lib/handoff-core/agent/gitBranch.ts";
 import {
   classifyStageError,
@@ -39,7 +49,11 @@ import {
 import { bindProject, initHandoffCoreDb } from "../lib/handoff-core/seam/bindings.ts";
 import type { BbRuntimeSdk } from "../lib/handoff-core/seam/bb-runtime-adapter.ts";
 import type { ThreadEventRow } from "../lib/handoff-core/seam/call-journal.ts";
-import { configureHandoffEnv, resetHandoffEnv } from "../lib/handoff-core/seam/env-source.ts";
+import {
+  configureHandoffEnv,
+  handoffEnvSource,
+  resetHandoffEnv,
+} from "../lib/handoff-core/seam/env-source.ts";
 import { setHandoffHostClient } from "../lib/handoff-core/seam/host-client.ts";
 import { hwaHandlers } from "../lib/handoff-core/seam/host-handlers.ts";
 import { setHandoffLogSink } from "../lib/handoff-core/seam/log-sink.ts";
@@ -295,11 +309,11 @@ function setupStageEnv(
     projects: {
       commands: async () => ({
         commands: [
-          { name: "aif-implement", argumentHint: null, description: null, origin: "project", source: "skill" },
-          { name: "aif-verify", argumentHint: null, description: null, origin: "project", source: "skill" },
-          { name: "aif-fix", argumentHint: null, description: null, origin: "project", source: "skill" },
-          { name: "aif-review", argumentHint: null, description: null, origin: "project", source: "skill" },
-          { name: "aif-security-checklist", argumentHint: null, description: null, origin: "project", source: "skill" },
+          { name: "aif-implement", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
+          { name: "aif-verify", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
+          { name: "aif-fix", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
+          { name: "aif-review", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
+          { name: "aif-security-checklist", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
         ],
       }),
     },
@@ -331,7 +345,7 @@ function setupStageEnv(
           environmentId: args.environment?.type === "reuse" ? args.environment.environmentId : null,
           providerId: args.providerId,
           status: "idle",
-          runtime: { displayStatus: "idle" },
+          runtime: threadRuntime("idle"),
         });
       },
       send: async (args) => {
@@ -362,11 +376,11 @@ function setupStageEnv(
           environmentId: "env_stages",
           providerId: "claude-code",
           status: "idle",
-          runtime: { displayStatus: "idle" },
+          runtime: threadRuntime("idle"),
         }),
       list: async () => [],
       output: async () => ({ output: null }),
-      stop: async () => ({ ok: true as const }),
+      stop: async () => stopOk(),
       events: {
         list: async ({ threadId, afterSeq }) => {
           const after = Number(afterSeq ?? "0");
@@ -479,6 +493,38 @@ test("planChecker helpers normalize fences and convert plain bullets locally", (
   assert.equal(isPlanAlreadyChecklist("## Plan\n- [ ] A\n- [x] B"), true);
   assert.equal(isPlanAlreadyChecklist("- [ ] A\n- Plain bullet"), false);
   assert.equal(isPlanAlreadyChecklist("## Just a heading"), false);
+
+  // Structured AI Factory plan: Settings, Requirements Reconciliation, indented task sub-bullets,
+  // and Commit Plan must NOT be treated as convertible task bullets.
+  const structuredPlan = [
+    "# Implementation Plan: Demo",
+    "",
+    "## Settings",
+    "- Testing: yes",
+    "- Commit strategy: incremental",
+    "- Development methodology: implementation-first",
+    "",
+    "## Tasks",
+    "### Phase 1",
+    "- [ ] Task 1: Implement core",
+    "  - detail bullet one",
+    "  - detail bullet two",
+    "- [ ] Task 2: Add tests",
+    "",
+    "## Commit Plan",
+    "- **Commit 1** (after tasks 1-2): `feat: demo`",
+  ].join("\n");
+  assert.equal(countConvertibleBullets(structuredPlan), 0);
+  assert.equal(isPlanAlreadyChecklist(structuredPlan), true);
+  assert.equal(convertBulletsToCheckboxes(structuredPlan), structuredPlan);
+
+  // Structured AI Factory plan with top-level plain bullets in ## Tasks: only top-level task
+  // bullets inside ## Tasks are converted; Settings, sub-bullets, and Commit Plan stay untouched.
+  const structuredPlainTasks = structuredPlan.replace("- [ ] Task 1:", "- Task 1:");
+  assert.equal(countConvertibleBullets(structuredPlainTasks), 1);
+  assert.equal(isPlanAlreadyChecklist(structuredPlainTasks), false);
+  const convertedStructured = convertBulletsToCheckboxes(structuredPlainTasks);
+  assert.equal(convertedStructured, structuredPlan);
 });
 
 test("runPlanChecker normalizes mixed bullets locally without LLM and handles LLM fallback/fenced plans", async (t) => {
@@ -1054,6 +1100,15 @@ test("runReviewer preserves existing Verification history and formats structured
       type: "ok",
       text: "## Blocking Findings\n- none\n\n## Advisories\n- none\n\n## Previous Findings\n- none",
     },
+    // Task 1b: rework iteration 2 responses
+    {
+      type: "ok",
+      text: "## Blocking Findings\n- none\n\n## Advisories\n- none\n\n## Previous Findings\n- none",
+    },
+    {
+      type: "ok",
+      text: "## Blocking Findings\n- none\n\n## Advisories\n- none\n\n## Previous Findings\n- none",
+    },
     // Task 2: unstructured fallback
     { type: "ok", text: "Review OK" },
     { type: "ok", text: "Security OK" },
@@ -1087,6 +1142,33 @@ test("runReviewer preserves existing Verification history and formats structured
   assert.ok(updatedStructured?.reviewComments?.includes("## Verification"));
   assert.ok(updatedStructured?.reviewComments?.includes("Verification passed with advisory"));
   assert.ok(updatedStructured?.reviewComments?.includes(verificationHistory));
+  const parsedStructured = parseStructuredReviewComments(updatedStructured?.reviewComments ?? null);
+  assert.ok(parsedStructured, "runReviewer structured output with Verification tail must parse cleanly");
+  assert.equal(parsedStructured.strategy, "closure_first");
+  assert.equal(parsedStructured.blockingFindings.length, 0);
+  assert.equal(parsedStructured.advisories.length, 1);
+
+  // Rework iteration (iteration 2) passes Previous Findings IDs and closure-first rework guidance
+  const prevId = createAutoReviewFindingId("code_review", "Fix null dereference");
+  const reworkTask = await createTask({
+    projectId: project.id,
+    title: "Rework Reviewer",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(reworkTask);
+  setTaskFields(reworkTask.id, {
+    implementationLog: "Fixed null dereference",
+    reviewIterationCount: 1,
+    autoReviewState: {
+      strategy: "closure_first",
+      iteration: 1,
+      findings: [{ id: prevId, source: "code_review", text: "Fix null dereference" }],
+    },
+  });
+  await runReviewer(reworkTask.id, projectRoot);
+  assert.ok(spawnedCalls[2]!.promptText.includes(`[${prevId}] Fix null dereference`));
+  assert.ok(spawnedCalls[2]!.promptText.includes("Closure-first rework check (iteration 2)"));
 
   // Unstructured sidecars fall back to legacy headings while still running both sidecars
   const legacyTask = await createTask({
@@ -1111,4 +1193,370 @@ test("runReviewer preserves existing Verification history and formats structured
   const updatedLegacy = findTaskById(legacyTask.id);
   assert.ok(updatedLegacy?.reviewComments?.includes("## Code Review\n\nReview OK"));
   assert.ok(updatedLegacy?.reviewComments?.includes("## Security Audit\n\nSecurity OK"));
+});
+
+test("coordinator preserves autoReviewState across implementing -> review rework and converges via structured closure_first gate", async (t) => {
+  assert.equal(handoffEnvSource().AGENT_AUTO_REVIEW_STRATEGY, "closure_first");
+
+  const prevBlocker = {
+    id: createAutoReviewFindingId("code_review", "Fix strict CSV raw check"),
+    source: "code_review" as const,
+    text: "Fix strict CSV raw check",
+  };
+
+  const { project, spawnedCalls } = setupStageEnv(t, [
+    // 1. implementer rework completes
+    { type: "ok", text: "Fixed strict CSV raw check and added regression tests." },
+    // 2. code reviewer marks previous blocker resolved and reports no new blockers
+    {
+      type: "ok",
+      text: [
+        "## Blocking Findings",
+        "- none",
+        "",
+        "## Advisories",
+        "- none",
+        "",
+        "## Previous Findings",
+        `- [${prevBlocker.id}] resolved | Verified raw category and tags before trim`,
+      ].join("\n"),
+    },
+    // 3. security auditor reports no findings
+    {
+      type: "ok",
+      text: [
+        "## Blocking Findings",
+        "- none",
+        "",
+        "## Advisories",
+        "- none",
+        "",
+        "## Previous Findings",
+        "- none",
+      ].join("\n"),
+    },
+  ]);
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Rework Preserves AutoReviewState",
+    description: "Desc",
+    autoMode: true,
+    skipReview: false,
+    useSubagents: false,
+    runPostVerify: false,
+  });
+  assert.ok(task);
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "implementing", {
+    plan: "# Plan\n- [x] Fix strict CSV raw check",
+    reworkRequested: true,
+    reviewIterationCount: 1,
+    maxReviewIterations: 3,
+    autoReviewState: {
+      strategy: "closure_first",
+      iteration: 1,
+      findings: [prevBlocker],
+    },
+  });
+
+  await pollAndProcess();
+  const afterPoll = findTaskById(task.id);
+  assert.ok(afterPoll);
+  assert.equal(afterPoll.status, "done");
+  assert.equal(afterPoll.autoReviewState, null);
+  assert.equal(spawnedCalls.length, 3, "implementer + reviewer + security only (0 fallback review-gate)");
+  assert.ok(
+    spawnedCalls[1]!.promptText.includes(`[${prevBlocker.id}] ${prevBlocker.text}`),
+    "reviewer must receive persisted Previous Findings ID after implementer finishes",
+  );
+  assert.ok(
+    spawnedCalls[1]!.promptText.includes("Closure-first rework check (iteration 2)"),
+    "reviewer must receive closure-first rework instruction on iteration 2",
+  );
+  const comments = listTaskComments(task.id);
+  assert.ok(comments.some((c) => c.message.includes("Parser mode: structured")));
+  assert.ok(comments.some((c) => c.message.includes("Outcome: success")));
+});
+
+test("runReviewer and handleAutoReviewGate honor per-task runSecurityAudit=false and reviewStrategy=full_re_review overrides", async (t) => {
+  const prevId = createAutoReviewFindingId("code_review", "Fix edge case A");
+  const { project, projectRoot, spawnedCalls } = setupStageEnv(t, [
+    // Task 1: runSecurityAudit=false -> only code review sidecar spawns
+    {
+      type: "ok",
+      text: [
+        "## Blocking Findings",
+        "- none",
+        "",
+        "## Advisories",
+        "- none",
+        "",
+        "## Previous Findings",
+        "- none",
+      ].join("\n"),
+    },
+    // Task 2: reviewStrategy=full_re_review override -> new blocker after resolving old one still triggers rework_requested
+    {
+      type: "ok",
+      text: [
+        "## Blocking Findings",
+        "- New blocker discovered on full re-review",
+        "",
+        "## Advisories",
+        "- none",
+        "",
+        "## Previous Findings",
+        `- [${prevId}] resolved | Fixed edge case A`,
+      ].join("\n"),
+    },
+  ]);
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+
+  // 1. Security audit disabled -> only 1 sidecar call, structured gate still passes cleanly
+  const noSecTask = await createTask({
+    projectId: project.id,
+    title: "Review Without Security Audit",
+    description: "Desc",
+    autoMode: true,
+    skipReview: false,
+    useSubagents: false,
+  });
+  assert.ok(noSecTask);
+  setHandoffRuntimeSettingsResolver({
+    resolveReviewSettings: () => ({ reviewStrategy: "closure_first", runSecurityAudit: false }),
+  });
+
+  await runReviewer(noSecTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 1, "security audit sidecar must be skipped when runSecurityAudit=false");
+  assert.ok(spawnedCalls[0]!.promptText.startsWith("/aif-review"));
+  const noSecAfter = findTaskById(noSecTask.id);
+  const parsedNoSec = parseStructuredReviewComments(noSecAfter?.reviewComments ?? null);
+  assert.ok(parsedNoSec);
+  assert.equal(parsedNoSec.strategy, "closure_first");
+  assert.equal(parsedNoSec.blockingFindings.length, 0);
+  const noSecGate = await handleAutoReviewGate({ taskId: noSecTask.id, projectRoot });
+  assert.ok(noSecGate);
+  assert.equal(noSecGate.status, "accepted");
+  assert.equal(noSecGate.metrics.parserMode, "structured");
+
+  // 2. Per-task reviewStrategy='full_re_review' overrides default closure_first
+  const fullReviewTask = await createTask({
+    projectId: project.id,
+    title: "Full Re-Review Override",
+    description: "Desc",
+    autoMode: true,
+    skipReview: false,
+    useSubagents: false,
+  });
+  assert.ok(fullReviewTask);
+  setTaskFields(fullReviewTask.id, {
+    reviewIterationCount: 1,
+    maxReviewIterations: 3,
+    autoReviewState: {
+      strategy: "full_re_review",
+      iteration: 1,
+      findings: [{ id: prevId, source: "code_review", text: "Fix edge case A" }],
+    },
+  });
+  setHandoffRuntimeSettingsResolver({
+    resolveReviewSettings: () => ({ reviewStrategy: "full_re_review", runSecurityAudit: false }),
+  });
+
+  await runReviewer(fullReviewTask.id, projectRoot);
+  assert.equal(spawnedCalls.length, 2);
+  assert.ok(spawnedCalls[1]!.promptText.includes("Auto-review strategy: full_re_review"));
+  assert.equal(
+    spawnedCalls[1]!.promptText.includes("Closure-first rework check"),
+    false,
+    "full_re_review must not inject closure_first rework note",
+  );
+  const fullReviewGate = await handleAutoReviewGate({ taskId: fullReviewTask.id, projectRoot });
+  assert.ok(fullReviewGate);
+  assert.equal(fullReviewGate.status, "rework_requested");
+  assert.equal(fullReviewGate.metrics.strategy, "full_re_review");
+  assert.equal(fullReviewGate.metrics.parserMode, "structured");
+});
+
+test("search_then_close runs full_re_review on rounds 1..N-1 and switches to closure_first on final round N", async (t) => {
+  const prev1 = createAutoReviewFindingId("code_review", "Bug from round 1");
+  const prev2 = createAutoReviewFindingId("code_review", "Bug from round 2");
+  const { project, projectRoot, spawnedCalls } = setupStageEnv(t, [
+    // Round 2 of 3 (2 < 3 -> full_re_review): old bug resolved, new bug discovered -> triggers rework_requested
+    {
+      type: "ok",
+      text: [
+        "## Blocking Findings",
+        "- Bug from round 2",
+        "",
+        "## Advisories",
+        "- none",
+        "",
+        "## Previous Findings",
+        `- [${prev1}] resolved | Fixed round 1 bug`,
+      ].join("\n"),
+    },
+    // Round 3 of 3 (3 >= 3 -> closure_first): round 2 bug resolved, no new blockers -> accepted -> done
+    {
+      type: "ok",
+      text: [
+        "## Blocking Findings",
+        "- none",
+        "",
+        "## Advisories",
+        "- Minor edge-case hardening",
+        "",
+        "## Previous Findings",
+        `- [${prev2}] resolved | Fixed round 2 bug`,
+      ].join("\n"),
+    },
+  ]);
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+
+  setHandoffRuntimeSettingsResolver({
+    resolveReviewSettings: () => ({ reviewStrategy: "search_then_close", runSecurityAudit: false }),
+  });
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Search Then Close Task",
+    description: "Desc",
+    autoMode: true,
+    skipReview: false,
+    useSubagents: false,
+  });
+  assert.ok(task);
+
+  // Round 2 of 3: full_re_review active
+  setTaskFields(task.id, {
+    reviewIterationCount: 1,
+    maxReviewIterations: 3,
+    autoReviewState: {
+      strategy: "full_re_review",
+      iteration: 1,
+      findings: [{ id: prev1, source: "code_review", text: "Bug from round 1" }],
+    },
+  });
+  await runReviewer(task.id, projectRoot);
+  assert.ok(spawnedCalls[0]!.promptText.includes("Auto-review strategy: full_re_review"));
+  const round2Gate = await handleAutoReviewGate({ taskId: task.id, projectRoot });
+  assert.ok(round2Gate);
+  assert.equal(round2Gate.status, "rework_requested");
+  assert.equal(round2Gate.metrics.strategy, "full_re_review");
+  assert.equal(round2Gate.metrics.parserMode, "structured");
+
+  // Round 3 of 3: automatically switches to closure_first
+  setTaskFields(task.id, {
+    reviewIterationCount: 2,
+    maxReviewIterations: 3,
+    autoReviewState: round2Gate.autoReviewState,
+  });
+  await runReviewer(task.id, projectRoot);
+  assert.ok(spawnedCalls[1]!.promptText.includes("Auto-review strategy: closure_first"));
+  assert.ok(spawnedCalls[1]!.promptText.includes("Closure-first rework check (iteration 3)"));
+  const round3Gate = await handleAutoReviewGate({ taskId: task.id, projectRoot });
+  assert.ok(round3Gate);
+  assert.equal(round3Gate.status, "accepted");
+  assert.equal(round3Gate.metrics.strategy, "closure_first");
+  assert.equal(round3Gate.metrics.parserMode, "structured");
+});
+
+test("coordinator rework_requested with auto-queue commit gate disabled keeps autoQueueCommitStatus null through done", async (t) => {
+  const findingId = createAutoReviewFindingId("code_review", "Fix missing validation in handler.ts");
+  const { project } = setupStageEnv(
+    t,
+    [
+      // 1. Round 1 code review finds a blocking bug -> rework_requested
+      {
+        type: "ok",
+        text: [
+          "## Blocking Findings",
+          "- Fix missing validation in handler.ts",
+          "",
+          "## Advisories",
+          "- none",
+          "",
+          "## Previous Findings",
+          "- none",
+        ].join("\n"),
+      },
+      // 2. Round 2 implementer rework
+      {
+        type: "ok",
+        text: "Fixed validation in handler.ts",
+      },
+      // 3. Round 2 code review resolves finding -> accepted -> done
+      {
+        type: "ok",
+        text: [
+          "## Blocking Findings",
+          "- none",
+          "",
+          "## Advisories",
+          "- none",
+          "",
+          "## Previous Findings",
+          `- [${findingId}] resolved | Verified validation fix`,
+        ].join("\n"),
+      },
+    ],
+  );
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+  setHandoffRuntimeSettingsResolver({
+    resolveReviewSettings: () => ({ reviewStrategy: "closure_first", runSecurityAudit: false }),
+  });
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Rework must not leave stale pending commit",
+    description: "Verify coordinator rework_requested -> done commit status",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: false,
+    maxReviewIterations: 3,
+  });
+  assert.ok(task);
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "review", {
+    plan: "# Plan\n- [x] Implement handler",
+  });
+
+  // First poll: review finds blocker -> rework_requested -> implementing (and auto-runs round 2 -> done or stops at implementing)
+  await pollAndProcess();
+  let current = findTaskById(task.id)!;
+  if (current.status === "implementing") {
+    assert.equal(current.autoQueueCommitStatus, null, "rework_requested must not set pending when commit gate is disabled");
+    await pollAndProcess();
+    current = findTaskById(task.id)!;
+  }
+  assert.equal(current.status, "done");
+  assert.equal(current.autoQueueCommitStatus, null, "done task after rework must not carry stale pending commit status");
+  const actions = computePermittedActionsForTask(current);
+  assert.ok(actions.includes("approve_done"), `expected approve_done in ${actions.join(",")}`);
+  assert.ok(actions.includes("request_changes"));
 });

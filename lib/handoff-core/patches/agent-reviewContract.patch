@@ -1,0 +1,40 @@
+--- a/packages/agent/src/reviewContract.ts
++++ lib/handoff-core/agent/reviewContract.ts
+@@ -32,13 +32,26 @@
+   previousFindings: AutoReviewPreviousFinding[];
+ }
+ 
+-function collectSections(text: string): Map<string, string[]> {
++const STRUCTURED_REVIEW_TRAILING_HEADERS = new Set([
++  "Raw Code Review",
++  "Raw Security Audit",
++  "Verification",
++]);
++
++function collectSections(
++  text: string,
++  stopAtHeaders?: ReadonlySet<string>,
++): Map<string, string[]> {
+   const sections = new Map<string, string[]>();
+   let current: string | null = null;
+ 
+   for (const line of text.split(/\r?\n/)) {
+     if (line.startsWith("## ")) {
+-      current = line.slice(3).trim();
++      const heading = line.slice(3).trim();
++      if (stopAtHeaders?.has(heading)) {
++        break;
++      }
++      current = heading;
+       if (!sections.has(current)) {
+         sections.set(current, []);
+       }
+@@ -226,7 +239,7 @@
+   const normalizedComments = reviewComments?.trim();
+   if (!normalizedComments) return null;
+ 
+-  const sections = collectSections(normalizedComments);
++  const sections = collectSections(normalizedComments, STRUCTURED_REVIEW_TRAILING_HEADERS);
+   const metadataLines = normalizeListSection(sections.get("Auto Review Metadata"));
+   const blockingItems = normalizeListSection(sections.get("Blocking Findings"));
+   const advisoryItems = normalizeListSection(sections.get("Advisories"));

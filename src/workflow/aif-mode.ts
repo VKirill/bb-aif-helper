@@ -143,6 +143,12 @@ export function aifModeInstructions(): string {
   ].join('\n');
 }
 
+export function nextWorkflowModeCycle(current: WorkflowMode, options?: { canHandoff?: boolean }): WorkflowMode {
+  if (current === 'off') return 'aif';
+  if (current === 'aif') return options?.canHandoff === false ? 'off' : 'handoff';
+  return 'off';
+}
+
 export function shouldContribute(input: { enabled: boolean; modeOn: boolean; parentThreadId: string | null }): boolean {
   return input.enabled && input.modeOn && input.parentThreadId === null;
 }

@@ -10,6 +10,7 @@ import { savePlanDocument, markPlanVerified } from './plans/plan-document.ts';
 import { WATCH_IGNORED, relevantChange } from './project/live-updates.ts';
 import { createWorktree, removeWorktree } from './workspace/worktree.ts';
 import { bringBack, headCommit, readBrief } from './workspace/parallel-git.ts';
+import { inspectMergeTargets, mergeBranchToBase } from './workspace/git-merge.ts';
 import { hwaHandlers } from '../lib/handoff-core/seam/host-handlers.ts';
 
 type Subscription = { dispose(): Promise<void> };
@@ -73,15 +74,19 @@ export default experimental_defineHostEntry({
   experimental_signals: hostSignals,
   handlers: {
     collect: async (input, context) => {
-      // The agent reads the delegation blocks straight from skill-context; keep them current after a plugin update.
-      await readDelegation(input.root).catch(() => undefined);
+      // Keep status collection strictly read-only so it never mutates SKILL.md during active Handoff runs.
+      await readDelegation(input.root, { readOnly: true }).catch(() => undefined);
       return collectSnapshot(input, context.signal);
     },
     probeWorkspace: (input, context) => probeWorkspace(input.root, context.signal),
     delegation: input => readDelegation(input.root, { readOnly: input.readOnly }),
     setDelegation: input => writeDelegation(input.root, input.choice, input.role),
     readAifConfig: input => readAifProjectConfigHost(input.root),
-    writeAifConfig: input => writeAifProjectConfigHost(input.root, input.patch),
+    writeAifConfig: input =>
+      writeAifProjectConfigHost(input.root, input.patch, {
+        onlyIfUntouchedDefault: input.onlyIfUntouchedDefault,
+        expectedRawSha256: input.expectedRawSha256,
+      }),
     savePlan: async (input, context) => {
       const result = await savePlanDocument(input);
       await addSeparateWatches(input.root, context);
@@ -93,6 +98,8 @@ export default experimental_defineHostEntry({
     removeWorktree: input => removeWorktree(input),
     headCommit: input => headCommit(input),
     bringBack: input => bringBack(input),
+    inspectMergeTargets: input => inspectMergeTargets(input),
+    mergeToBase: input => mergeBranchToBase(input),
     readBrief: input => readBrief(input),
     watch: async (input, context) => {
       const root = input.root;

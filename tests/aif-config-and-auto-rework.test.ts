@@ -6,10 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import { threadRuntime } from './fixtures.ts';
 import plugin from '../src/server.ts';
 import {
   applyAifConfigYamlPatch,
   DEFAULT_AIF_PROJECT_CONFIG,
+  isUntouchedDefaultAifConfigYaml,
   parseAifProjectConfig,
 } from '../src/project/aif-config.ts';
 import { readAifProjectConfigHost, writeAifProjectConfigHost } from '../src/project/host-aif-config.ts';
@@ -27,6 +29,7 @@ import {
   claimManualReviewAutoRework,
   clearManualReviewAutoReworkSchedule,
   listDueManualReviewAutoReworks,
+  listManualReviewWaitingTasks,
   syncManualReviewAutoReworkTimer,
 } from '../src/handoff/handoff-server-bridge.ts';
 
@@ -112,6 +115,14 @@ test('parseAifProjectConfig and applyAifConfigYamlPatch preserve comments and un
   assert.equal(reparsed.config.git.base_branch, 'main');
 });
 
+test('isUntouchedDefaultAifConfigYaml rejects invalid raw values that normalize to defaults', () => {
+  assert.equal(isUntouchedDefaultAifConfigYaml(''), true);
+  assert.equal(isUntouchedDefaultAifConfigYaml('git:\n  base_branch: main\n'), true);
+  assert.equal(isUntouchedDefaultAifConfigYaml('git:\n  base_branch: bad..branch\n'), false);
+  assert.equal(isUntouchedDefaultAifConfigYaml('git:\n  base_branch: develop\n'), false);
+  assert.equal(isUntouchedDefaultAifConfigYaml('workflow:\n  verify_mode: bogus\n'), false);
+});
+
 test('settings resolve valid YAML aliases and report invalid or excessive aliases', () => {
   const valid = 'mode: &mode ultra\nworkflow:\n  plan_mode: *mode\n';
   const parsed = parseAifProjectConfig(valid);
@@ -178,6 +189,37 @@ test('readAifProjectConfigHost and writeAifProjectConfigHost detect git tracking
   }
 });
 
+test('writeAifProjectConfigHost with onlyIfUntouchedDefault refuses to overwrite external edit made after readAifProjectConfigHost', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'aif-config-toctou-'));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: tmp });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmp });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmp });
+    mkdirSync(path.join(tmp, '.ai-factory'), { recursive: true });
+    writeFileSync(path.join(tmp, '.ai-factory/config.yaml'), 'git:\n  base_branch: main\n', 'utf8');
+
+    const firstRead = await readAifProjectConfigHost(tmp);
+    assert.equal(firstRead.exists, true);
+    assert.equal(firstRead.trackedInGit, false);
+    assert.equal(firstRead.untouchedDefault, true);
+    assert.ok(firstRead.rawSha256);
+
+    // External user edit between read and auto-write
+    writeFileSync(path.join(tmp, '.ai-factory/config.yaml'), 'git:\n  base_branch: release\n', 'utf8');
+
+    const autoWrite = await writeAifProjectConfigHost(
+      tmp,
+      { git: { base_branch: 'develop' } },
+      { onlyIfUntouchedDefault: true, expectedRawSha256: firstRead.rawSha256 },
+    );
+    assert.equal(autoWrite.skippedProtected, true);
+    assert.equal(autoWrite.config.git.base_branch, 'release');
+    assert.match(readFileSync(path.join(tmp, '.ai-factory/config.yaml'), 'utf8'), /base_branch:\s*release/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('concurrent writeAifProjectConfigHost calls on the same physical file preserve all patched fields', async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'aif-config-concurrent-'));
   const repoDir = path.join(tmp, 'workspace');
@@ -220,14 +262,14 @@ test('concurrent setAifProjectConfig RPC calls from different threads sharing a 
       projectId: 'proj_cfg',
       environmentId: 'env_cfg',
       status: 'idle',
-      runtime: { displayStatus: 'idle' },
+      runtime: threadRuntime('idle'),
     });
     const threadB = makeThreadResponse({
       id: 'thr_cfg_b',
       projectId: 'proj_cfg',
       environmentId: 'env_cfg',
       status: 'idle',
-      runtime: { displayStatus: 'idle' },
+      runtime: threadRuntime('idle'),
     });
 
     let inFlightWrites = 0;
@@ -440,6 +482,41 @@ test('manual review auto-rework timer stays off by default, arms when enabled, r
 
     clearManualReviewAutoReworkSchedule(db, 'task_2');
     assert.equal(DEFAULT_AIF_PROJECT_CONFIG.workflow.verify_mode, 'normal');
+
+    // Verify background scanner listManualReviewWaitingTasks returns only active unpaused manual-review tasks
+    db.exec(`
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        manual_review_required INTEGER NOT NULL DEFAULT 0,
+        paused INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    db.prepare('INSERT INTO tasks (id, status, manual_review_required, paused, updated_at) VALUES (?, ?, ?, ?, ?)').run(
+      'task_wait_1',
+      'review',
+      1,
+      0,
+      '2026-12-10T01:00:00.000Z',
+    );
+    db.prepare('INSERT INTO tasks (id, status, manual_review_required, paused, updated_at) VALUES (?, ?, ?, ?, ?)').run(
+      'task_paused',
+      'review',
+      1,
+      1,
+      '2026-12-10T01:01:00.000Z',
+    );
+    db.prepare('INSERT INTO tasks (id, status, manual_review_required, paused, updated_at) VALUES (?, ?, ?, ?, ?)').run(
+      'task_other',
+      'implementing',
+      0,
+      0,
+      '2026-12-10T01:02:00.000Z',
+    );
+    assert.deepEqual(listManualReviewWaitingTasks(db), [
+      { taskId: 'task_wait_1', updatedAt: '2026-12-10T01:00:00.000Z' },
+    ]);
   } finally {
     db.close();
   }
