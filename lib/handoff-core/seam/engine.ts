@@ -773,7 +773,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             }
             call = freshAfterStop;
             if (!stopConfirmed) {
-              if (holdTaskBarrier(call.taskId, call.stageAttemptId)) {
+              if (!call.taskId || call.taskId === "standalone" || holdTaskBarrier(call.taskId, call.stageAttemptId)) {
                 summary.heldBarriers += 1;
               }
               continue;
@@ -849,8 +849,9 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                   waitMs: envSwitchWaitMs,
                 },
               );
-              holdTaskBarrier(call.taskId, call.stageAttemptId);
-              summary.heldBarriers += 1;
+              if (!call.taskId || call.taskId === "standalone" || holdTaskBarrier(call.taskId, call.stageAttemptId)) {
+                summary.heldBarriers += 1;
+              }
               continue;
             }
             writeHandoffLog(
