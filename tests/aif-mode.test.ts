@@ -1163,3 +1163,115 @@ test('handoff mention provider resolves draft context accurately for direct, sil
     await h.harness.lifecycle.dispose();
   }
 });
+
+test('manual AI Factory starter arms one-shot Turn 1 instructions via setAifStarter + message.dispatch + agents.configure without composer pills, clears on thread.idle, yields to explicit /aif commands, and keeps legacy pill resolve compatible', async () => {
+  const { makeMessageDispatchHookContext } = await import('@get-bb/plugin-sdk/testing');
+  const { default: bundledGrillingText } = await import('../lib/grilling-text.json', { with: { type: 'json' } });
+  const h = await setup();
+  try {
+    const rpc = h.harness.behavior.callRpc.bind(h.harness.behavior);
+    const mention = h.harness.inspection.registrations.mentionProviders.find(p => p.id === 'aif-mode')!;
+    const hook = h.harness.inspection.registrations.hooks['message.dispatch']!;
+    const provider = h.harness.inspection.registrations.agentConfigurationProvider!;
+
+    // 1) @ search never lists internal starter IDs, while legacy start/* mention IDs remain backward-compatible.
+    for (const q of ['', 'aif', 'start', 'explore', 'plan', 'прожарка']) {
+      const rows = await Promise.resolve(mention.search(mentionSearchContext({ query: q, projectId: 'proj_test', threadId: 'thr_test' })));
+      assert.equal(rows.some(r => r.id.startsWith('start/')), false, `starter IDs must not appear in @ search for "${q}"`);
+    }
+    const legacyGrillDollar = await Promise.resolve(mention.resolve('start/explore+grilling:dollar'));
+    assert.match(legacyGrillDollar.context, /\$aif-explore --grilling\b/);
+    assert.ok(legacyGrillDollar.context.includes(bundledGrillingText.trim()));
+    assert.throws(() => mention.resolve('start/invalid'), /Неизвестное упоминание AI Factory/);
+
+    // 2) Pill-free server-armed starter: setAifStarter -> Turn 1 pending dispatch -> agents.configure injects Turn 1 directive -> thread.idle clears it for Turn 2+ and consumes one-shot state.
+    await rpc('setAifMode', { projectId: 'proj_test', on: true });
+    const armed = await rpc('setAifStarter', { projectId: 'proj_test', mode: 'explore', grilling: true });
+    assert.deepEqual(armed, { mode: 'explore', grilling: true });
+
+    const turn1Decision = await hook(makeMessageDispatchHookContext({
+      thread: { id: 'thr_starter_1', sectionId: null, status: 'pending', providerId: 'codex' },
+      project: { id: 'proj_test' },
+      requestedExecution: { providerId: 'codex', model: 'gpt-6.3-astra', reasoningLevel: null, serviceTier: null, permissionMode: null },
+      initiator: 'user',
+      input: {
+        text: 'ускорить загрузку без пилюли',
+        blocks: [{ type: 'text', text: 'ускорить загрузку без пилюли', mentions: [] }],
+      },
+    }));
+    assert.equal(turn1Decision.action, 'proceed');
+
+    const turn1Cfg = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_test' },
+      provider: { id: 'codex' },
+      thread: { id: 'thr_starter_1', parentThreadId: null },
+    }));
+    assert.match(turn1Cfg.instructions ?? '', /## AI Factory mode/);
+    assert.match(turn1Cfg.instructions ?? '', /## First-Message Starter \(Turn 1 ONLY\)/);
+    assert.match(turn1Cfg.instructions ?? '', /\$aif-explore --grilling\b/);
+    assert.ok((turn1Cfg.instructions ?? '').includes(bundledGrillingText.trim()), 'real lib/grilling-text.json must be embedded on Turn 1');
+
+    // Settling Turn 1 (thread.idle) clears the starter block for Turn 2+ reconstructions.
+    await h.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_starter_1', projectId: 'proj_test', status: 'idle', runtime: threadRuntime('idle') }),
+      lastAssistantText: 'Готово',
+    } as any);
+    const turn2Cfg = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_test' },
+      provider: { id: 'codex' },
+      thread: { id: 'thr_starter_1', parentThreadId: null },
+    }));
+    assert.match(turn2Cfg.instructions ?? '', /## AI Factory mode/);
+    assert.doesNotMatch(turn2Cfg.instructions ?? '', /First-Message Starter/);
+    assert.doesNotMatch(turn2Cfg.instructions ?? '', /--grilling/);
+
+    // One-shot consumption: a second new thread without re-arming runs as ordinary AI Factory chat.
+    await hook(makeMessageDispatchHookContext({
+      thread: { id: 'thr_starter_2', sectionId: null, status: 'pending', providerId: 'claude-code' },
+      project: { id: 'proj_test' },
+      initiator: 'user',
+      input: { text: 'обычный вопрос', blocks: [{ type: 'text', text: 'обычный вопрос', mentions: [] }] },
+    }));
+    const secondNewThreadCfg = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_test' },
+      provider: { id: 'claude-code' },
+      thread: { id: 'thr_starter_2', parentThreadId: null },
+    }));
+    assert.doesNotMatch(secondNewThreadCfg.instructions ?? '', /First-Message Starter/);
+
+    // 3) Explicit typed /aif-fix overrides armed Plan while still consuming the armed one-shot selection.
+    await rpc('setAifStarter', { projectId: 'proj_test', mode: 'plan', grilling: true });
+    await hook(makeMessageDispatchHookContext({
+      thread: { id: 'thr_starter_cmd', sectionId: null, status: 'pending', providerId: 'claude-code' },
+      project: { id: 'proj_test' },
+      initiator: 'user',
+      input: { text: '/aif-fix починить баг', blocks: [{ type: 'text', text: '/aif-fix починить баг', mentions: [] }] },
+    }));
+    const cmdOverrideCfg = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_test' },
+      provider: { id: 'claude-code' },
+      thread: { id: 'thr_starter_cmd', parentThreadId: null },
+    }));
+    assert.doesNotMatch(cmdOverrideCfg.instructions ?? '', /First-Message Starter/);
+    assert.doesNotMatch(cmdOverrideCfg.instructions ?? '', /\/aif-plan\b.*feature request/);
+
+    // 4) Turning AI Factory mode off disarms any armed starter so turning it back on starts clean.
+    await rpc('setAifStarter', { projectId: 'proj_test', mode: 'explore', grilling: false });
+    await rpc('setAifMode', { projectId: 'proj_test', on: false });
+    await rpc('setAifMode', { projectId: 'proj_test', on: true });
+    await hook(makeMessageDispatchHookContext({
+      thread: { id: 'thr_starter_after_off', sectionId: null, status: 'pending', providerId: 'claude-code' },
+      project: { id: 'proj_test' },
+      initiator: 'user',
+      input: { text: 'после выключения режима', blocks: [{ type: 'text', text: 'после выключения режима', mentions: [] }] },
+    }));
+    const afterOffCfg = provider(makePluginAgentConfigurationContext({
+      project: { id: 'proj_test' },
+      provider: { id: 'claude-code' },
+      thread: { id: 'thr_starter_after_off', parentThreadId: null },
+    }));
+    assert.doesNotMatch(afterOffCfg.instructions ?? '', /First-Message Starter/);
+  } finally {
+    await h.harness.lifecycle.dispose();
+  }
+});

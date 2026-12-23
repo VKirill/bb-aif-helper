@@ -425,3 +425,54 @@ test('desktop menu renders 3 items with subtitles while compact mobile drawer hi
     (window as any).matchMedia = prevMatchMedia;
   }
 });
+
+test('LaunchMenu aligns horizontally to full split button or chip left edge and opens upward for suggestion chips', async () => {
+  const prevWidth = window.innerWidth;
+  const prevHeight = window.innerHeight;
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1200 });
+  Object.defineProperty(window, 'innerHeight', { configurable: true, value: 820 });
+
+  const cardSlot = renderSlot(app.messageDirectives[0], cardProps, { rpc: { status: () => cardData() } });
+  try {
+    await cardSlot.findByRole('button', { name: 'Выполнить план' });
+    const chevron = rootOf(cardSlot).querySelector('[data-action-menu="implement"]') as HTMLButtonElement;
+    const splitGroup = chevron.parentElement as HTMLElement;
+    splitGroup.getBoundingClientRect = () =>
+      ({ left: 112, right: 300, top: 260, bottom: 292, width: 188, height: 32, x: 112, y: 260, toJSON: () => ({}) }) as DOMRect;
+    chevron.getBoundingClientRect = () =>
+      ({ left: 272, right: 300, top: 260, bottom: 292, width: 28, height: 32, x: 272, y: 260, toJSON: () => ({}) }) as DOMRect;
+
+    fireEvent.click(chevron);
+    const menu = await cardSlot.findByRole('menu');
+    assert.equal(menu.getAttribute('data-placement'), 'below');
+    assert.equal(menu.style.left, '112px', 'card split menu must align with split-button left edge, not chevron left edge');
+    assert.equal(menu.style.top, '296px');
+  } finally {
+    cardSlot.lifecycle.unmount();
+  }
+
+  const chipSlot = renderSlot(banner, {}, {
+    composer: { scope: threadScope('thr_test') },
+    rpc: {
+      suggestions: () => chipData([{ id: 'aif-commit', command: '/aif-commit', available: true, reason: 'Коммит' }]),
+    },
+  });
+  try {
+    const moreBtn = await chipSlot.findByRole('button', { name: 'Открыть меню запуска' });
+    const chipBox = moreBtn.closest('.aif-suggestion') as HTMLElement;
+    chipBox.getBoundingClientRect = () =>
+      ({ left: 48, right: 230, top: 610, bottom: 638, width: 182, height: 28, x: 48, y: 610, toJSON: () => ({}) }) as DOMRect;
+    moreBtn.getBoundingClientRect = () =>
+      ({ left: 184, right: 206, top: 610, bottom: 638, width: 22, height: 28, x: 184, y: 610, toJSON: () => ({}) }) as DOMRect;
+
+    fireEvent.click(moreBtn);
+    const chipMenu = await chipSlot.findByRole('menu');
+    assert.equal(chipMenu.getAttribute('data-placement'), 'above', 'suggestion chip menu must open upward above composer');
+    assert.equal(chipMenu.style.left, '48px', 'chip menu must align with whole chip left edge, not chevron left edge');
+    assert.equal(chipMenu.style.bottom, '214px', 'bottom edge of upward menu must sit 4px above chip top (820 - 610 + 4)');
+  } finally {
+    chipSlot.lifecycle.unmount();
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevWidth });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: prevHeight });
+  }
+});

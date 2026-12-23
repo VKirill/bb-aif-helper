@@ -5,6 +5,7 @@ import { SESSION_BRIEF_COMMAND, briefCommands } from '../plans/session-brief.ts'
 import { GATE_EVIDENCE_COMMAND, gateEvidenceCommands } from '../checks/gate-evidence-command.ts';
 import { confirmationProse } from './confirmation.ts';
 import { PLUGIN_SKILLS, type Action, type Snapshot, type Suggestions } from '../model.ts';
+import { isAifModePillId } from '../workflow/aif-starter.ts';
 
 function argumentsAfter(tail: string, code: boolean): string | null {
   const tokens: string[] = [];
@@ -148,7 +149,7 @@ const stripRanges = (text: string, ranges: readonly { from: number; to: number }
 
 const isModePill = (m: { kind?: string; pluginId?: string; provider?: string; id?: string }) =>
   m.kind === 'plugin' && (
-    (m.provider === 'aif-mode' && m.id === 'aif-mode') ||
+    (m.provider === 'aif-mode' && isAifModePillId(m.id)) ||
     ((!m.pluginId || m.pluginId === 'aif-chat') && m.provider === 'handoff' && Boolean(m.id?.startsWith('factory/')))
   );
 

@@ -392,3 +392,36 @@ test('new-thread suggestion eligibility needs a submittable chip and never takes
   assert.equal(canLaunchSuggestionInNewThread(
     { id: 'aif-fix', command: '/aif-fix', available: true }, { text: 'fix login crash', mentions: [] }), true);
 });
+
+test('isCommandDraft, chipDraft, and canLaunchSuggestionInNewThread strip manual starter pills while preserving foreign mentions', () => {
+  for (const starterId of ['start/explore:slash', 'start/explore+grilling:dollar', 'start/plan:slash'] as const) {
+    const starterCmdDraft = {
+      text: '@Explore /aif-plan сделать кэш',
+      mentions: [{ from: 0, to: 8, kind: 'plugin', provider: 'aif-mode', id: starterId }],
+    };
+    assert.equal(isCommandDraft(starterCmdDraft), true, `${starterId} must be stripped by isCommandDraft`);
+
+    const foreignDraft = {
+      text: '@Explore ускорить @server.ts',
+      mentions: [
+        { from: 0, to: 8, kind: 'plugin', provider: 'aif-mode', id: starterId },
+        { from: 18, to: 28, kind: 'file', id: 'server.ts' },
+      ],
+    };
+    assert.equal(isCommandDraft(foreignDraft), false);
+    const merged = chipDraft(foreignDraft, '/aif-fix', 'aif-fix');
+    assert.equal(merged.text, '/aif-fix ускорить @server.ts');
+    assert.equal(merged.submit, true);
+    assert.deepEqual(merged.mentions, [{ from: 18, to: 28, kind: 'file', id: 'server.ts' }]);
+
+    const starterOnly = {
+      text: '@Explore ',
+      mentions: [{ from: 0, to: 8, kind: 'plugin', provider: 'aif-mode', id: starterId }],
+    };
+    assert.equal(
+      canLaunchSuggestionInNewThread({ id: 'aif-fix', command: '/aif-fix', available: true }, starterOnly),
+      false,
+      `${starterId}-only draft must count as empty for bare topic chips`,
+    );
+  }
+});

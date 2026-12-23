@@ -746,8 +746,28 @@ export function checkoutBlockerStatusLabel(blocker: CheckoutBlockerStatusInput):
 
 const CHECKOUT_BLOCKER_TITLE_MAX = 80;
 
+function collapseWhitespace(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  let out = '';
+  let inSpace = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (ch.trim() === '') {
+      if (!inSpace) {
+        out += ' ';
+        inSpace = true;
+      }
+    } else {
+      out += ch;
+      inSpace = false;
+    }
+  }
+  return out;
+}
+
 function shortenCheckoutBlockerTitle(value: string): string {
-  const flat = value.trim().replace(/\s+/g, ' ');
+  const flat = collapseWhitespace(value);
   if (flat.length <= CHECKOUT_BLOCKER_TITLE_MAX) return flat;
   return `${flat.slice(0, CHECKOUT_BLOCKER_TITLE_MAX - 1).trimEnd()}…`;
 }

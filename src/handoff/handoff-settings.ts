@@ -36,6 +36,9 @@ export const roleHelp: Record<HandoffRoleKey, string> = {
   securityModel: 'Аудит безопасности реализации (/aif-security-checklist) в параллель с ревью кода.',
 };
 
+export const isCodexProvider = (providerId?: string | null): boolean =>
+  providerId === 'codex' || providerId === 'codex-app';
+
 export const selectionSchema = z.object({
   providerId: z.string().trim().min(1).max(100),
   model: z.string().trim().min(1).max(200),

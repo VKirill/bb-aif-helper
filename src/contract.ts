@@ -34,6 +34,7 @@ import {
 import { launchModeSchema, phaseSchema, requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
 import { SKIPPABLE_STEPS } from './workflow/readiness.ts';
 import { WORKFLOW_MODES } from './workflow/aif-mode.ts';
+import { AIF_STARTER_MODES } from './workflow/aif-starter.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './project/live-updates.ts';
 import { hwaHostContract } from '../lib/handoff-core/seam/host-contract.ts';
 import { TASK_EVENTS } from '../lib/handoff-core/shared/types.ts';
@@ -454,6 +455,13 @@ export const rpcContract = defineRpcContract({
   aifMode: { input: workflowModeScopeInput, output: aifModeViewSchema, experimental_retryable: true,
     tags: (input, output) => [projectTag(output.projectId), ...(input.threadId ? [threadTag(input.threadId)] : [])] },
   setAifMode: { input: workflowModeScopeInput.extend({ on: z.boolean(), remember: z.boolean().optional() }).strict(), output: aifModeViewSchema },
+  setAifStarter: {
+    input: workflowModeScopeInput.extend({
+      mode: z.enum(AIF_STARTER_MODES),
+      grilling: z.boolean().default(false),
+    }).strict(),
+    output: z.object({ mode: z.enum(AIF_STARTER_MODES), grilling: z.boolean() }).strict(),
+  },
   workflowMode: { input: workflowModeScopeInput, output: workflowModeViewSchema, experimental_retryable: true,
     tags: (input, output) => [projectTag(output.projectId), ...(input.threadId ? [threadTag(input.threadId)] : [])] },
   setWorkflowMode: { input: workflowModeScopeInput.extend({ mode: workflowModeSchema.nullable(), targetScope: z.enum(['auto', 'project', 'section']).optional() }).strict(), output: workflowModeViewSchema },

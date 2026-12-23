@@ -17,6 +17,8 @@ import { attachChatChecks, hasBlockingGateForTarget, readChatChecks, resolveObse
 import { lockUnchangedChecks, unchangedCheck, unchangedReason } from './checks/check-actions.ts';
 import { SnapshotCache } from './project/snapshot-cache.ts';
 import { AIF_MENTION, WORKFLOW_MODES, aifMentionItems, aifModeInstructions, folderScopeKey, normalizeScopePath, projectScopeKey, resolveCanonicalScope, resolveEffectiveWorkflowMode, scopeLookupKeys, shouldContribute, type ResolvedScope, type ScopeLocation, type WorkflowMode } from './workflow/aif-mode.ts';
+import { aifStarterCommandPrefix, aifStarterInstructions, isAifModePillId, parseAifStarterPillId, type AifStarterMode, type ParsedAifStarterPill } from './workflow/aif-starter.ts';
+import grillingText from '../lib/grilling-text.json' with { type: 'json' };
 import { versionSampleFresh } from './project/versions.ts';
 import { DECISIONS_URL, chipContext, decisionsRequest, decisionsResponseSchema, probabilitiesFor, scoringErrorMessage, scoringKey } from './chat/chip-scoring.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './project/live-updates.ts';
@@ -1236,6 +1238,33 @@ export default async function plugin(bb: BbPluginApi) {
   const pendingPlanLaunches = new Map<string, Omit<LaunchFromPlanInput, 'threadId'>>();
   const threadPendingPlanLaunch = new Set<string>();
   const grillingLastEventSeq = new Map<string, number>();
+  type ArmedNewThreadStarter = {
+    projectId: string;
+    scopeKey: string;
+    mode: Exclude<AifStarterMode, 'chat'>;
+    grilling: boolean;
+    updatedAt: number;
+  };
+  const ARMED_STARTER_TTL_MS = 12 * 60 * 60 * 1000;
+  const armedNewThreadStarters = new Map<string, ArmedNewThreadStarter>();
+  const threadStarterInstructions = new Map<string, ParsedAifStarterPill>();
+  const clearArmedStartersForProject = (projectId: string) => {
+    for (const [k, entry] of [...armedNewThreadStarters.entries()]) {
+      if (entry.projectId === projectId) armedNewThreadStarters.delete(k);
+    }
+  };
+  const hasFreshArmedStarterForProject = (projectId: string): boolean => {
+    const now = Date.now();
+    let found = false;
+    for (const [k, entry] of [...armedNewThreadStarters.entries()]) {
+      if (now - entry.updatedAt > ARMED_STARTER_TTL_MS) {
+        armedNewThreadStarters.delete(k);
+        continue;
+      }
+      if (entry.projectId === projectId) found = true;
+    }
+    return found;
+  };
   bb.events.on('experimental_thread.events', async ({ thread, sequence }) => {
     setBounded(threadSectionIds, thread.id, thread.sectionId ?? null);
     rememberWorktreeFromThread(thread);
@@ -1260,13 +1289,19 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const markers = ctx.input.blocks.flatMap(p => p.type === 'text' ? p.mentions.map(m => m.resource) : [])
       .filter(r => r.kind === 'plugin' && r.pluginId === 'aif-chat');
-    if (markers.some(r => r.kind === 'plugin' && r.itemId === `${AIF_MENTION.provider}:${AIF_MENTION.id}`)) {
+    const aifModeMarker = markers.find(r => {
+      if (r.kind !== 'plugin' || !r.itemId.startsWith(`${AIF_MENTION.provider}:`)) return false;
+      const rawId = r.itemId.slice(AIF_MENTION.provider.length + 1);
+      return isAifModePillId(rawId);
+    });
+    if (aifModeMarker && aifModeMarker.kind === 'plugin') {
       addBounded(threadHasAifContext, ctx.thread.id);
       addBounded(threadPanelSkills, ctx.thread.id);
       addBounded(threadExplicitAifMention, ctx.thread.id);
       if (threadNeedsActivation.delete(ctx.thread.id)) {
         bb.rpc.experimental_invalidate([threadTag(ctx.thread.id)]);
       }
+      bb.log.debug(`aif-chat: message.dispatch matched aif-mode marker threadId=${ctx.thread.id} itemId=${aifModeMarker.itemId}`);
     }
     const handoffMarker = markers.find(
       r => r.kind === 'plugin' && r.itemId.startsWith('handoff:') && !r.itemId.startsWith('handoff:factory/'),
@@ -1346,65 +1381,157 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       bb.rpc.experimental_invalidate([threadTag(ctx.thread.id)]);
-    } else if (ctx.thread.parentThreadId === null && ctx.environment?.path && ctx.environment?.hostId) {
-      const visibleText = ctx.input.blocks
+    } else {
+      if (ctx.thread.status !== 'pending') {
+        threadStarterInstructions.delete(ctx.thread.id);
+      }
+      const blockVisibleText = ctx.input.blocks
         .filter((p): p is Extract<typeof p, { type: 'text' }> => p.type === 'text' && (p as { visibility?: string }).visibility !== 'agent-only')
         .map(p => p.text.trim())
         .filter(Boolean)
         .join('\n')
         .trim();
+      const visibleText = blockVisibleText || (ctx.input.text ?? '').trim();
       const cmdMention = ctx.input.blocks
         .flatMap(p => (p.type === 'text' ? p.mentions.map(m => m.resource) : []))
-        .find(r => r.kind === 'command' && /^aif(?:-[a-z0-9]+)*$/.test(r.name));
+        .find(r => r.kind === 'command' && /^aif(?:-[a-z0-9]+)*$/i.test(r.name));
       const cmdId =
-        /^[/$](aif(?:-[a-z0-9]+)*)(?=$|[\s\r\n])/.exec(visibleText)?.[1] ??
-        (cmdMention?.kind === 'command' ? cmdMention.name : '');
-      const isListOnly = /(?:^|\s)--list(?=$|\s)/.test(visibleText);
-      if (!isListOnly && (PLAN_LOCKED_CHIP_COMMANDS.has(cmdId) || cmdId === 'aif-fix')) {
-        const rawAtTarget = /(?:^|\s)"?@([^"\s]+)"?/.exec(visibleText)?.[1] ?? '';
-        const explicitTarget =
-          rawAtTarget && (rawAtTarget.includes('/') || rawAtTarget.toLowerCase().endsWith('.md'))
-            ? rawAtTarget
-            : '';
-        const savedSel = await bb.storage.kv.get<Selection>(`selection:${ctx.thread.id}`).catch(() => undefined);
-        let selectedPlanPath =
-          explicitTarget ||
-          (savedSel && savedSel.environmentId === ctx.environment.id && !savedSel.newTask ? savedSel.target : '');
-        let selectedKind: string | null = null;
-        if (!selectedPlanPath && !savedSel?.newTask) {
-          for (const [watchKey, listeners] of watchers.entries()) {
-            if (!listeners.has(ctx.thread.id)) continue;
-            const cachedRow = cacheRead.get(watchKey) as { value: string } | undefined;
-            if (!cachedRow) continue;
-            try {
-              const parsed = JSON.parse(cachedRow.value) as { target?: { path?: string; kind?: string } | null };
-              if (parsed?.target?.path) {
-                selectedPlanPath = parsed.target.path;
-                selectedKind = parsed.target.kind ?? null;
-                break;
-              }
-            } catch {}
-          }
+        (/^[/$](aif(?:-[a-z0-9]+)*)(?=$|[\s\r\n])/i.exec(visibleText)?.[1] ?? '').toLowerCase() ||
+        (cmdMention?.kind === 'command' ? cmdMention.name.toLowerCase() : '');
+      const hasExplicitAifCommand = Boolean(cmdId) || /^[/$]aif[\w-]*(\s|$)/i.test(visibleText);
+
+      const existingStarter = threadStarterInstructions.get(ctx.thread.id);
+      if (existingStarter && ctx.thread.status === 'pending') {
+        const nextPrefix = aifStarterCommandPrefix(ctx.requestedExecution.providerId || ctx.thread.providerId);
+        if (existingStarter.prefix !== nextPrefix) {
+          setBounded(threadStarterInstructions, ctx.thread.id, { ...existingStarter, prefix: nextPrefix });
         }
-        const shouldLockFix =
-          cmdId !== 'aif-fix' ||
-          selectedKind === 'fix' ||
-          /(?:^|\/)fix_plan\.md$/i.test(selectedPlanPath);
-        if (selectedPlanPath && shouldLockFix) {
-          await recordPlanLockForThread(
-            ctx.thread.id,
-            ctx.thread.id,
-            {
-              id: ctx.environment.id,
-              projectId: ctx.project.id,
-              hostId: ctx.environment.hostId,
-              path: ctx.environment.path,
-              status: 'ready',
-              lifecycle: { phase: 'active' },
-            } as Awaited<ReturnType<typeof context>>['environment'],
-            selectedPlanPath,
-            (ctx.thread.title ?? '').trim() || cmdId,
-          ).catch(() => undefined);
+      } else if (
+        !aifModeMarker &&
+        ctx.thread.status === 'pending' &&
+        ctx.thread.parentThreadId === null &&
+        ctx.parentThreadId === null &&
+        ctx.thread.sourceThreadId === null &&
+        ctx.initiator === 'user' &&
+        ctx.senderThreadId === null &&
+        ctx.attempt === 'start-turn' &&
+        ctx.originPluginId === null &&
+        ctx.thread.originPluginId === null &&
+        (ctx.origin === 'app' || ctx.origin === null) &&
+        hasFreshArmedStarterForProject(ctx.project.id)
+      ) {
+        const dispatchScopeInput: WorkflowScopeInput = { projectId: ctx.project.id };
+        if (ctx.environment) {
+          dispatchScopeInput.environmentId = ctx.environment.id;
+          dispatchScopeInput.hostId = ctx.environment.hostId;
+          if (ctx.environment.path) dispatchScopeInput.path = ctx.environment.path;
+        } else if (ctx.environmentIntent?.kind === 'environment') {
+          dispatchScopeInput.environmentId = ctx.environmentIntent.environmentId;
+        } else if (ctx.environmentIntent?.kind === 'provider') {
+          const intentHostId =
+            ctx.environmentIntent.machine.type === 'existing'
+              ? ctx.environmentIntent.machine.hostId
+              : (ctx.host?.id ?? undefined);
+          if (intentHostId) dispatchScopeInput.hostId = intentHostId;
+          const inputs =
+            ctx.environmentIntent.inputs &&
+            typeof ctx.environmentIntent.inputs === 'object' &&
+            !Array.isArray(ctx.environmentIntent.inputs)
+              ? (ctx.environmentIntent.inputs as Record<string, unknown>)
+              : null;
+          if (
+            ctx.environmentIntent.environmentProviderId === 'project-checkout' &&
+            typeof inputs?.path === 'string' &&
+            inputs.path
+          ) {
+            dispatchScopeInput.path = inputs.path;
+          }
+          const intentWorktree = isWorktreeEnvironment({
+            environmentProviderId: ctx.environmentIntent.environmentProviderId,
+          });
+          const folderId =
+            ctx.environmentIntent.environmentProviderId === 'section' &&
+            typeof inputs?.folderId === 'string' &&
+            inputs.folderId
+              ? inputs.folderId
+              : (!intentWorktree && ctx.thread.sectionId ? ctx.thread.sectionId : undefined);
+          if (folderId) dispatchScopeInput.folderId = folderId;
+        } else {
+          if (ctx.host?.id) dispatchScopeInput.hostId = ctx.host.id;
+          if (ctx.thread.sectionId) dispatchScopeInput.folderId = ctx.thread.sectionId;
+        }
+        try {
+          const { scope: dispatchScope } = await resolveWorkflowScope(dispatchScopeInput);
+          const armed = armedNewThreadStarters.get(dispatchScope.scopeKey);
+          if (armed) {
+            armedNewThreadStarters.delete(dispatchScope.scopeKey);
+            if (!hasExplicitAifCommand && readEffectiveMode(dispatchScope).mode === 'aif') {
+              const prefix = aifStarterCommandPrefix(ctx.requestedExecution.providerId || ctx.thread.providerId);
+              setBounded(threadStarterInstructions, ctx.thread.id, {
+                mode: armed.mode,
+                grilling: armed.grilling,
+                prefix,
+              });
+              bb.log.info(
+                `aif-chat: message.dispatch consumed armed starter threadId=${ctx.thread.id} scope=${dispatchScope.scopeKey} mode=${armed.mode} grilling=${armed.grilling} prefix=${prefix}`,
+              );
+            }
+          }
+        } catch (err) {
+          bb.log.warn(
+            `aif-chat: armed starter resolve failed threadId=${ctx.thread.id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      if (ctx.thread.parentThreadId === null && ctx.environment?.path && ctx.environment?.hostId) {
+        const isListOnly = /(?:^|\s)--list(?=$|\s)/.test(visibleText);
+        if (!isListOnly && (PLAN_LOCKED_CHIP_COMMANDS.has(cmdId) || cmdId === 'aif-fix')) {
+          const rawAtTarget = /(?:^|\s)"?@([^"\s]+)"?/.exec(visibleText)?.[1] ?? '';
+          const explicitTarget =
+            rawAtTarget && (rawAtTarget.includes('/') || rawAtTarget.toLowerCase().endsWith('.md'))
+              ? rawAtTarget
+              : '';
+          const savedSel = await bb.storage.kv.get<Selection>(`selection:${ctx.thread.id}`).catch(() => undefined);
+          let selectedPlanPath =
+            explicitTarget ||
+            (savedSel && savedSel.environmentId === ctx.environment.id && !savedSel.newTask ? savedSel.target : '');
+          let selectedKind: string | null = null;
+          if (!selectedPlanPath && !savedSel?.newTask) {
+            for (const [watchKey, listeners] of watchers.entries()) {
+              if (!listeners.has(ctx.thread.id)) continue;
+              const cachedRow = cacheRead.get(watchKey) as { value: string } | undefined;
+              if (!cachedRow) continue;
+              try {
+                const parsed = JSON.parse(cachedRow.value) as { target?: { path?: string; kind?: string } | null };
+                if (parsed?.target?.path) {
+                  selectedPlanPath = parsed.target.path;
+                  selectedKind = parsed.target.kind ?? null;
+                  break;
+                }
+              } catch {}
+            }
+          }
+          const shouldLockFix =
+            cmdId !== 'aif-fix' ||
+            selectedKind === 'fix' ||
+            /(?:^|\/)fix_plan\.md$/i.test(selectedPlanPath);
+          if (selectedPlanPath && shouldLockFix) {
+            await recordPlanLockForThread(
+              ctx.thread.id,
+              ctx.thread.id,
+              {
+                id: ctx.environment.id,
+                projectId: ctx.project.id,
+                hostId: ctx.environment.hostId,
+                path: ctx.environment.path,
+                status: 'ready',
+                lifecycle: { phase: 'active' },
+              } as Awaited<ReturnType<typeof context>>['environment'],
+              selectedPlanPath,
+              (ctx.thread.title ?? '').trim() || cmdId,
+            ).catch(() => undefined);
+          }
         }
       }
     }
@@ -5588,6 +5715,10 @@ export default async function plugin(bb: BbPluginApi) {
         } else {
           await writeMode();
         }
+        if (!threadId && !input.on) {
+          if (scope.scopeLevel === 'project') clearArmedStartersForProject(scope.projectId);
+          else armedNewThreadStarters.delete(scope.scopeKey);
+        }
         bb.log.info(`aif-chat: aif-mode set scope=${scope.scopeKey} on=${input.on}`);
         if (disarmedHandoff && threadId) {
           invalidateHandoffScope(threadId, scope.projectId);
@@ -5596,6 +5727,25 @@ export default async function plugin(bb: BbPluginApi) {
         }
         return aifModeView(threadId, scope.projectId, input.on, workspace);
       });
+    },
+    setAifStarter: async input => {
+      if (input.threadId) {
+        throw new Error('Стартовый режим AI Factory задаётся только для нового чата.');
+      }
+      const { scope } = await resolveWorkflowScope(input);
+      if (input.mode === 'chat') {
+        armedNewThreadStarters.delete(scope.scopeKey);
+        return { mode: 'chat' as const, grilling: false };
+      }
+      const normalizedGrilling = input.mode === 'explore' ? Boolean(input.grilling) : false;
+      setBounded(armedNewThreadStarters, scope.scopeKey, {
+        projectId: scope.projectId,
+        scopeKey: scope.scopeKey,
+        mode: input.mode,
+        grilling: normalizedGrilling,
+        updatedAt: Date.now(),
+      });
+      return { mode: input.mode, grilling: normalizedGrilling };
     },
     workflowMode: async input => {
       const { scope } = await resolveWorkflowScope(input);
@@ -5647,6 +5797,10 @@ export default async function plugin(bb: BbPluginApi) {
             });
             touchedHandoff = true;
           }
+        }
+        if (!threadId && effectiveMode !== 'aif') {
+          if (useProject) clearArmedStartersForProject(scope.projectId);
+          else armedNewThreadStarters.delete(scope.scopeKey);
         }
         bb.log.info(`aif-chat: workflow-mode set scope=${targetKey} mode=${input.mode ?? 'inherit'} effective=${effectiveMode}`);
         if (threadId) cache.invalidate(key => !!watchers.get(key)?.has(threadId));
@@ -9265,7 +9419,22 @@ export default async function plugin(bb: BbPluginApi) {
     }
     addBounded(threadHasAifContext, ctx.thread.id);
     threadNeedsActivation.delete(ctx.thread.id);
-    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: appendLinked(withQuestionHint(AIF_SYSTEM_INSTRUCTIONS, ctx)) };
+    const starter = threadStarterInstructions.get(ctx.thread.id);
+    const starterBlock = starter
+      ? '\n\n' +
+        aifStarterInstructions(
+          {
+            ...starter,
+            prefix: ctx.provider?.id ? aifStarterCommandPrefix(ctx.provider.id) : starter.prefix,
+          },
+          starter.grilling ? grillingText : null,
+        )
+      : '';
+    return {
+      tools: ["aif_chat_status"],
+      skills: [...PLUGIN_SKILLS],
+      instructions: appendLinked(withQuestionHint(AIF_SYSTEM_INSTRUCTIONS, ctx) + starterBlock),
+    };
   });
   bb.ui.registerMentionProvider({
     id: AIF_MENTION.provider,
@@ -9279,9 +9448,21 @@ export default async function plugin(bb: BbPluginApi) {
       return aifMentionItems(query);
     },
     resolve: itemId => {
-      if (itemId !== AIF_MENTION.id) throw new Error('Неизвестное упоминание AI Factory.');
-      bb.log.info('aif-chat: aif-mode mention resolved');
-      return { context: aifModeInstructions() };
+      if (itemId === AIF_MENTION.id) {
+        bb.log.info('aif-chat: aif-mode mention resolved');
+        return { context: aifModeInstructions() };
+      }
+      const parsedStarter = parseAifStarterPillId(itemId);
+      if (parsedStarter) {
+        bb.log.info(
+          `aif-chat: aif-starter mention resolved mode=${parsedStarter.mode} grilling=${parsedStarter.grilling} prefix=${parsedStarter.prefix}`,
+        );
+        return {
+          context: aifStarterInstructions(parsedStarter, parsedStarter.grilling ? grillingText : null),
+        };
+      }
+      bb.log.warn(`aif-chat: unknown aif-mode mention rejected itemId=${itemId}`);
+      throw new Error('Неизвестное упоминание AI Factory.');
     },
   });
   bb.ui.registerMentionProvider({
@@ -9694,6 +9875,7 @@ export default async function plugin(bb: BbPluginApi) {
     bumpThreadMergeEpoch(thread.id);
     rememberWorktreeFromThread(thread);
     if (event !== 'thread.active') {
+      threadStarterInstructions.delete(thread.id);
       historyEpochs.set(thread.id, (historyEpochs.get(thread.id) ?? 0) + 1);
       for (const key of histories.keys()) if (key.includes(thread.id)) histories.delete(key);
       cache.invalidate(key => !!watchers.get(key)?.has(thread.id) || !!thread.environmentId && key.includes(thread.environmentId));
@@ -9763,6 +9945,7 @@ export default async function plugin(bb: BbPluginApi) {
           try {
             const pThread = (payload as { thread?: { parentThreadId?: string | null; status?: string; archivedAt?: number | null } }).thread;
             if (event === 'thread.archived' || !pThread?.status || !ACTIVE_CHILD_THREAD_STATUSES.has(pThread.status) || isThreadArchived(pThread)) {
+              threadStarterInstructions.delete(tid);
               clearAndInvalidateActivePlanWorker(tid);
               if (pThread?.parentThreadId) {
                 bb.rpc.experimental_invalidate([threadTag(pThread.parentThreadId)]);
@@ -10334,6 +10517,7 @@ export default async function plugin(bb: BbPluginApi) {
     threadHasAifContext.delete(thread.id);
     threadNeedsActivation.delete(thread.id);
     threadExplicitAifMention.delete(thread.id);
+    threadStarterInstructions.delete(thread.id);
     threadPanelSkills.delete(thread.id);
     await bb.storage.kv.delete(`selection:${thread.id}`); await bb.storage.kv.delete(`deliveries:${thread.id}`);
     await bb.storage.kv.delete(`inline-card:${thread.id}`);
@@ -10567,6 +10751,8 @@ export default async function plugin(bb: BbPluginApi) {
     threadNeedsActivation.clear();
     threadPanelSkills.clear();
     threadExplicitAifMention.clear();
+    armedNewThreadStarters.clear();
+    threadStarterInstructions.clear();
     pendingPlanLaunches.clear();
     threadPendingPlanLaunch.clear();
     grillingLastEventSeq.clear();
