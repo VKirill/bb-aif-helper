@@ -4398,7 +4398,10 @@ export default async function plugin(bb: BbPluginApi) {
   ): Promise<HandoffRunView | null> {
     await handoffCore.threadBridge.refresh(threadId).catch(() => undefined);
     const bridgeView = handoffCore.threadBridge.view(threadId);
-    if (bridgeView.mode === 'off' || (bridgeView.mode === 'armed' && !bridgeView.taskId)) {
+    if (
+      bridgeView.mode === 'off' ||
+      (!bridgeView.taskId && (bridgeView.mode === 'armed' || ((bridgeView.mode === 'stopped' || bridgeView.mode === 'stopping') && !bridgeView.intakeId)))
+    ) {
       return null;
     }
     if (options?.reconcilePendingRecovery !== false && bridgeView.taskId) {
