@@ -1,6 +1,6 @@
 # Разработка
 
-[README](README.md) · [Проверенные результаты](VERIFICATION.md)
+[README](README.md) · [Проверенные результаты](docs/VERIFICATION.md)
 
 ## Локальная сборка
 
@@ -41,18 +41,18 @@ Marketplace отслеживает `^0.8.0`: новый тег `v0.8.x` не т�
 
 ## Исходники
 
-- `app.tsx`, `aif-chat.css` — карточка, кнопка заголовка, правая панель и контекстная секция.
-- `server.ts` — RPC, agent tool, CLI, настройки, selection и защита доставки.
-- `host.ts` — host entry на хосте рабочей среды чата.
-- `reader.ts` — read-only чтение версий, metadata, skills, задач и отчётов.
-- `workflow.ts` — маршруты и запросы владельцам skills.
-- `suggestions.ts` — ограниченный разбор имён `$aif…` в последнем ответе агента; server RPC отвечает за проверку и доставку, composer banner — за показ и крестики.
-- `gate.ts` — разбор завершающего `aif-gate-result`, проверка семантики и допустимых рекомендаций; данные JSON не становятся произвольными командами.
-- `check-history.ts` — привязка завершённых gates из истории к явному canonical plan path и отдельное отображение результатов чата без подмены файлового evidence.
-- `check-actions.ts` — соответствие строк действиям и единая блокировка повторных gates при неизменном отпечатке входов; сервер и UI сохраняют причину отключения отдельно от отсутствующего skill.
-- `snapshot-cache.ts` — общий stale-while-revalidate кэш с объединением запросов, поколениями invalidation, задержкой после ошибок и сохранением через SQLite в `server.ts`. Снимок файлов не включает состояние чата и историю gates: они добавляются для каждого ответа отдельно.
-- `versions.ts` — суточный срок хранения версий и правила размещения updater-кнопок. `server.ts` хранит CLI/Git-снимки в отдельной таблице, резервирует внешние попытки в сохранённом upstream-кэше и сбрасывает локальную версию при maintenance.
-- `model.ts`, `contract.ts` — schemas и RPC-контракты.
+- `src/app.tsx`, `src/ui/aif-chat.css` — карточка, кнопка заголовка, правая панель и контекстная секция.
+- `src/server.ts` — RPC, agent tool, CLI, настройки, selection и защита доставки.
+- `src/host.ts` — host entry на хосте рабочей среды чата.
+- `src/project/reader.ts` — read-only чтение версий, metadata, skills, задач и отчётов.
+- `src/workflow/workflow.ts` — маршруты и запросы владельцам skills.
+- `src/chat/suggestions.ts` — ограниченный разбор имён `$aif…` в последнем ответе агента; server RPC отвечает за проверку и доставку, composer banner — за показ и крестики.
+- `src/checks/gate.ts` — разбор завершающего `aif-gate-result`, проверка семантики и допустимых рекомендаций; данные JSON не становятся произвольными командами.
+- `src/checks/check-history.ts` — привязка завершённых gates из истории к явному canonical plan path и отдельное отображение результатов чата без подмены файлового evidence.
+- `src/checks/check-actions.ts` — соответствие строк действиям и единая блокировка повторных gates при неизменном отпечатке входов; сервер и UI сохраняют причину отключения отдельно от отсутствующего skill.
+- `src/project/snapshot-cache.ts` — общий stale-while-revalidate кэш с объединением запросов, поколениями invalidation, задержкой после ошибок и сохранением через SQLite в `src/server.ts`. Снимок файлов не включает состояние чата и историю gates: они добавляются для каждого ответа отдельно.
+- `src/project/versions.ts` — суточный срок хранения версий и правила размещения updater-кнопок. `src/server.ts` хранит CLI/Git-снимки в отдельной таблице, резервирует внешние попытки в сохранённом upstream-кэше и сбрасывает локальную версию при maintenance.
+- `src/model.ts`, `src/contract.ts` — schemas и RPC-контракты.
 - `skills/aif-chat/SKILL.md` — инструкции агенту, CLI и просмотр CI.
 - `tests/` — fixtures, parser/routing tests, официальный SDK harness и проверка публичных импортов.
 

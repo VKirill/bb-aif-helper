@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
-import { mountPlanPresentation } from '../plan-presentation.ts';
+import { mountPlanPresentation } from '../src/ui/plan-presentation.ts';
 
 test('native markers are hidden only around a styled document and are restored on unload', async () => {
   const dom = new JSDOM('<main><div id="plain"><p>&lt;proposed_plan&gt;</p><p>Example</p><p>&lt;/proposed_plan&gt;</p></div><article><p id="open">&lt;proposed_plan&gt;</p><section data-aif-plan-document="true">Plan</section><p id="close">&lt;/proposed_plan&gt;</p></article></main>');

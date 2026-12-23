@@ -11,21 +11,20 @@ import {
   resolveObservedReplyGateCheck,
   scopeRowsToActiveCheckout,
   type HistoryRow,
-} from "../check-history.ts";
-import { serialByRoot, mergeContextBlock } from "../delegation.ts";
-import { GATE_EVIDENCE_COMMAND } from "../gate-evidence-command.ts";
-import { bringBack } from "../parallel-git.ts";
-import { resolveSkillFile } from "../reader.ts";
-import { SESSION_BRIEF_COMMAND } from "../session-brief.ts";
-import { SnapshotCache } from "../snapshot-cache.ts";
+} from "../src/checks/check-history.ts";
+import { serialByRoot, mergeContextBlock } from "../src/handoff/delegation.ts";
+import { GATE_EVIDENCE_COMMAND } from "../src/checks/gate-evidence-command.ts";
+import { bringBack } from "../src/workspace/parallel-git.ts";
+import { resolveSkillFile } from "../src/project/reader.ts";
+import { SESSION_BRIEF_COMMAND } from "../src/plans/session-brief.ts";
+import { SnapshotCache } from "../src/project/snapshot-cache.ts";
 import {
   STANDALONE_CHIP_COMMANDS,
-  canLaunchSuggestionInNewThread,
   chipDraft,
   isCommandDraft,
-} from "../suggestions.ts";
-import { workflowActions } from "../workflow.ts";
-import { createWorktree, removeWorktree, worktreesRoot } from "../worktree.ts";
+} from "../src/chat/suggestions.ts";
+import { workflowActions } from "../src/workflow/workflow.ts";
+import { createWorktree, removeWorktree, worktreesRoot } from "../src/workspace/worktree.ts";
 import { initHandoffCoreDb } from "../lib/handoff-core/seam/bindings.ts";
 import {
   createBbRuntimeAdapter,
@@ -467,10 +466,6 @@ test("C3-06 & C3-09: STANDALONE_CHIP_COMMANDS, factory/* mode pills, and bundled
       mentions: [],
       submit: true,
     });
-    assert.equal(
-      canLaunchSuggestionInNewThread({ id, command: cmd, available: true }, nonEmptyDraft),
-      true,
-    );
   }
 
   const factoryPill = {
@@ -483,10 +478,6 @@ test("C3-06 & C3-09: STANDALONE_CHIP_COMMANDS, factory/* mode pills, and bundled
   };
   const pillOnlyDraft = { text: "@AI Factory ", mentions: [factoryPill] };
   assert.equal(isCommandDraft({ text: "@AI Factory /aif-plan", mentions: [factoryPill] }), true);
-  assert.equal(
-    canLaunchSuggestionInNewThread({ id: "aif-plan", command: "/aif-plan", available: true }, pillOnlyDraft),
-    false,
-  );
   assert.deepEqual(chipDraft(pillOnlyDraft, "/aif-plan", "aif-plan"), {
     text: "/aif-plan ",
     mentions: [],

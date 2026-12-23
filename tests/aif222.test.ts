@@ -2,12 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { supportsAif222, planSettings } from '../aif222.ts';
-import { collectSnapshot, taskList } from '../reader.ts';
-import { workflowActions, actionPrompt } from '../workflow.ts';
+import { supportsAif222, planSettings } from '../src/project/aif222.ts';
+import { collectSnapshot, taskList } from '../src/project/reader.ts';
+import { workflowActions, actionPrompt } from '../src/workflow/workflow.ts';
 import { fixture, snapshot } from './fixtures.ts';
-import { extractAifInvocations } from '../suggestions.ts';
-import { lockUnchangedChecks } from '../check-actions.ts';
+import { extractAifInvocations } from '../src/chat/suggestions.ts';
+import { lockUnchangedChecks } from '../src/checks/check-actions.ts';
 
 test('2.22 capabilities require a known compatible stable CLI, not an assumed project version', () => {
   for (const version of [null, '', '2.21.0', '2.22.0-rc.1', '3.0.0']) assert.equal(supportsAif222(version), false);

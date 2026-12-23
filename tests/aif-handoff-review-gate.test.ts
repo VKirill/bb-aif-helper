@@ -38,7 +38,7 @@ import { runReviewer } from "../lib/handoff-core/agent/subagents/reviewer.ts";
 import {
   isTaskEligibleForManualReviewAutoRework,
   readLatestAutoReviewGateSummary,
-} from "../handoff-server-bridge.ts";
+} from "../src/handoff/handoff-server-bridge.ts";
 
 const UPSTREAM_SHA = "ef2170dc22ed2b1714ea92132094e80b81b8d0a4";
 

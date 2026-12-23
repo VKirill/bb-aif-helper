@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { gateEvidenceCommands, GATE_EVIDENCE_COMMAND } from '../gate-evidence-command.ts';
-import { analyzeReply } from '../suggestions.ts';
+import { gateEvidenceCommands, GATE_EVIDENCE_COMMAND } from '../src/checks/gate-evidence-command.ts';
+import { analyzeReply } from '../src/chat/suggestions.ts';
 
 const prefix = 'ai-factory aifhub-write-gate-evidence';
 test('writer recommendations keep exact arguments and distinguish a placeholder from an actual report', () => {

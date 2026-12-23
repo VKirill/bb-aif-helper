@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseReplyGate, blockedByGate } from '../gate.ts';
-import { analyzeReply } from '../suggestions.ts';
+import { parseReplyGate, blockedByGate } from '../src/checks/gate.ts';
+import { analyzeReply } from '../src/chat/suggestions.ts';
 
 export const gateBlock = (gate: object) => '```aif-gate-result\n' + JSON.stringify(gate) + '\n```';
 export const warnGate = { schema_version: 1, gate: 'verify', status: 'warn', blocking: false, blockers: [], affected_files: ['src/demo.ts'], suggested_next: { command: '/aif-commit', reason: 'Only non-blocking warnings remain.' } };

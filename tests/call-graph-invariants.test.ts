@@ -4,13 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 import Database from 'better-sqlite3';
-import { frozenPluginMigrations } from '../legacy-migrations.ts';
+import { frozenPluginMigrations } from '../src/storage/legacy-migrations.ts';
 import { initHandoffCoreDb } from '../lib/handoff-core/seam/bindings.ts';
 import { ensureRuntimeJournalTables } from '../lib/handoff-core/seam/call-journal.ts';
-import { ensureHandoffServerTables } from '../handoff-server-bridge.ts';
+import { ensureHandoffServerTables } from '../src/handoff/handoff-server-bridge.ts';
 import { ensureThreadBridgeTables } from '../lib/handoff-core/seam/thread-bridge.ts';
-import { handoffErrorCategorySchema, type HandoffBlockInfo, type HandoffErrorCategory } from '../model.ts';
-import { handoffBlockGuidance } from '../handoff-recovery-view.ts';
+import { handoffErrorCategorySchema, type HandoffBlockInfo, type HandoffErrorCategory } from '../src/model.ts';
+import { handoffBlockGuidance } from '../src/handoff/handoff-recovery-view.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -98,25 +98,25 @@ test('Graph Invariant 1: every static SQLite .prepare() statement across product
 
 test('Graph Invariant 2: pure domain modules, UI bundle, and regex-free recovery view honor hard architectural boundaries', () => {
   const pureDomainFiles = [
-    'workflow.ts',
-    'basic-workflow.ts',
-    'readiness.ts',
-    'gate.ts',
-    'suggestions.ts',
-    'check-history.ts',
-    'check-actions.ts',
-    'versions.ts',
-    'model.ts',
-    'handoff-settings.ts',
-    'handoff-recovery-view.ts',
-    'workspace-path.ts',
-    'markdown-fences.ts',
-    'confirmation.ts',
-    'session-brief.ts',
-    'project-preparation.ts',
-    'plan-presentation.ts',
-    'plan-series.ts',
-    'aif-starter.ts',
+    'src/workflow/workflow.ts',
+    'src/workflow/basic-workflow.ts',
+    'src/workflow/readiness.ts',
+    'src/checks/gate.ts',
+    'src/chat/suggestions.ts',
+    'src/checks/check-history.ts',
+    'src/checks/check-actions.ts',
+    'src/project/versions.ts',
+    'src/model.ts',
+    'src/handoff/handoff-settings.ts',
+    'src/handoff/handoff-recovery-view.ts',
+    'src/workspace/workspace-path.ts',
+    'src/plans/markdown-fences.ts',
+    'src/chat/confirmation.ts',
+    'src/plans/session-brief.ts',
+    'src/workflow/project-preparation.ts',
+    'src/ui/plan-presentation.ts',
+    'src/plans/plan-series.ts',
+    'src/workflow/aif-starter.ts',
   ];
 
   const forbiddenNodeModules = new Set([
@@ -131,18 +131,8 @@ test('Graph Invariant 2: pure domain modules, UI bundle, and regex-free recovery
     'https',
     'worker_threads',
   ]);
-  const forbiddenServerTargets = new Set([
-    './server.ts',
-    './server.js',
-    './host.ts',
-    './host.js',
-    './reader.ts',
-    './reader.js',
-    './snapshot-cache.ts',
-    './snapshot-cache.js',
-    './handoff-server-bridge.ts',
-    './handoff-server-bridge.js',
-  ]);
+  const isForbiddenServerTarget = (spec: string) =>
+    /(?:^|\/)(?:server|host|reader|snapshot-cache|handoff-server-bridge)\.(?:ts|js)$/.test(spec);
 
   const violations: string[] = [];
 
@@ -160,12 +150,12 @@ test('Graph Invariant 2: pure domain modules, UI bundle, and regex-free recovery
         if (!isTypeOnly && spec.startsWith('@get-bb/plugin-sdk')) {
           violations.push(`${relFile}: forbidden runtime @get-bb/plugin-sdk import "${spec}"`);
         }
-        if (forbiddenServerTargets.has(spec)) {
+        if (isForbiddenServerTarget(spec)) {
           violations.push(`${relFile}: forbidden server/host import "${spec}"`);
         }
       }
       if (
-        relFile !== 'workspace-path.ts' &&
+        relFile !== 'src/workspace/workspace-path.ts' &&
         ts.isPropertyAccessExpression(node) &&
         node.name.text === 'env' &&
         ts.isIdentifier(node.expression) &&
@@ -174,7 +164,7 @@ test('Graph Invariant 2: pure domain modules, UI bundle, and regex-free recovery
         const line = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
         violations.push(`${relFile}:${line}: forbidden process.env access in pure domain module`);
       }
-      if (relFile === 'handoff-recovery-view.ts') {
+      if (relFile === 'src/handoff/handoff-recovery-view.ts') {
         if (node.kind === ts.SyntaxKind.RegularExpressionLiteral) {
           const line = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
           violations.push(`${relFile}:${line}: regex literal is forbidden in handoff-recovery-view.ts`);
@@ -189,13 +179,13 @@ test('Graph Invariant 2: pure domain modules, UI bundle, and regex-free recovery
     visit(sf);
   }
 
-  for (const uiFile of ['app.tsx', 'contract.ts']) {
+  for (const uiFile of ['src/app.tsx', 'src/contract.ts']) {
     const src = fs.readFileSync(path.join(REPO_ROOT, uiFile), 'utf8');
     const sf = ts.createSourceFile(uiFile, src, ts.ScriptTarget.Latest, true);
     ts.forEachChild(sf, node => {
       if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
         const spec = node.moduleSpecifier.text;
-        if (spec.startsWith('node:') || forbiddenNodeModules.has(spec) || forbiddenServerTargets.has(spec)) {
+        if (spec.startsWith('node:') || forbiddenNodeModules.has(spec) || isForbiddenServerTarget(spec)) {
           violations.push(`${uiFile}: forbidden UI import "${spec}"`);
         }
       }
@@ -205,9 +195,9 @@ test('Graph Invariant 2: pure domain modules, UI bundle, and regex-free recovery
   assert.deepEqual(violations, [], `Architecture boundary violations:\n${violations.join('\n')}`);
 });
 
-test('Graph Invariant 3: every thread-scoped KV namespace written in server.ts is cleaned up in thread.deleted', () => {
-  const src = fs.readFileSync(path.join(REPO_ROOT, 'server.ts'), 'utf8');
-  const sf = ts.createSourceFile('server.ts', src, ts.ScriptTarget.Latest, true);
+test('Graph Invariant 3: every thread-scoped KV namespace written in src/server.ts is cleaned up in thread.deleted', () => {
+  const src = fs.readFileSync(path.join(REPO_ROOT, 'src/server.ts'), 'utf8');
+  const sf = ts.createSourceFile('src/server.ts', src, ts.ScriptTarget.Latest, true);
 
   const threadKvPrefixesWritten = new Set<string>();
   let threadDeletedBodyText = '';
@@ -243,7 +233,7 @@ test('Graph Invariant 3: every thread-scoped KV namespace written in server.ts i
   };
   visit(sf);
 
-  assert.ok(threadDeletedBodyText.length > 0, 'thread.deleted handler must exist in server.ts');
+  assert.ok(threadDeletedBodyText.length > 0, 'thread.deleted handler must exist in src/server.ts');
   const missingCleanups: string[] = [];
   for (const prefix of threadKvPrefixesWritten) {
     if (!threadDeletedBodyText.includes(`\`${prefix}`)) {
@@ -286,8 +276,8 @@ test('Graph Invariant 4: all single-line <Input> placeholders fit 390px iPhone w
     );
   }
 
-  const appSrc = fs.readFileSync(path.join(REPO_ROOT, 'app.tsx'), 'utf8');
-  const sf = ts.createSourceFile('app.tsx', appSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const appSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/app.tsx'), 'utf8');
+  const sf = ts.createSourceFile('src/app.tsx', appSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const visitJsx = (node: ts.Node) => {
     if (ts.isJsxSelfClosingElement(node) || ts.isJsxOpeningElement(node)) {
       if (node.tagName.getText(sf) === 'Input') {
@@ -301,7 +291,7 @@ test('Graph Invariant 4: all single-line <Input> placeholders fit 390px iPhone w
             const text = prop.initializer.text;
             if (text.length > 30) {
               const line = sf.getLineAndCharacterOfPosition(prop.getStart()).line + 1;
-              longPlaceholders.push(`app.tsx:${line}: "${text}" (${text.length} chars)`);
+              longPlaceholders.push(`src/app.tsx:${line}: "${text}" (${text.length} chars)`);
             }
           }
         }

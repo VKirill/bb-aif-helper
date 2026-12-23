@@ -3,8 +3,8 @@ import {
   humanizeModelId,
   type ModelSelectionDisplay,
   type ProviderDisplayCatalog,
-} from '../handoff-settings.ts';
-import type { HandoffRunView, HandoffWorkerChip } from '../model.ts';
+} from '../src/handoff/handoff-settings.ts';
+import type { HandoffRunView, HandoffWorkerChip } from '../src/model.ts';
 
 export function pluralRu(n: number, one: string, few: string, many: string): string {
   const abs = Math.abs(n);

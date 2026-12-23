@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { experimental_createHostEntryHarness } from '@get-bb/plugin-sdk/testing/host';
 import type { ExperimentalHostWatchListener, ExperimentalHostWatchOptions } from '@get-bb/plugin-sdk';
-import hostEntry from '../host.ts';
-import { WATCH_IGNORED } from '../live-updates.ts';
+import hostEntry from '../src/host.ts';
+import { WATCH_IGNORED } from '../src/project/live-updates.ts';
 
 type WatchCall = {
   options: ExperimentalHostWatchOptions;

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-aif-chat",
-  "version": "0.8.40",
+  "version": "0.8.41",
   "type": "module",
   "description": "AI Factory and AIFHub helper for BB: workflow panel, versions, progress and command suggestions.",
   "repository": {
@@ -13,10 +13,8 @@
   "homepage": "https://github.com/ichinya/bb-aif-helper#readme",
   "files": [
     "dist",
+    "src",
     "THIRD_PARTY_NOTICES.txt",
-    "*.ts",
-    "*.tsx",
-    "*.css",
     "skills",
     "tests",
     "docs",
@@ -24,11 +22,9 @@
     "CHANGELOG.md",
     "README.md",
     "PLUGIN_OVERVIEW.md",
-    "VERIFICATION.md",
     "tsconfig.json",
     "components",
     "components.json",
-    "hooks",
     "lib"
   ],
   "engines": {
@@ -41,9 +37,9 @@
     "branding": {
       "icon": "Workflow"
     },
-    "server": "./server.ts",
-    "app": "./app.tsx",
-    "host": "./host.ts",
+    "server": "./src/server.ts",
+    "app": "./src/app.tsx",
+    "host": "./src/host.ts",
     "skills": [
       "skills"
     ]
@@ -55,12 +51,12 @@
     "typecheck:unused": "tsc --noEmit --noUnusedLocals --noUnusedParameters"
   },
   "dependencies": {
-    "@radix-ui/react-checkbox": "^1.3.7",
-    "@radix-ui/react-progress": "^1.2.1",
-    "@radix-ui/react-slot": "^1.3.0",
+    "@radix-ui/react-checkbox": "^1.4.6",
+    "@radix-ui/react-progress": "^1.2.5",
+    "@radix-ui/react-slot": "^1.5.4",
     "commonmark": "^0.31.2",
     "drizzle-orm": "^0.45.4",
-    "yaml": "^2.8.3",
+    "yaml": "^2.9.1",
     "zod": "^4.6.5"
   },
   "devDependencies": {
@@ -72,19 +68,19 @@
     "@types/better-sqlite3": "^7.6.12",
     "@types/commonmark": "^0.27.10",
     "@types/jsdom": "^30.0.0",
-    "@types/node": "^22.0.0",
-    "@types/react": "^19.0.0",
+    "@types/node": "^22.20.8",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.0.0",
-    "ai-factory": "2.23.0",
+    "ai-factory": "2.24.0",
     "better-sqlite3": "^12.0.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cron-parser": "^5.5.0",
-    "hono": "^4.11.9",
+    "hono": "^4.13.28",
     "jsdom": "^29.1.1",
     "sonner": "^2.0.8",
     "tailwind-merge": "^3.7.3",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^5.7.0"
   }
 }

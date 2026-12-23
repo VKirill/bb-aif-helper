@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { VERSION_TTL, versionSampleFresh, coreVersionsMatch, updateInVersionDetails } from '../versions.ts';
+import { VERSION_TTL, versionSampleFresh, coreVersionsMatch, updateInVersionDetails } from '../src/project/versions.ts';
 import { snapshot } from './fixtures.ts';
 function matching() {
   const s = snapshot(); s.versions.globalCli = s.versions.installed = s.versions.sourceVersion = s.versions.sourceWorktreeVersion = '2.21.0';

@@ -6,14 +6,14 @@ import path from 'node:path';
 import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
-import plugin from '../server.ts';
-import { rpcContract, type HandoffModeView } from '../contract.ts';
-import { DEFAULT_AIF_PROJECT_CONFIG } from '../aif-config.ts';
-import { DEFAULT_HANDOFF_SETTINGS, DEFAULT_PROJECT_GIT, handoffSettingsViewSchema } from '../handoff-settings.ts';
-import { handoffRunViewSchema, type HandoffRunView, type Snapshot } from '../model.ts';
-import { parsePlanPartDescriptor, resolvePlanSeries, type PlanSeriesCandidate } from '../plan-series.ts';
-import { getPlanSeriesQueue } from '../handoff-server-bridge.ts';
-import { workflowActions } from '../workflow.ts';
+import plugin from '../src/server.ts';
+import { rpcContract, type HandoffModeView } from '../src/contract.ts';
+import { DEFAULT_AIF_PROJECT_CONFIG } from '../src/project/aif-config.ts';
+import { DEFAULT_HANDOFF_SETTINGS, DEFAULT_PROJECT_GIT, handoffSettingsViewSchema } from '../src/handoff/handoff-settings.ts';
+import { handoffRunViewSchema, type HandoffRunView, type Snapshot } from '../src/model.ts';
+import { parsePlanPartDescriptor, resolvePlanSeries, type PlanSeriesCandidate } from '../src/plans/plan-series.ts';
+import { getPlanSeriesQueue } from '../src/handoff/handoff-server-bridge.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
 import { createProject, createTask, findTaskById, handoffTaskExecution, setTaskFields, transitionTaskStatus, withTaskAttempt } from '../lib/handoff-core/data/index.ts';
 import { notifyTaskBroadcast } from '../lib/handoff-core/agent/notifier.ts';
 import type { TaskStatus } from '../lib/handoff-core/shared/types.ts';
@@ -51,7 +51,7 @@ registerHooks({
 
 const { loadPluginApp, renderSlot: baseRenderSlot } = await import('@get-bb/plugin-sdk/testing/app');
 const { fireEvent, waitFor } = await import('@testing-library/react');
-const app = await loadPluginApp(() => import('../app.tsx'));
+const app = await loadPluginApp(() => import('../src/app.tsx'));
 
 const renderSlot: typeof baseRenderSlot = (registration, props, options) =>
   baseRenderSlot(registration, props, {

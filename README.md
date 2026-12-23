@@ -2,7 +2,7 @@
 
 **Постоянная панель, автоматический цикл Handoff, контроль планов и проверок AI Factory / AIFHub — прямо в чате BB.**
 
-![Версия](https://img.shields.io/badge/версия-0.8.40-18181b)
+![Версия](https://img.shields.io/badge/версия-0.8.41-18181b)
 ![BB](https://img.shields.io/badge/BB-%E2%89%A5%200.51-2563eb)
 ![Plugin SDK](https://img.shields.io/badge/Plugin%20SDK-%E2%89%A5%200.6.216-0f766e)
 ![Интерфейс](https://img.shields.io/badge/%D0%B8%D0%BD%D1%82%D0%B5%D1%80%D1%84%D0%B5%D0%B9%D1%81-%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9-475569)
@@ -136,7 +136,7 @@ flowchart LR
 
 ### Требования
 
-- **[BB](https://getbb.app/) `0.51+`** с совместимым Plugin SDK **`0.6.216+`** (собрано и проверено на BB `0.52` и `@get-bb/plugin-sdk@0.6.255`).
+- **[BB](https://getbb.app/) `0.51+`** с совместимым Plugin SDK **`0.6.216+`** (собрано и проверено на BB `0.52` и `@get-bb/plugin-sdk@0.6.255`; клиенты BB `0.49`–`0.50` при обновлении остаются на совместимой версии `0.8.40` или могут закрепить тег `@v0.8.40`).
 - **Git** на хосте проекта (для определения незакоммиченных правок, коммитов, параллельных worktree и режима Handoff).
 - **[AI Factory](https://github.com/lee-to/ai-factory)** в проекте — для полного workflow и Handoff (опционально: без него сразу работает встроенный базовый flow, а установить AI Factory можно прямо из интерфейса). **AIFHub** необязателен.
 
@@ -464,6 +464,6 @@ bb plugin reload aif-chat
 
 `bb plugin build` собирает `dist/server.js`, `dist/app.js`, `dist/app.css` и `dist/host.js`. Тестовый набор (`node:test`, `tests/*.test.ts`) проверяет маршруты, gates, параллельные worktree, оркестрацию Handoff, безопасность путей, устаревшие/двойные клики и UI-компоненты через официальный BB test harness без модельных запросов.
 
-Подробности: [CONTRIBUTING.md](CONTRIBUTING.md) · [VERIFICATION.md](VERIFICATION.md) · [GitHub Issues](https://github.com/ichinya/bb-aif-helper/issues).
+Подробности: [CONTRIBUTING.md](CONTRIBUTING.md) · [VERIFICATION.md](docs/VERIFICATION.md) · [GitHub Issues](https://github.com/ichinya/bb-aif-helper/issues).
 
 </details>

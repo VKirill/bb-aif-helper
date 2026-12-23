@@ -4,7 +4,7 @@
   "tsx": true,
   "tailwind": {
     "config": "",
-    "css": "app.css",
+    "css": "src/ui/aif-chat.css",
     "baseColor": "neutral",
     "cssVariables": true
   },
@@ -13,7 +13,7 @@
     "ui": "@/components/ui",
     "lib": "@/lib",
     "utils": "@/lib/utils",
-    "hooks": "@/hooks"
+    "hooks": "@/components/ui/hooks"
   },
   "registries": {
     "@bb": "https://raw.githubusercontent.com/get-bb/bb/desktop-v0.49.0/packages/plugin-registry/r/{name}.json"

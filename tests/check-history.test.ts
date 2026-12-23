@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readChatChecks, attachChatChecks, resolveObservedReplyGateCheck, hasBlockingGateForTarget, scopeRowsToActiveCheckout, type HistoryRow as ThreadEventRow } from '../check-history.ts';
+import { readChatChecks, attachChatChecks, resolveObservedReplyGateCheck, hasBlockingGateForTarget, scopeRowsToActiveCheckout, type HistoryRow as ThreadEventRow } from '../src/checks/check-history.ts';
 import { snapshot } from './fixtures.ts';
 const target = '.ai-factory/plans/demo.md';
 const other = '.ai-factory/plans/other.md';
@@ -274,7 +274,7 @@ test('R21-01..R21-04: unified flag-only command scoping, post-reply request isol
 });
 
 test('R22-02..R22-05: ambiguous multi-plan prompts, short plan filename, identical historical reply, zero ceiling, and host-aware path casing', async () => {
-  const { normalizeWorkspaceDir, sameWorkspaceDir } = await import('../workspace-path.ts');
+  const { normalizeWorkspaceDir, sameWorkspaceDir } = await import('../src/workspace/workspace-path.ts');
   const mkFail = (files: string[], summary = 'identical-fail') => ({
     schema_version: 1 as const,
     gate: 'review' as const,

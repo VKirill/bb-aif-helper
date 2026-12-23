@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { grillingContainsQuestion } from "../../../confirmation.js";
+import { grillingContainsQuestion } from "../../../src/chat/confirmation.js";
 import grillingText from "../../grilling-text.json" with { type: "json" };
 import { getActiveStageAbortController } from "../agent/stageAbort.js";
 import {
@@ -3518,16 +3518,6 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
                 );
               }
               if (!hasUnacceptedFollowUpInBatch && !hasLiveQueuedFollowUp) {
-                writeHandoffLog(
-                  "warn",
-                  LOG_PREFIX,
-                  "[FIX] Pre-task explore turn completed without brief or active question",
-                  {
-                    threadId,
-                    seq: ev.seq,
-                    grilling: row.grilling === 1,
-                  },
-                );
                 updateBridgeState(threadId, {
                   cursorSeq: ev.seq,
                   grillingTurnHasQuestion: false,

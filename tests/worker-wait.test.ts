@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { waitWorker } from '../worker-wait.ts';
+import { waitWorker } from '../src/handoff/worker-wait.ts';
 
 // A fake worker thread: an event log, a status and a clock. `script` runs while waitWorker waits, like the real worker.
 function worker(status: string, events: { type: string; data?: unknown }[], output: string | null) {

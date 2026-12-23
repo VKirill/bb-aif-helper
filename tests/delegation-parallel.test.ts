@@ -3,17 +3,16 @@ import assert from 'node:assert/strict';
 import fs, { mkdtemp, readFile, writeFile, access } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, sep } from 'node:path';
-import { setImmediate } from 'node:timers/promises';
+import { dirname, join } from 'node:path';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
-import plugin from '../server.ts';
+import plugin from '../src/server.ts';
 import { snapshot, threadRuntime } from './fixtures.ts';
-import { workflowActions } from '../workflow.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
 import {
   CONTEXT_PATH, PLAN_CONTEXT_PATH, RESEARCH_PATH, contextBlock, modelSpec, parseResearch, parseSpec, researchBlock,
   readDelegation, serialByRoot, writeDelegation,
-} from '../delegation.ts';
-import type { DelegationChoice, DelegationRole, DelegationState } from '../delegation.ts';
+} from '../src/handoff/delegation.ts';
+import type { DelegationChoice, DelegationRole, DelegationState } from '../src/handoff/delegation.ts';
 
 async function project(config: object | null = { version: '2.23.0', agents: [{ id: 'claude' }] }) {
   const root = await mkdtemp(join(tmpdir(), 'aif-parallel-'));
@@ -178,45 +177,44 @@ test('a block saved by an older version is rewritten on read; the owner text and
   assert.equal(await readFile(file, 'utf8'), again, 'a current block is not rewritten');
 });
 
-test('reads and saves of one project folder run one at a time; other folders do not wait', async (t) => {
-  const root = await project(null);
-  const otherRoot = await project(null);
-  t.after(() => Promise.all([root, otherRoot].map(path => fs.rmdir(path))));
-  const alias = root + sep;
+test('a later save cannot overtake a refresh through a slower project alias', async t => {
+  const root = await project();
+  const alias = root + '-alias';
   const realpath = fs.realpath;
-  const canonical = await realpath(root);
-
-  // The first lookup finishes after the second even though both paths name the same folder.
-  t.mock.method(fs, 'realpath', async (path: Parameters<typeof realpath>[0]) => {
-    if (path === root) await setImmediate();
-    return path === root || path === alias ? canonical : realpath(path);
+  const mock = t.mock.method(fs, 'realpath', async (file: string) => {
+    if (file === alias) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return root;
+    }
+    return file === root ? root : realpath(file);
   });
   syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  const order: string[] = [];
+  await Promise.all([
+    serialByRoot(alias, async () => order.push('refresh')),
+    serialByRoot(root, async () => order.push('save')),
+  ]);
+  assert.deepEqual(order, ['refresh', 'save']);
+});
 
+test('reads and saves of one project folder run one at a time; other folders do not wait', async () => {
   const log: string[] = [];
-  let releaseRefresh!: () => void;
-  const otherFinished = new Promise<void>(resolve => { releaseRefresh = resolve; });
-  try {
-    await Promise.all([
-      serialByRoot(root, async () => {
-        log.push('refresh:start');
-        await otherFinished;
-        log.push('refresh:end');
-      }),
-      serialByRoot(alias, async () => { log.push('save:start', 'save:end'); }),
-      serialByRoot(otherRoot, async () => {
-        log.push('other:end');
-        releaseRefresh();
-      }),
-    ]);
-    assert.deepEqual(log.filter(e => !e.startsWith('other')), ['refresh:start', 'refresh:end', 'save:start', 'save:end']);
-    assert.ok(log.indexOf('other:end') < log.indexOf('refresh:end'), 'another folder is not queued behind this one');
-    await assert.rejects(serialByRoot(root, async () => { throw new Error('boom'); }));
-    assert.equal(await serialByRoot(alias, async () => 'after a failure'), 'after a failure');
-  } finally {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  }
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const refresh = serialByRoot('/p', async () => {
+    log.push('refresh:start');
+    await blocked;
+    log.push('refresh:end');
+  });
+  const save = serialByRoot('/p', async () => log.push('save'));
+  await serialByRoot('/q', async () => log.push('other'));
+  release();
+  await Promise.all([refresh, save]);
+  assert.deepEqual(log.filter(event => event !== 'other'), ['refresh:start', 'refresh:end', 'save']);
+  assert.ok(log.indexOf('other') < log.indexOf('refresh:end'));
+  await assert.rejects(serialByRoot('/p', async () => { throw new Error('boom'); }));
+  assert.equal(await serialByRoot('/p', async () => 'after a failure'), 'after a failure');
 });
 
 test('the refresh keeps CRLF files CRLF, updates the research block, and never fails a read', async () => {

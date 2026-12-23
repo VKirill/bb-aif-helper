@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CHIP_SCORING_TAG, projectTag, relevantChange, threadTag, WATCH_IGNORED } from '../live-updates.ts';
-import { rpcContract } from '../contract.ts';
+import { CHIP_SCORING_TAG, projectTag, relevantChange, threadTag, WATCH_IGNORED } from '../src/project/live-updates.ts';
+import { rpcContract } from '../src/contract.ts';
 
 test('tag helpers build the only tag strings', () => {
   assert.equal(threadTag('t1'), 'thread:t1');

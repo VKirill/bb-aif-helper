@@ -2,13 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
-import plugin, { cardDirective } from '../server.ts';
-import { collectSnapshot } from '../reader.ts';
+import plugin, { cardDirective } from '../src/server.ts';
+import { collectSnapshot } from '../src/project/reader.ts';
 import { fixture, snapshot, threadRuntime } from './fixtures.ts';
-import { workflowActions } from '../workflow.ts';
-import { VERSION_TTL } from '../versions.ts';
-import { readinessSteps } from '../readiness.ts';
-import { nativePlanInput } from '../basic-workflow.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
+import { VERSION_TTL } from '../src/project/versions.ts';
+import { readinessSteps } from '../src/workflow/readiness.ts';
+import { nativePlanInput } from '../src/workflow/basic-workflow.ts';
 async function setup() {
   let value = snapshot(); value.actions = workflowActions(value);
   let sends = 0;
@@ -1683,7 +1683,7 @@ test('plugin startup migrates cleanly on databases created by the PR #5 strict_r
 });
 
 test('P1-C2: readBrief enforces root containment', async () => {
-  const { readBrief } = await import('../parallel-git.ts');
+  const { readBrief } = await import('../src/workspace/parallel-git.ts');
   const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
   const { homedir } = await import('node:os');
   const { join } = await import('node:path');
@@ -4263,7 +4263,7 @@ test('round-22 regressions (AI Factory): R22-01 empty-text thread.idle sync, R22
     h.value.actions = workflowActions(h.value);
 
     const db = h.bb.storage.database();
-    const { normalizeWorkspaceDir } = await import('../workspace-path.ts');
+    const { normalizeWorkspaceDir } = await import('../src/workspace/workspace-path.ts');
     const checkoutKeyFor = (root: string) =>
       `chat-checks-checkout:thr_test:${createHash('sha256').update(JSON.stringify(['host_test', normalizeWorkspaceDir(root)])).digest('hex')}`;
     const mkGate = (status: 'pass' | 'fail', files: string[], summary = 'r22') =>
@@ -4599,8 +4599,8 @@ test('active child workers mark status busy and block duplicate run/handoff; cro
 
     // 2. Cross-chat plan lock: thr_other_parent owns active worker on same plan/checkout -> thr_test sees planActiveElsewhere and is blocked
     childStatus = 'idle';
-    const { recordActivePlanWorker } = await import('../handoff-server-bridge.ts');
-    const { normalizeWorkspaceDir } = await import('../workspace-path.ts');
+    const { recordActivePlanWorker } = await import('../src/handoff/handoff-server-bridge.ts');
+    const { normalizeWorkspaceDir } = await import('../src/workspace/workspace-path.ts');
     const db = h.bb.storage.database();
     recordActivePlanWorker(db, {
       workerThreadId: 'thr_other_worker',

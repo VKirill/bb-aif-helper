@@ -132,7 +132,7 @@ interface RuntimeCallDbRow {
   state: RuntimeCallState;
   stop_requested: number;
   archived_at: string | null;
-  archive_skipped_at: string | null;
+  archive_skipped_at?: string | null;
   result_text: string | null;
   error_json: string | null;
   block_info_json: string | null;
@@ -794,9 +794,9 @@ export function markCallArchived(
 export function markCallArchiveSkipped(
   sqlite: Database.Database,
   callId: string,
-  archiveSkippedAt = new Date().toISOString(),
+  skippedAt = new Date().toISOString(),
 ): RuntimeCallRecord | null {
-  return updateRuntimeCall(sqlite, callId, { archiveSkippedAt, now: archiveSkippedAt });
+  return updateRuntimeCall(sqlite, callId, { archiveSkippedAt: skippedAt, now: skippedAt });
 }
 
 export interface UpsertThreadIntakeInput {

@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
 import type { PluginSidebarThread } from '@get-bb/plugin-sdk/app';
 import type { WideBlockComponent } from '../lib/bb-sdk-compat.ts';
-import { rpcContract, type HandoffModeView } from '../contract.ts';
+import { rpcContract, type HandoffModeView } from '../src/contract.ts';
 import {
   DEFAULT_HANDOFF_SETTINGS,
   DEFAULT_PROJECT_GIT,
@@ -12,7 +12,7 @@ import {
   handoffSettingsViewSchema,
   humanizeModelId,
   type HandoffSettingsView,
-} from '../handoff-settings.ts';
+} from '../src/handoff/handoff-settings.ts';
 import {
   handoffBlockInfoSchema,
   handoffRunViewSchema,
@@ -20,9 +20,9 @@ import {
   type HandoffRunView,
   type HandoffUiStatus,
   type HandoffWorkerChip,
-} from '../model.ts';
-import { groupWorkerChipsIntoColumns } from '../handoff-recovery-view.ts';
-import { workflowActions } from '../workflow.ts';
+} from '../src/model.ts';
+import { groupWorkerChipsIntoColumns } from '../src/handoff/handoff-recovery-view.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
 import { snapshot, threadScope } from './fixtures.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
@@ -50,8 +50,8 @@ registerHooks({
 const { loadPluginApp, renderSlot: baseRenderSlot } = await import('@get-bb/plugin-sdk/testing/app');
 const { fireEvent, waitFor, within } = await import('@testing-library/react');
 const { createElement } = await import('react');
-const app = await loadPluginApp(() => import('../app.tsx'));
-const { PlanDocument } = await import('../app.tsx');
+const app = await loadPluginApp(() => import('../src/app.tsx'));
+const { PlanDocument } = await import('../src/app.tsx');
 
 const runBanner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
 const workflowTab = app.tabs.find(t => t.id === 'workflow')!;
@@ -2315,6 +2315,52 @@ test('HandoffRunCard offers 1-click Merge + Push to baseBranch on done and verif
   }
 });
 
+test('HandoffRunCard on compact mobile viewport keeps stepper pinned outside overflow-y-auto body with shrink-0 so tall recovery blocks never squash stage labels', async () => {
+  const prevMatchMedia = window.matchMedia;
+  (window as any).matchMedia = (query: string) => ({
+    matches: query === '(max-width: 767px)',
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  });
+  const blockedVerifyRun = makeRun({
+    status: 'blocked_external',
+    checklistProgress: { completed: 1, total: 18 },
+    permittedActions: ['retry_from_blocked', 'request_verify_rework'],
+    block: makeBlock({
+      errorCategory: 'verify_remediation_failed',
+      blockedFromStatus: 'verify',
+      failedStage: 'verify-fix',
+      failedRole: 'fixerModel',
+      blockedReason: 'Verify remediation failed. The working tree may contain partial changes; inspect it before retrying. Automatic retry is disabled.',
+    }),
+  });
+  const slot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_run_mobile_stepper') },
+    rpc: baseComposerRpc(() => blockedVerifyRun, () => makeMode({ mode: 'active' })),
+  });
+  try {
+    const region = await slot.findByRole('region', { name: 'Run Handoff' });
+    const stepper = await within(region).findByRole('list', { name: 'Этапы Handoff' });
+    await within(region).findByText('Автоисправление на Verify завершилось с ошибкой');
+    assert.ok(stepper.className.includes('shrink-0'), 'stepper list must carry shrink-0');
+    assert.ok(stepper.className.includes('overflow-y-hidden'), 'compact horizontal stepper must hide vertical overflow');
+    const scrollBody = region.querySelector('.overflow-y-auto') as HTMLElement | null;
+    assert.ok(scrollBody, 'expanded HandoffRunCard must render an overflow-y-auto scroll body');
+    assert.equal(scrollBody!.contains(stepper), false, 'stepper must render outside overflow-y-auto so scroll/flex-shrink never clips stage text');
+    assert.ok(scrollBody!.className.includes('[&>*]:shrink-0'), 'scroll body must prevent flex-shrinking direct children');
+    assertAllRpcCallsClean(slot);
+  } finally {
+    slot.lifecycle.unmount();
+    (window as any).matchMedia = prevMatchMedia;
+  }
+});
+
 test('HandoffCheckoutBlockerBanner in HandoffRunCard renders actions and two-step release', async () => {
   const blockerLive: any = {
     taskId: 'task_live_1',
@@ -2384,7 +2430,7 @@ test('HandoffCheckoutBlockerBanner in HandoffRunCard renders actions and two-ste
     const confirmBtn = (await slot.findByRole('button', { name: 'Подтвердить остановку' })) as HTMLButtonElement;
     fireEvent.click(confirmBtn);
     fireEvent.click(confirmBtn);
-    await waitFor(() => assert.equal(releaseCalls.length, 1), );
+    await waitFor(() => assert.equal(releaseCalls.length, 1));
     assert.deepEqual(releaseCalls[0], { threadId: 'thr_blocker_ui', taskId: 'task_live_1', expectedParentThreadId: 'thr_owner_1', expectedRevision: '7' });
     releaseResolve!({ outcome: 'released', taskId: 'task_live_1', message: 'Запуск остановлен, рабочая папка освобождена.', remainingBlockers: [] });
     await slot.findByText(/рабочая папка освобождена/);
@@ -2550,51 +2596,5 @@ test('HandoffCheckoutBlockerBanner in error mode calls release and WorkflowCard 
   } finally {
     activeSlot.lifecycle.unmount();
     window.sessionStorage.clear();
-  }
-});
-
-test('HandoffRunCard on compact mobile viewport keeps stepper pinned outside overflow-y-auto body with shrink-0 so tall recovery blocks never squash stage labels', async () => {
-  const prevMatchMedia = window.matchMedia;
-  (window as any).matchMedia = (query: string) => ({
-    matches: query === '(max-width: 767px)',
-    media: query,
-    onchange: null,
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    addListener: () => {},
-    removeListener: () => {},
-    dispatchEvent: () => false,
-  });
-  const blockedVerifyRun = makeRun({
-    status: 'blocked_external',
-    checklistProgress: { completed: 1, total: 18 },
-    permittedActions: ['retry_from_blocked', 'request_verify_rework'],
-    block: makeBlock({
-      errorCategory: 'verify_remediation_failed',
-      blockedFromStatus: 'verify',
-      failedStage: 'verify-fix',
-      failedRole: 'fixerModel',
-      blockedReason: 'Verify remediation failed. The working tree may contain partial changes; inspect it before retrying. Automatic retry is disabled.',
-    }),
-  });
-  const slot = renderPanelSlot(runBanner, {}, {
-    pluginId: 'aif-chat',
-    composer: { scope: threadScope('thr_run_mobile_stepper') },
-    rpc: baseComposerRpc(() => blockedVerifyRun, () => makeMode({ mode: 'active' })),
-  });
-  try {
-    const region = await slot.findByRole('region', { name: 'Run Handoff' });
-    const stepper = await within(region).findByRole('list', { name: 'Этапы Handoff' });
-    await within(region).findByText('Автоисправление на Verify завершилось с ошибкой');
-    assert.ok(stepper.className.includes('shrink-0'), 'stepper list must carry shrink-0');
-    assert.ok(stepper.className.includes('overflow-y-hidden'), 'compact horizontal stepper must hide vertical overflow');
-    const scrollBody = region.querySelector('.overflow-y-auto') as HTMLElement | null;
-    assert.ok(scrollBody, 'expanded HandoffRunCard must render an overflow-y-auto scroll body');
-    assert.equal(scrollBody!.contains(stepper), false, 'stepper must render outside overflow-y-auto so scroll/flex-shrink never clips stage text');
-    assert.ok(scrollBody!.className.includes('[&>*]:shrink-0'), 'scroll body must prevent flex-shrinking direct children');
-    assertAllRpcCallsClean(slot);
-  } finally {
-    slot.lifecycle.unmount();
-    (window as any).matchMedia = prevMatchMedia;
   }
 });

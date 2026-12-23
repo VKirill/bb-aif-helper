@@ -8,8 +8,8 @@ import {
   isWorktreeEnvironment,
   registerWorktreeProvider,
   WORKTREE_PROVIDER_ID,
-} from '../worktree-provider.ts';
-import { hostContract } from '../contract.ts';
+} from '../src/workspace/worktree-provider.ts';
+import { hostContract } from '../src/contract.ts';
 
 type Host = Parameters<typeof registerWorktreeProvider>[1];
 const signal = new AbortController().signal;
@@ -208,7 +208,7 @@ test('provider.remove cleans up legacy pre-0.51 { basePath, root } worktree when
   const { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const path = await import('node:path');
-  const { createWorktree, removeWorktree, WORKTREE_READY, worktreesRoot } = await import('../worktree.ts');
+  const { createWorktree, removeWorktree, WORKTREE_READY, worktreesRoot } = await import('../src/workspace/worktree.ts');
 
   const prevHome = process.env.HOME;
   const prevUserProfile = process.env.USERPROFILE;

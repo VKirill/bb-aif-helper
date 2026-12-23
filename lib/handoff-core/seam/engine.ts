@@ -260,11 +260,12 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     return run;
   };
 
+  const hasBackgroundService = Boolean(deps.registerBackgroundService || deps.bb?.background);
   let threadBridge!: HandoffThreadBridge;
   threadBridge = createHandoffThreadBridge({
     sqlite,
     sdk,
-    wake: (reason) => wake(reason),
+    wake: deps.autoStart === false && !hasBackgroundService ? undefined : (reason) => wake(reason),
     invalidateThread: deps.invalidateThread,
     resolveIntakeSettings: deps.resolveIntakeSettings,
     serializeCheckoutMutation: deps.serializeCheckoutMutation,
@@ -322,7 +323,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     stageAttemptId: string,
     forcePaused = false,
   ): boolean => {
-    if (!taskId || taskId === "standalone") return true;
+    if (!taskId || taskId === "standalone") return false;
     const nowMs = nowFn();
     const nowIso = new Date(nowMs).toISOString();
     const lockedUntil = new Date(nowMs + stageLockDurationMs).toISOString();
@@ -348,7 +349,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
 
   const releaseOrphanedTaskBarrierIfIdle = (
     taskId: string,
-    stageAttemptId: string,
+    expectedStageAttemptId: string,
     options?: { preserveStageAttemptId?: string | null },
   ): void => {
     if (!taskId || taskId === "standalone") return;
@@ -369,7 +370,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
       .where(
         and(
           eq(tasks.id, taskId),
-          or(isNull(tasks.stageAttemptId), eq(tasks.stageAttemptId, stageAttemptId)),
+          or(isNull(tasks.stageAttemptId), eq(tasks.stageAttemptId, expectedStageAttemptId)),
         ),
       )
       .run();
@@ -512,13 +513,13 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         holdTaskBarrier(call.taskId, call.stageAttemptId, shouldForcePause);
         if (!call.bbThreadId && taskCtx) {
           const locatedId = await locateChildThreadForCall(sdk, call, taskCtx).catch(() => null);
-          const freshCall = isCallStillReconcilable(
-            call.callId,
-            ["stop_pending", "running", "dispatch_unknown"],
-            call.taskId,
-            call.stageAttemptId,
-          );
-          if (!freshCall) {
+          const freshCall = getRuntimeCallById(sqlite, call.callId);
+          if (
+            !freshCall ||
+            (freshCall.state !== "dispatch_unknown" &&
+              freshCall.state !== "running" &&
+              freshCall.state !== "stop_pending")
+          ) {
             continue;
           }
           call = freshCall;
@@ -565,6 +566,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         });
 
         // Drain new events if any
+        let eventsPolled = false;
         let hydratedFromZero = call.cursorSeq === 0;
         const replayChildEventsFromZero = async (): Promise<void> => {
           hydratedFromZero = true;
@@ -644,6 +646,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             cursor = reducerState.cursorSeq;
             if (page.length < 100) break;
           }
+          eventsPolled = true;
         } catch {
           // Keep barrier if event poll transiently fails
         }
@@ -660,11 +663,12 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         call = freshAfterEvents;
 
         if (
-          reducerState.cursorSeq > call.cursorSeq ||
-          reducerState.rootRequestId !== call.rootRequestId ||
-          reducerState.turnId !== call.turnId ||
-          reducerState.providerThreadId !== call.providerThreadId ||
-          reducerState.pendingEnvSwitchContinuationTurnId !== call.pendingEnvSwitchTurnId
+          eventsPolled &&
+          (reducerState.cursorSeq > call.cursorSeq ||
+            reducerState.rootRequestId !== call.rootRequestId ||
+            reducerState.turnId !== call.turnId ||
+            reducerState.providerThreadId !== call.providerThreadId ||
+            reducerState.pendingEnvSwitchContinuationTurnId !== call.pendingEnvSwitchTurnId)
         ) {
           updateRuntimeCall(sqlite, call.callId, {
             cursorSeq: reducerState.cursorSeq,
@@ -723,8 +727,8 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         }
         call = freshAfterGet;
 
-        const hasLiveStageNow = isLocalLiveStageActive(call.taskId);
-        if (threadAlive && !hasLiveStageNow) {
+        const hasLocalLiveStage = isLocalLiveStageActive(call.taskId);
+        if (threadAlive && !hasLocalLiveStage) {
           const createdMs = Date.parse(call.createdAt);
           const ageMs = Number.isFinite(createdMs) ? nowFn() - createdMs : 0;
           if (ageMs >= env.AGENT_STAGE_RUN_TIMEOUT_MS) {
@@ -758,8 +762,18 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             } catch {
               stopConfirmed = false;
             }
+            const freshAfterStop = isCallStillReconcilable(
+              call.callId,
+              ["running"],
+              call.taskId,
+              call.stageAttemptId,
+            );
+            if (!freshAfterStop) {
+              continue;
+            }
+            call = freshAfterStop;
             if (!stopConfirmed) {
-              if (holdTaskBarrier(call.taskId, call.stageAttemptId)) {
+              if (!call.taskId || call.taskId === "standalone" || holdTaskBarrier(call.taskId, call.stageAttemptId)) {
                 summary.heldBarriers += 1;
               }
               continue;
@@ -785,7 +799,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           }
         }
 
-        if (threadAlive || hasLiveStageNow) {
+        if (threadAlive || hasLocalLiveStage) {
           if (holdTaskBarrier(call.taskId, call.stageAttemptId)) {
             summary.heldBarriers += 1;
           }
@@ -835,7 +849,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                   waitMs: envSwitchWaitMs,
                 },
               );
-              if (holdTaskBarrier(call.taskId, call.stageAttemptId)) {
+              if (!call.taskId || call.taskId === "standalone" || holdTaskBarrier(call.taskId, call.stageAttemptId)) {
                 summary.heldBarriers += 1;
               }
               continue;
@@ -924,7 +938,12 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                 stageAttemptId: null,
                 updatedAt: nowIso,
               })
-              .where(eq(tasks.id, call.taskId))
+              .where(
+                and(
+                  eq(tasks.id, call.taskId),
+                  or(isNull(tasks.stageAttemptId), eq(tasks.stageAttemptId, call.stageAttemptId)),
+                ),
+              )
               .run();
           }
           await threadBridge.finalizeStopForTask(call.taskId);

@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { frozenPluginMigrations, legacyMigrations } from '../legacy-migrations.ts';
-import { legacyMigrations as serverLegacyMigrations } from '../server.ts';
+import { frozenPluginMigrations, legacyMigrations } from '../src/storage/legacy-migrations.ts';
+import { legacyMigrations as serverLegacyMigrations } from '../src/server.ts';
 
 const sha256 = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
 

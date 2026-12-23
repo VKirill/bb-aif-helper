@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DECISIONS_URL, decisionsRequest, decisionsResponseSchema, probabilitiesFor, scoringKey } from '../chip-scoring.ts';
+import { DECISIONS_URL, decisionsRequest, decisionsResponseSchema, probabilitiesFor, scoringKey } from '../src/chat/chip-scoring.ts';
 
 const candidates = [
   { id: 'aif-verify', command: '/aif-verify' },

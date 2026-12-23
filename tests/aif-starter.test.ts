@@ -13,7 +13,7 @@ import {
   isAifStarterPillId,
   parseAifStarterPillId,
   shouldShowManualAifStarter,
-} from '../aif-starter.ts';
+} from '../src/workflow/aif-starter.ts';
 
 test('aifStarterCommandPrefix maps codex providers to dollar and all other or unspecified providers to slash', () => {
   assert.deepEqual(AIF_STARTER_MODES, ['chat', 'explore', 'plan']);

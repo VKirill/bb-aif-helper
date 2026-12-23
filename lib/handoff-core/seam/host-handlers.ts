@@ -38,7 +38,7 @@ import {
 import { getProjectConfig } from "../shared/projectConfig.js";
 import { getCanonicalPlanPath } from "../shared/planFile.js";
 import { writeHandoffLog } from "./log-sink.js";
-import { createCommitReceiptStripper } from "../../../markdown-fences.js";
+import { createCommitReceiptStripper } from "../../../src/plans/markdown-fences.js";
 import type {
   DirtyFileEntry,
   HwaError,

@@ -6,13 +6,13 @@ import { fileURLToPath } from 'node:url';
 import { registerHooks } from 'node:module';
 import ts from 'typescript';
 import { JSDOM } from 'jsdom';
-import { rpcContract, type HandoffModeView } from '../contract.ts';
+import { rpcContract, type HandoffModeView } from '../src/contract.ts';
 import {
   DEFAULT_HANDOFF_SETTINGS,
   DEFAULT_PROJECT_GIT,
   handoffSettingsViewSchema,
   type HandoffSettingsView,
-} from '../handoff-settings.ts';
+} from '../src/handoff/handoff-settings.ts';
 import {
   handoffBlockInfoSchema,
   handoffErrorCategorySchema,
@@ -21,13 +21,12 @@ import {
   type HandoffErrorCategory,
   type HandoffRunView,
   type HandoffWorkerChip,
-} from '../model.ts';
+} from '../src/model.ts';
 import {
-  formatCheckoutBlockerSummary,
   handoffBlockGuidance,
   localizeHandoffBlockedReason,
-} from '../handoff-recovery-view.ts';
-import { workflowActions } from '../workflow.ts';
+} from '../src/handoff/handoff-recovery-view.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
 import { snapshot, threadScope } from './fixtures.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
@@ -55,7 +54,7 @@ registerHooks({
 const { loadPluginApp, renderSlot: baseRenderSlot } = await import('@get-bb/plugin-sdk/testing/app');
 const { act, fireEvent, waitFor, within } = await import('@testing-library/react');
 const { createElement } = await import('react');
-const app = await loadPluginApp(() => import('../app.tsx'));
+const app = await loadPluginApp(() => import('../src/app.tsx'));
 
 const runBanner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
 const modeAction = app.composerCustomizations.find(c => c.id === 'aif-mode')!.actions![0];
@@ -208,8 +207,20 @@ function defaultPanelRpc(overrides: Record<string, (...args: any[]) => any> = {}
       projectMode: 'aif',
     }),
     handoffMode: () => makeMode({ mode: 'off' }),
-    handoffCheckoutBlockers: () => ({ hostId: 'host_test', rootPath: '/project', blockers: [] }),
     handoffSettings: () => makeSettingsView(),
+    aifProjectConfig: () => ({
+      exists: false,
+      configured: false,
+      gitIgnored: false,
+      trackedInGit: null,
+      activeHandoffLock: false,
+      error: null,
+      config: {
+        workflow: { plan_mode: 'full', fix_mode: 'normal', verify_mode: 'normal' },
+        language: { ui: 'ru', artifacts: 'ru', technical_terms: 'en' },
+        git: { enabled: true, base_branch: 'main', create_branches: true, branch_prefix: 'feature/', skip_push_after_commit: false },
+      },
+    }),
     chipScoring: () => ({
       connection: null,
       enabled: false,
@@ -227,8 +238,14 @@ function defaultPanelRpc(overrides: Record<string, (...args: any[]) => any> = {}
   };
 }
 
-test('handoff-recovery-view.ts is 100% pure domain and contains ZERO regex literals or RegExp constructors', () => {
-  const recoveryViewPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'handoff-recovery-view.ts');
+test('src/handoff/handoff-recovery-view.ts is 100% pure domain and contains ZERO regex literals or RegExp constructors', () => {
+  const recoveryViewPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '..',
+    'src',
+    'handoff',
+    'handoff-recovery-view.ts',
+  );
   const sourceText = fs.readFileSync(recoveryViewPath, 'utf8');
   const sf = ts.createSourceFile('handoff-recovery-view.ts', sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 
@@ -250,25 +267,6 @@ test('handoff-recovery-view.ts is 100% pure domain and contains ZERO regex liter
   };
   visit(sf);
   assert.deepEqual(violations, []);
-
-  // Verify whitespace collapsing works cleanly without regex
-  const blockerSummary = formatCheckoutBlockerSummary({
-    taskId: 'task_ws',
-    parentThreadId: 'thr_owner',
-    title: '  Multi   line\n\tblocker   title  ',
-    status: 'implementing',
-    paused: false,
-    commitStatus: null,
-    reasons: ['pipeline'],
-    parentState: 'live',
-    updatedAt: '2026-12-17T00:00:00.000Z',
-    worktreePath: null,
-    bridgeState: 'active',
-    intakeState: 'active',
-    revision: '1',
-    canRelease: true,
-  });
-  assert.ok(blockerSummary.startsWith('«Multi line blocker title»'));
 });
 
 test('C2-01: localizeHandoffBlockedReason & handoffBlockGuidance translate upstream English boilerplate to Russian and preserve custom strings', () => {
@@ -544,30 +542,27 @@ test('C4-01: all single-line commentPlaceholder strings fit <= 28 chars and Inpu
   }
 });
 
-test('C4-02: WorkflowCard allows new-thread split menu and Handoff launch when idle with pendingConfirmation, blocks on checkoutBlockers, and renders evolveBanner split menu', async () => {
-  const runCalls: any[] = [];
+test('C4-02: WorkflowCard allows Handoff launch when idle with pendingConfirmation while blocking in-chat execution, and blocks Handoff launch while threadExecuting', async () => {
   const handoffLaunchCalls: any[] = [];
-  const waitingSnapshot = snapshot({
-    threadState: 'idle',
-    pendingConfirmation: true,
-    pendingQuestions: 1,
-    maintenance: { unprocessedPatches: 6, totalPatches: 8, openRoadmapMilestones: 0 },
-  });
-  waitingSnapshot.skills = [...waitingSnapshot.skills, 'aif-evolve'];
-  waitingSnapshot.actions = workflowActions(waitingSnapshot);
+  let currentThreadState = 'idle';
+  const makeWaitingSnapshot = () => {
+    const s = snapshot({
+      threadState: currentThreadState,
+      pendingConfirmation: true,
+      pendingQuestions: 1,
+      maintenance: { unprocessedPatches: 6, totalPatches: 8, openRoadmapMilestones: 0 },
+    });
+    s.skills = [...s.skills, 'aif-evolve'];
+    s.actions = workflowActions(s);
+    return s;
+  };
 
-  let checkoutBlockers: any[] = [];
   const slot = renderSlot(workflowTab as any, { threadId: 'thr_idle_confirm', environment: { id: 'env_test' } }, {
     rpc: defaultPanelRpc({
-      status: () => waitingSnapshot,
-      handoffCheckoutBlockers: () => ({ hostId: 'host_test', rootPath: '/project', blockers: checkoutBlockers }),
-      run: (input: any) => {
-        runCalls.push(input);
-        return { sent: true, spawnedThreadId: `thr_spawn_${runCalls.length}`, message: 'Запущено' };
-      },
+      status: () => makeWaitingSnapshot(),
       handoffLaunchPlan: (input: any) => {
         handoffLaunchCalls.push(input);
-        return { threadId: 'thr_handoff_new', taskId: 'task_new' };
+        return { threadId: 'thr_handoff_new', taskId: 'task_new', status: 'implementing' };
       },
     }),
   });
@@ -575,55 +570,21 @@ test('C4-02: WorkflowCard allows new-thread split menu and Handoff launch when i
     const mainImplementBtn = (await slot.findByRole('button', { name: 'Выполнить план' })) as HTMLButtonElement;
     assert.equal(mainImplementBtn.disabled, true, 'in-chat execution must stay disabled while pendingConfirmation/pendingQuestions');
 
-    // Split chevron must be enabled so user can launch in a new thread!
-    const splitChevron = slot.container.querySelector('[data-action-menu="implement"]') as HTMLButtonElement;
-    assert.ok(splitChevron);
-    assert.equal(splitChevron.disabled, false, 'split chevron must stay enabled when thread is idle awaiting user reply');
-    fireEvent.click(splitChevron);
-    const menu = await slot.findByRole('menu');
-    assert.equal((within(menu).getByRole('menuitem', { name: 'В этом чате' }) as HTMLButtonElement).disabled, true);
-    const newThreadItem = within(menu).getByRole('menuitem', { name: 'В новом чате' }) as HTMLButtonElement;
-    assert.equal(newThreadItem.disabled, false);
-    fireEvent.click(newThreadItem);
-    await waitFor(() => assert.equal(runCalls.length, 1));
-    assert.equal(runCalls[0].actionId, 'implement');
-    assert.equal(runCalls[0].launchMode, 'new-thread');
-
-    // Evolve banner also exposes SplitActionButton for new-thread launch
     const evolveMain = slot.getByRole('button', { name: /Обучить навыки · 6 патчей/ }) as HTMLButtonElement;
     assert.equal(evolveMain.getAttribute('data-aif-evolve-banner'), 'true');
     assert.equal(evolveMain.disabled, true);
-    const evolveChevron = slot.container.querySelector('[data-action-menu="evolve-skills"]') as HTMLButtonElement;
-    assert.ok(evolveChevron, 'evolveBanner must render SplitActionButton');
-    assert.equal(evolveChevron.disabled, false);
 
-    // Handoff launch button is enabled when idle with pendingConfirmation and no checkout blockers
+    // Handoff launch button is enabled when idle with pendingConfirmation
     const handoffBtn = slot.getByRole('button', { name: 'Запустить в Handoff' }) as HTMLButtonElement;
     assert.equal(handoffBtn.disabled, false);
     fireEvent.click(handoffBtn);
     await waitFor(() => assert.equal(handoffLaunchCalls.length, 1));
 
-    // Once checkoutBlockers are non-empty, both Запустить в Handoff and plan-locked new-thread launch disable
-    checkoutBlockers = [{
-      taskId: 'task_busy',
-      parentThreadId: 'thr_other',
-      title: 'Active Handoff',
-      status: 'implementing',
-      paused: false,
-      commitStatus: null,
-      reasons: ['pipeline'],
-      parentState: 'live',
-      updatedAt: '2026-12-17T00:00:00.000Z',
-      worktreePath: null,
-      bridgeState: 'active',
-      intakeState: 'active',
-      revision: '1',
-      canRelease: true,
-    }];
+    // Once threadState is active (threadExecuting), Запустить в Handoff disables
+    currentThreadState = 'active';
     await slot.behavior.experimental_invalidateRpc(['thread:thr_idle_confirm']);
     await waitFor(() => {
       assert.equal((slot.getByRole('button', { name: 'Запустить в Handoff' }) as HTMLButtonElement).disabled, true);
-      assert.equal((slot.container.querySelector('[data-action-menu="implement"]') as HTMLButtonElement).disabled, true);
     });
   } finally {
     slot.lifecycle.unmount();
@@ -631,16 +592,17 @@ test('C4-02: WorkflowCard allows new-thread split menu and Handoff launch when i
   }
 });
 
-test('C4-03: SuggestionBar disables new-thread split trigger on plan-locked chips when threadState is active while keeping unlocked chips enabled', async () => {
-  const activeSuggestions = {
+test('C4-03: SuggestionBar disables plan-locked chips when thread is executing or awaiting_input while enabling improve-approval only on awaiting_input', async () => {
+  let currentThreadState = 'active';
+  const makeSuggestions = () => ({
     sourceKey: 'c'.repeat(64),
     fingerprint: 'a'.repeat(64),
-    threadState: 'active',
+    threadState: currentThreadState,
     origin: 'reply' as const,
     gateError: null,
     gate: {
-      schema_version: 1,
-      gate: 'verify',
+      schema_version: 1 as const,
+      gate: 'verify' as const,
       status: 'fail' as const,
       blocking: true,
       blockers: [{ id: 'B1', severity: 'error' as const, summary: 'Fail', file: null }],
@@ -648,31 +610,37 @@ test('C4-03: SuggestionBar disables new-thread split trigger on plan-locked chip
       suggested_next: { command: '/aif-fix', reason: 'Fix verify' },
     },
     items: [
+      { id: 'apply-improvements', label: 'Применить всё', kind: 'improve-approval' as const, command: 'Да, примени', available: true, reason: 'Approve improvements' },
       { id: 'aif-implement', command: '/aif-implement "@.ai-factory/plans/demo.md"', available: true, reason: 'Locked plan' },
       { id: 'aif-fix', command: '/aif-fix Fix verify', available: true, reason: 'Locked gate fix' },
-      { id: 'aif-architecture', command: '/aif-architecture', available: true, reason: 'Unlocked command' },
     ],
-  };
+  });
 
   const slot = renderSlot(suggestionBanner, {}, {
     composer: { scope: threadScope('thr_chip_active') },
-    rpc: { suggestions: () => activeSuggestions },
+    rpc: { suggestions: () => makeSuggestions() },
   });
   try {
-    await slot.findByRole('button', { name: '/aif-architecture' });
-    const implMore = slot.container.querySelector('[data-suggestion-menu="aif-implement"]') as HTMLButtonElement;
-    const fixMore = slot.container.querySelector('[data-suggestion-menu="aif-fix"]') as HTMLButtonElement;
-    const archMore = slot.container.querySelector('[data-suggestion-menu="aif-architecture"]') as HTMLButtonElement;
-    assert.ok(implMore && fixMore && archMore);
-    assert.equal(implMore.disabled, true, 'plan-locked aif-implement split menu must be disabled while thread is active');
-    assert.equal(fixMore.disabled, true, 'gate-backed aif-fix split menu must be disabled while thread is active');
-    assert.equal(archMore.disabled, false, 'unlocked aif-architecture split menu must remain available for new-thread launch');
+    const implBtn = (await slot.findByRole('button', { name: '/aif-implement demo.md' })) as HTMLButtonElement;
+    const fixBtn = slot.getByRole('button', { name: '/aif-fix Fix verify' }) as HTMLButtonElement;
+    const approveBtn = slot.getByRole('button', { name: 'Применить всё' }) as HTMLButtonElement;
+    assert.equal(implBtn.disabled, true, 'plan-locked aif-implement chip must be disabled while thread is active');
+    assert.equal(fixBtn.disabled, true, 'gate-backed aif-fix chip must be disabled while thread is active');
+    assert.equal(approveBtn.disabled, true, 'improve-approval chip must be disabled while thread is active');
+
+    currentThreadState = 'awaiting_input';
+    await slot.behavior.experimental_invalidateRpc(['thread:thr_chip_active']);
+    await waitFor(() => {
+      assert.equal((slot.getByRole('button', { name: 'Применить всё' }) as HTMLButtonElement).disabled, false);
+      assert.equal((slot.getByRole('button', { name: '/aif-implement demo.md' }) as HTMLButtonElement).disabled, true);
+      assert.equal((slot.getByRole('button', { name: '/aif-fix Fix verify' }) as HTMLButtonElement).disabled, true);
+    });
   } finally {
     slot.lifecycle.unmount();
   }
 });
 
-test('C4-04, C4-06, C4-08, C4-09, C4-10: mobile compact HandoffRunCard header, timeline model cap, role picker empty-model guard, and merge running guard', async () => {
+test('C4-04, C4-07..10: mobile compact HandoffRunCard header, timeline model cap, select/DisclosureRow min-w-0 bounds, role picker empty-model guard, and merge running guard', async () => {
   const prevMatchMedia = window.matchMedia;
   (window as any).matchMedia = (query: string) => ({
     matches: query === '(max-width: 767px)',
@@ -722,6 +690,33 @@ test('C4-04, C4-06, C4-08, C4-09, C4-10: mobile compact HandoffRunCard header, t
   } finally {
     mobileSlot.lifecycle.unmount();
     (window as any).matchMedia = prevMatchMedia;
+  }
+
+  // C4-07: DisclosureRow summary carries min-w-0 max-w-[55%] shrink + truncate, and settings <select> carries min-w-0 max-w-full
+  window.sessionStorage.setItem('aif-view:thr_settings_bounds', 'settings');
+  const settingsSlot = renderSlot(workflowTab as any, { threadId: 'thr_settings_bounds', environment: { id: 'env_test' } }, {
+    rpc: defaultPanelRpc({
+      workflowMode: () => ({
+        projectId: 'proj_test',
+        mode: 'handoff',
+        scopeKey: 'project:proj_test',
+        scopeLevel: 'project',
+        scopeLabel: 'demo',
+        inherited: false,
+        projectMode: 'handoff',
+      }),
+    }),
+  });
+  try {
+    const scopeSelect = await settingsSlot.findByRole('combobox', { name: 'Уровень настроек' });
+    assert.ok(scopeSelect.className.includes('min-w-0') && scopeSelect.className.includes('max-w-full'));
+    const exploreRowTitle = await settingsSlot.findByText('Explore');
+    const rowButton = exploreRowTitle.closest('button')!;
+    const summaryWrapper = rowButton.children[1] as HTMLElement;
+    assert.ok(summaryWrapper.className.includes('min-w-0') && summaryWrapper.className.includes('max-w-[55%]'));
+  } finally {
+    settingsSlot.lifecycle.unmount();
+    window.sessionStorage.clear();
   }
 
   // C4-09a: "Сохранить модель и повторить" disables when picked model is empty
@@ -784,7 +779,7 @@ test('C4-04, C4-06, C4-08, C4-09, C4-10: mobile compact HandoffRunCard header, t
   }
 });
 
-test('C4-05 & C4-11..13: switching threads/tasks resets AifModeAction confirm dialog, AifActivationCard dismiss, HandoffRunCard task comments, WorkflowCard view/errors, and ContextBannerAction errors', async () => {
+test('C4-05 & C4-11..14: switching threads/tasks resets AifModeAction confirm dialog, AifActivationCard dismiss, HandoffRunCard task comments, WorkflowCard view/errors, and ContextBannerAction errors', async () => {
   // 1) AifModeAction confirm dialog must reset when composer scope switches from thr_a to thr_b
   const modeSlot = renderSlot(modeAction, {}, {
     pluginId: 'aif-chat',
@@ -813,7 +808,7 @@ test('C4-05 & C4-11..13: switching threads/tasks resets AifModeAction confirm di
     modeSlot.lifecycle.unmount();
   }
 
-  // 2) AifActivationCard dismissal on thr_a must not hide activation card on thr_b, and HandoffRunCard task switch resets comments
+  // 2) AifActivationCard dismissal on thr_act_1 must not hide activation card on thr_act_2, and HandoffRunCard task switch resets comments
   let currentTaskId = 'task_1';
   const composerBannerSlot = renderSlot(runBanner, {}, {
     pluginId: 'aif-chat',
@@ -887,7 +882,9 @@ test('C4-05 & C4-11..13: switching threads/tasks resets AifModeAction confirm di
     await wfSlot.findByText('Ошибка запуска плана A');
 
     // Switching plan in <select> clears actionError immediately
-    fireEvent.change(wfSlot.getByRole('combobox', { name: 'Выбранный план или change' }), { target: { value: planB.path } });
+    const planSelect = wfSlot.getByRole('combobox', { name: 'Выбранный план или change' });
+    assert.ok(planSelect.className.includes('min-w-0') && planSelect.className.includes('max-w-full'));
+    fireEvent.change(planSelect, { target: { value: planB.path } });
     await waitFor(() => assert.equal(wfSlot.queryByText('Ошибка запуска плана A'), null));
 
     // Rerendering WorkflowPanel for thr_settings_saved restores stored 'settings' view
@@ -899,7 +896,7 @@ test('C4-05 & C4-11..13: switching threads/tasks resets AifModeAction confirm di
     window.sessionStorage.clear();
   }
 
-  // 4) ContextBannerAction clears error when threadId prop changes
+  // 4) ContextBannerAction clears error when threadId prop changes and sets title on error alert
   const bannerProps = {
     threadId: 'thr_ctx_1',
     projectId: 'proj_test',
@@ -922,7 +919,8 @@ test('C4-05 & C4-11..13: switching threads/tasks resets AifModeAction confirm di
   });
   try {
     fireEvent.click(await ctxSlot.findByRole('button', { name: 'Выполнить план' }));
-    await ctxSlot.findByRole('alert');
+    const alertEl = await ctxSlot.findByRole('alert');
+    assert.ok(alertEl.getAttribute('title'), 'ContextBannerAction error alert must expose full message via title');
     await act(async () => {
       ctxSlot.rerender(createElement(contextItem.banner!.action!, { ...bannerProps, threadId: 'thr_ctx_2' }));
     });

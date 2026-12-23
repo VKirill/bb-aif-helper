@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makeThreadResponse, makePluginAgentConfigurationContext } from '@get-bb/plugin-sdk/testing';
-import plugin from '../server.ts';
+import plugin from '../src/server.ts';
 import { mentionSearchContext, snapshot, threadRuntime } from './fixtures.ts';
-import { workflowActions } from '../workflow.ts';
-import { childModel } from '../child-model.ts';
-import { aifMentionItems, nextWorkflowModeCycle, normalizeScopePath, resolveCanonicalScope, resolveEffectiveWorkflowMode } from '../aif-mode.ts';
-import { preThreadInstallPrompt } from '../basic-workflow.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
+import { childModel } from '../src/handoff/child-model.ts';
+import { aifMentionItems, nextWorkflowModeCycle, normalizeScopePath, resolveCanonicalScope, resolveEffectiveWorkflowMode } from '../src/workflow/aif-mode.ts';
+import { preThreadInstallPrompt } from '../src/workflow/basic-workflow.ts';
 
 async function setup() {
   const value = snapshot(); value.actions = workflowActions(value);
@@ -472,6 +472,22 @@ test('setWorkflowMode in an open thread flags mid-thread AI Factory activation a
     assert.equal(afterOff.lastActiveMode, 'handoff');
     const disarmedAfterOff = await rpc('handoffMode', { threadId: 'thr_sync' }) as any;
     assert.equal(disarmedAfterOff.mode, 'stopped');
+    assert.equal(
+      await rpc('handoffStatus', { threadId: 'thr_sync' }),
+      null,
+      'disarming an armed thread without a Handoff run must not produce a stopped Handoff card',
+    );
+
+    // Enabling Handoff directly and stopping it via stopHandoff without starting a run must also keep handoffStatus null.
+    await rpc('enableHandoff', { threadId: 'thr_sync', previous: null });
+    assert.equal((await rpc('handoffMode', { threadId: 'thr_sync' }) as any).mode, 'armed');
+    await rpc('stopHandoff', { threadId: 'thr_sync', toAif: false });
+    assert.equal((await rpc('handoffMode', { threadId: 'thr_sync' }) as any).mode, 'stopped');
+    assert.equal(
+      await rpc('handoffStatus', { threadId: 'thr_sync' }),
+      null,
+      'stopHandoff on an armed thread without a run must return null handoffStatus',
+    );
 
     // Switching Handoff (armed) -> AI Factory disarms Handoff and re-flags needsActivation.
     await rpc('setWorkflowMode', { threadId: 'thr_sync', mode: 'handoff' });

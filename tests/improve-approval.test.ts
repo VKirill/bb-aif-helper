@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { improveArguments, pendingImproveProposal } from '../improve-approval.ts';
-import { asksToApplyPlanChanges, pendingConfirmation } from '../confirmation.ts';
-import type { HistoryRow } from '../check-history.ts';
+import { improveArguments, pendingImproveProposal } from '../src/workflow/improve-approval.ts';
+import { asksToApplyPlanChanges, pendingConfirmation } from '../src/chat/confirmation.ts';
+import type { HistoryRow } from '../src/checks/check-history.ts';
 import { snapshot } from './fixtures.ts';
 
 const target = snapshot().target!;

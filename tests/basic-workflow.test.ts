@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { snapshot } from './fixtures.ts';
-import { basicActions, basicPrompt, usesBasicWorkflow, BASIC_PLAN_ROOT, isBasicPlanPath, nativePlanInput, isCompletedPlan } from '../basic-workflow.ts';
-import { workflowActions, actionPrompt } from '../workflow.ts';
+import { basicActions, basicPrompt, usesBasicWorkflow, BASIC_PLAN_ROOT, isBasicPlanPath, nativePlanInput, isCompletedPlan } from '../src/workflow/basic-workflow.ts';
+import { workflowActions, actionPrompt } from '../src/workflow/workflow.ts';
 
 const bare = () => snapshot({ configured: false, profile: 'none', skills: [], candidates: [], target: null, phase: 'unknown' });
 const plan = () => ({ path: BASIC_PLAN_ROOT + '/demo.md', title: 'Demo', id: 'demo', kind: 'basic' as const,

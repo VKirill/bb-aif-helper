@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { savePlanDocument, markPlanVerified } from '../plan-document.ts';
-import { planDigest, planVerification, withoutPlanVerification } from '../plan-verification.ts';
+import { savePlanDocument, markPlanVerified } from '../src/plans/plan-document.ts';
+import { planDigest, planVerification, withoutPlanVerification } from '../src/plans/plan-verification.ts';
 import { fixture } from './fixtures.ts';
 
 const text = '# Plan\n\n## Tasks\n- [ ] 1. Fix input\n\n## Проверки\nOffline tests only.';

@@ -10,10 +10,11 @@ import {
   makeMessageDispatchHookContext,
   makeThreadResponse,
 } from '@get-bb/plugin-sdk/testing';
-import plugin from '../server.ts';
-import { workflowActions } from '../workflow.ts';
-import { DEFAULT_AIF_PROJECT_CONFIG } from '../aif-config.ts';
-import { resolveEffectiveSettings } from '../handoff-settings.ts';
+import plugin from '../src/server.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
+import { DEFAULT_AIF_PROJECT_CONFIG } from '../src/project/aif-config.ts';
+import { resolveEffectiveSettings } from '../src/handoff/handoff-settings.ts';
+import { normalizeWorkspaceDir } from '../src/workspace/workspace-path.ts';
 import {
   buildHandoffBlockInfo,
   buildHandoffRunView,
@@ -27,7 +28,7 @@ import {
   recordActivePlanWorker,
   recordHandoffThreadLink,
   syncManualReviewAutoReworkTimer,
-} from '../handoff-server-bridge.ts';
+} from '../src/handoff/handoff-server-bridge.ts';
 import {
   createProject,
   createTask,
@@ -118,6 +119,7 @@ interface AuditHarnessOptions {
   root?: string;
   hostId?: string;
   hostOsFamily?: 'linux' | 'macos' | 'windows';
+  beforeStart?: (db: Database.Database, threads: Map<string, ReturnType<typeof makeThreadResponse>>) => void;
 }
 
 async function createAuditHarness(opts: AuditHarnessOptions = {}) {
@@ -170,7 +172,7 @@ async function createAuditHarness(opts: AuditHarnessOptions = {}) {
   let dirtyFiles: Array<{ path: string; staged: boolean; unstaged: boolean; untracked: boolean }> = [
     { path: 'src/dirty.ts', staged: false, unstaged: true, untracked: false },
   ];
-  let actualBranch = 'feature/demo';
+  const actualBranch = 'feature/demo';
   let savePlanHook: ((input: any) => Promise<{ path: string }>) | null = null;
   let mergeHook: ((input: any) => Promise<any>) | null = null;
 
@@ -454,6 +456,9 @@ async function createAuditHarness(opts: AuditHarnessOptions = {}) {
     return child;
   });
 
+  if (opts.beforeStart) {
+    opts.beforeStart(h.bb.storage.database(), threads);
+  }
   await plugin(h.bb);
 
   return {
@@ -559,7 +564,6 @@ test('F-01: isKnownNonRecoveryChild matches aifh_runtime_calls.bb_thread_id and 
       branchName: 'feature/demo',
       paused: false,
     });
-    // Insert a known runtime call subthread using bb_thread_id (settled earlier call on same task)
     createRuntimeCall(db, {
       callId: 'aifh_call_1',
       taskId,
@@ -606,7 +610,6 @@ test('F-01: isKnownNonRecoveryChild matches aifh_runtime_calls.bb_thread_id and 
     });
     await spawnEnteredP;
 
-    // Flood 5,050 failed events for the known runtime subthread: if F-01 regressed, this would spill into aifh_recovery_early_outcomes
     for (let i = 0; i < 10; i++) {
       await h.harness.behavior.emitThreadEvent('thread.failed', {
         thread: makeThreadResponse({
@@ -619,8 +622,6 @@ test('F-01: isKnownNonRecoveryChild matches aifh_runtime_calls.bb_thread_id and 
       });
     }
 
-    // Also test a collision where thr_runtime_worker had been registered as a runtime call before any recovery event:
-    // now let real recovery spawn resolve while active; thr_runtime_worker must NOT have recorded any early outcome.
     releaseSpawn();
     const view = await fixPromise;
     assert.equal(view.recoveryFix?.state, 'running');
@@ -678,19 +679,37 @@ test('C1-01: JSON watcher keys invalidate on plan locks, watchers use bounded FI
       fingerprint: originStatus.fingerprint,
       actionId: 'improve',
       requestId: randomUUID(),
-      launchMode: 'new-thread',
     });
     assert.equal(launched.sent, true);
-    const spawnedId = launched.spawnedThreadId as string;
-    const storedWorker = db
-      .prepare('SELECT origin_thread_id FROM aif_active_plan_workers WHERE worker_thread_id = ?')
-      .get(spawnedId) as { origin_thread_id: string | null } | undefined;
-    assert.equal(storedWorker?.origin_thread_id, 'thr_origin');
 
     const launchTags = h.harness.inspection.experimental_rpcInvalidations
       .slice(invBeforeLaunch)
       .flatMap(e => e ?? []);
     assert.ok(launchTags.includes('thread:thr_other'), 'sibling checkout watcher must be invalidated via JSON status/v1 key');
+    clearActivePlanWorker(db, 'thr_origin');
+
+    // Record an active plan worker with origin_thread_id = 'thr_origin'
+    const spawnedId = 'thr_spawned_plan_worker';
+    h.threads.set(
+      spawnedId,
+      makeThreadResponse({
+        id: spawnedId,
+        projectId: 'proj_test',
+        environmentId: 'env_test',
+        providerId: 'codex',
+        status: 'active',
+        runtime: threadRuntime('active'),
+      }),
+    );
+    recordActivePlanWorker(db, {
+      workerThreadId: spawnedId,
+      parentThreadId: spawnedId,
+      originThreadId: 'thr_origin',
+      hostId: 'host_test',
+      rootKey: '/project',
+      planPath: '.ai-factory/plans/demo.md',
+      workerTitle: 'Spawned Plan Worker',
+    });
 
     // Bounded FIFO eviction: register 105 distinct status keys (>100) and verify thr_other is NOT wiped at 101
     for (let i = 0; i < 105; i++) {
@@ -733,21 +752,21 @@ test('C1-01: JSON watcher keys invalidate on plan locks, watchers use bounded FI
       .slice(invBeforeIdle)
       .flatMap(e => e ?? []);
     assert.ok(idleTags.includes(`thread:${spawnedId}`), 'worker parentThreadId tag must be invalidated');
-    assert.ok(idleTags.includes('thread:thr_origin'), 'originThreadId tag must be invalidated when new-thread worker finishes');
+    assert.ok(idleTags.includes('thread:thr_origin'), 'originThreadId tag must be invalidated when plan worker finishes');
     assert.ok(idleTags.includes('thread:thr_other'), 'watchers must survive >100 entries instead of watchers.clear()');
   } finally {
     await h.cleanup();
   }
 });
 
-test('C1-02: rpc.run and rpc.runSuggestion in current mode enforce Handoff checkout lock, active child workers, live gate, plan locks, and message.dispatch plan lock', async () => {
+test('C1-02: rpc.run and rpc.runSuggestion enforce Handoff checkout lock, active child workers, live gate, plan locks, and message.dispatch plan lock', async () => {
   const ws = await createTempWorkspace();
   const h = await createAuditHarness({ root: ws.root });
   try {
     const db = h.bb.storage.database();
     const s1 = await h.rpc('status', { threadId: 'thr_origin', phase: 'plan', force: true });
 
-    // 1. Active Handoff run on checkout blocks both rpc.run (current) and rpc.runSuggestion (current)
+    // 1. Active Handoff run on checkout blocks both rpc.run and rpc.runSuggestion
     await seedActiveHandoffTask(h, 'thr_other', ws.root);
     await assert.rejects(
       h.rpc('run', {
@@ -775,7 +794,7 @@ test('C1-02: rpc.run and rpc.runSuggestion in current mode enforce Handoff check
     );
     await h.rpc('stopHandoff', { threadId: 'thr_other', toAif: false });
 
-    // 2. Active child worker blocks rpc.runSuggestion in current mode
+    // 2. Active child worker blocks rpc.runSuggestion
     const childWorker = makeThreadResponse({
       id: 'thr_active_child',
       projectId: 'proj_test',
@@ -799,12 +818,12 @@ test('C1-02: rpc.run and rpc.runSuggestion in current mode enforce Handoff check
     );
     h.threads.delete(childWorker.id);
 
-    // 3. Plan active elsewhere blocks rpc.runSuggestion in current mode
+    // 3. Plan active elsewhere blocks rpc.runSuggestion
     recordActivePlanWorker(db, {
       workerThreadId: 'thr_other_worker',
       parentThreadId: 'thr_other',
       hostId: 'host_test',
-      rootKey: (await import('../workspace-path.ts')).normalizeWorkspaceDir(ws.root, false),
+      rootKey: normalizeWorkspaceDir(ws.root, false),
       planPath: '.ai-factory/plans/demo.md',
       workerTitle: 'Other Worker',
     });
@@ -864,8 +883,6 @@ test('C1-02: rpc.run and rpc.runSuggestion in current mode enforce Handoff check
 test('C1-03: pre-dispatch read failure never bricks deliveries or sets updating-versions, while threads.send failure marks uncertain', async () => {
   const h = await createAuditHarness();
   try {
-    // Make projects.commands throw during attachSkillMentionOrFallback? attachSkillMentionOrFallback catches commands error;
-    // test pre-send failure via resolveSkillFile or host delegation? Better: verify basic-install does NOT write updating-versions before threads.send!
     h.snapValue = snapshot({
       configured: false,
       profile: 'none',
@@ -1030,7 +1047,7 @@ test('C1-05: setAifMode disarms armed Handoff bridge and invalidates handoff-sid
   }
 });
 
-test('C1-06..C1-11: draft metadata consumption & cancellation, thread.deleted hygiene, updating-versions invalidateRoot, saveCompletedPlan epoch guard, Windows config invalidation, watch failure cleanup, CLI reset invalidation, and archived recovery cancel', async () => {
+test('C1-06..C1-11: draft metadata consumption & cancellation, thread.deleted hygiene, updating-versions invalidateRoot, saveCompletedPlan epoch guard, watch failure cleanup, CLI reset invalidation, and archived recovery cancel', async () => {
   const ws = await createTempWorkspace();
   const h = await createAuditHarness({ root: ws.root });
   try {
@@ -1362,7 +1379,7 @@ test('C2-01 & C2-09: buildHandoffBlockInfo classifies all 8 prefixes, localizeCo
     });
     assert.equal(c1Edited.autoReworkAt, '2026-12-17T10:15:00.000Z');
 
-    // Re-entering review 30 minutes later with new taskUpdatedAt (even without clear in between) recomputes from nowMs + 15m (never 0ms!)
+    // Re-entering review 30 minutes later with new taskUpdatedAt recomputes from nowMs + 15m (never 0ms!)
     const tReenter = t0 + 30 * 60_000;
     const c2 = syncManualReviewAutoReworkTimer(sqlite, {
       taskId: task.id,
@@ -1383,11 +1400,51 @@ test('C2-01 & C2-09: buildHandoffBlockInfo classifies all 8 prefixes, localizeCo
   }
 });
 
-test('C2-02, C2-03, C2-04 & C2-11: auto-rework eligibility, handoffTaskEvent pre-comment validation, orphaned pre-spawn & post-restart recovery reconciliation, post-spawn throw cleanup, and releaseCheckoutLock guards', async () => {
+test('C2-02, C2-03 & C2-04: auto-rework eligibility, handoffTaskEvent pre-comment validation, orphaned pre-spawn & startup recovery reconciliation, and post-spawn throw cleanup', async () => {
   const ws = await createTempWorkspace();
-  const h = await createAuditHarness({ root: ws.root });
+  const h = await createAuditHarness({
+    root: ws.root,
+    beforeStart: (startupDb, startupThreads) => {
+      ensureHandoffServerTables(startupDb);
+      const tIso = new Date().toISOString();
+      startupDb.prepare(
+        `INSERT INTO aifh_recovery_fixes (
+          id, task_id, parent_thread_id, fix_kind, target_paths_json, child_thread_id, state, error_text, created_at, updated_at
+        ) VALUES ('rf_startup_null', 'task_startup', 'thr_origin', 'commit_dirty', '[]', NULL, 'running', NULL, ?, ?)`,
+      ).run(tIso, tIso);
+      startupThreads.set(
+        'thr_startup_child',
+        makeThreadResponse({
+          id: 'thr_startup_child',
+          projectId: 'proj_test',
+          environmentId: 'env_test',
+          parentThreadId: 'thr_origin',
+          providerId: 'codex',
+          status: 'idle',
+          runtime: threadRuntime('idle'),
+        }),
+      );
+      startupDb.prepare(
+        `INSERT INTO aifh_recovery_fixes (
+          id, task_id, parent_thread_id, fix_kind, target_paths_json, child_thread_id, state, error_text, created_at, updated_at
+        ) VALUES ('rf_startup_settled', 'task_startup', 'thr_origin', 'commit_dirty', '[]', 'thr_startup_child', 'stopping', NULL, ?, ?)`,
+      ).run(tIso, tIso);
+    },
+  });
   try {
     const db = h.bb.storage.database();
+    await tick(25);
+    assert.equal(
+      (db.prepare('SELECT state FROM aifh_recovery_fixes WHERE id = ?').get('rf_startup_null') as { state: string }).state,
+      'failed',
+      'orphaned pre-spawn recovery fix must be marked failed on plugin startup',
+    );
+    assert.equal(
+      (db.prepare('SELECT state FROM aifh_recovery_fixes WHERE id = ?').get('rf_startup_settled') as { state: string }).state,
+      'cancelled',
+      'orphaned stopping recovery fix with settled child must reconcile on plugin startup',
+    );
+
     const taskId = await seedActiveHandoffTask(h, 'thr_origin', ws.root);
 
     // 1. C2-02: isTaskEligibleForManualReviewAutoRework requires human owner, intake.stop_requested !== 1, 0 active calls, 0 active recovery fixes
@@ -1538,27 +1595,6 @@ test('C2-02, C2-03, C2-04 & C2-11: auto-rework eligibility, handoffTaskEvent pre
       'failed',
     );
     assert.equal(hasActiveHandoffRunOnCheckout(db, 'host_test', ws.root), false);
-
-    // 7. C2-11: releaseCheckoutLock does NOT clear autoQueueCommitStatus when task also has 'pipeline' reason without active owner
-    const orphanProjectRow = db.prepare('SELECT id FROM projects LIMIT 1').get() as { id: string };
-    const unownedTask = await createTask({ projectId: orphanProjectRow.id, title: 'Unowned Pipeline+Commit', description: 'desc' });
-    assert.ok(unownedTask);
-    forceTaskState(unownedTask.id, {
-      status: 'blocked_external',
-      blockedFromStatus: 'done',
-      blockedReason: 'commit blocked',
-      autoQueueCommitStatus: 'pending',
-    });
-    const relRes = await h.rpc('handoffReleaseCheckoutLock', {
-      threadId: 'thr_other',
-      taskId: unownedTask.id,
-    });
-    assert.equal(relRes.outcome, 'still_blocked');
-    assert.equal(
-      findTaskById(unownedTask.id)?.autoQueueCommitStatus,
-      'pending',
-      'releaseCheckoutLock must NOT clear commit status when reasons include pipeline',
-    );
   } finally {
     await h.cleanup();
     await ws.cleanup();
@@ -1572,7 +1608,6 @@ test('C2-02, C2-03 & C1-10: atomic transaction rollback on handoffTaskExecution/
   const h = await createAuditHarness({ root: ws.root });
   try {
     const db = h.bb.storage.database();
-    // Enable auto-rework timer at project scope (1 minute delay, max 3 rounds) before starting task
     await h.rpc('setHandoffSettings', {
       projectId: 'proj_test',
       scope: 'project',
@@ -1724,4 +1759,3 @@ test('C2-02, C2-03 & C1-10: atomic transaction rollback on handoffTaskExecution/
     await ws.cleanup();
   }
 });
-

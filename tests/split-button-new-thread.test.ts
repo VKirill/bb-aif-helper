@@ -4,8 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
-import plugin from '../server.ts';
-import { workflowActions } from '../workflow.ts';
+import plugin from '../src/server.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
 import { snapshot, threadRuntime, threadScope } from './fixtures.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
@@ -19,8 +19,8 @@ const renderSlot: typeof baseRenderSlot = (registration, props, options) => base
   ...options, experimental_rpcContract: rpcContract, rpc: { cardVisibility: () => ({ state: 'current' }), ...options?.rpc },
 });
 const { fireEvent, waitFor, within } = await import('@testing-library/react');
-const { rpcContract } = await import('../contract.ts');
-const app = await loadPluginApp(() => import('../app.tsx'));
+const { rpcContract } = await import('../src/contract.ts');
+const app = await loadPluginApp(() => import('../src/app.tsx'));
 
 async function setup() {
   let value = snapshot(); value.actions = workflowActions(value);

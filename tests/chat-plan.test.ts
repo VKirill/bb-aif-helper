@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readChatPlan } from '../chat-plan.ts';
-import { nativePlanInput } from '../basic-workflow.ts';
-import type { HistoryRow } from '../check-history.ts';
+import { readChatPlan } from '../src/plans/chat-plan.ts';
+import { nativePlanInput } from '../src/workflow/basic-workflow.ts';
+import type { HistoryRow } from '../src/checks/check-history.ts';
 
 const request = (seq = 1, builtin = true) => ({ seq, type: 'client/turn/requested', data: {
   input: [builtin ? nativePlanInput('Составить план') : { type: 'text', text: '/plan demo', mentions: [] }],

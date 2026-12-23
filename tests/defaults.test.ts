@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
-import plugin from '../server.ts';
+import plugin from '../src/server.ts';
 import { snapshot, threadRuntime } from './fixtures.ts';
-import { workflowActions } from '../workflow.ts';
-import type { DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from '../delegation.ts';
-import { DEFAULT_AIF_PROJECT_CONFIG, isDefaultAifProjectConfig, type AifProjectConfigData } from '../aif-config.ts';
+import { workflowActions } from '../src/workflow/workflow.ts';
+import type { DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from '../src/handoff/delegation.ts';
+import { DEFAULT_AIF_PROJECT_CONFIG, isDefaultAifProjectConfig, type AifProjectConfigData } from '../src/project/aif-config.ts';
 
 const pick = (providerId: string, model: string): DelegationChoice => ({ mode: 'bb', providerId, model });
 const DEFAULTS: DelegationDefaults = {

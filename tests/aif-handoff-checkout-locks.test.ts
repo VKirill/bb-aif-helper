@@ -5,7 +5,7 @@ import os from 'node:os';
 import pathMod from 'node:path';
 import Database from 'better-sqlite3';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
-import plugin from '../server.ts';
+import plugin from '../src/server.ts';
 import {
   clearOrphanedCommitStatusForTask,
   hasActiveHandoffRunOnCheckout,
@@ -16,13 +16,13 @@ import {
   peekTaskRevisionToken,
   readTaskRevision,
   ensureHandoffServerTables,
-} from '../handoff-server-bridge.ts';
+} from '../src/handoff/handoff-server-bridge.ts';
 import {
   checkoutBlockerStatusLabel,
   formatCheckoutBlockerSummary,
   formatCheckoutBusyError,
-} from '../handoff-recovery-view.ts';
-import type { HandoffCheckoutBlocker } from '../model.ts';
+} from '../src/handoff/handoff-recovery-view.ts';
+import type { HandoffCheckoutBlocker } from '../src/model.ts';
 import { createProject, createTask, findTaskById, updateTaskStatus } from '../lib/handoff-core/data/index.ts';
 import { setActiveStageAbortController } from '../lib/handoff-core/agent/stageAbort.ts';
 import { bindProject, initHandoffCoreDb } from '../lib/handoff-core/seam/bindings.ts';

@@ -5,8 +5,8 @@ import { execFileSync } from 'node:child_process';
 import { openSync, ftruncateSync, writeSync, closeSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, renameSync, rmSync, unlinkSync, chmodSync, statSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createWorktree, removeWorktree, worktreesRoot } from '../worktree.ts';
-import { bringBack } from '../parallel-git.ts';
+import { createWorktree, removeWorktree, worktreesRoot } from '../src/workspace/worktree.ts';
+import { bringBack } from '../src/workspace/parallel-git.ts';
 
 /**
  * Overwrites an existing file in place. Git for Windows marks a worktree's `.git` file hidden, and opening a hidden file
@@ -96,7 +96,7 @@ test('a copy survives a failing checkout hook cleanly, and is removed even after
   assert.equal(won.length, 1, JSON.stringify(results.map(r => r.status === "rejected" ? String(r.reason) : "ok")));
   assert.equal(existsSync(path.join(won[0].value.path, 'a.txt')), true);
   // A copy deleted without git, while its base folder was renamed, does not block the next launch with that name.
-  const { removePath } = await import('../worktree.ts');
+  const { removePath } = await import('../src/workspace/worktree.ts');
   await removePath(won[0].value.root);
   // Windows may finish a delete a while after rmSync returns, while a scanner or indexer still holds a handle.
   for (let i = 0; i < 300 && existsSync(won[0].value.root); i++) await new Promise(resolve => setTimeout(resolve, 100));
@@ -170,8 +170,8 @@ test('bring-back carries renames, deletions and awkward names, and refuses a fol
 });
 
 test('bring-back puts files back when writing fails, brings a worker\'s fix again, and a copy never refreshes the plugin blocks', async (t) => {
-  const { insideWorktrees } = await import('../worktree.ts');
-  const { readDelegation, writeDelegation, CONTEXT_PATH } = await import('../delegation.ts');
+  const { insideWorktrees } = await import('../src/workspace/worktree.ts');
+  const { readDelegation, writeDelegation, CONTEXT_PATH } = await import('../src/handoff/delegation.ts');
   const top = path.join(sandbox, 'resume repo');
   const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
   mkdirSync(path.join(top, 'locked'), { recursive: true });
@@ -222,7 +222,7 @@ test('bring-back puts files back when writing fails, brings a worker\'s fix agai
 });
 
 test('a brief saved by Windows PowerShell 5.1 (UTF-16 with BOM) is read; other bytes are refused', async () => {
-  const { readBrief } = await import('../parallel-git.ts');
+  const { readBrief } = await import('../src/workspace/parallel-git.ts');
   const file = path.join(sandbox, 'brief ё.md');
   writeFileSync(file, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('Задача 2\r\n', 'utf16le')]));
   assert.equal((await readBrief({ path: file })).text, 'Задача 2\r\n');
@@ -248,7 +248,7 @@ test('bring-back ignores the project diff.context setting', async () => {
 });
 
 test('removePath deletes files and folders with Cyrillic and spaces in the path, and says when it cannot', async () => {
-  const { removePath } = await import('../worktree.ts');
+  const { removePath } = await import('../src/workspace/worktree.ts');
   const dir = path.join(sandbox, 'удаление ё', 'раздел');
   mkdirSync(path.join(dir, 'вложенная папка'), { recursive: true });
   writeFileSync(path.join(dir, 'файл.txt'), 'x');
@@ -722,7 +722,7 @@ test('a seeded copy is refused for an edit inside a just-added submodule taken b
 });
 
 test('pathKey idempotency: reuses ready copy, serializes parallel attempts, recreates incomplete copy, and removes by pathKey alone', async (t) => {
-  const { WORKTREE_READY } = await import('../worktree.ts');
+  const { WORKTREE_READY } = await import('../src/workspace/worktree.ts');
   const pkRepo = path.join(sandbox, 'pathkey-repo');
   const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
   mkdirSync(path.join(pkRepo, 'sub'), { recursive: true });
@@ -806,7 +806,7 @@ test('pathKey idempotency: reuses ready copy, serializes parallel attempts, recr
 
 test('pathKey isolation, dot-name rejection, ownership boundary, and strict ENOENT record handling', async (t) => {
   const { createHash } = await import('node:crypto');
-  const { WORKTREE_READY, WORKTREE_OWNER } = await import('../worktree.ts');
+  const { WORKTREE_READY, WORKTREE_OWNER } = await import('../src/workspace/worktree.ts');
   const isoRepo = path.join(sandbox, 'iso-repo');
   const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
   mkdirSync(path.join(isoRepo, 'sub'), { recursive: true });
@@ -934,7 +934,7 @@ test('pathKey isolation, dot-name rejection, ownership boundary, and strict ENOE
 
 test('rework safeguards: moved branch ref reuse, pre-git ownership persistence, legacy removal with pathKey, worker path verification, and git rev-parse error handling', async () => {
   const { createHash } = await import('node:crypto');
-  const { WORKTREE_OWNER, WORKTREE_READY } = await import('../worktree.ts');
+  const { WORKTREE_OWNER, WORKTREE_READY } = await import('../src/workspace/worktree.ts');
   const rwRepo = path.join(sandbox, 'rework-repo');
   const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
   mkdirSync(path.join(rwRepo, 'sub'), { recursive: true });
@@ -1061,7 +1061,7 @@ test('rework safeguards: moved branch ref reuse, pre-git ownership persistence, 
 
 test('review round 3 regressions: git lock preserves files, discard surfaces errors & retains pathKey, reservation proof, deleted branch reuse, and markerless ownership refusal', async (t) => {
   const { createHash } = await import('node:crypto');
-  const { WORKTREE_RESERVE_OWNER } = await import('../worktree.ts');
+  const { WORKTREE_RESERVE_OWNER } = await import('../src/workspace/worktree.ts');
   const r3Repo = path.join(sandbox, 'review-r3-repo');
   const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
   mkdirSync(path.join(r3Repo, 'sub'), { recursive: true });
@@ -1211,8 +1211,8 @@ test('review round 3 regressions: git lock preserves files, discard surfaces err
 test('review round 4 regressions: legacy registration check, blank pathKey rejection, dirIdentity proof, symlink-safe discard, and repo .aif-worktree-owner file', async (t) => {
   const { createHash } = await import('node:crypto');
   const { lstatSync } = await import('node:fs');
-  const { hostContract } = await import('../contract.ts');
-  const { WORKTREE_RESERVE_OWNER } = await import('../worktree.ts');
+  const { hostContract } = await import('../src/contract.ts');
+  const { WORKTREE_RESERVE_OWNER } = await import('../src/workspace/worktree.ts');
   const r4Repo = path.join(sandbox, 'review-r4-repo');
   const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
   mkdirSync(path.join(r4Repo, 'sub'), { recursive: true });
@@ -1511,7 +1511,7 @@ test('review round 5 regressions: directory-bound cleanup, failed git check pres
 
 test('rework round 6 regressions: missing pathKey record refusal, unregistered reuse refusal, moveExclusiveDir, legacy gitUnregistered:false swap, markerKey identity guard, locked/normal removal, and bounded git markers', async (t) => {
   const { createHash } = await import('node:crypto');
-  const { WORKTREE_READY, WORKTREE_OWNER, moveExclusiveDir } = await import('../worktree.ts');
+  const { WORKTREE_READY, WORKTREE_OWNER, moveExclusiveDir } = await import('../src/workspace/worktree.ts');
   const r6Repo = path.join(sandbox, 'review-r6-repo');
   const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
   mkdirSync(path.join(r6Repo, 'sub'), { recursive: true });
