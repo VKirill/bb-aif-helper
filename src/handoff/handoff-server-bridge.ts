@@ -1925,6 +1925,7 @@ export async function buildHandoffRunView(input: {
 
   if (!bridgeView.taskId) {
     if (bridgeView.mode === 'armed') return null;
+    if ((bridgeView.mode === 'stopped' || bridgeView.mode === 'stopping') && !bridgeView.intakeId) return null;
 
     if (bridgeView.mode === 'error') {
       const status: HandoffUiStatus = 'blocked_external';
