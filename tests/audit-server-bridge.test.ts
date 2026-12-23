@@ -1869,6 +1869,47 @@ test('buildHandoffBlockInfo extracts latest validated Verify blockers from trail
     assert.deepEqual(blockRetryExplicit.gateBlockers, [
       { id: 'B2', severity: 'error', file: 'src/new.ts', summary: 'Latest explicit blocker' },
     ]);
+
+    // 4. Mixed string + object blockers in latest trailing json report reuse gate.ts string normalization
+    const mixedBlockersJson = [
+      '## Verification',
+      '',
+      'Mixed blockers report.',
+      '',
+      '```json',
+      JSON.stringify({
+        schema_version: 1,
+        gate: 'verify',
+        status: 'fail',
+        blocking: true,
+        blockers: [
+          'B1: broken',
+          'B2',
+          'Unhandled edge case in parser',
+          { id: 'B4', severity: 'warning', file: 'src/parser.ts', summary: 'Structured object blocker' },
+        ],
+        affected_files: ['src/parser.ts'],
+      }),
+      '```',
+    ].join('\n');
+
+    forceTaskState(task.id, {
+      reviewComments: `${retryToExplicit}\n\n${mixedBlockersJson}`,
+    });
+    const blockMixed = await buildHandoffBlockInfo({
+      task: findTaskById(task.id)!,
+      calls: [],
+      effective,
+      projectRoot: '/repo',
+      baseBranch: 'main',
+    });
+    assert.equal(blockMixed.errorCategory, 'verify_blocking_gate');
+    assert.deepEqual(blockMixed.gateBlockers, [
+      { id: 'B1', severity: 'error', file: null, summary: 'broken' },
+      { id: 'B2', severity: 'error', file: null, summary: 'B2' },
+      { id: 'blocker-3', severity: 'error', file: null, summary: 'Unhandled edge case in parser' },
+      { id: 'B4', severity: 'warning', file: 'src/parser.ts', summary: 'Structured object blocker' },
+    ]);
   } finally {
     setHandoffHostClient(null);
     sqlite.close();

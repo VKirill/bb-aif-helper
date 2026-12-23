@@ -27,6 +27,7 @@ import {
   type HandoffWorkerChip,
   type SidebarThreadStatusBadge,
 } from '../model.ts';
+import { normalizeGateBlocker } from '../checks/gate.ts';
 import { executeSubagentQuery } from '../../lib/handoff-core/agent/subagentQuery.ts';
 import { normalizeMarkdownFence } from '../../lib/handoff-core/agent/subagents/planChecker.ts';
 import { extractVerifyGateResult } from '../../lib/handoff-core/agent/subagents/verifier.ts';
@@ -1613,10 +1614,11 @@ export async function buildHandoffBlockInfo(input: {
     }
     const parsedGate = extractVerifyGateResult(latestVerifySection, true);
     if (Array.isArray(parsedGate?.blockers)) {
-      for (const item of parsedGate.blockers) {
+      for (const [index, rawItem] of parsedGate.blockers.entries()) {
+        const item = normalizeGateBlocker(rawItem, index);
         if (!item || typeof item !== 'object') continue;
         const rec = item as Record<string, unknown>;
-        if (typeof rec.id === 'string' && typeof rec.summary === 'string') {
+        if (typeof rec.id === 'string' && typeof rec.summary === 'string' && rec.summary.length > 0) {
           gateBlockers.push({
             id: rec.id,
             severity: rec.severity === 'warning' ? 'warning' : 'error',
