@@ -8180,6 +8180,7 @@ export default async function plugin(bb: BbPluginApi) {
       return buildHandoffModeView(input.threadId);
     },
     prepareHandoffDraft: async input => {
+      bb.log.debug(`aif-chat: prepareHandoffDraft project=${input.projectId} env=${input.environmentId ?? ''} host=${input.hostId ?? ''} folder=${input.folderId ?? ''}`);
       const target = await resolveTarget({
         projectId: input.projectId,
         hostId: input.hostId,
