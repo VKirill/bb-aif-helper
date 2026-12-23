@@ -502,6 +502,17 @@ export const handoffRunViewSchema = z.object({
   grillingAwaitingReply: z.boolean().optional(),
   commit: handoffCommitInfoSchema.nullable().optional(),
   recentError: z.string().nullable().optional(),
+  series: z.object({
+    currentIndex: z.number().int().nonnegative(),
+    totalCount: z.number().int().positive(),
+    state: z.enum(['active', 'completed', 'stopped']),
+    items: z.array(z.object({
+      planPath: z.string(),
+      planTitle: z.string(),
+      partNumber: z.number().int().positive().nullable(),
+      status: z.enum(['completed', 'active', 'queued']),
+    })),
+  }).nullable().optional(),
 });
 export type HandoffRunView = z.infer<typeof handoffRunViewSchema>;
 

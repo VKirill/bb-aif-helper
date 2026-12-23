@@ -67,6 +67,7 @@ import { classifyStageError, StageManualBlockError } from "./stageErrorHandler.j
 import { setActiveStageAbortController } from "./stageAbort.js";
 import { setCoordinatorId } from "./subagentQuery.js";
 import { ensureAutoQueueTaskCommit } from "./autoQueueCommit.js";
+import { resolveGitOverride } from "../seam/settings-overlay.js";
 import { publishGitHubTask, synchronizeGitHubProjects } from "./githubWorkflow.js";
 import {
   getRandomBackoffMinutes,
@@ -337,9 +338,15 @@ function updateTaskStatus(
   void notifyTaskBroadcast(taskId, broadcastType, { ...info, toStatus: status });
 }
 
-async function ensureCommitBeforeTerminalStatus(task: TaskRow, projectRoot: string): Promise<void> {
-  if (!AUTO_QUEUE_COMMIT_GATE_ENABLED) {
-    return;
+async function hasUiAutoCommitEnabled(taskId: string, projectRoot: string): Promise<boolean> {
+  const gitOverride = await resolveGitOverride({ taskId, projectRoot });
+  return Boolean(gitOverride && gitOverride.enabled && gitOverride.commitMode !== "none");
+}
+
+async function ensureCommitBeforeTerminalStatus(task: TaskRow, projectRoot: string): Promise<boolean> {
+  const uiAutoCommit = await hasUiAutoCommitEnabled(task.id, projectRoot);
+  if (!AUTO_QUEUE_COMMIT_GATE_ENABLED && !uiAutoCommit) {
+    return false;
   }
   try {
     assertTaskAttemptCurrent(task.id);
@@ -348,6 +355,7 @@ async function ensureCommitBeforeTerminalStatus(task: TaskRow, projectRoot: stri
   } finally {
     flushActivityQueue(task.id);
   }
+  return true;
 }
 
 async function resolveAutoQueueCommitPreparation(
@@ -647,6 +655,17 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       );
       return false;
     }
+    if (
+      (stage.label === "planner" || stage.label === "plan-checker" || stage.label === "implementer") &&
+      executionBoundaryTask.autoQueueCommitBaseSha == null &&
+      (await hasUiAutoCommitEnabled(task.id, project.rootPath)) &&
+      (await isGitRepo(executionRoot))
+    ) {
+      const initialSha = await getHeadCommitSha(executionRoot);
+      if (initialSha) {
+        setTaskFields(task.id, { autoQueueCommitBaseSha: initialSha });
+      }
+    }
     await runStageWithTimeout(stage.runner, task.id, executionRoot, stage.label);
     assertTaskAttemptCurrent(task.id);
     const currentTaskAfterRun = findTaskById(task.id);
@@ -676,13 +695,14 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       clearTaskActiveRuntimeSelection(task.id);
       clearTaskRuntimeLimitSnapshot(task.id);
       const doneStatus = shouldRunSkillsModeVerify(task) ? "verify" : "done";
+      const ranCommitGate =
+        doneStatus === "done"
+          ? await ensureCommitBeforeTerminalStatus(task, project.rootPath)
+          : false;
       const clearStalePendingCommit =
-        doneStatus === "done" && !AUTO_QUEUE_COMMIT_GATE_ENABLED
+        doneStatus === "done" && !AUTO_QUEUE_COMMIT_GATE_ENABLED && !ranCommitGate
           ? { autoQueueCommitStatus: null }
           : {};
-      if (doneStatus === "done") {
-        await ensureCommitBeforeTerminalStatus(task, project.rootPath);
-      }
       updateTaskStatus(
         task.id,
         doneStatus,
@@ -810,7 +830,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       }
 
       if (outcome?.status === "accepted") {
-        await ensureCommitBeforeTerminalStatus(task, project.rootPath);
+        const ranCommitGate = await ensureCommitBeforeTerminalStatus(task, project.rootPath);
         clearTaskActiveRuntimeSelection(task.id);
         clearTaskRuntimeLimitSnapshot(task.id);
         updateTaskStatus(
@@ -818,7 +838,9 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
           "done",
           {
             ...CLEAN_STATE_RESET,
-            ...(!AUTO_QUEUE_COMMIT_GATE_ENABLED ? { autoQueueCommitStatus: null } : {}),
+            ...(!AUTO_QUEUE_COMMIT_GATE_ENABLED && !ranCommitGate
+              ? { autoQueueCommitStatus: null }
+              : {}),
           },
           {
             title: taskTitle,
@@ -834,9 +856,10 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
     }
 
     const successStatus = getStageSuccessStatus(task, stage);
-    if (successStatus === "done" || successStatus === "verified") {
-      await ensureCommitBeforeTerminalStatus(task, project.rootPath);
-    }
+    const ranCommitGate =
+      successStatus === "done" || successStatus === "verified"
+        ? await ensureCommitBeforeTerminalStatus(task, project.rootPath)
+        : false;
     consecutiveStageReverts.delete(`${task.id}:${stage.inProgress}`);
     clearTaskActiveRuntimeSelection(task.id);
     clearTaskRuntimeLimitSnapshot(task.id);
@@ -848,7 +871,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       successStatus,
       {
         ...CLEAN_STATE_RESET,
-        ...(successStatus === "done" && !AUTO_QUEUE_COMMIT_GATE_ENABLED
+        ...(successStatus === "done" && !AUTO_QUEUE_COMMIT_GATE_ENABLED && !ranCommitGate
           ? { autoQueueCommitStatus: null }
           : {}),
         reviewIterationCount: preserveAutoReview ? (task.reviewIterationCount ?? 0) : 0,

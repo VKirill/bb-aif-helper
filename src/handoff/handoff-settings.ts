@@ -303,19 +303,26 @@ export interface HandoffSettingsLayers {
  */
 export function resolveEffectiveSettings(layers: HandoffSettingsLayers): HandoffSettings {
   const merged: Record<string, unknown> = { ...DEFAULT_HANDOFF_SETTINGS };
-  const orderedLayers: Array<HandoffProfile | null | undefined> = [
-    layers.global,
-    layers.projectConfig,
-    delegationToHandoffLayer(layers.delegation),
-    layers.project,
-    layers.task,
+  const orderedLayers: Array<{ source: string; layer: HandoffProfile | null | undefined }> = [
+    { source: 'global', layer: layers.global },
+    { source: 'projectConfig', layer: layers.projectConfig },
+    { source: 'delegation', layer: delegationToHandoffLayer(layers.delegation) },
+    { source: 'project', layer: layers.project },
+    { source: 'task', layer: layers.task },
   ];
-  for (const layer of orderedLayers) {
+  for (const { source, layer } of orderedLayers) {
     if (!layer) continue;
     for (const [key, value] of Object.entries(layer)) {
-      if (value !== undefined) {
-        merged[key] = value;
+      if (value === undefined) continue;
+      // `.ai-factory/config.yaml` only expresses `skip_push_after_commit: true` (a push cap),
+      // never an instruction to enable auto-commit from `'none'` or to wipe `'commit_and_push'` when false.
+      if (source === 'projectConfig' && key === 'commitMode' && value === 'commit') {
+        if (merged.commitMode === 'commit_and_push') {
+          merged.commitMode = 'commit';
+        }
+        continue;
       }
+      merged[key] = value;
     }
   }
   return settingsSchema.parse(merged);

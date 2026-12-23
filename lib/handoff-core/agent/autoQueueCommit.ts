@@ -180,6 +180,7 @@ export async function ensureAutoQueueTaskCommit(input: {
     void notifyTaskBroadcast(task.id, "task:updated", {});
   }
 
+  const shouldPush = gitOverride?.commitMode === "commit_and_push";
   const dirtyBefore = await describeDirtyWorkingTree(executionRoot);
   throwIfAborted();
   log.info(
@@ -190,11 +191,12 @@ export async function ensureAutoQueueTaskCommit(input: {
       baseSha,
       currentSha,
       dirty: Boolean(dirtyBefore),
+      shouldPush,
     },
     "Evaluating auto-queue commit gate",
   );
 
-  if (!dirtyBefore) {
+  if (!dirtyBefore && !(shouldPush && currentSha && currentSha !== baseSha)) {
     return reconcileCleanTree({
       taskId: task.id,
       projectRoot: executionRoot,
@@ -210,8 +212,14 @@ export async function ensureAutoQueueTaskCommit(input: {
   });
   void notifyTaskBroadcast(task.id, "task:updated", {});
 
-  const shouldPush = gitOverride?.commitMode === "commit_and_push";
-  const prompt = buildCommitPrompt(shouldPush);
+  const pushOnlyCleanTree = !dirtyBefore && shouldPush && Boolean(currentSha && currentSha !== baseSha);
+  const prompt = pushOnlyCleanTree
+    ? [
+        "All task changes are already committed on the current branch and the working tree is clean.",
+        "1. Run `git status` to confirm the working tree is clean.",
+        "2. Run `git push` on the current branch. Do not force-push, do not amend, do not create empty commits, and never skip git hooks (no --no-verify).",
+      ].join("\n")
+    : buildCommitPrompt(shouldPush);
   const workflowSpec = createRuntimeWorkflowSpec({
     workflowKind: "commit",
     prompt,
@@ -276,10 +284,21 @@ export async function ensureAutoQueueTaskCommit(input: {
   const afterSha = await getHeadCommitSha(executionRoot);
   const dirtyAfter = await describeDirtyWorkingTree(executionRoot);
   throwIfAborted();
+  if (pushOnlyCleanTree) {
+    if (!runtimeError && !dirtyAfter && afterSha && afterSha === currentSha) {
+      recordCommitOutcome(task.id, { status: "committed", commitSha: afterSha });
+      return { status: "committed", commitSha: afterSha };
+    }
+    const pushReason = runtimeError
+      ? "Auto-queue git push failed after task commits were created. Inspect agent logs and retry."
+      : "Auto-queue git push altered the working tree or HEAD unexpectedly. Inspect git status and retry.";
+    return blockForCommitFailure(task.id, pushReason, runtimeError);
+  }
   const commitVerified =
     Boolean(afterSha) &&
     !dirtyAfter &&
-    (await isVerifiedSingleCommit(executionRoot, currentSha, afterSha));
+    ((await isVerifiedSingleCommit(executionRoot, currentSha, afterSha)) ||
+      (!runtimeError && afterSha === currentSha && Boolean(baseSha && afterSha !== baseSha)));
 
   if (commitVerified && afterSha) {
     recordCommitOutcome(task.id, { status: "committed", commitSha: afterSha });

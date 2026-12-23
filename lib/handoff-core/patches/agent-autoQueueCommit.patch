@@ -1,6 +1,6 @@
 --- a/packages/agent/src/autoQueueCommit.ts
 +++ b/lib/handoff-core/agent/autoQueueCommit.ts
-@@ -12,6 +12,8 @@
+@@ -12,6 +12,8 @@ import {
  } from "@aif/shared";
  import { executeSubagentQuery } from "./subagentQuery.js";
  import { StageManualBlockError } from "./stageErrorHandler.js";
@@ -9,7 +9,7 @@
  
  const log = logger("auto-queue-commit");
  const PROJECT_SCOPE_APPEND =
-@@ -42,6 +44,7 @@
+@@ -42,6 +44,7 @@ function recordCommitOutcome(
        ? `[${completedAt}] [auto-queue-commit] Commit verified: ${outcome.commitSha}`
        : `[${completedAt}] [auto-queue-commit] ${outcome.status}`,
    );
@@ -17,7 +17,7 @@
    log.info(
      { taskId, status: outcome.status, commitSha: outcome.commitSha },
      "Auto-queue commit gate completed",
-@@ -58,18 +61,19 @@
+@@ -58,18 +61,19 @@ function blockForCommitFailure(taskId: string, reason: string, err?: unknown): n
      updatedAt: failedAt,
    });
    appendTaskActivityLog(taskId, `[${failedAt}] [auto-queue-commit] Failed: ${reason}`);
@@ -40,7 +40,7 @@
  }
  
  function reconcileCleanTree(input: {
-@@ -91,12 +95,25 @@
+@@ -91,12 +95,25 @@ function reconcileCleanTree(input: {
  export async function ensureAutoQueueTaskCommit(input: {
    taskId: string;
    projectRoot: string;
@@ -66,7 +66,7 @@
      log.debug(
        { taskId: task.id, executionOwner: task.executionOwner },
        "Auto-queue commit skipped for human-owned task",
-@@ -114,39 +131,57 @@
+@@ -114,39 +131,58 @@ export async function ensureAutoQueueTaskCommit(input: {
      return { status: task.autoQueueCommitStatus, commitSha: null };
    }
  
@@ -127,24 +127,45 @@
    }
  
 -  const dirtyBefore = describeDirtyWorkingTree(executionRoot);
++  const shouldPush = gitOverride?.commitMode === "commit_and_push";
 +  const dirtyBefore = await describeDirtyWorkingTree(executionRoot);
 +  throwIfAborted();
    log.info(
      {
        taskId: task.id,
-@@ -173,8 +208,10 @@
+@@ -155,11 +191,12 @@ export async function ensureAutoQueueTaskCommit(input: {
+       baseSha,
+       currentSha,
+       dirty: Boolean(dirtyBefore),
++      shouldPush,
+     },
+     "Evaluating auto-queue commit gate",
+   );
+ 
+-  if (!dirtyBefore) {
++  if (!dirtyBefore && !(shouldPush && currentSha && currentSha !== baseSha)) {
+     return reconcileCleanTree({
+       taskId: task.id,
+       projectRoot: executionRoot,
+@@ -173,8 +210,16 @@ export async function ensureAutoQueueTaskCommit(input: {
      autoQueueCommitError: null,
      updatedAt: new Date().toISOString(),
    });
 +  void notifyTaskBroadcast(task.id, "task:updated", {});
  
 -  const prompt = buildCommitPrompt(false);
-+  const shouldPush = gitOverride?.commitMode === "commit_and_push";
-+  const prompt = buildCommitPrompt(shouldPush);
++  const pushOnlyCleanTree = !dirtyBefore && shouldPush && Boolean(currentSha && currentSha !== baseSha);
++  const prompt = pushOnlyCleanTree
++    ? [
++        "All task changes are already committed on the current branch and the working tree is clean.",
++        "1. Run `git status` to confirm the working tree is clean.",
++        "2. Run `git push` on the current branch. Do not force-push, do not amend, do not create empty commits, and never skip git hooks (no --no-verify).",
++      ].join("\n")
++    : buildCommitPrompt(shouldPush);
    const workflowSpec = createRuntimeWorkflowSpec({
      workflowKind: "commit",
      prompt,
-@@ -187,6 +224,14 @@
+@@ -187,6 +232,14 @@ export async function ensureAutoQueueTaskCommit(input: {
    try {
      const executionBoundaryTask = findTaskById(task.id);
      if (!executionBoundaryTask || executionBoundaryTask.executionOwner !== "ai") {
@@ -159,7 +180,7 @@
        log.warn(
          {
            taskId: task.id,
-@@ -212,11 +257,13 @@
+@@ -212,11 +265,13 @@ export async function ensureAutoQueueTaskCommit(input: {
    } catch (err) {
      runtimeError = err;
    }
@@ -174,7 +195,7 @@
        return blockForCommitFailure(
          task.id,
          "Auto-queue commit changed the task branch. Restore the task branch and retry.",
-@@ -224,12 +271,17 @@
+@@ -224,12 +279,28 @@ export async function ensureAutoQueueTaskCommit(input: {
        );
      }
    }
@@ -186,10 +207,21 @@
 +  const afterSha = await getHeadCommitSha(executionRoot);
 +  const dirtyAfter = await describeDirtyWorkingTree(executionRoot);
 +  throwIfAborted();
++  if (pushOnlyCleanTree) {
++    if (!runtimeError && !dirtyAfter && afterSha && afterSha === currentSha) {
++      recordCommitOutcome(task.id, { status: "committed", commitSha: afterSha });
++      return { status: "committed", commitSha: afterSha };
++    }
++    const pushReason = runtimeError
++      ? "Auto-queue git push failed after task commits were created. Inspect agent logs and retry."
++      : "Auto-queue git push altered the working tree or HEAD unexpectedly. Inspect git status and retry.";
++    return blockForCommitFailure(task.id, pushReason, runtimeError);
++  }
 +  const commitVerified =
 +    Boolean(afterSha) &&
 +    !dirtyAfter &&
-+    (await isVerifiedSingleCommit(executionRoot, currentSha, afterSha));
++    ((await isVerifiedSingleCommit(executionRoot, currentSha, afterSha)) ||
++      (!runtimeError && afterSha === currentSha && Boolean(baseSha && afterSha !== baseSha)));
  
 -  if (commitVerified) {
 +  if (commitVerified && afterSha) {

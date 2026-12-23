@@ -52,6 +52,7 @@ import {
   buildHandoffBlockInfo,
   buildHandoffLinkedRunView,
   buildHandoffRunView,
+  advancePlanSeriesQueueIndex,
   buildImportedSummaryMessage,
   buildSafeRecoveryFixPrompt,
   buildSidebarThreadStatuses,
@@ -65,12 +66,14 @@ import {
   clearPendingDelegationSyncRoleCas,
   clearPendingDelegationSyncRoles,
   DELEGATION_TO_HANDOFF_ROLE,
+  deletePlanSeriesQueue,
   ensureHandoffServerTables,
   formatLinkedHandoffAgentContext,
   getHandoffThreadLink,
   getLatestLinkedHandoffRowForOrigin,
   getOriginThreadIdForHandoff,
   getOriginThreadIdForTask,
+  getPlanSeriesQueue,
   hasActiveHandoffRunOnCheckout,
   isTaskEligibleForManualReviewAutoRework,
   listActiveHandoffRunsOnCheckout,
@@ -89,12 +92,16 @@ import {
   readTaskRevision,
   recordActivePlanWorker,
   recordHandoffThreadLink,
+  rollbackAndStopPlanSeriesQueue,
   runNativeFastFix,
+  savePlanSeriesQueue,
+  stopPlanSeriesQueue,
   syncManualReviewAutoReworkTimer,
   upsertPendingDelegationSync,
   writeStoredProfile,
   type ActiveCheckoutHandoffRun,
   type PendingDelegationPayload,
+  type StoredPlanSeriesItem,
   type SubWorkerThreadInfo,
   type RecoveryFixRow,
 } from './handoff/handoff-server-bridge.ts';
@@ -4452,6 +4459,9 @@ export default async function plugin(bb: BbPluginApi) {
         if (parentThreadId && task && task.status === 'review' && task.manualReviewRequired && !task.paused) {
           void syncManualReviewTimerForTask(task.id, parentThreadId, task.updatedAt).catch(() => undefined);
         }
+        if (parentThreadId && task && (task.status === 'done' || task.status === 'verified') && !task.paused) {
+          void maybeAdvancePlanSeriesForTask(task.id).catch(() => undefined);
+        }
       } else if (event.kind === 'project') {
         const binding = getProjectBinding(event.projectId);
         if (binding?.bbProjectId) bb.rpc.experimental_invalidate([projectTag(binding.bbProjectId)]);
@@ -4979,6 +4989,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       bb.log.info(`aif-chat: auto-stopping parent Handoff on thread.${trigger} threadId=${threadId} taskId=${bridge.taskId ?? 'none'} state=${bridge.state}`);
       const stoppedBridge = await handoffCore.threadBridge.stop(threadId);
+      stopPlanSeriesQueue(db, threadId);
       if (stoppedBridge.taskId) {
         clearManualReviewAutoReworkSchedule(db, stoppedBridge.taskId);
       }
@@ -5152,6 +5163,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (plan.kind === 'stop_owner') {
       bb.log.info(`aif-chat: checkout lock release stopping owner taskId=${taskId} parentThreadId=${plan.owner.parentThreadId}`);
       const stoppedBridge = await handoffCore.threadBridge.stop(plan.owner.parentThreadId);
+      stopPlanSeriesQueue(db, plan.owner.parentThreadId);
       if (stoppedBridge.taskId) {
         clearManualReviewAutoReworkSchedule(db, stoppedBridge.taskId);
       }
@@ -7970,6 +7982,7 @@ export default async function plugin(bb: BbPluginApi) {
                 if (binding?.hostId && binding.rootPath) {
                   await flushPendingDelegationSyncForCheckout(binding.hostId, binding.rootPath).catch(() => undefined);
                 }
+                await maybeAdvancePlanSeriesForTask(task.id).catch(() => undefined);
                 await handoffCore.wake('task_event:approve_done_committed').catch(() => undefined);
               } else {
                 writeHandoffLog('warn', '[handoff:rpc]', 'Background approve_done transition rejected after commit', {
@@ -8062,7 +8075,13 @@ export default async function plugin(bb: BbPluginApi) {
           }
           if (input.event === 'retry_from_blocked') {
             clearTaskRuntimeLimitSnapshot(liveTask.id);
-            setTaskFields(liveTask.id, { paused: false, updatedAt: new Date().toISOString() });
+            setTaskFields(liveTask.id, {
+              paused: false,
+              autoReviewState: liveTask.autoReviewState,
+              reviewIterationCount: liveTask.reviewIterationCount,
+              reworkRequested: liveTask.reworkRequested,
+              updatedAt: new Date().toISOString(),
+            });
           } else if (
             input.event === 'start_implementation' ||
             input.event === 'request_replanning' ||
@@ -8081,10 +8100,17 @@ export default async function plugin(bb: BbPluginApi) {
                     autoQueueCommitCompletedAt: null,
                   }
                 : {};
+            const preserveReviewLedger =
+              input.event === 'request_review_changes' &&
+              liveTask.autoReviewState &&
+              liveTask.autoReviewState.findings.length > 0
+                ? { autoReviewState: liveTask.autoReviewState }
+                : {};
             setTaskFields(liveTask.id, {
               paused: false,
               manualReviewRequired: false,
               ...resetCommit,
+              ...preserveReviewLedger,
               updatedAt: new Date().toISOString(),
             });
           }
@@ -8102,6 +8128,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (binding?.hostId && binding.rootPath) {
           await flushPendingDelegationSyncForCheckout(binding.hostId, binding.rootPath);
         }
+        await maybeAdvancePlanSeriesForTask(task.id).catch(() => undefined);
         await handoffCore.wake('task_event:approve_done');
       } else {
         await handoffCore.wake(`task_event:${input.event}`);
@@ -8626,15 +8653,32 @@ export default async function plugin(bb: BbPluginApi) {
       return view ? cleanRpcObject(view) : null;
     }),
     handoffLaunchPlan: async input => {
-      const cleanPlanPath = input.planPath.trim().replaceAll('\\', '/').replace(/^\.\//, '');
-      if (
-        !cleanPlanPath ||
-        cleanPlanPath.startsWith('/') ||
-        /^[A-Za-z]:/.test(cleanPlanPath) ||
-        cleanPlanPath.split('/').includes('..') ||
-        !cleanPlanPath.toLowerCase().endsWith('.md')
-      ) {
-        throw new Error('Для запуска в Handoff нужен относительный путь к .md-файлу плана внутри проекта.');
+      const validatePlanRelPath = (rawPath: string): string => {
+        const cleaned = rawPath.trim().replaceAll('\\', '/').replace(/^\.\//, '');
+        if (
+          !cleaned ||
+          cleaned.startsWith('/') ||
+          /^[A-Za-z]:/.test(cleaned) ||
+          cleaned.split('/').includes('..') ||
+          !cleaned.toLowerCase().endsWith('.md')
+        ) {
+          throw new Error('Для запуска в Handoff нужен относительный путь к .md-файлу плана внутри проекта.');
+        }
+        return cleaned;
+      };
+      const cleanPlanPath = validatePlanRelPath(input.planPath);
+      const requestedQueue = input.queuePlans && input.queuePlans.length >= 2
+        ? input.queuePlans.map(entry => ({
+            planPath: validatePlanRelPath(entry.planPath),
+            planTitle: entry.planTitle?.trim() || '',
+            partNumber: entry.partNumber ?? null,
+          }))
+        : null;
+      if (requestedQueue) {
+        const uniquePaths = new Set(requestedQueue.map(q => q.planPath));
+        if (uniquePaths.size !== requestedQueue.length || requestedQueue[0]?.planPath !== cleanPlanPath) {
+          throw new Error('Серия планов должна начинаться с выбранного плана и не содержать дубликатов.');
+        }
       }
       const { thread, environment } = await context(input.threadId);
       const rootPath = environment.path!;
@@ -8654,9 +8698,11 @@ export default async function plugin(bb: BbPluginApi) {
           throw new Error(formatCheckoutBusyError(busyBlockers, 'launch'));
         }
         const elsewhereMap = await resolveActivePlansElsewhere(input.threadId, environment.hostId, rootPath);
-        const elsewhereHit = elsewhereMap.get(normalizeCheckTarget(cleanPlanPath));
-        if (elsewhereHit) {
-          throw new Error(`Этот план уже выполняется в другом чате (${elsewhereHit.title ?? elsewhereHit.threadId}). Дождитесь завершения или откройте тот чат.`);
+        for (const checkPath of requestedQueue ? requestedQueue.map(q => q.planPath) : [cleanPlanPath]) {
+          const elsewhereHit = elsewhereMap.get(normalizeCheckTarget(checkPath));
+          if (elsewhereHit) {
+            throw new Error(`План «${checkPath}» уже выполняется в другом чате (${elsewhereHit.title ?? elsewhereHit.threadId}). Дождитесь завершения или откройте тот чат.`);
+          }
         }
 
         const readRes = await host.call(
@@ -8670,6 +8716,18 @@ export default async function plugin(bb: BbPluginApi) {
         const planContent = readRes.value?.trim() ?? '';
         if (!planContent) {
           throw new Error(`Файл плана «${cleanPlanPath}» не найден или пуст.`);
+        }
+        if (requestedQueue) {
+          for (const extra of requestedQueue.slice(1)) {
+            const extraRes = await host.call(
+              'hwaReadTextFile',
+              { projectRoot: rootPath, targetPath: extra.planPath },
+              { hostId: environment.hostId },
+            );
+            if (!extraRes.ok || !extraRes.value?.trim()) {
+              throw new Error(`Файл части серии «${extra.planPath}» не найден или пуст.`);
+            }
+          }
         }
 
         let baseBranch = 'main';
@@ -8739,10 +8797,18 @@ export default async function plugin(bb: BbPluginApi) {
         };
         pendingPlanLaunches.set(launchId, launchPayload);
 
-        const actionText = verifyOnly
-          ? `Проверить выполненный план «${planTitle}» (${cleanPlanPath}) в режиме Handoff.`
-          : `Запустить план «${planTitle}» (${cleanPlanPath}) в режиме Handoff.`;
+        const seriesCount = requestedQueue?.length ?? 1;
+        const actionText = seriesCount > 1
+          ? verifyOnly
+            ? `Проверить серию из ${seriesCount} планов по очереди (начиная с «${planTitle}», ${cleanPlanPath}) в режиме Handoff.`
+            : `Запустить серию из ${seriesCount} частей плана по очереди (${requestedQueue!.map(q => q.planPath).join(' → ')}) в режиме Handoff.`
+          : verifyOnly
+            ? `Проверить выполненный план «${planTitle}» (${cleanPlanPath}) в режиме Handoff.`
+            : `Запустить план «${planTitle}» (${cleanPlanPath}) в режиме Handoff.`;
         const promptText = `@Handoff ${actionText}`;
+        const spawnedThreadTitle = seriesCount > 1
+          ? `HOFF · Серия (${seriesCount} ч.) · ${planTitle}`
+          : `HOFF · ${planTitle}`;
         let spawnedThreadId = '';
         if (hasActiveHandoffRunOnCheckout(db, environment.hostId, rootPath)) {
           const busyBlockers = listActiveHandoffRunsOnCheckout(db, environment.hostId, rootPath)
@@ -8754,7 +8820,7 @@ export default async function plugin(bb: BbPluginApi) {
             projectId: thread.projectId,
             ...(thread.sectionId ? { sectionId: thread.sectionId } : {}),
             origin: 'plugin',
-            title: `HOFF · ${planTitle}`,
+            title: spawnedThreadTitle,
             environment: { type: 'reuse', environmentId: environment.id },
             ...(thread.providerId ? { providerId: thread.providerId } : {}),
             input: [
@@ -8802,6 +8868,26 @@ export default async function plugin(bb: BbPluginApi) {
           planTitle,
           verifyOnly,
         });
+        if (requestedQueue && requestedQueue.length >= 2) {
+          const seriesItems: StoredPlanSeriesItem[] = requestedQueue.map((entry, idx) => {
+            const fallback = entry.planPath.split('/').pop()?.replace(/\.md$/i, '') || `Part ${idx + 1}`;
+            return {
+              planPath: entry.planPath,
+              planTitle: (idx === 0 ? planTitle : (entry.planTitle || fallback)).slice(0, 140),
+              isFix: entry.planPath === fixPlanPath,
+              partNumber: entry.partNumber ?? null,
+            };
+          });
+          savePlanSeriesQueue(db, {
+            handoffThreadId: spawnedThreadId,
+            originThreadId: input.threadId,
+            hostId: environment.hostId,
+            rootPath,
+            items: seriesItems,
+            verifyOnly,
+          });
+        }
+        invalidateCheckoutWatchers(environment.hostId, normalizeWorkspaceDir(rootPath, launchCaseInsensitive));
         bb.rpc.experimental_invalidate([
           'handoff-sidebar',
           threadTag(spawnedThreadId),
@@ -8812,6 +8898,7 @@ export default async function plugin(bb: BbPluginApi) {
           threadId: spawnedThreadId,
           taskId: bridgeView.taskId,
           status: bridgeView.taskStatus ?? 'plan_ready',
+          ...(seriesCount > 1 ? { queuedCount: seriesCount } : {}),
         };
       });
     },
@@ -8843,6 +8930,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     stopHandoff: async input => {
       const stoppedBridge = await handoffCore.threadBridge.stop(input.threadId);
+      stopPlanSeriesQueue(db, input.threadId);
       if (stoppedBridge.taskId) {
         clearManualReviewAutoReworkSchedule(db, stoppedBridge.taskId);
       }
@@ -10041,7 +10129,13 @@ export default async function plugin(bb: BbPluginApi) {
         });
         if (res.ok) {
           clearTaskRuntimeLimitSnapshot(blockedTask.id);
-          setTaskFields(blockedTask.id, { paused: false, updatedAt: new Date().toISOString() });
+          setTaskFields(blockedTask.id, {
+            paused: false,
+            autoReviewState: blockedTask.autoReviewState,
+            reviewIterationCount: blockedTask.reviewIterationCount,
+            reworkRequested: blockedTask.reworkRequested,
+            updatedAt: new Date().toISOString(),
+          });
           return true;
         }
         return false;
@@ -10484,6 +10578,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (tableExists('aifh_thread_drafts')) {
         db.prepare('DELETE FROM aifh_thread_drafts WHERE thread_id = ?').run(thread.id);
       }
+      deletePlanSeriesQueue(db, thread.id);
       if (tableExists('aifh_thread_bridge_state')) {
         const hasIntakeTable = tableExists('aifh_thread_intake');
         if (hasIntakeTable) {
@@ -10531,6 +10626,191 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.delete(`prep-visible:${thread.id}`);
     versionScopes.delete(thread.id);
   });
+  async function maybeAdvancePlanSeriesForTask(taskId: string): Promise<void> {
+    if (disposed || !handoffCore) return;
+    const parentThreadId = handoffCore.threadBridge.getParentThreadId(taskId);
+    if (!parentThreadId) return;
+    const preQueue = getPlanSeriesQueue(db, parentThreadId);
+    if (!preQueue || preQueue.state !== 'active') return;
+    const preTask = findTaskById(taskId);
+    if (!preTask || (preTask.status !== 'done' && preTask.status !== 'verified') || preTask.paused || preTask.manualReviewRequired) {
+      return;
+    }
+    if (
+      preTask.autoQueueCommitStatus === 'running' ||
+      preTask.autoQueueCommitStatus === 'pending' ||
+      preTask.autoQueueCommitStatus === 'failed'
+    ) {
+      return;
+    }
+    const binding = getProjectBinding(preTask.projectId);
+    if (!binding?.hostId || !binding.rootPath) return;
+    const caseInsensitive = await resolveHostCaseInsensitive(binding.hostId).catch(() => undefined);
+    const lockKey = `aif-launch-plan:${binding.hostId}:${normalizeWorkspaceDir(binding.rootPath, caseInsensitive)}`;
+
+    await serial(lockKey, async () => {
+      if (disposed) return;
+      const queue = getPlanSeriesQueue(db, parentThreadId);
+      if (!queue || queue.state !== 'active') return;
+      const bridgeView = handoffCore.threadBridge.view(parentThreadId);
+      if (bridgeView.mode !== 'active' || bridgeView.taskId !== taskId) return;
+      const liveTask = findTaskById(taskId);
+      if (!liveTask || (liveTask.status !== 'done' && liveTask.status !== 'verified') || liveTask.paused || liveTask.manualReviewRequired) {
+        return;
+      }
+      if (
+        liveTask.autoQueueCommitStatus === 'running' ||
+        liveTask.autoQueueCommitStatus === 'pending' ||
+        liveTask.autoQueueCommitStatus === 'failed'
+      ) {
+        return;
+      }
+
+      // Final part of the series reached done/verified -> mark series completed and leave final part visible in done/verified!
+      if (queue.currentIndex + 1 >= queue.totalCount) {
+        if (advancePlanSeriesQueueIndex(db, parentThreadId, queue.currentIndex, 'completed')) {
+          invalidateCheckoutWatchers(binding.hostId, normalizeWorkspaceDir(binding.rootPath, caseInsensitive));
+          bb.rpc.experimental_invalidate([
+            'handoff-sidebar',
+            threadTag(parentThreadId),
+            ...(queue.originThreadId ? [threadTag(queue.originThreadId)] : []),
+            ...(binding.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
+          ]);
+        }
+        return;
+      }
+
+      // When the user explicitly disabled auto-commit (`autoQueueCommitStatus === null` on `done` without `verifyOnly`),
+      // pause at `done` until the user clicks `approve_done` (`verified`), then immediately advance to the next part.
+      const autoCommittedOrClean =
+        liveTask.status === 'verified' ||
+        queue.verifyOnly ||
+        liveTask.autoQueueCommitStatus === 'committed' ||
+        liveTask.autoQueueCommitStatus === 'no_changes' ||
+        liveTask.autoQueueCommitStatus === 'not_applicable';
+      if (!autoCommittedOrClean) {
+        return;
+      }
+
+      const nextItem = queue.items[queue.currentIndex + 1];
+      if (!nextItem) return;
+
+      const readRes = await host.call(
+        'hwaReadTextFile',
+        { projectRoot: binding.rootPath, targetPath: nextItem.planPath },
+        { hostId: binding.hostId },
+      );
+      const nextPlanContent = readRes.ok ? (readRes.value?.trim() ?? '') : '';
+      if (!nextPlanContent) {
+        bb.log.warn(`aif-chat: series advance halted because next plan is missing or empty path=${nextItem.planPath} threadId=${parentThreadId}`);
+        return;
+      }
+
+      let baseBranch = 'main';
+      try {
+        const cfgRes = await host.call('hwaGetProjectConfig', { projectRoot: binding.rootPath }, { hostId: binding.hostId });
+        if (cfgRes.ok && cfgRes.value.git.base_branch) baseBranch = cfgRes.value.git.base_branch;
+      } catch {}
+      let branchName: string | null = null;
+      if (!nextItem.isFix) {
+        try {
+          const branchRes = await host.call('hwaGetCurrentBranch', { projectRoot: binding.rootPath }, { hostId: binding.hostId });
+          if (branchRes.ok && branchRes.value && branchRes.value !== baseBranch) {
+            branchName = branchRes.value;
+          }
+        } catch {}
+      }
+
+      if (liveTask.status === 'done') {
+        const approveRes = applyTaskAction({
+          taskId: liveTask.id,
+          event: 'approve_done',
+          expectedStatus: 'done',
+          participantsModeEnabled: false,
+          actor: { kind: 'system', id: 'plan-series-queue', displayNameSnapshot: 'Plan Series Queue' },
+        });
+        if (!approveRes.ok) {
+          bb.log.warn(`aif-chat: series advance failed to approve completed part taskId=${liveTask.id}: ${approveRes.message}`);
+          return;
+        }
+      }
+
+      const bundle = await readHandoffSettingsBundle({ threadId: parentThreadId, scope: 'task' }).catch(() => null);
+      const effective = bundle?.effective ?? resolveEffectiveSettings({});
+      const nextIndexHuman = queue.currentIndex + 2;
+      const originContext = queue.originThreadId
+        ? `Origin discussion thread: @thread:${queue.originThreadId}\nPlan series part ${nextIndexHuman} of ${queue.totalCount} (${nextItem.planPath})`
+        : `Plan series part ${nextIndexHuman} of ${queue.totalCount} (${nextItem.planPath})`;
+
+      if (!advancePlanSeriesQueueIndex(db, parentThreadId, queue.currentIndex, 'active')) {
+        return;
+      }
+
+      let nextView: ReturnType<typeof handoffCore.threadBridge.view>;
+      try {
+        nextView = await handoffCore.threadBridge.advanceSeriesPlan({
+          threadId: parentThreadId,
+          projectId: binding.bbProjectId ?? '',
+          environmentId: bridgeView.environmentId ?? binding.bbEnvironmentId ?? '',
+          hostId: binding.hostId,
+          rootPath: binding.rootPath,
+          planPath: nextItem.planPath,
+          planTitle: nextItem.planTitle,
+          planContent: nextPlanContent,
+          isFix: nextItem.isFix,
+          verifyOnly: queue.verifyOnly,
+          branchName,
+          autoMode: effective.autoMode,
+          plannerMode: effective.planMode,
+          originContext,
+        });
+        if (!nextView.taskId || nextView.taskId === liveTask.id) {
+          throw new Error(`Next series task was not created (${nextView.errorText ?? 'unknown'})`);
+        }
+      } catch (err) {
+        rollbackAndStopPlanSeriesQueue(db, parentThreadId, queue.currentIndex);
+        bb.log.warn(
+          `aif-chat: series advance failed threadId=${parentThreadId} nextPath=${nextItem.planPath}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        invalidateCheckoutWatchers(binding.hostId, normalizeWorkspaceDir(binding.rootPath, caseInsensitive));
+        bb.rpc.experimental_invalidate([
+          'handoff-sidebar',
+          threadTag(parentThreadId),
+          ...(queue.originThreadId ? [threadTag(queue.originThreadId)] : []),
+          ...(binding.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
+        ]);
+        return;
+      }
+
+      if (nextView.taskId) {
+        recordHandoffThreadLink(db, {
+          handoffThreadId: parentThreadId,
+          originThreadId: queue.originThreadId ?? parentThreadId,
+          taskId: nextView.taskId,
+          planPath: nextItem.planPath,
+          planTitle: nextItem.planTitle,
+          verifyOnly: queue.verifyOnly,
+        });
+        writeHandoffLog('info', '[handoff:series]', 'Advanced plan series to next part', {
+          threadId: parentThreadId,
+          previousTaskId: liveTask.id,
+          nextTaskId: nextView.taskId,
+          partIndex: nextIndexHuman,
+          totalParts: queue.totalCount,
+          planPath: nextItem.planPath,
+        });
+      }
+
+      invalidateCheckoutWatchers(binding.hostId, normalizeWorkspaceDir(binding.rootPath, caseInsensitive));
+      bb.rpc.experimental_invalidate([
+        'handoff-sidebar',
+        threadTag(parentThreadId),
+        ...(queue.originThreadId ? [threadTag(queue.originThreadId)] : []),
+        ...(binding.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
+      ]);
+    });
+  }
+
   function isHandoffTaskEligibleForAutoRework(taskId: string, parentThreadId: string): boolean {
     const task = findTaskById(taskId);
     if (!task) return false;
@@ -10664,7 +10944,19 @@ export default async function plugin(bb: BbPluginApi) {
                 author: 'agent',
                 message: 'Автоматическая доработка по таймеру после лимита итераций ревью: исправь все оставшиеся блокирующие замечания.',
               });
-              setTaskFields(task.id, { paused: false, manualReviewRequired: false, updatedAt: new Date().toISOString() });
+              const preservedAutoReviewState = task.autoReviewState;
+              const focusedReviewIterationBase = Math.max(0, (task.maxReviewIterations ?? 3) - 1);
+              setTaskFields(task.id, {
+                paused: false,
+                manualReviewRequired: false,
+                ...(preservedAutoReviewState && preservedAutoReviewState.findings.length > 0
+                  ? {
+                      autoReviewState: preservedAutoReviewState,
+                      reviewIterationCount: focusedReviewIterationBase,
+                    }
+                  : {}),
+                updatedAt: new Date().toISOString(),
+              });
             })();
           } catch (txErr) {
             if (txErr instanceof AutoReworkAbortError) {

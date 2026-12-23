@@ -1114,6 +1114,7 @@ export interface LaunchFromPlanInput {
 export interface HandoffThreadBridge {
   enable(input: EnableHandoffInput): Promise<HandoffThreadBridgeView>;
   launchFromPlan(input: LaunchFromPlanInput): Promise<HandoffThreadBridgeView>;
+  advanceSeriesPlan(input: LaunchFromPlanInput): Promise<HandoffThreadBridgeView>;
   startDraft(input: StartDraftInput): Promise<HandoffDraftRecord>;
   cancelDraft(input: DraftLocatorInput): Promise<{ cancelled: boolean }>;
   getDraft(input: DraftLocatorInput): HandoffDraftRecord | null;
@@ -2389,6 +2390,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     verifyOnly?: boolean;
     branchName?: string | null;
     brief?: HandoffBrief;
+    replaceTaskId?: string | null;
     seq: number;
   }): Promise<void> => {
     const isBridgeStoppedOrSuperseded = (): boolean => {
@@ -2444,7 +2446,8 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         return null;
       }
       const latestRow = getBridgeStateRow(sqlite, input.row.parent_thread_id);
-      if (latestRow && getActiveIntake(latestRow)?.taskId) {
+      const currentActiveTaskId = latestRow ? (getActiveIntake(latestRow)?.taskId ?? null) : null;
+      if (currentActiveTaskId && currentActiveTaskId !== (input.replaceTaskId ?? null)) {
         return null;
       }
       if (isCheckoutBusy()) {
@@ -2754,6 +2757,54 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       isFix: input.isFix ?? false,
       verifyOnly: input.verifyOnly ?? false,
       branchName: input.branchName ?? null,
+      seq,
+    });
+
+    return view(input.threadId);
+  };
+
+  const advanceSeriesPlan = async (input: LaunchFromPlanInput): Promise<HandoffThreadBridgeView> => {
+    const existing = getBridgeStateRow(sqlite, input.threadId);
+    if (
+      !existing ||
+      existing.stop_requested === 1 ||
+      existing.state === "stopped" ||
+      existing.state === "stopping" ||
+      existing.state === "off"
+    ) {
+      return view(input.threadId);
+    }
+
+    const activeIntake = getActiveIntake(existing);
+    if (activeIntake?.taskId) {
+      const currentTask = findTaskById(activeIntake.taskId);
+      if (currentTask && currentTask.status !== "done" && currentTask.status !== "verified") {
+        return view(input.threadId);
+      }
+    }
+
+    const seq = Math.max(existing.cursor_seq, input.seq ?? 1) + 1;
+    const cleanTitle = input.planTitle.trim() || input.planPath;
+    const baseDescription = input.verifyOnly
+      ? `Verify and review completed plan: ${input.planPath}`
+      : `Implement existing plan: ${input.planPath}`;
+    const originNote = input.originContext?.trim();
+    const description = originNote ? `${baseDescription}\n\n${originNote}` : baseDescription;
+
+    await createAndTransitionTask({
+      row: existing,
+      intakeId: `intake_${randomUUID()}`,
+      rootRequestId: input.rootRequestId ?? `plan_series_${randomUUID()}`,
+      route: "adopt",
+      title: cleanTitle,
+      description,
+      attachments: [],
+      planPath: input.planPath,
+      planContent: input.planContent,
+      isFix: input.isFix ?? false,
+      verifyOnly: input.verifyOnly ?? false,
+      branchName: input.branchName ?? null,
+      replaceTaskId: activeIntake?.taskId ?? null,
       seq,
     });
 
@@ -3804,6 +3855,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
   return {
     enable,
     launchFromPlan,
+    advanceSeriesPlan,
     startDraft,
     cancelDraft,
     getDraft,

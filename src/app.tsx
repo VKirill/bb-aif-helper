@@ -34,6 +34,7 @@ import {
   type AifStarterState,
 } from './workflow/aif-starter.ts';
 import { isBasicPlanPath, usesBasicWorkflow, isCompletedPlan, preThreadInstallPrompt, preThreadBootstrapPlanPrompt } from './workflow/basic-workflow.ts';
+import { resolvePlanSeries, type PlanSeriesMatch } from './plans/plan-series.ts';
 import { mountPlanPresentation } from './ui/plan-presentation.ts';
 import { sessionBriefBlocked } from './plans/session-brief.ts';
 import { preparationCommands, preparationHelp, requiredPreparationComplete } from './workflow/project-preparation.ts';
@@ -910,6 +911,224 @@ function SplitActionButton({ actionId, variant, hint, mainDisabled, currentDisab
   );
 }
 
+function HandoffSeriesMenu({
+  series,
+  selectedFileName,
+  verifyOnly,
+  disabled,
+  triggerRef,
+  anchorRef,
+  onPick,
+  onClose,
+}: {
+  series: PlanSeriesMatch;
+  selectedFileName: string;
+  verifyOnly: boolean;
+  disabled: boolean;
+  triggerRef: { readonly current: HTMLElement | null };
+  anchorRef?: { readonly current: HTMLElement | null };
+  onPick: (mode: 'series' | 'single') => void;
+  onClose: () => void;
+}) {
+  const responsiveRoot = useResponsiveRoot(true, (next) => {
+    if (!next) onClose();
+  });
+  const portalProps = usePortalScopeProps();
+  const menuRef = useRef<HTMLDivElement>(null);
+  const rect = anchorRef?.current?.getBoundingClientRect() ?? triggerRef.current?.getBoundingClientRect();
+  const MENU_WIDTH = 284;
+  const MENU_HEIGHT = 132;
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+  const spaceAbove = rect ? rect.top : 0;
+  const spaceBelow = rect ? vh - rect.bottom : vh;
+  const openAbove = rect ? spaceBelow < MENU_HEIGHT + 12 && spaceAbove > spaceBelow : false;
+  const top = rect ? Math.max(8, Math.min(rect.bottom + 4, Math.max(8, vh - MENU_HEIGHT - 8))) : 8;
+  const bottom = rect ? Math.max(8, Math.min(vh - rect.top + 4, vh - 8)) : 8;
+  const left = rect ? Math.max(8, Math.min(rect.left, Math.max(8, vw - MENU_WIDTH - 8))) : 8;
+
+  useEffect(() => {
+    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])')?.focus();
+  }, []);
+  useEffect(() => {
+    if (responsiveRoot.isCompactViewport) return;
+    const onPointer = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && menuRef.current?.contains(target)) return;
+      if (target && triggerRef.current?.contains(target)) return;
+      onClose();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        onClose();
+        triggerRef.current?.focus?.();
+      }
+    };
+    const onResize = () => onClose();
+    document.addEventListener('pointerdown', onPointer);
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('pointerdown', onPointer);
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [onClose, responsiveRoot.isCompactViewport, triggerRef]);
+
+  if (typeof document === 'undefined') return null;
+  const partsLabel = series.runnableParts.map(p => p.partNumber).join(' → ');
+  const seriesTitle = verifyOnly
+    ? `Проверить серию по очереди (${series.runnableParts.length} ч.)`
+    : `Всю серию по очереди (${series.runnableParts.length} ч.)`;
+  const renderItems = (compact: boolean) => {
+    const itemClass = cn(
+      'flex w-full items-start gap-2.5 rounded-md text-left text-foreground hover:bg-state-hover disabled:cursor-default disabled:opacity-50',
+      compact ? 'min-h-11 px-3 py-2.5' : 'px-2.5 py-1.5',
+    );
+    const titleClass = cn('font-medium leading-tight', compact ? 'text-sm' : 'text-xs');
+    const descClass = 'text-[11px] leading-snug text-muted-foreground';
+    return (
+      <>
+        <button
+          type="button"
+          role="menuitem"
+          aria-label={seriesTitle}
+          disabled={disabled}
+          onClick={() => onPick('series')}
+          className={itemClass}
+        >
+          <HandoffIcon className="mt-0.5 size-3.5 shrink-0 text-[#8B2D8B]" />
+          <span className="flex min-w-0 flex-col gap-0.5">
+            <span className={titleClass}>{seriesTitle}</span>
+            <span className={descClass}>Части {partsLabel} автоматически друг за другом</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          aria-label="Только выбранную часть"
+          disabled={disabled}
+          onClick={() => onPick('single')}
+          className={itemClass}
+        >
+          <Icon name="FileText" className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+          <span className="flex min-w-0 flex-col gap-0.5">
+            <span className={titleClass}>Только выбранную часть</span>
+            <span className={cn(descClass, 'truncate')}>Часть {series.selectedPartNumber} · {selectedFileName}</span>
+          </span>
+        </button>
+      </>
+    );
+  };
+
+  if (responsiveRoot.isCompactViewport) {
+    return (
+      <PersistentResponsiveDrawerShell
+        open={responsiveRoot.open}
+        onOpenChange={responsiveRoot.onOpenChange}
+        srLabel="Объём запуска Handoff"
+      >
+        <p className="m-0 shrink-0 px-3 pb-1 text-xs font-medium text-muted-foreground">Что запустить в Handoff</p>
+        <div ref={menuRef} role="menu" aria-label="Объём запуска Handoff" className="flex min-h-0 flex-col gap-1 overflow-y-auto px-3 pb-4 pt-1">
+          {renderItems(true)}
+        </div>
+      </PersistentResponsiveDrawerShell>
+    );
+  }
+
+  return createPortal(
+    <div
+      {...portalProps}
+      ref={menuRef}
+      role="menu"
+      aria-label="Объём запуска Handoff"
+      className="z-50 overflow-y-auto rounded-lg border border-border bg-card p-1 text-sm shadow-lg"
+      style={
+        openAbove
+          ? { position: 'fixed', bottom, left, width: MENU_WIDTH, zIndex: 50 }
+          : { position: 'fixed', top, left, width: MENU_WIDTH, zIndex: 50 }
+      }
+    >
+      {renderItems(false)}
+    </div>,
+    document.body,
+  );
+}
+
+function HandoffSeriesSplitButton({
+  series,
+  selectedFileName,
+  verifyOnly,
+  disabled,
+  launching,
+  label,
+  hint,
+  onLaunch,
+}: {
+  series: PlanSeriesMatch;
+  selectedFileName: string;
+  verifyOnly: boolean;
+  disabled: boolean;
+  launching: boolean;
+  label: string;
+  hint: string;
+  onLaunch: (mode: 'series' | 'single') => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const groupRef = useRef<HTMLSpanElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+  const pick = useCallback((mode: 'series' | 'single') => {
+    setOpen(false);
+    onLaunch(mode);
+  }, [onLaunch]);
+  return (
+    <span ref={groupRef} className="inline-flex max-w-full items-stretch">
+      <Hint text={hint} className="items-stretch">
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={disabled}
+          onClick={() => onLaunch('series')}
+          className="aif-split-main h-auto min-h-8 max-w-full rounded-r-none whitespace-normal border-[#8B2D8B]/35 py-1.5 text-left text-[#8B2D8B] hover:border-[#8B2D8B]/60 hover:bg-[#8B2D8B]/8"
+        >
+          <HandoffIcon className="size-3.5 shrink-0 text-[#8B2D8B]" />
+          {launching ? 'Запускаю Handoff…' : label}
+        </Button>
+      </Hint>
+      <Button
+        ref={triggerRef}
+        type="button"
+        size="sm"
+        variant="outline"
+        aria-label="Выбрать объём запуска Handoff"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        data-action-menu="handoff-launch-series"
+        disabled={disabled}
+        onClick={() => setOpen(v => !v)}
+        className="aif-split-chevron -ml-px h-auto min-h-8 rounded-l-none border-l border-[#8B2D8B]/35 px-1.5 text-[#8B2D8B] hover:border-[#8B2D8B]/60 hover:bg-[#8B2D8B]/8"
+      >
+        <Icon name="ChevronRight" className={cn('size-3.5 shrink-0 transition-transform duration-150', open ? '-rotate-90' : 'rotate-90')} aria-hidden="true" />
+      </Button>
+      {open && typeof document !== 'undefined' && (
+        <HandoffSeriesMenu
+          series={series}
+          selectedFileName={selectedFileName}
+          verifyOnly={verifyOnly}
+          disabled={disabled}
+          triggerRef={triggerRef}
+          anchorRef={groupRef}
+          onPick={pick}
+          onClose={close}
+        />
+      )}
+    </span>
+  );
+}
+
 function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFile, compact = false, onOpenDetails, delegation = false, environmentId = null, inline = false, listenBannerForm = false, headerBanner = null }: {
   threadId: string; initialTarget?: string; phase?: Phase; openFile?: ((path: string) => boolean) | null; compact?: boolean; onOpenDetails?: () => void; delegation?: boolean; environmentId?: string | null; inline?: boolean; listenBannerForm?: boolean; headerBanner?: ReactNode;
 }) {
@@ -1106,6 +1325,15 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     && !sessionBriefBlocked(snapshot),
   );
   const allPlanTasksDone = Boolean(tasks.length > 0 && completed >= tasks.length);
+  const planSeries = useMemo(
+    () =>
+      snapshot?.target
+        ? resolvePlanSeries(snapshot.target.path, snapshot.candidates, {
+            includeCompleted: allPlanTasksDone,
+          })
+        : null,
+    [snapshot?.target, snapshot?.candidates, allPlanTasksDone],
+  );
   const hasBlockingCheck = Boolean(snapshot?.checks.some(c => c.chat?.result.blocking || c.state === 'fail' || c.chat?.result.status === 'fail'));
   const mergeBranch = snapshot?.worktree.branch ?? null;
   const mergeBaseBranch = snapshot?.worktree.baseBranch ?? null;
@@ -1176,7 +1404,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       if (mounted.current) setMergingToBase(false);
     }
   }
-  async function launchPlanInHandoff() {
+  async function launchPlanInHandoff(mode: 'series' | 'single' = 'series') {
     if (
       !snapshot?.target ||
       !canLaunchPlanInHandoff ||
@@ -1188,6 +1416,14 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
       return;
     }
     const targetPlan = snapshot.target;
+    const queuePlans =
+      mode === 'series' && planSeries && planSeries.runnableParts.length >= 2
+        ? planSeries.runnableParts.map(part => ({
+            planPath: part.path,
+            planTitle: part.title,
+            partNumber: part.partNumber,
+          }))
+        : undefined;
     setLaunchingHandoff(true);
     setError('');
     setNotice('');
@@ -1198,6 +1434,7 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
         planTitle: targetPlan.title,
         planKind: targetPlan.kind as 'fast' | 'full' | 'fix' | 'classic',
         verifyOnly: allPlanTasksDone,
+        ...(queuePlans ? { queuePlans } : {}),
       }));
       navigate.toThread(res.threadId);
     } catch (e) {
@@ -1246,18 +1483,33 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
                 ? 'ошибка выполнения BB'
                 : 'агент свободен'
     : '';
-  const handoffLaunchLabel = allPlanTasksDone ? 'Проверить в Handoff' : 'Запустить в Handoff';
+  const handoffLaunchLabel = planSeries
+    ? allPlanTasksDone
+      ? `Проверить серию (${planSeries.runnableParts.length} ч.) в Handoff`
+      : `Запустить серию (${planSeries.runnableParts.length} ч.) в Handoff`
+    : allPlanTasksDone
+      ? 'Проверить в Handoff'
+      : 'Запустить в Handoff';
   const handoffLaunchDisabled =
-    launchingHandoff || sending || threadExecuting || Boolean(planActiveElsewhere);
+    launchingHandoff || sending || threadExecuting || checkoutBlockers.length > 0 || Boolean(planActiveElsewhere);
   const handoffLaunchHint = [
-    allPlanTasksDone
-      ? 'Открыть новую сессию Handoff и прогнать верификацию и ревью для выполненного плана'
-      : 'Открыть новую сессию Handoff и выполнить выбранный план без повторного планирования',
+    planSeries
+      ? [
+          allPlanTasksDone
+            ? `Проверить по очереди ${planSeries.runnableParts.length} части плана в одной сессии Handoff:`
+            : `Выполнить по очереди ${planSeries.runnableParts.length} части плана в одной сессии Handoff:`,
+          ...planSeries.runnableParts.map((part, idx) => `${idx + 1}. Ч. ${part.partNumber}: ${part.path}`),
+        ].join('\n')
+      : allPlanTasksDone
+        ? 'Открыть новую сессию Handoff и прогнать верификацию и ревью для выполненного плана'
+        : 'Открыть новую сессию Handoff и выполнить выбранный план без повторного планирования',
     planActiveElsewhere
       ? 'План уже выполняется в другом чате'
-      : threadExecuting && stateText
-        ? `Сейчас: ${stateText}`
-        : '',
+      : checkoutBlockers.length > 0
+        ? 'Рабочая папка занята другим запуском Handoff'
+        : threadExecuting && stateText
+          ? `Сейчас: ${stateText}`
+          : '',
   ].filter(Boolean).join('\n');
   const planElsewhereBanner = planActiveElsewhere ? (
     <div
@@ -1305,19 +1557,33 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
     </Hint>
   ) : null;
   const handoffLaunchButton = canLaunchPlanInHandoff ? (
-    <Hint key="handoff-launch-plan" text={handoffLaunchHint}>
-      <Button
-        type="button"
-        size="sm"
-        variant="outline"
+    planSeries ? (
+      <HandoffSeriesSplitButton
+        key="handoff-launch-plan"
+        series={planSeries}
+        selectedFileName={snapshot?.target?.path.split('/').pop() ?? ''}
+        verifyOnly={allPlanTasksDone}
         disabled={handoffLaunchDisabled}
-        onClick={() => void launchPlanInHandoff()}
-        className="h-auto min-h-8 max-w-full whitespace-normal border-[#8B2D8B]/35 py-1.5 text-left text-[#8B2D8B] hover:border-[#8B2D8B]/60 hover:bg-[#8B2D8B]/8"
-      >
-        <HandoffIcon className="size-3.5 shrink-0 text-[#8B2D8B]" />
-        {launchingHandoff ? 'Запускаю Handoff…' : handoffLaunchLabel}
-      </Button>
-    </Hint>
+        launching={launchingHandoff}
+        label={handoffLaunchLabel}
+        hint={handoffLaunchHint}
+        onLaunch={(mode) => void launchPlanInHandoff(mode)}
+      />
+    ) : (
+      <Hint key="handoff-launch-plan" text={handoffLaunchHint}>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={handoffLaunchDisabled}
+          onClick={() => void launchPlanInHandoff('single')}
+          className="h-auto min-h-8 max-w-full whitespace-normal border-[#8B2D8B]/35 py-1.5 text-left text-[#8B2D8B] hover:border-[#8B2D8B]/60 hover:bg-[#8B2D8B]/8"
+        >
+          <HandoffIcon className="size-3.5 shrink-0 text-[#8B2D8B]" />
+          {launchingHandoff ? 'Запускаю Handoff…' : handoffLaunchLabel}
+        </Button>
+      </Hint>
+    )
   ) : null;
   const renderAction = (a: Action) => {
     const lockedByOtherChat = Boolean(planActiveElsewhere && PLAN_LOCKED_ACTION_IDS.has(a.id));
@@ -3293,11 +3559,29 @@ function HandoffSettingsForm({
               />
             </SettingGuideRow>
             {gitModeInherited ? (
-              <p className="m-0 py-2 text-xs text-muted-foreground">
-                {s.git
-                  ? `Базовая ветка ${s.baseBranch} · ${s.createBranches ? 'отдельная ветка задачи' : 'текущая ветка'} · ${s.commitMode === 'commit_and_push' ? 'коммит и push' : s.commitMode === 'commit' ? 'автокоммит' : 'без автокоммита'} (${gitSourceDetail})`
-                  : `Git отключён (${gitSourceDetail})`}
-              </p>
+              <>
+                <p className="m-0 py-2 text-xs text-muted-foreground">
+                  {s.git
+                    ? `Базовая ветка ${s.baseBranch} · ${s.createBranches ? 'отдельная ветка задачи' : 'текущая ветка'} · ${s.commitMode === 'commit_and_push' ? 'коммит и push' : s.commitMode === 'commit' ? 'автокоммит' : 'без автокоммита'} (${gitSourceDetail})`
+                    : `Git отключён (${gitSourceDetail})`}
+                </p>
+                {s.git && (
+                  <label className={handoffSettingRow}>
+                    <span>Коммит при завершении</span>
+                    <select
+                      aria-label="Коммит при завершении"
+                      disabled={cycleDisabled}
+                      value={s.commitMode}
+                      onChange={e => change('commitMode', e.target.value as HandoffSettings['commitMode'])}
+                      className="h-8 min-w-0 max-w-full cursor-pointer rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <option value="none">Вручную</option>
+                      <option value="commit">Коммит</option>
+                      <option value="commit_and_push">Коммит и push</option>
+                    </select>
+                  </label>
+                )}
+              </>
             ) : (
               <>
                 <FlagToggleRow
@@ -3498,7 +3782,7 @@ function AifProjectConfigSection({
   const workflowSummary = `plan: ${wf.plan_mode} · fix: ${wf.fix_mode} · verify: ${wf.verify_mode}`;
   const languageSummary = `ui: ${lang.ui} · artifacts: ${lang.artifacts} · terms: ${lang.technical_terms}`;
   const gitSummary = git.enabled
-    ? `${git.base_branch} · ${git.create_branches ? 'ветки вкл' : 'текущая ветка'}${git.skip_push_after_commit ? ' · без push' : ''}`
+    ? `${git.base_branch} · ${git.create_branches ? 'ветки вкл' : 'текущая ветка'} · ${git.skip_push_after_commit ? 'отправка в GitHub выкл' : 'отправка в GitHub вкл'}`
     : 'отключён';
 
   const selectClass = 'h-8 min-w-0 max-w-full rounded-md border border-input bg-background px-2 text-xs text-foreground';
@@ -3814,12 +4098,12 @@ function AifProjectConfigSection({
                   </label>
 
                   <FlagToggleRow
-                    id={formId + 'git_skip_push'}
-                    label="Не предлагать push после /aif-commit"
-                    description="Локальный коммит без вопроса «Push to remote?»"
-                    checked={git.skip_push_after_commit}
+                    id={formId + 'git_allow_push'}
+                    label="Отправлять коммиты в GitHub (git push)"
+                    description="Разрешить отправку ветки в GitHub после /aif-commit и при автокоммите в Handoff (выключено — только локальный коммит)"
+                    checked={!git.skip_push_after_commit}
                     disabled={disabled}
-                    onChange={v => void applyPatch({ git: { skip_push_after_commit: v } })}
+                    onChange={allowPush => void applyPatch({ git: { skip_push_after_commit: !allowPush } })}
                   />
 
                   <FlagToggleRow
@@ -4065,7 +4349,7 @@ function summarizeAifConfigDefaults(config: AifProjectConfigData): {
     `База: ${config.git.base_branch}`,
     `Ветки: ${config.git.create_branches ? 'вкл' : 'выкл'}`,
     ...(config.git.branch_prefix ? [`Префикс: ${config.git.branch_prefix}`] : []),
-    `Без авто-push: ${config.git.skip_push_after_commit ? 'да' : 'нет'}`,
+    `Отправка в GitHub: ${config.git.skip_push_after_commit ? 'выкл' : 'вкл'}`,
     `Строгая база: ${config.git.strict_base_update ? 'вкл' : 'выкл'}`,
   ].join(' · ');
   return { language, workflow, git };
@@ -6752,6 +7036,16 @@ function HandoffRunCard() {
           >
             {stageLabel ? 'Handoff · ' + stageLabel : 'Handoff'}
           </strong>
+          {run?.series && run.series.totalCount > 1 && (
+            <span
+              title={`Серия планов: часть ${run.series.currentIndex + 1} из ${run.series.totalCount}`}
+              className="shrink-0 rounded-full border border-[#8B2D8B]/35 bg-[#8B2D8B]/10 px-2 py-0.5 text-[11px] font-medium text-[#8B2D8B] tabular-nums dark:text-purple-300"
+            >
+              {compact
+                ? `Ч. ${run.series.currentIndex + 1}/${run.series.totalCount}`
+                : `Часть ${run.series.currentIndex + 1}/${run.series.totalCount}`}
+            </span>
+          )}
           {!compact && run && (
             run.status === 'review' ? (
               <span className="shrink-0 rounded-full border border-border/80 bg-muted/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
@@ -8151,6 +8445,42 @@ function HandoffRunCard() {
                     <span>ID запуска · <code className="text-foreground/80">{run.id}</code></span>
                     <span>Режим · <code className="text-foreground/80">{run.plannerMode === 'fast' ? 'Lite' : 'Full'} · {run.autoMode ? 'Авто' : 'По шагам'}</code></span>
                     <span className="flex items-center gap-1 min-w-0">План · <code className="truncate text-foreground/80" title={run.planPath}>{run.planPath}</code></span>
+                    {run.series && run.series.totalCount > 1 && (
+                      <div className="grid gap-1 pt-0.5">
+                        <span>
+                          Серия планов ·{' '}
+                          <code className="text-foreground/80">
+                            {run.series.state === 'completed'
+                              ? `все ${run.series.totalCount} ч. выполнены`
+                              : run.series.state === 'stopped'
+                                ? `остановлена на ${run.series.currentIndex + 1}/${run.series.totalCount}`
+                                : `часть ${run.series.currentIndex + 1} из ${run.series.totalCount}`}
+                          </code>
+                        </span>
+                        <ol className="m-0 grid list-none gap-0.5 p-0 pl-1">
+                          {run.series.items.map((item, idx) => (
+                            <li key={item.planPath} className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                aria-hidden="true"
+                                className={cn(
+                                  'shrink-0 font-semibold tabular-nums',
+                                  item.status === 'completed'
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : item.status === 'active'
+                                      ? 'text-[#8B2D8B] dark:text-purple-300'
+                                      : 'text-muted-foreground/70',
+                                )}
+                              >
+                                {item.status === 'completed' ? '✓' : item.status === 'active' ? '●' : '○'}
+                              </span>
+                              <code className="truncate text-foreground/80" title={item.planPath}>
+                                {idx + 1}. {item.planPath}
+                              </code>
+                            </li>
+                          ))}
+                        </ol>
+                      </div>
+                    )}
                     {run.branchName && (
                       <span>
                         Ветка · <code className="text-foreground/80">{run.branchName}</code>

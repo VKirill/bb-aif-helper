@@ -115,6 +115,7 @@ test('Graph Invariant 2: pure domain modules, UI bundle, and regex-free recovery
     'src/plans/session-brief.ts',
     'src/workflow/project-preparation.ts',
     'src/ui/plan-presentation.ts',
+    'src/plans/plan-series.ts',
     'src/workflow/aif-starter.ts',
   ];
 
