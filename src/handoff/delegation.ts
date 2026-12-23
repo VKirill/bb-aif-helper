@@ -159,12 +159,17 @@ export function parseChecker(text: string, role: CheckerRole): DelegationChoice 
 // Panel reads, status refreshes and saves of one project write the same files; one at a time per folder,
 // so a refresh started before a save never puts the old model back after it.
 const queues = new Map<string, Promise<unknown>>();
+let pendingRootLookups = Promise.resolve();
 async function canonicalSerialRootKey(root: string): Promise<string> {
   const resolved = await realpath(root).catch(() => resolve(root));
   return process.platform === 'win32' || process.platform === 'darwin' ? resolved.toLowerCase() : resolved;
 }
 export async function serialByRoot<T>(root: string, job: () => Promise<T>): Promise<T> {
-  const key = await canonicalSerialRootKey(root); // `/repo`, `/repo/`, symlinks and case aliases share one queue
+  // Resolve paths concurrently, but enter the per-folder queues in call order.
+  // Only key lookups share this barrier. Jobs for different roots run independently.
+  const ready = Promise.all([pendingRootLookups, canonicalSerialRootKey(root)]);
+  pendingRootLookups = ready.then(() => {}, () => {});
+  const [, key] = await ready;
   const prev = queues.get(key) ?? Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>(r => { release = r; });

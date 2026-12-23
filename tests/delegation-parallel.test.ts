@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, access } from 'node:fs/promises';
+import fs, { mkdtemp, readFile, writeFile, access } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
@@ -176,14 +177,42 @@ test('a block saved by an older version is rewritten on read; the owner text and
   assert.equal(await readFile(file, 'utf8'), again, 'a current block is not rewritten');
 });
 
+test('a later save cannot overtake a refresh through a slower project alias', async t => {
+  const root = await project();
+  const alias = root + '-alias';
+  const realpath = fs.realpath;
+  const mock = t.mock.method(fs, 'realpath', async (file: string) => {
+    if (file === alias) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return root;
+    }
+    return file === root ? root : realpath(file);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  const order: string[] = [];
+  await Promise.all([
+    serialByRoot(alias, async () => order.push('refresh')),
+    serialByRoot(root, async () => order.push('save')),
+  ]);
+  assert.deepEqual(order, ['refresh', 'save']);
+});
+
 test('reads and saves of one project folder run one at a time; other folders do not wait', async () => {
   const log: string[] = [];
-  const job = (name: string, ms: number) => () => new Promise<string>(resolve => {
-    log.push(`${name}:start`); setTimeout(() => { log.push(`${name}:end`); resolve(name); }, ms);
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const refresh = serialByRoot('/p', async () => {
+    log.push('refresh:start');
+    await blocked;
+    log.push('refresh:end');
   });
-  await Promise.all([serialByRoot('/p', job('refresh', 30)), serialByRoot('/p', job('save', 1)), serialByRoot('/q', job('other', 1))]);
-  assert.deepEqual(log.filter(e => !e.startsWith('other')), ['refresh:start', 'refresh:end', 'save:start', 'save:end']);
-  assert.ok(log.indexOf('other:end') < log.indexOf('refresh:end'), 'another folder is not queued behind this one');
+  const save = serialByRoot('/p', async () => log.push('save'));
+  await serialByRoot('/q', async () => log.push('other'));
+  release();
+  await Promise.all([refresh, save]);
+  assert.deepEqual(log.filter(event => event !== 'other'), ['refresh:start', 'refresh:end', 'save']);
+  assert.ok(log.indexOf('other') < log.indexOf('refresh:end'));
   await assert.rejects(serialByRoot('/p', async () => { throw new Error('boom'); }));
   assert.equal(await serialByRoot('/p', async () => 'after a failure'), 'after a failure');
 });
