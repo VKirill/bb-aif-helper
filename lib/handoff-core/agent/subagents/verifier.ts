@@ -9,47 +9,75 @@ import { resolveVerifyMaxFixAttemptsOverride } from "../../seam/settings-overlay
 
 const log = logger("verifier");
 
-interface VerifyGateResult {
+export interface VerifyGateResult {
   status?: "pass" | "warn" | "fail";
   blocking?: boolean;
   blockers?: unknown[];
   suggestedCommand?: string;
 }
 
-function extractVerifyGateResult(
+export function extractVerifyGateResult(
   resultText: string,
   remediationEnabled: boolean,
 ): VerifyGateResult | null {
-  let fence: RegExpMatchArray | null;
-  let fromJsonFallback = false;
-  if (remediationEnabled) {
-    const opening = [...resultText.matchAll(/^```aif-gate-result[ \t]*\r?\n/gm)].at(-1);
-    fence = opening
-      ? resultText.slice(opening.index + opening[0].length).match(/^([\s\S]*?)^```[ \t]*\r?$/m)
-      : null;
-  } else {
-    fence = resultText.match(/```aif-gate-result\s*([\s\S]*?)```/);
-  }
-  if (!fence) {
-    // Fallback: accept a trailing ```json block ONLY when it is the final block and explicitly
-    // declares `"gate": "verify"` (models occasionally emit ```json instead of ```aif-gate-result).
-    const jsonOpening = [...resultText.matchAll(/^```json[ \t]*\r?\n/gm)].at(-1);
-    if (jsonOpening) {
-      const afterOpen = resultText.slice(jsonOpening.index + jsonOpening[0].length);
-      const jsonFence = afterOpen.match(/^([\s\S]*?)^```[ \t]*\r?$/m);
-      if (jsonFence) {
-        const trailing = afterOpen.slice(jsonFence[0].length).trim();
-        if (trailing.length === 0) {
-          fence = jsonFence;
-          fromJsonFallback = true;
+  const lines = resultText.split(/\r?\n/);
+  let fence: { char: string; size: number; kind: "explicit" | "json" | "other" } | null = null;
+  let lastExplicit: { body: string[]; end: number; closed: boolean } | null = null;
+  let lastJson: { body: string[]; end: number; closed: boolean } | null = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (fence) {
+      const close = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (close && close[1]![0] === fence.char && close[1]!.length >= fence.size) {
+        if (fence.kind === "explicit") {
+          lastExplicit!.closed = true;
+          lastExplicit!.end = i;
+        } else if (fence.kind === "json") {
+          lastJson!.closed = true;
+          lastJson!.end = i;
         }
+        fence = null;
+      } else if (fence.kind === "explicit") {
+        lastExplicit!.body.push(line);
+      } else if (fence.kind === "json") {
+        lastJson!.body.push(line);
       }
+      continue;
+    }
+    const open = line.match(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/);
+    if (open) {
+      const info = open[2]!.trim();
+      const kind =
+        open[1] === "```" && info === "aif-gate-result"
+          ? "explicit"
+          : open[1] === "```" && info === "json"
+            ? "json"
+            : "other";
+      fence = { char: open[1]![0]!, size: open[1]!.length, kind };
+      if (kind === "explicit") lastExplicit = { body: [], end: -1, closed: false };
+      else if (kind === "json") lastJson = { body: [], end: -1, closed: false };
     }
   }
-  if (!fence) return null;
+
+  let bodyText: string | null = null;
+  let fromJsonFallback = false;
+  if (lastExplicit) {
+    if (!lastExplicit.closed) return null;
+    bodyText = lastExplicit.body.join("\n").trim();
+  } else if (lastJson && lastJson.closed) {
+    // Fallback: accept a trailing ```json block ONLY when no explicit aif-gate-result fence exists
+    // and the trailing block explicitly declares `"gate": "verify"`.
+    const trailing = lines.slice(lastJson.end + 1).join("\n").trim();
+    if (trailing.length === 0) {
+      bodyText = lastJson.body.join("\n").trim();
+      fromJsonFallback = true;
+    }
+  }
+  if (!bodyText) return null;
 
   try {
-    const parsed: unknown = JSON.parse(fence[1].trim());
+    const parsed: unknown = JSON.parse(bodyText);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return null;
     }
@@ -61,14 +89,26 @@ function extractVerifyGateResult(
       record.status === "pass" || record.status === "warn" || record.status === "fail"
         ? record.status
         : undefined;
-    const invalidGate =
-      !status || (record.blocking !== undefined && typeof record.blocking !== "boolean");
-    if ((remediationEnabled || fromJsonFallback) && invalidGate) return null;
+    const blocking = typeof record.blocking === "boolean" ? record.blocking : undefined;
+    const blockers = Array.isArray(record.blockers) ? record.blockers : undefined;
+
+    if (fromJsonFallback) {
+      if (!status || blocking === undefined || !blockers) return null;
+      if (blocking !== (status === "fail")) return null;
+      if (status === "fail" ? blockers.length === 0 : blockers.length > 0) return null;
+    } else if (remediationEnabled) {
+      if (!status || (record.blocking !== undefined && blocking === undefined)) return null;
+      if (blocking !== undefined && blocking !== (status === "fail")) return null;
+      if (blockers !== undefined && (status === "fail" ? blockers.length === 0 : blockers.length > 0)) {
+        return null;
+      }
+    }
+
     const suggested = record.suggested_next;
     return {
       status,
-      blocking: typeof record.blocking === "boolean" ? record.blocking : undefined,
-      blockers: Array.isArray(record.blockers) ? record.blockers : undefined,
+      blocking,
+      blockers,
       suggestedCommand:
         suggested &&
         typeof suggested === "object" &&

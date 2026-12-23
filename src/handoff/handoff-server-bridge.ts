@@ -29,6 +29,7 @@ import {
 } from '../model.ts';
 import { executeSubagentQuery } from '../../lib/handoff-core/agent/subagentQuery.ts';
 import { normalizeMarkdownFence } from '../../lib/handoff-core/agent/subagents/planChecker.ts';
+import { extractVerifyGateResult } from '../../lib/handoff-core/agent/subagents/verifier.ts';
 import {
   clearTaskActiveRuntimeSelection,
   clearTaskRuntimeLimitSnapshot,
@@ -1601,26 +1602,28 @@ export async function buildHandoffBlockInfo(input: {
 
   const gateBlockers: HandoffBlockGateBlocker[] = [];
   if (errorCategory === 'verify_blocking_gate' && task.reviewComments) {
-    const gateFence = /```aif-gate-result\s*\n([\s\S]*?)```/.exec(task.reviewComments);
-    if (gateFence) {
-      try {
-        const parsedGate = JSON.parse(gateFence[1]!.trim()) as { blockers?: unknown[] };
-        if (Array.isArray(parsedGate.blockers)) {
-          for (const item of parsedGate.blockers) {
-            if (!item || typeof item !== 'object') continue;
-            const rec = item as Record<string, unknown>;
-            if (typeof rec.id === 'string' && typeof rec.summary === 'string') {
-              gateBlockers.push({
-                id: rec.id,
-                severity: rec.severity === 'warning' ? 'warning' : 'error',
-                file: typeof rec.file === 'string' ? rec.file : null,
-                summary: rec.summary,
-              });
-            }
-          }
+    const verifyHeadings = [...task.reviewComments.matchAll(/^## Verification[ \t]*\r?\n/gm)];
+    let latestVerifySection = task.reviewComments;
+    if (verifyHeadings.length > 0) {
+      const lastHeading = verifyHeadings.at(-1)!;
+      const bodyStart = (lastHeading.index ?? 0) + lastHeading[0].length;
+      const tail = task.reviewComments.slice(bodyStart);
+      const nextReport = /^## (?:Verification|Verify remediation \d+)[ \t]*$/m.exec(tail);
+      latestVerifySection = nextReport ? tail.slice(0, nextReport.index) : tail;
+    }
+    const parsedGate = extractVerifyGateResult(latestVerifySection, true);
+    if (Array.isArray(parsedGate?.blockers)) {
+      for (const item of parsedGate.blockers) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.id === 'string' && typeof rec.summary === 'string') {
+          gateBlockers.push({
+            id: rec.id,
+            severity: rec.severity === 'warning' ? 'warning' : 'error',
+            file: typeof rec.file === 'string' ? rec.file : null,
+            summary: rec.summary,
+          });
         }
-      } catch {
-        // Ignore malformed gate fence in comments
       }
     }
   }
