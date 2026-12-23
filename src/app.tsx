@@ -4945,11 +4945,13 @@ function useNewHandoff(composer: PluginComposerApi) {
 
   useEffect(() => {
     if (!projectId) return;
-    const unsubscribe = composerRef.current.onSubmitted(() => {
+    const boundComposer = composerRef.current;
+    const unsubscribe = boundComposer.onSubmitted(() => {
       const changes = newHandoffChanges.get(key);
       newHandoffChanges.delete(key);
       changes?.wake?.();
-      composerRef.current.setInputLock?.(false);
+      const target = composerRef.current.key === key ? composerRef.current : boundComposer;
+      target.setInputLock?.(false);
       emitNewHandoff();
     });
     return () => {
@@ -4959,8 +4961,9 @@ function useNewHandoff(composer: PluginComposerApi) {
       const operation = changes.operation;
       delete changes.operation;
       changes.wake?.();
-      composerRef.current.setInputLock?.(false);
-      removeModePills(composerRef.current, m => isPreparingHandoff(m) && m.kind === 'plugin' && m.id === operation);
+      const target = composerRef.current.key === key ? composerRef.current : boundComposer;
+      target.setInputLock?.(false);
+      removeModePills(target, m => isPreparingHandoff(m) && m.kind === 'plugin' && m.id === operation);
     };
   }, [key, projectId]);
 
