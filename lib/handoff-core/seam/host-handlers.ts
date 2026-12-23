@@ -1,10 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
@@ -35,6 +38,7 @@ import {
 import { getProjectConfig } from "../shared/projectConfig.js";
 import { getCanonicalPlanPath } from "../shared/planFile.js";
 import { writeHandoffLog } from "./log-sink.js";
+import { createCommitReceiptStripper } from "../../../src/plans/markdown-fences.js";
 import type {
   DirtyFileEntry,
   HwaError,
@@ -45,6 +49,37 @@ import type {
 
 const GIT_STATUS_TIMEOUT_MS = 30_000;
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_PLAN_RAW_FILE_BYTES = 64 * 1024 * 1024;
+
+function readMarkdownPlanWithoutReceiptsSync(realTarget: string, rawSize: number): string {
+  if (rawSize > MAX_PLAN_RAW_FILE_BYTES) {
+    throw new Error(`File exceeds 2 MiB limit (${rawSize} bytes).`);
+  }
+  const fd = openSync(realTarget, "r");
+  const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+  const decoder = new TextDecoder("utf-8");
+  const stripper = createCommitReceiptStripper(MAX_TEXT_FILE_BYTES);
+  try {
+    let bytesRead = 0;
+    while ((bytesRead = readSync(fd, chunkBuf, 0, chunkBuf.length, null)) > 0) {
+      const slice = bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead);
+      if (!stripper.push(decoder.decode(slice, { stream: true }))) {
+        throw new Error(`File exceeds 2 MiB limit (${rawSize} bytes).`);
+      }
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const tail = decoder.decode();
+  if (tail && !stripper.push(tail)) {
+    throw new Error(`File exceeds 2 MiB limit (${rawSize} bytes).`);
+  }
+  const res = stripper.finish();
+  if (res.exceeded) {
+    throw new Error(`File exceeds 2 MiB limit (${rawSize} bytes).`);
+  }
+  return res.text;
+}
 
 /**
  * Disable interactive Git credential/terminal prompts for the duration of a synchronous host call.
@@ -505,6 +540,9 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
       const st = statSync(realTarget);
       if (!st.isFile()) return null;
       if (st.size > MAX_TEXT_FILE_BYTES) {
+        if (realTarget.toLowerCase().endsWith(".md")) {
+          return readMarkdownPlanWithoutReceiptsSync(realTarget, st.size);
+        }
         throw new Error(`File exceeds 2 MiB limit (${st.size} bytes).`);
       }
       return readFileSync(realTarget, "utf8");
