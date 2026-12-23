@@ -57,7 +57,30 @@ export function StatusDot({ tone }: { tone: Tone }) {
   </span>;
 }
 
-export function Callout({ tone = 'info', role, children }: { tone?: 'info' | 'error'; role?: 'status' | 'alert'; children: ReactNode }) {
+export function Callout({ tone = 'info', role, children }: { tone?: 'info' | 'error' | 'lock'; role?: 'status' | 'alert'; children: ReactNode }) {
+  if (tone === 'lock') {
+    return (
+      <div
+        role={role}
+        className="m-0 flex min-w-0 items-start gap-2 rounded-md border border-[#881337]/45 border-l-[3px] border-l-[#881337] bg-[#881337]/[0.09] px-3 py-2 text-xs font-medium text-[#5A0C24] dark:border-rose-400/45 dark:border-l-rose-400 dark:bg-[#881337]/25 dark:text-rose-100"
+      >
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className="mt-0.5 size-3.5 shrink-0 text-[#881337] dark:text-rose-300"
+        >
+          <rect x="3.25" y="7.25" width="9.5" height="6.5" rx="1.5" />
+          <path d="M5.25 7.25V5a2.75 2.75 0 0 1 5.5 0v2.25" />
+        </svg>
+        <span className="min-w-0 leading-relaxed">{children}</span>
+      </div>
+    );
+  }
   return <p role={role} className={cn('m-0 rounded-md border px-3 py-2 text-xs',
     tone === 'error' ? 'border-destructive/30 bg-destructive/5 text-destructive' : 'border-border bg-muted/40 text-foreground')}>{children}</p>;
 }

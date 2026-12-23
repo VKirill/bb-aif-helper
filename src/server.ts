@@ -4951,7 +4951,7 @@ export default async function plugin(bb: BbPluginApi) {
       });
       assertBridgeGenerationUnchanged();
     }
-    await serialMany(collectHandoffEnableLockKeys(threadId, environment.hostId, environment.path!), () =>
+    const armedView = await serialMany(collectHandoffEnableLockKeys(threadId, environment.hostId, environment.path!), () =>
       handoffCore.threadBridge.enable({
         threadId,
         projectId: thread.projectId,
@@ -4967,6 +4967,19 @@ export default async function plugin(bb: BbPluginApi) {
         expectedGeneration,
       }),
     );
+    if (options?.forceNew || armedView.mode === 'armed' || !armedView.taskId) {
+      const staleQueue = getPlanSeriesQueue(db, threadId);
+      if (staleQueue) {
+        deletePlanSeriesQueue(db, threadId);
+        if (environment.path) {
+          const armCaseInsensitive = await resolveHostCaseInsensitive(environment.hostId);
+          invalidateCheckoutWatchers(environment.hostId, normalizeWorkspaceDir(environment.path, armCaseInsensitive));
+        }
+        if (staleQueue.originThreadId && staleQueue.originThreadId !== threadId) {
+          bb.rpc.experimental_invalidate([threadTag(staleQueue.originThreadId)]);
+        }
+      }
+    }
     return { thread, environment };
   }
 
@@ -8886,6 +8899,8 @@ export default async function plugin(bb: BbPluginApi) {
             items: seriesItems,
             verifyOnly,
           });
+        } else {
+          deletePlanSeriesQueue(db, spawnedThreadId);
         }
         invalidateCheckoutWatchers(environment.hostId, normalizeWorkspaceDir(rootPath, launchCaseInsensitive));
         bb.rpc.experimental_invalidate([
@@ -10703,6 +10718,14 @@ export default async function plugin(bb: BbPluginApi) {
       const nextPlanContent = readRes.ok ? (readRes.value?.trim() ?? '') : '';
       if (!nextPlanContent) {
         bb.log.warn(`aif-chat: series advance halted because next plan is missing or empty path=${nextItem.planPath} threadId=${parentThreadId}`);
+        stopPlanSeriesQueue(db, parentThreadId);
+        invalidateCheckoutWatchers(binding.hostId, normalizeWorkspaceDir(binding.rootPath, caseInsensitive));
+        bb.rpc.experimental_invalidate([
+          'handoff-sidebar',
+          threadTag(parentThreadId),
+          ...(queue.originThreadId ? [threadTag(queue.originThreadId)] : []),
+          ...(binding.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
+        ]);
         return;
       }
 
@@ -10721,20 +10744,6 @@ export default async function plugin(bb: BbPluginApi) {
         } catch {}
       }
 
-      if (liveTask.status === 'done') {
-        const approveRes = applyTaskAction({
-          taskId: liveTask.id,
-          event: 'approve_done',
-          expectedStatus: 'done',
-          participantsModeEnabled: false,
-          actor: { kind: 'system', id: 'plan-series-queue', displayNameSnapshot: 'Plan Series Queue' },
-        });
-        if (!approveRes.ok) {
-          bb.log.warn(`aif-chat: series advance failed to approve completed part taskId=${liveTask.id}: ${approveRes.message}`);
-          return;
-        }
-      }
-
       const bundle = await readHandoffSettingsBundle({ threadId: parentThreadId, scope: 'task' }).catch(() => null);
       const effective = bundle?.effective ?? resolveEffectiveSettings({});
       const nextIndexHuman = queue.currentIndex + 2;
@@ -10742,7 +10751,43 @@ export default async function plugin(bb: BbPluginApi) {
         ? `Origin discussion thread: @thread:${queue.originThreadId}\nPlan series part ${nextIndexHuman} of ${queue.totalCount} (${nextItem.planPath})`
         : `Plan series part ${nextIndexHuman} of ${queue.totalCount} (${nextItem.planPath})`;
 
-      if (!advancePlanSeriesQueueIndex(db, parentThreadId, queue.currentIndex, 'active')) {
+      const claimedForAdvance = db.transaction(() => {
+        const latestBridge = handoffCore.threadBridge.view(parentThreadId);
+        if (
+          latestBridge.stopRequested ||
+          latestBridge.mode !== 'active' ||
+          latestBridge.taskId !== liveTask.id
+        ) {
+          return false;
+        }
+        const freshTask = findTaskById(liveTask.id);
+        if (
+          !freshTask ||
+          freshTask.paused ||
+          (freshTask.status !== 'done' && freshTask.status !== 'verified')
+        ) {
+          return false;
+        }
+        if (!advancePlanSeriesQueueIndex(db, parentThreadId, queue.currentIndex, 'active')) {
+          return false;
+        }
+        if (freshTask.status === 'done') {
+          const approveRes = applyTaskAction({
+            taskId: freshTask.id,
+            event: 'approve_done',
+            expectedStatus: 'done',
+            participantsModeEnabled: false,
+            actor: { kind: 'system', id: 'plan-series-queue', displayNameSnapshot: 'Plan Series Queue' },
+          });
+          if (!approveRes.ok) {
+            bb.log.warn(`aif-chat: series advance failed to approve completed part taskId=${freshTask.id}: ${approveRes.message}`);
+            rollbackAndStopPlanSeriesQueue(db, parentThreadId, queue.currentIndex);
+            return false;
+          }
+        }
+        return true;
+      })();
+      if (!claimedForAdvance) {
         return;
       }
 

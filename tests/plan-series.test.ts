@@ -12,12 +12,18 @@ import { DEFAULT_AIF_PROJECT_CONFIG } from '../src/project/aif-config.ts';
 import { DEFAULT_HANDOFF_SETTINGS, DEFAULT_PROJECT_GIT, handoffSettingsViewSchema } from '../src/handoff/handoff-settings.ts';
 import { handoffRunViewSchema, type HandoffRunView, type Snapshot } from '../src/model.ts';
 import { parsePlanPartDescriptor, resolvePlanSeries, type PlanSeriesCandidate } from '../src/plans/plan-series.ts';
+import { getPlanSeriesQueue } from '../src/handoff/handoff-server-bridge.ts';
 import { workflowActions } from '../src/workflow/workflow.ts';
-import { findTaskById, handoffTaskExecution, setTaskFields, transitionTaskStatus } from '../lib/handoff-core/data/index.ts';
+import { createProject, createTask, findTaskById, handoffTaskExecution, setTaskFields, transitionTaskStatus } from '../lib/handoff-core/data/index.ts';
 import type { TaskStatus } from '../lib/handoff-core/shared/types.ts';
+import { createRuntimeCall, getRuntimeCallById, updateRuntimeCall } from '../lib/handoff-core/seam/call-journal.ts';
+import { bindProject, initHandoffCoreDb } from '../lib/handoff-core/seam/bindings.ts';
+import { startHandoffCore } from '../lib/handoff-core/seam/engine.ts';
 import { resetHandoffEnv } from '../lib/handoff-core/seam/env-source.ts';
+import { setHandoffHostClient } from '../lib/handoff-core/seam/host-client.ts';
 import { hwaHandlers } from '../lib/handoff-core/seam/host-handlers.ts';
 import { unbindDb } from '../lib/handoff-core/shared/db.ts';
+import Database from 'better-sqlite3';
 import { snapshot, threadRuntime, threadScope } from './fixtures.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
@@ -554,6 +560,14 @@ test('server handoffLaunchPlan locks queued parts, auto-advances Part 2 -> Part 
     assert.equal(viewDone.series?.state, 'completed');
     assert.deepEqual(viewDone.series?.items.map((i: any) => i.status), ['completed', 'completed']);
 
+    // Starting a fresh Handoff cycle (`forceNew: true`) in the same chat clears stale series state
+    await h.rpc('enableHandoff', { threadId: handoffThreadId, previous: null, forceNew: true });
+    assert.equal(
+      getPlanSeriesQueue(h.bb.storage.database(), handoffThreadId),
+      null,
+      'enableHandoff(forceNew) must delete stale plan series queue row',
+    );
+
     // Test stopHandoff halting an active series on Part 2 so Part 3 never starts
     const launched2 = await h.rpc('handoffLaunchPlan', {
       threadId: 'thr_origin',
@@ -573,6 +587,50 @@ test('server handoffLaunchPlan locks queued parts, auto-advances Part 2 -> Part 
       phase: 'unknown',
     });
     assert.equal(stoppedOther.planActiveElsewhere ?? null, null);
+
+    // Test missing/deleted next plan file during advance stops series queue and releases lock
+    const part4Path = '.ai-factory/plans/ovh-clean-prod-part4-smoke.md';
+    await fs.writeFile(path.join(ws.root, part4Path), '# Part 4: Smoke\n\n- [ ] Task 1\n');
+    const launched3 = await h.rpc('handoffLaunchPlan', {
+      threadId: 'thr_origin',
+      planPath: part2Path,
+      planTitle: 'Part 2: DB & Deploy',
+      planKind: 'full',
+      verifyOnly: false,
+      queuePlans: [
+        { planPath: part2Path, planTitle: 'Part 2: DB & Deploy', partNumber: 2 },
+        { planPath: part3Path, planTitle: 'Part 3: Cutover & Cleanup', partNumber: 3 },
+        { planPath: part4Path, planTitle: 'Part 4: Smoke', partNumber: 4 },
+      ],
+    });
+    // Remove Part 3 file before Part 2 finishes
+    await fs.unlink(path.join(ws.root, part3Path));
+    forceTaskState(launched3.taskId, {
+      status: 'done',
+      executionOwner: 'human',
+      autoQueueCommitStatus: 'committed',
+    });
+    const view3Done = await h.rpc('handoffStatus', { threadId: launched3.threadId });
+    await h.rpc('handoffTaskEvent', {
+      threadId: launched3.threadId,
+      taskId: launched3.taskId,
+      revision: view3Done.revision,
+      event: 'approve_done',
+    });
+    await waitUntil(async () => {
+      const q = getPlanSeriesQueue(h.bb.storage.database(), launched3.threadId);
+      return q?.state === 'stopped';
+    });
+    const part4Unlocked = await h.rpc('status', {
+      threadId: 'thr_other',
+      target: part4Path,
+      phase: 'unknown',
+    });
+    assert.equal(
+      part4Unlocked.planActiveElsewhere ?? null,
+      null,
+      'remaining queued parts must be unlocked when series halts on missing plan file',
+    );
   } finally {
     await h.harness.lifecycle.dispose();
     unbindDb();
@@ -853,4 +911,285 @@ test('UI renders positive GitHub push toggle, multi-part series launch split but
   } finally {
     runSlot.lifecycle.unmount();
   }
+});
+
+test('UI highlights Handoff config lock callout in burgundy with padlock icon and deduplicates Handoff planElsewhere + checkoutBlocker banners into one card', async () => {
+  const blocker = {
+    taskId: 'task_hoff_part2',
+    parentThreadId: 'thr_hoff_99',
+    parentState: 'live' as const,
+    title: 'Implementation Plan: Clean OVH Production (Part 2 of 3)',
+    status: 'in_progress',
+    paused: false,
+    commitStatus: null,
+    reasons: ['pipeline' as const],
+    updatedAt: '2026-12-17T19:58:00Z',
+    worktreePath: null,
+    bridgeState: 'active',
+    intakeState: 'task_created',
+    revision: '2',
+    canRelease: true,
+  };
+
+  // 1. Burgundy lock banner in `Настройки AI Factory` (no raw backticks, padlock SVG, burgundy border)
+  const workflowTab = app.tabs.find(t => t.id === 'workflow')!;
+  const settingsSlot = renderSlot(
+    workflowTab,
+    { threadId: 'thr_1', projectId: 'proj_test', environmentId: 'env_1' } as any,
+    {
+      rpc: {
+        status: () => snapshot(),
+        delegation: () => ({
+          choice: { mode: 'self' },
+          research: { mode: 'self' },
+          research2: { mode: 'self' },
+          research3: { mode: 'self' },
+          verify: { mode: 'self' },
+          review: { mode: 'self' },
+          configured: true,
+          foreign: null,
+          error: null,
+          providers: [],
+          children: [],
+          checkerToggle: { verify: true, review: true },
+        }),
+        handoffSettings: () =>
+          handoffSettingsViewSchema.parse({
+            effective: DEFAULT_HANDOFF_SETTINGS,
+            overrides: {},
+            inheritedVerify: 'normal',
+            inheritedGit: DEFAULT_PROJECT_GIT,
+            gitInherited: true,
+            issues: [],
+            permissions: {
+              canEditRoles: false,
+              canEditPlanMode: false,
+              canEditCycle: false,
+              lockReason: 'Цикл Handoff активен — параметры заблокированы до завершения.',
+            },
+          }),
+        aifProjectConfig: () => ({
+          exists: true,
+          configured: true,
+          trackedInGit: true,
+          gitIgnored: false,
+          untouchedDefault: false,
+          activeHandoffLock: true,
+          config: DEFAULT_AIF_PROJECT_CONFIG,
+          error: null,
+        }),
+        handoffDefaults: () => ({ savedAt: null, handoff: null, config: null, providers: [] }),
+        workflowMode: () => ({
+          projectId: 'proj_test',
+          mode: 'aif',
+          scopeKey: 'project:proj_test',
+          scopeLevel: 'project',
+          scopeLabel: 'demo',
+          inherited: false,
+          projectMode: 'aif',
+        }),
+        chipScoring: () => ({ enabled: true, mode: 'local', source: 'default', model: null }),
+        handoffMode: () => ({
+          mode: 'off',
+          activation: null,
+          interview: false,
+          research: null,
+          reason: null,
+          planner: null,
+          previous: null,
+          localAif: null,
+        }),
+        handoffCheckoutBlockers: () => ({ hostId: 'host_1', rootPath: '/project', blockers: [blocker] }),
+      },
+    },
+  );
+  try {
+    fireEvent.click(await settingsSlot.findByRole('tab', { name: /Настройки/ }));
+    const badge = await settingsSlot.findByText('Заблокировано на время Handoff');
+    assert.match(badge.className, /#881337/);
+    const lockText = await settingsSlot.findByText(/Пока идёт цикл Handoff, правка/);
+    const lockCallout = lockText.closest('[role="status"]');
+    assert.ok(lockCallout);
+    assert.match(lockCallout.className, /border-l-\[#881337\]/);
+    assert.ok(lockCallout.querySelector('svg'), 'lock callout must render padlock icon');
+    assert.equal(lockCallout.textContent?.includes('`'), false, 'no raw markdown backticks in JSX');
+    // Must not render a second separate yellow HandoffCheckoutBlockerBanner inside AI Factory settings
+    assert.equal(settingsSlot.queryByText('Рабочая папка занята запуском Handoff'), null);
+  } finally {
+    settingsSlot.lifecycle.unmount();
+  }
+
+  // 2. WorkflowCard deduplicates `planActiveElsewhere` + `checkoutBlockers` into ONE unified card
+  const cardId = '22222222-2222-4222-8222-222222222222';
+  const busySnap = snapshot({
+    planActiveElsewhere: {
+      threadId: 'thr_hoff_99',
+      title: 'Implementation Plan: Clean OVH Production (Part 2 of 3)',
+      kind: 'handoff',
+      workerCount: 1,
+    },
+  });
+  busySnap.actions = workflowActions(busySnap);
+  const cardSlot = renderSlot(
+    app.messageDirectives[0],
+    {
+      attributes: { phase: 'plan', card: cardId },
+      source: `::aif-chat{phase="plan" card="${cardId}"}`,
+      message: { id: 'msg_2', threadId: 'thr_1', turnId: 'turn_1', projectId: 'proj_test' },
+      openWorkspaceFile: null,
+    } as any,
+    {
+      rpc: {
+        status: () => busySnap,
+        delegation: () => ({
+          choice: { mode: 'self' },
+          research: { mode: 'self' },
+          research2: { mode: 'self' },
+          research3: { mode: 'self' },
+          verify: { mode: 'self' },
+          review: { mode: 'self' },
+          configured: true,
+          foreign: null,
+          error: null,
+          providers: [],
+          children: [],
+          checkerToggle: { verify: true, review: true },
+        }),
+        handoffMode: () => ({
+          mode: 'off',
+          activation: null,
+          interview: false,
+          research: null,
+          reason: null,
+          planner: null,
+          previous: null,
+          localAif: null,
+        }),
+        handoffCheckoutBlockers: () => ({ hostId: 'host_1', rootPath: '/project', blockers: [blocker] }),
+      },
+    },
+  );
+  try {
+    await cardSlot.findByText('Рабочая папка занята запуском Handoff');
+    assert.equal(
+      cardSlot.queryByLabelText('План занят в другом чате'),
+      null,
+      'duplicate upper planElsewhereBanner must be suppressed when HandoffCheckoutBlockerBanner already covers it',
+    );
+    assert.equal(cardSlot.getAllByRole('button', { name: 'Открыть чат' }).length, 1);
+  } finally {
+    cardSlot.lifecycle.unmount();
+  }
+});
+
+test('engine reconcileNow does not falsely pause task on internal stage_timeout stop_pending cleanup', async (t) => {
+  const sqlite = new Database(':memory:');
+  t.after(() => {
+    unbindDb();
+    sqlite.close();
+  });
+  initHandoffCoreDb(sqlite, 'ef2170dc22ed2b1714ea92132094e80b81b8d0a4');
+
+  const proj = (await createProject({ name: 'TimeoutTest', rootPath: '/tmp/timeout-proj' }))!;
+  bindProject({
+    projectId: proj.id,
+    hostId: 'h1',
+    rootPath: '/tmp/timeout-proj',
+    pathFlavor: 'posix',
+    bbProjectId: 'proj_1',
+    bbEnvironmentId: 'env_1',
+  });
+  setHandoffHostClient({
+    call: async (method: string, input: unknown) =>
+      (hwaHandlers as unknown as Record<string, (i: unknown, ctx: unknown) => Promise<unknown>>)[method]!(input, {}),
+  } as any);
+  const task = (await createTask({
+    projectId: proj.id,
+    title: 'Long CI deploy task',
+    description: 'desc',
+    plannerMode: 'full',
+  }))!;
+  forceTaskState(task.id, { status: 'implementing', executionOwner: 'ai' });
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk: {
+      threads: {
+        get: async ({ threadId }: { threadId: string }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: 'proj_1',
+            parentThreadId: 'thr_parent_timeout',
+            environmentId: 'env_1',
+            status: 'idle',
+            runtime: threadRuntime('idle'),
+          }),
+        stop: async () => ({ status: 'idle', progress: 'complete' }) as never,
+        archive: async () => ({ archivedCount: 0, threadIds: [] }) as never,
+        queuedMessages: { list: async () => [] },
+        events: { list: async () => [] },
+      },
+      environments: {
+        get: async ({ environmentId }: { environmentId: string }) =>
+          ({ id: environmentId, projectId: 'proj_1', hostId: 'h1', path: '/tmp/timeout-proj', status: 'ready' }) as never,
+      },
+    } as never,
+    autoStart: false,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  createRuntimeCall(sqlite, {
+    callId: 'call_internal_timeout',
+    taskId: task.id,
+    stageAttemptId: 'sa_timeout_1',
+    workflowKind: 'implementer',
+    logicalSlot: 'implementer',
+    iteration: 1,
+    bbThreadId: 'thr_child_timeout',
+    environmentId: 'env_1',
+    providerId: 'antigravity-pool',
+    model: 'gemini-4-hydrogen',
+    marker: 'aifh_timeout_marker',
+    state: 'running',
+  });
+  updateRuntimeCall(sqlite, 'call_internal_timeout', {
+    state: 'stop_pending',
+    stopRequested: true,
+    errorJson: JSON.stringify({
+      op: 'stop',
+      providerCode: 'stage_timeout',
+      message: 'BB child timed out and was stopped',
+    }),
+  });
+
+  const summary = await engine.reconcileNow();
+  assert.equal(summary.confirmedStops, 1);
+  assert.equal(getRuntimeCallById(sqlite, 'call_internal_timeout')?.state, 'cancelled');
+  const afterTimeoutTask = findTaskById(task.id)!;
+  assert.equal(afterTimeoutTask.paused, false, 'internal 60-minute stage_timeout must NEVER set paused=true');
+  assert.equal(afterTimeoutTask.lockedBy, null, 'barrier lock must be released immediately after stop confirmation');
+
+  // Contrast: an owner-initiated stop_pending (no internal timeout errorJson) MUST pause the task
+  createRuntimeCall(sqlite, {
+    callId: 'call_owner_stop',
+    taskId: task.id,
+    stageAttemptId: 'sa_owner_2',
+    workflowKind: 'implementer',
+    logicalSlot: 'implementer',
+    iteration: 2,
+    bbThreadId: 'thr_child_owner_stop',
+    environmentId: 'env_1',
+    providerId: 'antigravity-pool',
+    model: 'gemini-4-hydrogen',
+    marker: 'aifh_owner_marker',
+    state: 'running',
+  });
+  updateRuntimeCall(sqlite, 'call_owner_stop', {
+    state: 'stop_pending',
+    stopRequested: true,
+  });
+  await engine.reconcileNow();
+  assert.equal(findTaskById(task.id)?.paused, true, 'owner manual stop must still set paused=true');
 });

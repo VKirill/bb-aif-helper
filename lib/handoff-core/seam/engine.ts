@@ -149,6 +149,32 @@ function isChildThreadAliveForBarrier(
   });
 }
 
+function readInternalTimeoutFailure(call: { errorJson: string | null }): BbFailure | null {
+  if (!call.errorJson) return null;
+  try {
+    const parsed: unknown = JSON.parse(call.errorJson);
+    if (!parsed || typeof parsed !== "object") return null;
+    const rec = parsed as { op?: unknown; providerCode?: unknown; message?: unknown };
+    if (rec.providerCode !== "stage_timeout" && rec.providerCode !== "first_activity_timeout") {
+      return null;
+    }
+    return {
+      op: rec.op === "stop" ? "stop" : "turn_completed",
+      providerCode: rec.providerCode,
+      message:
+        typeof rec.message === "string" && rec.message.trim().length > 0
+          ? rec.message
+          : `BB child thread timed out (${rec.providerCode})`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isInternalTimeoutCall(call: { errorJson: string | null }): boolean {
+  return readInternalTimeoutFailure(call) !== null;
+}
+
 /**
  * Start the `lee-to/aif-handoff` coordinator engine inside BB with crash-recovery
  * reconciliation, durable runtime call barriers, and unified leaf child archiving.
@@ -478,7 +504,13 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
 
       // 2. Reconcile `stop_pending`
       if (call.state === "stop_pending" || call.stopRequested) {
-        holdTaskBarrier(call.taskId, call.stageAttemptId, true);
+        const bridgeView = taskCtx?.parentThreadId ? threadBridge.view(taskCtx.parentThreadId) : null;
+        const ownerStopRequested = Boolean(
+          bridgeView &&
+            (bridgeView.stopRequested || bridgeView.mode === "stopping" || bridgeView.mode === "stopped"),
+        );
+        const shouldForcePause = ownerStopRequested || !isInternalTimeoutCall(call);
+        holdTaskBarrier(call.taskId, call.stageAttemptId, shouldForcePause);
         if (!call.bbThreadId && taskCtx) {
           const locatedId = await locateChildThreadForCall(sdk, call, taskCtx).catch(() => null);
           const freshCall = getRuntimeCallById(sqlite, call.callId);
@@ -503,10 +535,18 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           now: nowFn,
         });
         if (confirmed) {
-          await threadBridge.finalizeStopForTask(call.taskId);
+          if (ownerStopRequested) {
+            await threadBridge.finalizeStopForTask(call.taskId);
+          }
+          releaseOrphanedTaskBarrierIfIdle(call.taskId, call.stageAttemptId, {
+            preserveStageAttemptId: hasCompletedCallsForAttempt(sqlite, call.stageAttemptId)
+              ? call.stageAttemptId
+              : null,
+          });
+          if (taskCtx?.parentThreadId) deps.invalidateThread?.(taskCtx.parentThreadId);
           summary.confirmedStops += 1;
         } else {
-          holdTaskBarrier(call.taskId, call.stageAttemptId, true);
+          holdTaskBarrier(call.taskId, call.stageAttemptId, shouldForcePause);
           summary.pendingStops += 1;
         }
         continue;
@@ -692,6 +732,16 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           const createdMs = Date.parse(call.createdAt);
           const ageMs = Number.isFinite(createdMs) ? nowFn() - createdMs : 0;
           if (ageMs >= env.AGENT_STAGE_RUN_TIMEOUT_MS) {
+            const failure: BbFailure = {
+              op: "turn_completed",
+              providerCode: "stage_timeout",
+              message: `Orphaned BB child thread "${bbThreadId}" exceeded stage timeout (${env.AGENT_STAGE_RUN_TIMEOUT_MS} ms) and was stopped`,
+            };
+            call =
+              updateRuntimeCall(sqlite, call.callId, {
+                errorJson: JSON.stringify(failure),
+                now: nowIso,
+              }) ?? call;
             writeHandoffLog("warn", LOG_PREFIX, "Stopping timed-out orphaned runtime call", {
               callId: call.callId,
               taskId: call.taskId,
@@ -728,11 +778,6 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
               }
               continue;
             }
-            const failure: BbFailure = {
-              op: "turn_completed",
-              providerCode: "stage_timeout",
-              message: `Orphaned BB child thread "${bbThreadId}" exceeded stage timeout (${env.AGENT_STAGE_RUN_TIMEOUT_MS} ms) and was stopped`,
-            };
             const { blockInfo } = mapBbFailureToRuntimeError(failure, {
               providerId: call.providerId,
               nowMs: nowFn(),
@@ -863,7 +908,20 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
 
         // Respect manual-stop on an orphaned child thread: cancel the call and pause the task
         // instead of treating the owner's stop as a transient failure and spawning a retry.
-        if (reducerState.lastInterruptedReason === "manual-stop") {
+        // Skip if this call was already marked as an internal stage/stall timeout before stopping.
+        const bridgeForManualStop = taskCtx?.parentThreadId
+          ? threadBridge.view(taskCtx.parentThreadId)
+          : null;
+        const parentStopRequested = Boolean(
+          bridgeForManualStop &&
+            (bridgeForManualStop.stopRequested ||
+              bridgeForManualStop.mode === "stopping" ||
+              bridgeForManualStop.mode === "stopped"),
+        );
+        if (
+          reducerState.lastInterruptedReason === "manual-stop" &&
+          (parentStopRequested || !isInternalTimeoutCall(call))
+        ) {
           updateRuntimeCall(sqlite, call.callId, {
             state: "cancelled",
             stopRequested: true,
@@ -898,7 +956,13 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           continue;
         }
 
-        if (threadDeleted || threadProvisioningFailed || threadError || reducerState.failures.length > 0) {
+        if (
+          threadDeleted ||
+          threadProvisioningFailed ||
+          threadError ||
+          reducerState.failures.length > 0 ||
+          isInternalTimeoutCall(call)
+        ) {
           const latestFailure = reducerState.failures.at(-1);
           const failure: BbFailure = threadDeleted
             ? {
@@ -915,10 +979,11 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                     latestFailure?.message ??
                     `BB environment provisioning failed for child thread "${bbThreadId}" while coordinator was offline`,
                 }
-              : (latestFailure ?? {
-                  op: "turn_completed",
-                  message: `BB child thread "${bbThreadId}" ended in error while coordinator was offline`,
-                });
+              : (latestFailure ??
+                  readInternalTimeoutFailure(call) ?? {
+                    op: "turn_completed",
+                    message: `BB child thread "${bbThreadId}" ended in error while coordinator was offline`,
+                  });
           const { blockInfo } = mapBbFailureToRuntimeError(failure, {
             providerId: call.providerId,
             nowMs: nowFn(),

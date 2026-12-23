@@ -1564,9 +1564,25 @@ export function createBbRuntimeAdapter(
     const pollMs = deps.pollIntervalMs ?? 250;
     const confirmTimeoutMs = deps.stopConfirmTimeoutMs ?? 5_000;
 
+    const internalStopFailure: BbFailure | null =
+      abortKind === "stall"
+        ? {
+            op: "stop",
+            providerCode: "first_activity_timeout",
+            message: "BB child stalled before first activity and was stopped",
+          }
+        : abortKind === "timeout"
+          ? {
+              op: "stop",
+              providerCode: "stage_timeout",
+              message: "BB child timed out and was stopped",
+            }
+          : null;
+
     updateRuntimeCall(deps.sqlite, call.callId, {
       stopRequested: true,
       state: "stop_pending",
+      ...(internalStopFailure ? { errorJson: JSON.stringify(internalStopFailure) } : {}),
       now: new Date(nowFn()).toISOString(),
     });
 
@@ -2549,10 +2565,11 @@ export function createBbRuntimeAdapter(
       }
 
       if (state.lastInterruptedReason === "manual-stop") {
-        if (call.taskId && call.taskId !== "standalone") {
+        const activeAbortKind = isAbortErrorLike(abortSignal) ? resolveAbortKind(abortSignal) : "owner_stop";
+        if (activeAbortKind === "owner_stop" && call.taskId && call.taskId !== "standalone") {
           deps.onManualChildStop?.(call.taskId);
         }
-        await confirmStopProtocol(deps, call, bbThreadId, state, "owner_stop");
+        await confirmStopProtocol(deps, call, bbThreadId, state, activeAbortKind);
       }
 
       const knownRequestIds = new Set(Object.keys(state.requestGraph));
