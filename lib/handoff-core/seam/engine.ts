@@ -73,6 +73,7 @@ export interface HandoffCoreDeps {
   serializeCheckoutMutation?: ThreadBridgeDeps["serializeCheckoutMutation"];
   hasActiveCheckoutRun?: ThreadBridgeDeps["hasActiveCheckoutRun"];
   confirmExtraTaskWorkStopped?: ThreadBridgeDeps["confirmExtraTaskWorkStopped"];
+  describeCheckoutBusyMessage?: ThreadBridgeDeps["describeCheckoutBusyMessage"];
   resolveVerifyMaxFixAttempts?: HandoffRuntimeSettingsResolver["resolveVerifyMaxFixAttempts"];
   resolveReviewSettings?: HandoffRuntimeSettingsResolver["resolveReviewSettings"];
   resolveGitOverride?: HandoffRuntimeSettingsResolver["resolveGitOverride"];
@@ -243,6 +244,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     serializeCheckoutMutation: deps.serializeCheckoutMutation,
     hasActiveCheckoutRun: deps.hasActiveCheckoutRun,
     confirmExtraTaskWorkStopped: deps.confirmExtraTaskWorkStopped,
+    describeCheckoutBusyMessage: deps.describeCheckoutBusyMessage,
     now: nowFn,
   });
 
@@ -951,9 +953,10 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
       }
     }
 
-    // 4. Reconcile orphaned or stale `autoQueueCommitStatus` (`pending`/`running`) on `done` tasks.
-    // A `done` task with no live local commit runner and no in-flight `commit` runtime call can be
-    // stuck either from a legacy/stale `pending` flag or from a BB server restart mid-commit.
+    // 4. Reconcile orphaned or stale `autoQueueCommitStatus` (`pending`/`running`) across ALL
+    // task statuses. A task with no live local commit runner, no in-flight `commit` runtime call,
+    // and no active recovery fix can be stuck either from a legacy/stale `pending` flag or from
+    // a BB server restart mid-commit.
     const remainingInFlight = listInFlightCalls(sqlite);
     const activeCommitTaskIds = new Set(
       remainingInFlight
@@ -963,15 +966,11 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     const stuckCommitTasks = getDb()
       .select({
         id: tasks.id,
+        status: tasks.status,
         autoQueueCommitStatus: tasks.autoQueueCommitStatus,
       })
       .from(tasks)
-      .where(
-        and(
-          eq(tasks.status, "done"),
-          inArray(tasks.autoQueueCommitStatus, ["pending", "running"]),
-        ),
-      )
+      .where(inArray(tasks.autoQueueCommitStatus, ["pending", "running"]))
       .all();
 
     for (const stuckTask of stuckCommitTasks) {
@@ -979,6 +978,21 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         getActiveStageAbortController(stuckTask.id) !== null ||
         activeCommitTaskIds.has(stuckTask.id)
       ) {
+        continue;
+      }
+      let hasActiveRecoveryFix = false;
+      try {
+        hasActiveRecoveryFix = Boolean(
+          sqlite
+            .prepare(
+              "SELECT 1 FROM aifh_recovery_fixes WHERE task_id = ? AND state IN ('running', 'stopping') LIMIT 1",
+            )
+            .get(stuckTask.id),
+        );
+      } catch {
+        // Table may not exist in minimal unit tests.
+      }
+      if (hasActiveRecoveryFix) {
         continue;
       }
       const nowIso = new Date(nowFn()).toISOString();
@@ -996,9 +1010,10 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         writeHandoffLog(
           "warn",
           LOG_PREFIX,
-          "Cleared stale pending commit status on done task without active commit runner",
+          "Cleared stale pending commit status on task without active commit runner",
           {
             taskId: stuckTask.id,
+            status: stuckTask.status,
           },
         );
       } else {
@@ -1018,6 +1033,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           "Marked orphaned running commit as failed after server restart",
           {
             taskId: stuckTask.id,
+            status: stuckTask.status,
           },
         );
       }

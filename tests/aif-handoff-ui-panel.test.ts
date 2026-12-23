@@ -2361,3 +2361,147 @@ test('HandoffRunCard on compact mobile viewport keeps stepper pinned outside ove
     (window as any).matchMedia = prevMatchMedia;
   }
 });
+
+test('HandoffCheckoutBlockerBanner in HandoffRunCard renders actions and two-step release', async () => {
+  const blockerLive: any = {
+    taskId: 'task_live_1',
+    parentThreadId: 'thr_owner_1',
+    title: 'Demo blocker',
+    status: 'done',
+    paused: false,
+    commitStatus: null,
+    reasons: ['pipeline'],
+    parentState: 'live',
+    updatedAt: '2026-12-14T00:00:00.000Z',
+    worktreePath: null,
+    bridgeState: 'active',
+    intakeState: 'active',
+    revision: '7',
+    canRelease: true,
+  };
+  const blockerDeleted: any = {
+    taskId: 'task_gone_2',
+    parentThreadId: 'thr_gone_2',
+    title: 'Gone task',
+    status: 'implementing',
+    paused: false,
+    commitStatus: null,
+    reasons: ['pipeline'],
+    parentState: 'deleted',
+    updatedAt: '2026-12-14T00:01:00.000Z',
+    worktreePath: null,
+    bridgeState: 'active',
+    intakeState: 'active',
+    revision: '2',
+    canRelease: true,
+  };
+  const releaseCalls: any[] = [];
+  let releaseResolve: ((v: unknown) => void) | null = null;
+  const busyReason = 'На этой рабочей папке уже запущен активный цикл Handoff: Demo blocker.';
+  const slot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_blocker_ui') },
+    rpc: baseComposerRpc(() => null, () => makeMode({ mode: 'off', reason: busyReason, checkoutBlockers: [blockerLive, blockerDeleted] }), {
+      handoffCheckoutBlockers: () => ({ hostId: 'host_test', rootPath: '/tmp/demo', blockers: [blockerLive, blockerDeleted] }),
+      handoffReleaseCheckoutLock: (input: any) => {
+        releaseCalls.push(input);
+        return new Promise((resolve) => { releaseResolve = resolve; });
+      },
+    }),
+  });
+  try {
+    await slot.findByText('Рабочая папка занята запусками Handoff (2)');
+    await slot.findByText('Demo blocker');
+    await slot.findByText('Gone task');
+    await slot.findByText('Ждёт подтверждения (done)');
+    await slot.findByText('Чат удалён');
+    const openButtons = slot.getAllByRole('button', { name: 'Открыть чат' });
+    assert.equal(openButtons.length, 1, 'deleted parent must hide open-chat button');
+    fireEvent.click(openButtons[0]);
+    assert.deepEqual(slot.inspection.navigateCalls, [{ method: 'toThread', threadId: 'thr_owner_1', options: { split: true } }]);
+    const releaseBtns = slot.getAllByRole('button', { name: 'Остановить и освободить' });
+    assert.equal(releaseBtns.length, 2);
+    fireEvent.click(releaseBtns[0]);
+    await slot.findByRole('button', { name: 'Подтвердить остановку' });
+    await slot.findByRole('button', { name: 'Отмена' });
+    fireEvent.click(slot.getByRole('button', { name: 'Отмена' }));
+    await waitFor(() => assert.equal(releaseCalls.length, 0));
+    assert.equal(slot.queryByRole('button', { name: 'Подтвердить остановку' }), null);
+    fireEvent.click(slot.getAllByRole('button', { name: 'Остановить и освободить' })[0]);
+    const confirmBtn = (await slot.findByRole('button', { name: 'Подтвердить остановку' })) as HTMLButtonElement;
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
+    await waitFor(() => assert.equal(releaseCalls.length, 1));
+    assert.deepEqual(releaseCalls[0], { threadId: 'thr_blocker_ui', taskId: 'task_live_1', expectedParentThreadId: 'thr_owner_1', expectedRevision: '7' });
+    releaseResolve!({ outcome: 'released', taskId: 'task_live_1', message: 'Запуск остановлен, рабочая папка освобождена.', remainingBlockers: [] });
+    await slot.findByText(/замок освобождён/);
+    assertAllRpcCallsClean(slot);
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+test('HandoffCheckoutBlockerBanner in error mode calls release and WorkflowCard shows banner', async () => {
+  const blocker: any = {
+    taskId: 'task_err_1',
+    parentThreadId: 'thr_owner_9',
+    title: 'Error blocker',
+    status: 'implementing',
+    paused: true,
+    commitStatus: null,
+    reasons: ['pipeline'],
+    parentState: 'live',
+    updatedAt: '2026-12-14T00:02:00.000Z',
+    worktreePath: null,
+    bridgeState: 'active',
+    intakeState: 'active',
+    revision: '4',
+    canRelease: true,
+  };
+  const releaseCalls: any[] = [];
+  const errSlot = renderPanelSlot(runBanner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_blocker_err') },
+    rpc: baseComposerRpc(() => null, () => makeMode({ mode: 'error', reason: 'Ошибка Handoff', checkoutBlockers: [blocker] }), {
+      handoffCheckoutBlockers: () => ({ hostId: 'host_test', rootPath: '/tmp/demo', blockers: [blocker] }),
+      handoffReleaseCheckoutLock: (input: any) => {
+        releaseCalls.push(input);
+        return { outcome: 'stopping', taskId: 'task_err_1', message: 'Запрошена остановка.', remainingBlockers: [blocker] };
+      },
+    }),
+  });
+  try {
+    await errSlot.findByText('Рабочая папка занята запуском Handoff');
+    await errSlot.findByText('Error blocker');
+    await errSlot.findByText('На паузе');
+    fireEvent.click(errSlot.getByRole('button', { name: 'Остановить и освободить' }));
+    fireEvent.click(await errSlot.findByRole('button', { name: 'Подтвердить остановку' }));
+    await waitFor(() => assert.equal(releaseCalls.length, 1));
+    assert.deepEqual(releaseCalls[0], { threadId: 'thr_blocker_err', taskId: 'task_err_1', expectedParentThreadId: 'thr_owner_9', expectedRevision: '4' });
+    await errSlot.findByText(/Остановка запущена/);
+    assertAllRpcCallsClean(errSlot);
+  } finally {
+    errSlot.lifecycle.unmount();
+  }
+  const s = snapshot();
+  s.actions = workflowActions(s);
+  const cardSlot = renderPanelSlot(workflowTab as any, { threadId: 'thr_wf_blocked', environment: { id: 'env_test' } }, {
+    rpc: {
+      status: () => s,
+      delegation: () => ({ choice: { mode: 'self' }, research: { mode: 'self' }, research2: { mode: 'self' }, research3: { mode: 'self' }, verify: { mode: 'self' }, review: { mode: 'self' }, checkersEnabled: { verify: true, review: true }, configured: true, foreign: null, error: null, providers: [], children: [], defaults: null, handoffDefaults: null, appliedDefaults: null }),
+      workflowMode: () => ({ projectId: 'proj_test', mode: 'aif', scopeKey: 'project:proj_test', scopeLevel: 'project', scopeLabel: 'demo', inherited: false, projectMode: 'aif' }),
+      handoffSettings: () => makeSettingsView(),
+      handoffCheckoutBlockers: () => ({ hostId: 'host_1', rootPath: '/tmp/demo', blockers: [blocker] }),
+      handoffReleaseCheckoutLock: () => ({ outcome: 'released', taskId: 'task_err_1', message: 'Запуск остановлен.', remainingBlockers: [] }),
+      chipScoring: () => ({ connection: null, enabled: false, suggestFromContext: false, source: 'manual', catalogName: null, catalogAvailable: false, catalogNames: [], manualKeySet: false, lastError: null, lastScoredAt: null, lastRequestAt: null }),
+    },
+  });
+  try {
+    await cardSlot.findByText('Рабочая папка занята запуском Handoff');
+    await cardSlot.findByText('Error blocker');
+    assertAllRpcCallsClean(cardSlot);
+  } finally {
+    cardSlot.lifecycle.unmount();
+    window.sessionStorage.clear();
+  }
+});

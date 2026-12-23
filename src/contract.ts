@@ -22,6 +22,8 @@ import {
   delegationDefaultsSchema,
   delegationRoleSchema,
   delegationStateSchema,
+  handoffCheckoutBlockerSchema,
+  handoffCheckoutReleaseResultSchema,
   handoffLinkedRunViewSchema,
   handoffRecoveryFixKindSchema,
   handoffRunViewSchema,
@@ -231,6 +233,7 @@ export const handoffModeViewSchema = z.object({
     status: z.string(),
     title: z.string(),
   }).nullable().optional(),
+  checkoutBlockers: z.array(handoffCheckoutBlockerSchema).optional(),
 });
 export const handoffModeView = handoffModeViewSchema;
 export type HandoffModeView = z.infer<typeof handoffModeViewSchema>;
@@ -393,6 +396,24 @@ export const handoffRpcContract = defineRpcContract({
       inheritKeys: z.array(settingsSchema.keyof()).optional(),
     }).strict(),
     output: handoffSettingsViewSchema,
+  },
+  handoffCheckoutBlockers: {
+    input: z.object({ threadId: z.string() }),
+    output: z.object({
+      hostId: z.string().nullable(),
+      rootPath: z.string().nullable(),
+      blockers: z.array(handoffCheckoutBlockerSchema),
+    }),
+    tags: (input: { threadId: string }) => [threadTag(input.threadId)],
+  },
+  handoffReleaseCheckoutLock: {
+    input: z.object({
+      threadId: z.string(),
+      taskId: z.string().min(1),
+      expectedParentThreadId: z.string().nullable().optional(),
+      expectedRevision: z.string().nullable().optional(),
+    }),
+    output: handoffCheckoutReleaseResultSchema,
   },
 });
 
