@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { asksForConfirmation, pendingConfirmation } from '../src/chat/confirmation.ts';
+import { asksForConfirmation, grillingContainsQuestion, pendingConfirmation } from '../src/chat/confirmation.ts';
 import type { HistoryRow } from '../src/checks/check-history.ts';
 
 const message = (seq: number, text: string, nested = false) => ({ seq, type: 'item/completed',
@@ -40,4 +40,17 @@ test('confirmation belongs only to the latest unanswered root reply, not an old 
   assert.equal(pendingConfirmation([message(5, 'Жду подтверждения.', true), message(4, 'Готово.')]), false);
   assert.equal(pendingConfirmation([message(3, '::aif-chat{phase="explore"}'), question, request(1)]), true);
   assert.equal(pendingConfirmation([]), false);
+});
+
+test('grillingContainsQuestion detects prose and blockquote questions unless a handoff-brief fence or heading+json fence ends the interview', () => {
+  assert.equal(grillingContainsQuestion('Какой аккаунт используем для MTProto?'), true);
+  assert.equal(grillingContainsQuestion('> **1. Вход.** Подключаем сервисный аккаунт?'), true);
+  assert.equal(
+    grillingContainsQuestion('Нужна ли сводка?\n```handoff-brief\n{"slug":"demo"}\n```'),
+    false,
+  );
+  assert.equal(
+    grillingContainsQuestion('Нужна ли сводка?\n\n## handoff-brief\n\n```json\n{"slug":"demo"}\n```'),
+    false,
+  );
 });

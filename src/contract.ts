@@ -31,7 +31,7 @@ import {
   sidebarThreadStatusBadgeSchema,
   systemOneConnectionSchema,
 } from './model.ts';
-import { phaseSchema, requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
+import { launchModeSchema, phaseSchema, requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
 import { SKIPPABLE_STEPS } from './workflow/readiness.ts';
 import { WORKFLOW_MODES } from './workflow/aif-mode.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './project/live-updates.ts';
@@ -429,7 +429,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({ visible: z.boolean() }) },
   cardVisibility: { input: cardVisibilitySchema, output: z.object({ state: z.enum(['current', 'superseded', 'hidden']) }),
     tags: input => [threadTag(input.threadId)] },
-  run: { input: runSchema, output: dispatchResult.extend({ newTask: z.boolean().optional() }) },
+  run: { input: runSchema, output: dispatchResult.extend({ newTask: z.boolean().optional(), spawnedThreadId: z.string().optional() }) },
   suggestions: { input: suggestionRequestSchema, output: suggestionsSchema,
     tags: input => [threadTag(input.threadId)] },
   dismissSuggestion: { input: suggestionActionSchema, output: z.object({ dismissed: z.literal(true) }) },
@@ -446,9 +446,11 @@ export const rpcContract = defineRpcContract({
   setChipScoring: { input: chipScoringInput, output: chipScoringViewSchema },
   checkChipScoring: { input: z.object({}).strict(), output: chipScoringViewSchema, experimental_retryable: false },
   setReadinessSkip: { input: z.object({ threadId: z.string().min(1).max(200), stepId: z.enum(SKIPPABLE_STEPS), skipped: z.boolean() }).strict(), output: z.object({ ok: z.literal(true) }) },
-  runSuggestion: { input: suggestionActionSchema.extend({ fingerprint: z.string().length(64), requestId: z.string().uuid() }), output: dispatchResult.extend({
+  runSuggestion: { input: suggestionActionSchema.extend({ fingerprint: z.string().length(64), requestId: z.string().uuid(), launchMode: launchModeSchema.optional(), draftText: z.string().max(96000).optional() }), output: dispatchResult.extend({
     command: z.string().optional(),
-    data: z.object({ source: z.literal('aif-chat'), sourceKey: z.string(), commandId: z.string(), fingerprint: z.string(), gate: gateResultSchema.nullable() }).optional() }) },
+    data: z.object({ source: z.literal('aif-chat'), sourceKey: z.string(), commandId: z.string(), fingerprint: z.string(), gate: gateResultSchema.nullable() }).optional(),
+    spawnedThreadId: z.string().optional(),
+    consumedDraft: z.boolean().optional() }) },
   aifMode: { input: workflowModeScopeInput, output: aifModeViewSchema, experimental_retryable: true,
     tags: (input, output) => [projectTag(output.projectId), ...(input.threadId ? [threadTag(input.threadId)] : [])] },
   setAifMode: { input: workflowModeScopeInput.extend({ on: z.boolean(), remember: z.boolean().optional() }).strict(), output: aifModeViewSchema },

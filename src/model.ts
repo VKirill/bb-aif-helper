@@ -96,9 +96,12 @@ export type Action = z.infer<typeof actionSchema>;
 export type ReadinessStep = z.infer<typeof readinessStepSchema>;
 export type Phase = z.infer<typeof phaseSchema>;
 export type CardRequest = z.infer<typeof requestSchema>;
+export const launchModeSchema = z.enum(['current', 'new-thread']);
+export type LaunchMode = z.infer<typeof launchModeSchema>;
 export const RESEARCH_TASK_MAX_LENGTH = 4000;
 export const runSchema = requestSchema.extend({ fingerprint: z.string().length(64), actionId: z.string().min(1).max(100), requestId: z.string().uuid(),
   researchTask: z.string().trim().min(1).max(RESEARCH_TASK_MAX_LENGTH).optional(),
+  launchMode: launchModeSchema.optional(),
 }).strict();
 export const hostInputSchema = z.object({ root: z.string().min(1).max(4096), target: z.string().max(1000), phase: phaseSchema,
   runtime: z.string().max(100), sourceRepo: z.string().max(4096), checkUpdates: z.boolean(),

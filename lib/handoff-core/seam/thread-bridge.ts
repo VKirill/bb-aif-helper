@@ -60,11 +60,20 @@ export function isSyntheticEnvironmentId(environmentId: string | null | undefine
 const NON_NATIVE_QUESTION_HINT =
   "Когда задаёшь пользователю вопросы с вариантами выбора, вызывай MCP-тул `bb-bridge:AskUserQuestion` (если доступен), вместо встроенного `ask_question` или нумерованного текстового списка.";
 
-const BRIEF_INSTRUCTIONS =
-  "Заверши интервью итоговым блоком Markdown handoff-brief с JSON. Поля: slug (английское имя темы через дефис), goal, constraints[], outOfScope[], criteria[], decisions[{seq,quote,decision}], references[{seq,quote}], facts[], proposals[], unknowns[], research (путь RESEARCH.md или null), reconciliation (boolean). В criteria перечисли наблюдаемое поведение продукта, которое предстоит подтвердить на Verify. Для ссылок возьми seq и точную цитату из журнала исходного треда BB. Пока решений недостаточно, задай вопрос без блока handoff-brief.";
+const EXPLORE_TOPIC_PREFIX =
+  "с дословным сообщением владельца как темой. Перед текстом темы поставь слово «Тема:», чтобы первые слова запроса всегда оставались частью темы. ";
 
-const INTERVIEW_INSTRUCTIONS_PREFIX =
-  "с дословным сообщением владельца как темой. Перед текстом темы поставь слово «Тема:», чтобы первые слова запроса всегда оставались частью темы. Веди интервью в этом треде. Ответы продолжают начатое интервью. ";
+const EXPLORE_SKILL_READ_FALLBACK =
+  "Если навык недоступен для прямого вызова инструментом Skill (например, из-за disable-model-invocation: true), прочитай его напрямую из первого существующего файла `.claude/skills/aif-explore/SKILL.md`, `.agents/skills/aif-explore/SKILL.md` или `.codex/skills/aif-explore/SKILL.md` (вместе с `.ai-factory/config.yaml`, `.ai-factory/skill-context/global-skill-context.md` и `.ai-factory/skill-context/aif-explore/SKILL.md`, если они есть); если файла навыка нет, исследуй проект напрямую в режиме только чтения без изменения кода и файлов. ";
+
+const BRIEF_SCHEMA_INSTRUCTIONS =
+  "Оформи итог строго одним fenced-блоком кода с языковой меткой ```handoff-brief (именно открывающий ```handoff-brief, а не заголовок ## handoff-brief с ```json) и валидным JSON внутри. Поля: slug (английское имя темы через дефис), goal, constraints[], outOfScope[], criteria[], decisions[{seq,quote,decision}], references[{seq,quote}], facts[], proposals[], unknowns[], research (путь RESEARCH.md или null), reconciliation (boolean). В criteria перечисли наблюдаемое поведение продукта, которое предстоит подтвердить на Verify (минимум 1 пункт). Для ссылок возьми seq (>0) и точную цитату из журнала текущего треда BB (или оставь [], если точный seq недоступен). Координатор Handoff автоматически перехватит блок ```handoff-brief в этом же треде и запустит планирование — не предлагай владельцу создавать новый тред или копировать описание вручную.";
+
+const GRILLING_INTERVIEW_INSTRUCTIONS =
+  "Веди интервью в этом треде. Ответы продолжают начатое интервью. Пока решений недостаточно, задай вопрос без блока handoff-brief. Когда ключевые решения собраны, заверши интервью итоговым блоком ```handoff-brief. ";
+
+const SILENT_EXPLORE_INSTRUCTIONS =
+  "Режим «Прожарка (Grilling)» выключен: НЕ веди опрос и НЕ задавай вопросов владельцу (ни текстом, ни через AskUserQuestion). Самостоятельно изучи код и контекст проекта в режиме только чтения, запиши проверенные факты в facts[], рекомендуемые технические решения в proposals[], а открытые неопределённости — в unknowns[], и в конце этого же хода сразу выведи итоговый блок ```handoff-brief. ";
 
 type ThreadQueuedMessage = Awaited<
   ReturnType<PluginBbSdk["threads"]["queuedMessages"]["list"]>
@@ -2191,14 +2200,14 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       }
     }
 
-    // A live running commit must keep the bridge in `stopping`; a stale
-    // `pending` (or `running` with no live runner) flag is cleared instead.
+    // Any live runner or unsettled commit call (including pending or uncertain) must keep
+    // the bridge in `stopping`; only a proven stale flag with zero live work is cleared.
     let commitSettled = true;
     if (intake?.taskId) {
       const commitTask = findTaskById(intake.taskId);
       if (commitTask) {
         const commitStatus = commitTask.autoQueueCommitStatus;
-        if (commitStatus === "running") {
+        if (commitStatus === "pending" || commitStatus === "running") {
           const hasLiveCommitAbort = getActiveStageAbortController(commitTask.id) !== null;
           let hasActiveCommitCall = false;
           try {
@@ -2206,7 +2215,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
               (c) => c.workflowKind === "commit",
             );
           } catch {
-            hasActiveCommitCall = false;
+            hasActiveCommitCall = true;
           }
           if (hasLiveCommitAbort || hasActiveCommitCall) {
             commitSettled = false;
@@ -2305,7 +2314,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         for (const call of activeCalls) {
           updateRuntimeCall(sqlite, call.callId, {
             stopRequested: true,
-            state: call.state === "prepared" ? "prepared" : "stop_pending",
+            state: call.state === "prepared" || call.state === "uncertain" ? call.state : "stop_pending",
             now: nowIso,
           });
         }
@@ -3295,7 +3304,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
             deps.invalidateThread?.(threadId);
             continue;
           }
-          if (grillingContainsQuestion(msgText)) {
+          if (row.grilling === 1 && grillingContainsQuestion(msgText)) {
             turnHasQuestion = true;
             updateBridgeState(threadId, {
               cursorSeq: ev.seq,
@@ -3513,16 +3522,26 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
 
     if (inPreTaskExplore) {
       const providerId = providerCapabilities?.providerId ?? row.provider_id;
-      const prefix = providerId === "codex" ? "$" : "/";
+      const prefix = providerId === "codex" || providerId === "codex-app" ? "$" : "/";
       const grill = row.grilling === 1;
       const command = grill ? `${prefix}aif-explore --grilling` : `${prefix}aif-explore`;
       const embeddedGrilling =
-        grill && providerCapabilities?.nativeGrilling === false
+        grill && providerCapabilities?.nativeGrilling !== true
           ? `\n\nПрименяй это дополнение перед базовыми инструкциями aif-explore:\n${grillingText}`
           : "";
+      const modeInstructions = grill
+        ? GRILLING_INTERVIEW_INSTRUCTIONS
+        : SILENT_EXPLORE_INSTRUCTIONS;
 
-      const base = `Вызови ${command} ${INTERVIEW_INSTRUCTIONS_PREFIX}${BRIEF_INSTRUCTIONS}${embeddedGrilling}`;
-      if (providerCapabilities?.supportsNativeUserQuestion === false) {
+      writeHandoffLog("debug", LOG_PREFIX, "[FIX] Built pre-task explore instructions", {
+        threadId,
+        providerId: providerId ?? "unknown",
+        grilling: grill,
+        hasEmbeddedGrilling: embeddedGrilling.length > 0,
+      });
+
+      const base = `Вызови ${command} ${EXPLORE_TOPIC_PREFIX}${EXPLORE_SKILL_READ_FALLBACK}${modeInstructions}${BRIEF_SCHEMA_INSTRUCTIONS}${embeddedGrilling}`;
+      if (grill && providerCapabilities?.supportsNativeUserQuestion === false) {
         return `${base}\n${NON_NATIVE_QUESTION_HINT}`;
       }
       return base;

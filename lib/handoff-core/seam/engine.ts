@@ -24,6 +24,7 @@ import {
   hasCompletedCallsForAttempt,
   listActiveCallsForTask,
   listInFlightCalls,
+  listUnsettledCalls,
   reduceCallEvents,
   updateRuntimeCall,
   type BbFailure,
@@ -957,9 +958,9 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     // task statuses. A task with no live local commit runner, no in-flight `commit` runtime call,
     // and no active recovery fix can be stuck either from a legacy/stale `pending` flag or from
     // a BB server restart mid-commit.
-    const remainingInFlight = listInFlightCalls(sqlite);
+    const remainingUnsettled = listUnsettledCalls(sqlite);
     const activeCommitTaskIds = new Set(
-      remainingInFlight
+      remainingUnsettled
         .filter((c) => c.workflowKind === "commit")
         .map((c) => c.taskId),
     );
