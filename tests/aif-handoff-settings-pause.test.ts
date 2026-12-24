@@ -6046,6 +6046,7 @@ test('useBbBranch hybrid Git override: detached HEAD, aif-chat-worktree, global-
 test('useBbBranch in BB worktree persists task.branchName, honors gitOverride in restorePersistedBranch, and merges into configured baseBranch', async () => {
   const { restorePersistedBranch } = await import('../lib/handoff-core/seam/host-git.ts');
   const ws = await createTempWorkspace();
+  const sourceCheckoutRoot = `${ws.root}-source-checkout`;
   let restoreCalls: any[] = [];
   let countBetweenArgs: any[] = [];
   let hostMergeInputs: any[] = [];
@@ -6053,7 +6054,8 @@ test('useBbBranch in BB worktree persists task.branchName, honors gitOverride in
     root: ws.root,
     onHwaCall: async (method, input) => {
       if (method === 'hwaGetCurrentBranch') {
-        return { ok: true, value: 'worktree/feat-from-release' };
+        // Return the worktree branch ONLY for the thread's worktree root, not the project's source checkout.
+        return { ok: true, value: input.projectRoot === ws.root ? 'worktree/feat-from-release' : 'main' };
       }
       if (method === 'hwaRestorePersistedBranch') {
         restoreCalls.push(input);
@@ -6088,6 +6090,11 @@ test('useBbBranch in BB worktree persists task.branchName, honors gitOverride in
     },
   });
   try {
+    h.harness.sdk.stub('projects.get', async ({ projectId }: { projectId: string }) => ({
+      id: projectId,
+      name: 'demo',
+      sources: [{ hostId: 'host_1', path: sourceCheckoutRoot }],
+    }) as any);
     h.harness.sdk.stub('environments.get', async ({ environmentId }: { environmentId: string }) => ({
       id: environmentId,
       projectId: h.projectId,

@@ -4175,14 +4175,18 @@ export default async function plugin(bb: BbPluginApi) {
       if (!bundle) return null;
       let initialBranchName: string | null = null;
       let effectiveBaseBranch: string | null = null;
-      if (options?.forTaskStart && bundle.effective.git && bundle.effective.useBbBranch && bundle.workspace) {
+      if (options?.forTaskStart && bundle.effective.git && bundle.effective.useBbBranch) {
         const bridgeView = handoffCore.threadBridge.view(threadId);
-        const isBbWorktree = await resolveIsBbWorktree(bridgeView.environmentId ?? null, threadId);
-        const currentBranch = await readLiveGitBranch(bundle.workspace.path, bundle.workspace.hostId);
-        if (isBbWorktree) {
-          initialBranchName = currentBranch;
-        } else {
-          effectiveBaseBranch = currentBranch ?? bundle.effective.baseBranch;
+        const liveRootPath = bridgeView.rootPath ?? bundle.workspace?.path ?? null;
+        const liveHostId = bridgeView.hostId ?? bundle.workspace?.hostId ?? null;
+        if (liveRootPath && liveHostId) {
+          const isBbWorktree = await resolveIsBbWorktree(bridgeView.environmentId ?? null, threadId);
+          const currentBranch = await readLiveGitBranch(liveRootPath, liveHostId);
+          if (isBbWorktree) {
+            initialBranchName = currentBranch;
+          } else {
+            effectiveBaseBranch = currentBranch ?? bundle.effective.baseBranch;
+          }
         }
       }
       return {
@@ -5496,7 +5500,24 @@ export default async function plugin(bb: BbPluginApi) {
             'handoff_project_config_unavailable',
           );
         }
-        if (!matchesExactEnvCheckout(bundle.workspace.hostId, bundle.workspace.path)) {
+        const initialBundleWorkspacePath = bundle.workspace.path;
+        const envIsBbWorktree = await resolveIsBbWorktree(environment.id, input.threadId);
+        const matchesBundleWorkspace = (
+          b: Awaited<ReturnType<typeof readHandoffSettingsBundle>>,
+          expectedPath?: string,
+        ): boolean => {
+          if (!b.workspace) return false;
+          if (matchesExactEnvCheckout(b.workspace.hostId, b.workspace.path)) return true;
+          if (!envIsBbWorktree || b.workspace.hostId !== initialHostId || b.projectId !== environment.projectId) {
+            return false;
+          }
+          return (
+            !expectedPath ||
+            normalizeWorkspaceDir(b.workspace.path, handoffCaseInsensitive) ===
+              normalizeWorkspaceDir(expectedPath, handoffCaseInsensitive)
+          );
+        };
+        if (!matchesBundleWorkspace(bundle)) {
           return rejectMerge(
             'Настройки Handoff относятся к другой рабочей копии проекта. Обновите состояние и повторите слияние.',
             handoffTask.branchName?.trim() ?? '',
@@ -5658,7 +5679,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (
             !lockedBundle.workspace ||
             lockedBundle.projectConfigUnavailable ||
-            !matchesExactEnvCheckout(lockedBundle.workspace.hostId, lockedBundle.workspace.path)
+            !matchesBundleWorkspace(lockedBundle, initialBundleWorkspacePath)
           ) {
             await persistHandoffEventHistoryBestEffort();
             return rejectMerge(
