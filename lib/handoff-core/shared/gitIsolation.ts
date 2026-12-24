@@ -914,11 +914,12 @@ export interface RestorePersistedBranchInput {
   projectRoot: string;
   taskId: string;
   persistedBranchName: string;
+  gitOverride?: Partial<AifProjectGit>;
 }
 
 export function restorePersistedBranch(input: RestorePersistedBranchInput): void {
-  const { projectRoot, taskId, persistedBranchName } = input;
-  const config = resolveGitConfig(projectRoot);
+  const { projectRoot, taskId, persistedBranchName, gitOverride } = input;
+  const config = resolveGitConfig(projectRoot, gitOverride);
 
   if (!config.enabled) {
     throw new BranchIsolationError(

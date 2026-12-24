@@ -81,6 +81,7 @@ export const settingsSchema = z.object({
   planTests: z.boolean(),
   planDocs: z.boolean(),
   git: z.boolean(),
+  useBbBranch: z.boolean(),
   baseBranch: z.string().max(250).refine(validBranch, 'Недопустимая базовая ветка.'),
   branchPrefix: z.string().max(200).refine(s => validBranch(s + 'plan'), 'Недопустимый префикс ветки.'),
   createBranches: z.boolean(),
@@ -103,9 +104,10 @@ export const researchSchema = settingsSchema.pick({
 });
 export type Research = z.infer<typeof researchSchema>;
 
-export const GIT_SETTING_KEYS = ['git', 'baseBranch', 'branchPrefix', 'createBranches', 'commitMode'] as const;
+export const GIT_SETTING_KEYS = ['git', 'useBbBranch', 'baseBranch', 'branchPrefix', 'createBranches', 'commitMode'] as const;
 export const projectGitSchema = settingsSchema.pick({
   git: true,
+  useBbBranch: true,
   baseBranch: true,
   branchPrefix: true,
   createBranches: true,
@@ -115,6 +117,7 @@ export type ProjectGit = z.infer<typeof projectGitSchema>;
 
 export const DEFAULT_PROJECT_GIT: ProjectGit = {
   git: true,
+  useBbBranch: false,
   baseBranch: 'main',
   branchPrefix: 'feature/',
   createBranches: false,

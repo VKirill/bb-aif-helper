@@ -115,7 +115,13 @@ export async function ensureFeatureBranch(
 export async function restorePersistedBranch(
   input: RestorePersistedBranchInput,
 ): Promise<void> {
-  await callHost("hwaRestorePersistedBranch", input.projectRoot, input);
+  const gitOverride =
+    input.gitOverride ??
+    toHostGitOverride(await resolveGitOverride({ taskId: input.taskId, projectRoot: input.projectRoot }));
+  await callHost("hwaRestorePersistedBranch", input.projectRoot, {
+    ...input,
+    ...(gitOverride ? { gitOverride } : {}),
+  });
 }
 
 export async function ensureTaskWorktree(

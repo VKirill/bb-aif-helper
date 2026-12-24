@@ -2361,3 +2361,144 @@ test('HandoffRunCard on compact mobile viewport keeps stepper pinned outside ove
     (window as any).matchMedia = prevMatchMedia;
   }
 });
+
+test('HandoffSettingsForm renders useBbBranch toggle, updates Git summaries and hint, saves, and resets to project inheritance', async () => {
+  const settingsCalls: any[] = [];
+  let currentSettings = makeSettingsView({
+    effective: {
+      ...DEFAULT_HANDOFF_SETTINGS,
+      git: true,
+      useBbBranch: false,
+      baseBranch: 'main',
+    },
+    inheritedGit: {
+      ...makeSettingsView().inheritedGit,
+      git: true,
+      useBbBranch: false,
+      baseBranch: 'main',
+    },
+    overrides: {},
+    gitInherited: true,
+    permissions: { canEditRoles: true, canEditPlanMode: true, canEditCycle: true, lockReason: null },
+  });
+
+  const s = snapshot();
+  s.actions = workflowActions(s);
+  const panelSlot = renderPanelSlot(workflowTab as any, { threadId: 'thr_use_bb_branch_ui', environment: { id: 'env_test' } }, {
+    rpc: {
+      status: () => s,
+      aifMode: () => ({ projectId: 'proj_test', on: true, configured: true }),
+      aifProjectConfig: () => ({
+        exists: true,
+        configured: true,
+        trackedInGit: false,
+        gitIgnored: false,
+        config: {
+          language: { ui: 'ru', artifacts: 'ru', technical_terms: 'keep' },
+          workflow: { explore_mode: 'normal', plan_mode: 'full', fix_mode: 'ask', verify_mode: 'normal' },
+          git: { enabled: true, base_branch: 'main', branch_prefix: 'feature/', create_branches: false, skip_push_after_commit: false },
+        },
+        error: null,
+      }),
+      delegation: () => ({
+        choice: { mode: 'self' },
+        research: { mode: 'self' },
+        research2: { mode: 'self' },
+        research3: { mode: 'self' },
+        verify: { mode: 'self' },
+        review: { mode: 'self' },
+        checkersEnabled: { verify: true, review: true },
+        configured: true,
+        foreign: null,
+        error: null,
+        providers: [{ id: 'codex', name: 'Codex' }],
+        defaults: null,
+        appliedDefaults: null,
+        children: [],
+      }),
+      workflowMode: () => ({
+        projectId: 'proj_test',
+        mode: 'handoff',
+        scopeKey: 'project:proj_test',
+        scopeLevel: 'project',
+        scopeLabel: 'demo',
+        inherited: false,
+        projectMode: 'handoff',
+      }),
+      handoffSettings: () => currentSettings,
+      setHandoffSettings: (input: any) => {
+        settingsCalls.push(input);
+        const nextOverrides = { ...currentSettings.overrides, ...input.patch };
+        if (Array.isArray(input.inheritKeys)) {
+          for (const k of input.inheritKeys) delete (nextOverrides as Record<string, unknown>)[k];
+        }
+        const nextEffective = { ...currentSettings.effective, ...input.patch };
+        if (Array.isArray(input.inheritKeys)) {
+          for (const k of input.inheritKeys) {
+            if (k in currentSettings.inheritedGit) {
+              (nextEffective as Record<string, unknown>)[k] = (currentSettings.inheritedGit as Record<string, unknown>)[k];
+            }
+          }
+        }
+        const gitKeys = new Set(['git', 'useBbBranch', 'baseBranch', 'branchPrefix', 'createBranches', 'commitMode']);
+        currentSettings = makeSettingsView({
+          ...currentSettings,
+          effective: nextEffective,
+          overrides: nextOverrides,
+          gitInherited: !Object.keys(nextOverrides).some(k => gitKeys.has(k)),
+        });
+        return currentSettings;
+      },
+      chipScoring: () => ({
+        connection: null,
+        enabled: false,
+        suggestFromContext: false,
+        source: 'manual',
+        catalogName: null,
+        catalogAvailable: false,
+        catalogNames: [],
+        manualKeySet: false,
+        lastError: null,
+        lastScoredAt: null,
+        lastRequestAt: null,
+      }),
+    },
+  });
+
+  try {
+    fireEvent.click(await panelSlot.findByRole('tab', { name: /Настройки/ }));
+    const cycle = within(await panelSlot.findByRole('region', { name: 'Цикл Handoff' }));
+
+    fireEvent.click(await cycle.findByRole('button', { name: /^Git/ }));
+    const gitSourceGroup = within(cycle.getByRole('group', { name: 'Источник настроек Git' }));
+    fireEvent.click(gitSourceGroup.getByRole('button', { name: /Своё|Свои/ }));
+    const useBbBranchBox = (await cycle.findByRole('checkbox', { name: /Использовать ветку BB/ })) as HTMLInputElement;
+    assert.equal(useBbBranchBox.checked, false);
+    fireEvent.click(useBbBranchBox);
+    assert.equal(useBbBranchBox.checked, true);
+    assert.ok(cycle.getByRole('button', { name: /Git.*Свои · Ветка BB/ }));
+    assert.ok(cycle.getByText(/Целевая ветка для слияния в worktree BB/));
+
+    fireEvent.click(cycle.getByRole('button', { name: /Сохранить/ }));
+    await waitFor(() => assert.equal(settingsCalls.length, 1));
+    assert.equal(settingsCalls[0].patch.useBbBranch, true);
+    await waitFor(() => {
+      const saveBtn = cycle.queryByRole('button', { name: /Сохранить/ }) as HTMLButtonElement | null;
+      assert.ok(!saveBtn || saveBtn.disabled);
+    });
+
+    currentSettings = makeSettingsView({
+      ...currentSettings,
+      inheritedGit: { ...currentSettings.inheritedGit, useBbBranch: true },
+    });
+    fireEvent.click(gitSourceGroup.getByRole('button', { name: /Из проекта/ }));
+    await waitFor(() => assert.equal(settingsCalls.length, 2));
+    assert.ok(Array.isArray(settingsCalls[1].inheritKeys) && settingsCalls[1].inheritKeys.includes('useBbBranch'));
+    await waitFor(() => {
+      assert.ok(cycle.getByRole('button', { name: /Git.*Из проекта · Ветка BB/ }));
+      assert.ok(cycle.getByText(/Ветка BB · (отдельная ветка задачи|текущая ветка)/));
+    });
+  } finally {
+    panelSlot.lifecycle.unmount();
+  }
+});

@@ -5904,3 +5904,440 @@ test('round-20 regressions (Handoff): R20-01 turn.failed payload.threadId, R20-0
     await ws.cleanup();
   }
 });
+
+test('useBbBranch hybrid Git override: detached HEAD, aif-chat-worktree, global->project->task inheritance, inheritKeys, and hwaGetCurrentBranch', async () => {
+  const { resolveGitOverride } = await import('../lib/handoff-core/seam/settings-overlay.ts');
+  const ws = await createTempWorkspace();
+  let currentBranch: string | null = 'develop';
+  let providerId: string = 'project-checkout';
+  let gitStatusCalls = 0;
+  let currentBranchCalls = 0;
+  const h = await createSettingsHarness({
+    root: ws.root,
+    onHwaCall: async (method) => {
+      if (method === 'hwaGitStatus') {
+        gitStatusCalls += 1;
+        return { ok: true, value: { isRepo: true, branch: currentBranch, headSha: 'abc123', dirtyFiles: [] } };
+      }
+      if (method === 'hwaGetCurrentBranch') {
+        currentBranchCalls += 1;
+        return { ok: true, value: currentBranch };
+      }
+      return undefined;
+    },
+  });
+  try {
+    h.harness.sdk.stub('environments.get', async ({ environmentId }: { environmentId: string }) => ({
+      id: environmentId,
+      projectId: h.projectId,
+      hostId: 'host_1',
+      path: ws.root,
+      status: 'ready',
+      lifecycle: { phase: 'active' },
+      environmentProviderId: providerId,
+    }) as any);
+
+    // 0. global -> project -> task inheritance of useBbBranch + inheritKeys reset
+    await h.rpc('setHandoffSettings', {
+      scope: 'global',
+      patch: { git: true, useBbBranch: true, baseBranch: 'main', createBranches: true },
+    });
+    const projectBundleInherited = await h.rpc<any>('handoffSettings', {
+      projectId: h.projectId,
+      scope: 'project',
+    });
+    assert.equal(projectBundleInherited.inheritedGit.useBbBranch, true);
+    assert.equal(projectBundleInherited.effective.useBbBranch, true);
+
+    await h.rpc('setHandoffSettings', {
+      projectId: h.projectId,
+      scope: 'project',
+      patch: { useBbBranch: false },
+    });
+    const taskBundleFromProject = await h.rpc<any>('handoffSettings', {
+      threadId: h.threadId,
+      scope: 'task',
+    });
+    assert.equal(taskBundleFromProject.inheritedGit.useBbBranch, false);
+    assert.equal(taskBundleFromProject.effective.useBbBranch, false);
+
+    // Reset project useBbBranch via inheritKeys -> falls back to global (true)
+    const projectAfterReset = await h.rpc<any>('setHandoffSettings', {
+      projectId: h.projectId,
+      scope: 'project',
+      patch: {},
+      inheritKeys: ['useBbBranch'],
+    });
+    assert.equal(projectAfterReset.effective.useBbBranch, true);
+    assert.equal(projectAfterReset.inheritedGit.useBbBranch, true);
+
+    const started = await startTaskInBridge(h);
+    const taskId = started.id;
+    // Clear persisted effective_base_branch to test dynamic resolveGitOverride fallback scenarios below
+    const db = h.bb.storage.database();
+    db.prepare('UPDATE aifh_thread_intake SET effective_base_branch = NULL WHERE task_id = ?').run(taskId);
+
+    // 1. useBbBranch=false -> keeps configured baseBranch ('main') and createBranches (true)
+    await h.rpc('setHandoffSettings', {
+      projectId: h.projectId,
+      scope: 'project',
+      patch: { git: true, useBbBranch: false, baseBranch: 'main', createBranches: true },
+    });
+    const offOverride = await resolveGitOverride({ taskId, projectRoot: ws.root });
+    assert.ok(offOverride);
+    assert.equal(offOverride.base_branch, 'main');
+    assert.equal(offOverride.create_branches, true);
+
+    // 2. useBbBranch=true on regular checkout -> branches from current BB branch ('develop'), keeps create_branches=true
+    await h.rpc('setHandoffSettings', {
+      projectId: h.projectId,
+      scope: 'project',
+      patch: { git: true, useBbBranch: true, baseBranch: 'main', createBranches: true },
+    });
+    const prevCurrentBranchCalls = currentBranchCalls;
+    const prevGitStatusCalls = gitStatusCalls;
+    const checkoutOverride = await resolveGitOverride({ taskId, projectRoot: ws.root });
+    assert.ok(checkoutOverride);
+    assert.equal(checkoutOverride.base_branch, 'develop');
+    assert.equal(checkoutOverride.create_branches, true);
+    assert.ok(currentBranchCalls > prevCurrentBranchCalls, 'resolveGitOverride should use lightweight hwaGetCurrentBranch');
+    assert.equal(gitStatusCalls, prevGitStatusCalls, 'resolveGitOverride should not call hwaGitStatus');
+
+    // 2b. Detached HEAD (null and 'HEAD') -> falls back to configured baseBranch ('main')
+    currentBranch = null;
+    const detachedNullOverride = await resolveGitOverride({ taskId, projectRoot: ws.root });
+    assert.ok(detachedNullOverride);
+    assert.equal(detachedNullOverride.base_branch, 'main');
+    assert.equal(detachedNullOverride.create_branches, true);
+
+    currentBranch = 'HEAD';
+    const detachedHeadOverride = await resolveGitOverride({ taskId, projectRoot: ws.root });
+    assert.ok(detachedHeadOverride);
+    assert.equal(detachedHeadOverride.base_branch, 'main');
+    assert.equal(detachedHeadOverride.create_branches, true);
+
+    // 3. useBbBranch=true on BB git-worktree -> works directly in worktree branch (create_branches=false)
+    providerId = 'git-worktree';
+    currentBranch = 'worktree/feat-from-release';
+    db.prepare('UPDATE aifh_thread_bridge_state SET bb_environment_id = ? WHERE parent_thread_id = ?')
+      .run('env_bb_wt_1', h.threadId);
+    db.prepare('UPDATE aifh_project_bindings SET bb_environment_id = ?').run('env_bb_wt_1');
+    const worktreeOverride = await resolveGitOverride({ taskId, projectRoot: ws.root });
+    assert.ok(worktreeOverride);
+    assert.equal(worktreeOverride.base_branch, 'worktree/feat-from-release');
+    assert.equal(worktreeOverride.create_branches, false);
+
+    // 4. aif-chat-worktree provider is also recognized as BB worktree
+    providerId = 'aif-chat-worktree';
+    currentBranch = 'aif-wt/parallel-task';
+    db.prepare('UPDATE aifh_thread_bridge_state SET bb_environment_id = ? WHERE parent_thread_id = ?')
+      .run('env_aif_wt_1', h.threadId);
+    db.prepare('UPDATE aifh_project_bindings SET bb_environment_id = ?').run('env_aif_wt_1');
+    const aifWtOverride = await resolveGitOverride({ taskId, projectRoot: ws.root });
+    assert.ok(aifWtOverride);
+    assert.equal(aifWtOverride.base_branch, 'aif-wt/parallel-task');
+    assert.equal(aifWtOverride.create_branches, false);
+  } finally {
+    await h.cleanup();
+    await ws.cleanup();
+  }
+});
+
+test('useBbBranch in BB worktree persists task.branchName, honors gitOverride in restorePersistedBranch, and merges into configured baseBranch', async () => {
+  const { restorePersistedBranch } = await import('../lib/handoff-core/seam/host-git.ts');
+  const ws = await createTempWorkspace();
+  let restoreCalls: any[] = [];
+  let countBetweenArgs: any[] = [];
+  let hostMergeInputs: any[] = [];
+  const h = await createSettingsHarness({
+    root: ws.root,
+    onHwaCall: async (method, input) => {
+      if (method === 'hwaGetCurrentBranch') {
+        return { ok: true, value: 'worktree/feat-from-release' };
+      }
+      if (method === 'hwaRestorePersistedBranch') {
+        restoreCalls.push(input);
+        return { ok: true, value: null };
+      }
+      if (method === 'hwaCountCommitsBetween') {
+        countBetweenArgs.push(input);
+        return { ok: true, value: 3 };
+      }
+      return undefined;
+    },
+    onInspectMergeTargets: async () => ({
+      ok: true,
+      rootTop: ws.root,
+      baseWorktreePath: ws.root,
+      sourceSha: 'abc1234',
+      error: null,
+    }),
+    onMergeToBase: async (input) => {
+      hostMergeInputs.push(input);
+      return {
+        ok: true,
+        merged: true,
+        pushed: false,
+        checkedOutBaseBranch: true,
+        sourceBranch: input.sourceBranch,
+        baseBranch: input.baseBranch,
+        mergeCommitSha: 'merge456',
+        pushError: null,
+        error: null,
+      };
+    },
+  });
+  try {
+    h.harness.sdk.stub('environments.get', async ({ environmentId }: { environmentId: string }) => ({
+      id: environmentId,
+      projectId: h.projectId,
+      hostId: 'host_1',
+      path: ws.root,
+      status: 'ready',
+      lifecycle: { phase: 'active' },
+      environmentProviderId: 'git-worktree',
+    }) as any);
+
+    await h.rpc('setHandoffSettings', {
+      projectId: h.projectId,
+      scope: 'project',
+      patch: { git: true, useBbBranch: true, baseBranch: 'main', createBranches: true },
+    });
+
+    const started = await startTaskInBridge(h);
+    const taskId = started.id;
+    const task = findTaskById(taskId);
+    assert.equal(task?.branchName, 'worktree/feat-from-release', 'BB worktree task must persist current branch in task.branchName');
+
+    // restorePersistedBranch must pass gitOverride (enabled: true) so config.yaml git.enabled=false does not fail
+    restoreCalls = [];
+    await restorePersistedBranch({
+      projectRoot: ws.root,
+      taskId,
+      persistedBranchName: 'worktree/feat-from-release',
+    });
+    assert.equal(restoreCalls.length, 1);
+    assert.equal(restoreCalls[0].gitOverride?.enabled, true);
+
+    // When task is done, aheadOfBase and baseBranch target configured baseBranch ('main')
+    const db = h.bb.storage.database();
+    db.prepare('UPDATE tasks SET status = ? WHERE id = ?').run('done', taskId);
+    countBetweenArgs = [];
+    const statusView = await h.rpc<any>('handoffStatus', { threadId: h.threadId });
+    assert.equal(statusView.branchName, 'worktree/feat-from-release');
+    assert.equal(statusView.baseBranch, 'main');
+    assert.equal(statusView.aheadOfBase, 3);
+    assert.equal(countBetweenArgs.length, 1);
+    assert.equal(countBetweenArgs[0].baseSha, 'refs/heads/main');
+    assert.equal(countBetweenArgs[0].headSha, 'refs/heads/worktree/feat-from-release');
+
+    // Updating baseBranch after task start in BB worktree immediately updates target merge branch
+    await h.rpc('setHandoffSettings', {
+      projectId: h.projectId,
+      scope: 'project',
+      patch: { baseBranch: 'release/2.0' },
+    });
+    const updatedStatus = await h.rpc<any>('handoffStatus', { threadId: h.threadId });
+    assert.equal(updatedStatus.baseBranch, 'release/2.0');
+
+    const wtMerge = await h.rpc<any>('mergeToBase', {
+      threadId: h.threadId,
+      sourceBranch: 'worktree/feat-from-release',
+      baseBranch: 'release/2.0',
+      push: false,
+    });
+    assert.equal(wtMerge.ok, true, `Expected BB worktree mergeToBase to succeed, got: ${wtMerge.error}`);
+    assert.equal(hostMergeInputs.length, 1);
+    assert.equal(hostMergeInputs[0].baseBranch, 'release/2.0');
+  } finally {
+    await h.cleanup();
+    await ws.cleanup();
+  }
+});
+
+test('useBbBranch on regular checkout persists actual starting baseBranch for aheadOfBase, handoffStatus, and mergeToBase', async () => {
+  const { resolveGitOverride } = await import('../lib/handoff-core/seam/settings-overlay.ts');
+  const ws = await createTempWorkspace();
+  let currentBranch = 'develop';
+  let countBetweenArgs: any[] = [];
+  let hostMergeInputs: any[] = [];
+  const h = await createSettingsHarness({
+    root: ws.root,
+    onHwaCall: async (method, input) => {
+      if (method === 'hwaGetCurrentBranch') {
+        return { ok: true, value: currentBranch };
+      }
+      if (method === 'hwaCountCommitsBetween') {
+        countBetweenArgs.push(input);
+        return { ok: true, value: 2 };
+      }
+      return undefined;
+    },
+    onInspectMergeTargets: async () => ({
+      ok: true,
+      rootTop: ws.root,
+      baseWorktreePath: ws.root,
+      sourceSha: 'abc1234',
+      error: null,
+    }),
+    onMergeToBase: async (input) => {
+      hostMergeInputs.push(input);
+      return {
+        ok: true,
+        merged: true,
+        pushed: false,
+        checkedOutBaseBranch: true,
+        sourceBranch: input.sourceBranch,
+        baseBranch: input.baseBranch,
+        mergeCommitSha: 'merge123',
+        pushError: null,
+        error: null,
+      };
+    },
+  });
+  try {
+    h.harness.sdk.stub('environments.get', async ({ environmentId }: { environmentId: string }) => ({
+      id: environmentId,
+      projectId: h.projectId,
+      hostId: 'host_1',
+      path: ws.root,
+      status: 'ready',
+      lifecycle: { phase: 'active' },
+      environmentProviderId: 'project-checkout',
+    }) as any);
+
+    await h.rpc('setHandoffSettings', {
+      projectId: h.projectId,
+      scope: 'project',
+      patch: { git: true, useBbBranch: true, baseBranch: 'main', createBranches: true },
+    });
+
+    // Task starts while checkout is on 'develop'
+    const started = await startTaskInBridge(h);
+    const taskId = started.id;
+    const db = h.bb.storage.database();
+
+    // Simulate planner creating feature branch from 'develop' and finishing task
+    currentBranch = 'feature/demo-from-develop';
+    db.prepare('UPDATE tasks SET branch_name = ?, status = ? WHERE id = ?')
+      .run('feature/demo-from-develop', 'done', taskId);
+
+    // Even after checkout moved to feature branch, resolveGitOverride still reports 'develop' as base_branch
+    const override = await resolveGitOverride({ taskId, projectRoot: ws.root });
+    assert.ok(override);
+    assert.equal(override.base_branch, 'develop');
+    assert.equal(override.create_branches, true);
+
+    // handoffStatus reports baseBranch='develop' and counts commits against refs/heads/develop
+    countBetweenArgs = [];
+    const statusView = await h.rpc<any>('handoffStatus', { threadId: h.threadId });
+    assert.equal(statusView.branchName, 'feature/demo-from-develop');
+    assert.equal(statusView.baseBranch, 'develop');
+    assert.equal(statusView.aheadOfBase, 2);
+    assert.equal(countBetweenArgs.length, 1);
+    assert.equal(countBetweenArgs[0].baseSha, 'refs/heads/develop');
+    assert.equal(countBetweenArgs[0].headSha, 'refs/heads/feature/demo-from-develop');
+
+    // mergeToBase rejects stale baseBranch='main' and merges into persisted 'develop'
+    const staleMerge = await h.rpc<any>('mergeToBase', {
+      threadId: h.threadId,
+      sourceBranch: 'feature/demo-from-develop',
+      baseBranch: 'main',
+      push: false,
+    });
+    assert.equal(staleMerge.ok, false);
+    assert.equal(staleMerge.baseBranch, 'develop');
+    assert.equal(hostMergeInputs.length, 0);
+
+    const okMerge = await h.rpc<any>('mergeToBase', {
+      threadId: h.threadId,
+      sourceBranch: 'feature/demo-from-develop',
+      baseBranch: 'develop',
+      push: false,
+    });
+    assert.equal(okMerge.ok, true, `Expected mergeToBase into develop to succeed, got error: ${okMerge.error}`);
+    assert.equal(okMerge.baseBranch, 'develop');
+    assert.equal(hostMergeInputs.length, 1);
+    assert.equal(hostMergeInputs[0].baseBranch, 'develop');
+
+    // Disabling useBbBranch after start reverts handoffStatus.baseBranch back to configured baseBranch ('main')
+    await h.rpc('setHandoffSettings', {
+      projectId: h.projectId,
+      scope: 'project',
+      patch: { useBbBranch: false },
+    });
+    const afterDisable = await h.rpc<any>('handoffStatus', { threadId: h.threadId });
+    assert.equal(afterDisable.baseBranch, 'main');
+  } finally {
+    await h.cleanup();
+    await ws.cleanup();
+  }
+});
+
+test('useBbBranch adopt via handoffLaunchPlan on feature branch does not persist feature branch as effective_base_branch', async () => {
+  const ws = await createTempWorkspace();
+  let countBetweenArgs: any[] = [];
+  const h = await createSettingsHarness({
+    root: ws.root,
+    onHwaCall: async (method, input) => {
+      if (method === 'hwaGetCurrentBranch') {
+        return { ok: true, value: 'feature/existing-plan' };
+      }
+      if (method === 'hwaReadTextFile') {
+        return { ok: true, value: '# Existing plan\n\n- [ ] Step 1\n' };
+      }
+      if (method === 'hwaCountCommitsBetween') {
+        countBetweenArgs.push(input);
+        return { ok: true, value: 2 };
+      }
+      return undefined;
+    },
+  });
+  try {
+    h.harness.sdk.stub('environments.get', async ({ environmentId }: { environmentId: string }) => ({
+      id: environmentId,
+      projectId: h.projectId,
+      hostId: 'host_1',
+      path: ws.root,
+      status: 'ready',
+      lifecycle: { phase: 'active' },
+      environmentProviderId: 'project-checkout',
+    }) as any);
+
+    await h.rpc('setHandoffSettings', {
+      projectId: h.projectId,
+      scope: 'project',
+      patch: { git: true, useBbBranch: true, baseBranch: 'main', createBranches: true },
+    });
+
+    const launched = await h.rpc<any>('handoffLaunchPlan', {
+      threadId: h.threadId,
+      planPath: '.ai-factory/PLAN.md',
+      planTitle: 'Existing plan',
+    });
+    assert.ok(launched?.threadId);
+
+    const db = h.bb.storage.database();
+    const intakeRow = db
+      .prepare('SELECT task_id, effective_base_branch FROM aifh_thread_intake WHERE parent_thread_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(launched.threadId) as { task_id: string | null; effective_base_branch: string | null } | undefined;
+    assert.ok(intakeRow?.task_id);
+    assert.equal(intakeRow.effective_base_branch, null, 'adopt on feature branch must not persist feature branch as effective_base_branch');
+
+    const task = findTaskById(intakeRow.task_id);
+    assert.equal(task?.branchName, 'feature/existing-plan');
+
+    db.prepare('UPDATE tasks SET status = ? WHERE id = ?').run('done', intakeRow.task_id);
+    countBetweenArgs = [];
+    const statusView = await h.rpc<any>('handoffStatus', { threadId: launched.threadId });
+    assert.equal(statusView.branchName, 'feature/existing-plan');
+    assert.equal(statusView.baseBranch, 'main');
+    assert.equal(statusView.aheadOfBase, 2);
+    assert.equal(countBetweenArgs.length, 1);
+    assert.equal(countBetweenArgs[0].baseSha, 'refs/heads/main');
+    assert.equal(countBetweenArgs[0].headSha, 'refs/heads/feature/existing-plan');
+  } finally {
+    await h.cleanup();
+    await ws.cleanup();
+  }
+});

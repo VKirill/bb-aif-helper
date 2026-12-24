@@ -84,6 +84,7 @@ import {
   readTaskRevision,
   recordActivePlanWorker,
   recordHandoffThreadLink,
+  resolveEffectiveBaseBranch,
   runNativeFastFix,
   syncManualReviewAutoReworkTimer,
   upsertPendingDelegationSync,
@@ -2602,7 +2603,7 @@ export default async function plugin(bb: BbPluginApi) {
     'planMode', 'autoMode', 'explore', 'grilling', 'runPlanImprove', 'runPostVerify',
     'skipReview', 'reviewStrategy', 'runSecurityAudit', 'maxReviewIterations',
     'verifyMaxFixAttempts', 'fixEscalateAfter', 'autoReworkDelayMinutes', 'autoReworkMaxRounds',
-    'useSubagents', 'planTests', 'planDocs', 'git', 'baseBranch', 'branchPrefix',
+    'useSubagents', 'planTests', 'planDocs', 'git', 'useBbBranch', 'baseBranch', 'branchPrefix',
     'createBranches', 'commitMode',
   ] as const;
 
@@ -3784,7 +3785,8 @@ export default async function plugin(bb: BbPluginApi) {
     let projectConfigLayer: HandoffProfile | null = null;
     let projectConfigUnavailable = false;
     let inheritedVerify: 'normal' | 'strict' | 'lenient' = 'normal';
-    let inheritedGit: ProjectGit = DEFAULT_PROJECT_GIT;
+    const inheritedUseBbBranch = input.scope === 'project' ? (globalProfile.useBbBranch ?? false) : false;
+    let inheritedGit: ProjectGit = { ...DEFAULT_PROJECT_GIT, useBbBranch: inheritedUseBbBranch };
 
     if (scoped.workspace) {
       const [rawDel, cfgRes] = await Promise.all([
@@ -3797,7 +3799,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (cfgRes?.ok) {
         projectConfigLayer = projectConfigToHandoffLayer(cfgRes.value);
         inheritedVerify = cfgRes.value.workflow.verify_mode;
-        inheritedGit = projectConfigToInheritedGit(cfgRes.value);
+        inheritedGit = projectConfigToInheritedGit(cfgRes.value, inheritedUseBbBranch);
       } else {
         projectConfigUnavailable = true;
       }
@@ -3857,6 +3859,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (input.scope === 'task') {
       inheritedGit = {
         git: projectEffective.git,
+        useBbBranch: projectEffective.useBbBranch,
         baseBranch: projectEffective.baseBranch,
         branchPrefix: projectEffective.branchPrefix,
         createBranches: projectEffective.createBranches,
@@ -4048,6 +4051,35 @@ export default async function plugin(bb: BbPluginApi) {
     return res?.ok && typeof res.value === 'string' && res.value.trim() ? res.value : null;
   }
 
+  async function resolveIsBbWorktree(
+    envId: string | null,
+    threadId: string | null,
+  ): Promise<boolean> {
+    let isBbWorktree = envId ? environmentWorktreeFlags.get(envId) : undefined;
+    if (isBbWorktree === undefined && envId && !envId.startsWith('env:')) {
+      const env = await bb.sdk.environments.get({ environmentId: envId }).catch(() => null);
+      if (env) {
+        isBbWorktree = isWorktreeEnvironment(env);
+        setBounded(environmentWorktreeFlags, envId, isBbWorktree);
+      }
+    }
+    if (isBbWorktree === undefined && threadId) {
+      isBbWorktree = threadWorktreeFlags.get(threadId);
+    }
+    return Boolean(isBbWorktree);
+  }
+
+  async function readLiveGitBranch(
+    rootPath: string | null,
+    hostId: string | null,
+  ): Promise<string | null> {
+    if (!rootPath || !hostId) return null;
+    const branchRes = await host
+      .call('hwaGetCurrentBranch', { projectRoot: rootPath }, { hostId })
+      .catch(() => null);
+    return branchRes?.ok && branchRes.value && branchRes.value !== 'HEAD' ? branchRes.value : null;
+  }
+
   handoffCore = startHandoffCore({
     sqlite: db,
     bb: bb as unknown as Parameters<typeof startHandoffCore>[0]['bb'],
@@ -4138,9 +4170,21 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return allSettled;
     },
-    resolveIntakeSettings: async (threadId) => {
+    resolveIntakeSettings: async (threadId, options) => {
       const bundle = await readHandoffSettingsBundle({ threadId, scope: 'task' }).catch(() => null);
       if (!bundle) return null;
+      let initialBranchName: string | null = null;
+      let effectiveBaseBranch: string | null = null;
+      if (options?.forTaskStart && bundle.effective.git && bundle.effective.useBbBranch && bundle.workspace) {
+        const bridgeView = handoffCore.threadBridge.view(threadId);
+        const isBbWorktree = await resolveIsBbWorktree(bridgeView.environmentId ?? null, threadId);
+        const currentBranch = await readLiveGitBranch(bundle.workspace.path, bundle.workspace.hostId);
+        if (isBbWorktree) {
+          initialBranchName = currentBranch;
+        } else {
+          effectiveBaseBranch = currentBranch ?? bundle.effective.baseBranch;
+        }
+      }
       return {
         explore: bundle.effective.explore,
         grilling: bundle.effective.grilling,
@@ -4153,6 +4197,8 @@ export default async function plugin(bb: BbPluginApi) {
         planTests: bundle.effective.planTests,
         planDocs: bundle.effective.planDocs,
         useSubagents: bundle.effective.useSubagents,
+        ...(initialBranchName ? { initialBranchName } : {}),
+        ...(effectiveBaseBranch ? { effectiveBaseBranch } : {}),
       };
     },
     resolveVerifyMaxFixAttempts: async (taskId) => {
@@ -4235,11 +4281,34 @@ export default async function plugin(bb: BbPluginApi) {
         task: taskProfile,
       });
 
+      let resolvedBaseBranch = effective.baseBranch;
+      let resolvedCreateBranches = effective.createBranches;
+      if (effective.git && effective.useBbBranch && rootPath && hostId) {
+        const envId = taskCtx?.environmentId ?? binding?.bbEnvironmentId ?? null;
+        const isBbWorktree = await resolveIsBbWorktree(envId, parentThreadId);
+        if (isBbWorktree) {
+          resolvedCreateBranches = false;
+          const currentBranch = await readLiveGitBranch(rootPath, hostId);
+          if (currentBranch) resolvedBaseBranch = currentBranch;
+        } else {
+          const intakeBaseRow = taskId && tableExists('aifh_thread_intake')
+            ? (db
+                .prepare(
+                  'SELECT effective_base_branch FROM aifh_thread_intake WHERE task_id = ? AND effective_base_branch IS NOT NULL ORDER BY updated_at DESC LIMIT 1',
+                )
+                .get(taskId) as { effective_base_branch: string } | undefined)
+            : undefined;
+          const persistedBase = intakeBaseRow?.effective_base_branch?.trim() || null;
+          const resolved = persistedBase ?? (await readLiveGitBranch(rootPath, hostId));
+          if (resolved) resolvedBaseBranch = resolved;
+        }
+      }
+
       return {
         enabled: effective.git,
-        base_branch: effective.baseBranch,
+        base_branch: resolvedBaseBranch,
         branch_prefix: effective.branchPrefix,
-        create_branches: effective.createBranches,
+        create_branches: resolvedCreateBranches,
         skip_push_after_commit: effective.commitMode !== 'commit_and_push',
         commitMode: effective.commitMode,
       };
@@ -4426,13 +4495,14 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const taskForPlan = bridgeView.taskId ? findTaskById(bridgeView.taskId) : undefined;
     const livePlanText = await readLivePlanTextForTask(taskForPlan, bridgeView.rootPath, bridgeView.hostId);
+    const effectiveBaseBranch = resolveEffectiveBaseBranch(bundle.effective, bridgeView);
     let aheadOfBase: number | null = null;
     if (
       taskForPlan &&
       (taskForPlan.status === 'done' || taskForPlan.status === 'verified') &&
       taskForPlan.branchName &&
-      bundle.effective.baseBranch &&
-      taskForPlan.branchName !== bundle.effective.baseBranch &&
+      effectiveBaseBranch &&
+      taskForPlan.branchName !== effectiveBaseBranch &&
       bridgeView.hostId
     ) {
       const gitRoot = taskForPlan.worktreePath ?? bridgeView.rootPath;
@@ -4441,7 +4511,7 @@ export default async function plugin(bb: BbPluginApi) {
           'hwaCountCommitsBetween',
           {
             projectRoot: gitRoot,
-            baseSha: `refs/heads/${bundle.effective.baseBranch}`,
+            baseSha: `refs/heads/${effectiveBaseBranch}`,
             headSha: `refs/heads/${taskForPlan.branchName}`,
           },
           { hostId: bridgeView.hostId },
@@ -5434,7 +5504,7 @@ export default async function plugin(bb: BbPluginApi) {
             'handoff_checkout_mismatch',
           );
         }
-        const authoritativeBase = bundle.effective.baseBranch?.trim() ?? '';
+        const authoritativeBase = resolveEffectiveBaseBranch(bundle.effective, bridgeView);
         if (!authoritativeBase) {
           return rejectMerge(
             'Не удалось определить целевую базовую ветку Handoff.',
@@ -5598,7 +5668,8 @@ export default async function plugin(bb: BbPluginApi) {
               'handoff_checkout_changed',
             );
           }
-          const lockedBase = lockedBundle.effective.baseBranch?.trim() ?? '';
+          const lockedBridgeView = handoffCore.threadBridge.view(input.threadId);
+          const lockedBase = resolveEffectiveBaseBranch(lockedBundle.effective, lockedBridgeView);
           if (!lockedBase || lockedBase !== authoritativeBase) {
             await persistHandoffEventHistoryBestEffort();
             return rejectMerge(
@@ -7495,7 +7566,7 @@ export default async function plugin(bb: BbPluginApi) {
         calls,
         effective: bundle.effective,
         projectRoot: bridgeView.rootPath,
-        baseBranch: bundle.effective.baseBranch,
+        baseBranch: resolveEffectiveBaseBranch(bundle.effective, bridgeView),
       });
       const { prompt, validatedPaths } = buildSafeRecoveryFixPrompt({
         fixKind: input.fixKind,
