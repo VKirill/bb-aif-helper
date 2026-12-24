@@ -2517,6 +2517,27 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     }
 
     const nowIso = new Date(nowFn()).toISOString();
+    const candidateBase = latestSettings?.effectiveBaseBranch?.trim() || null;
+    let effectiveBaseBranch: string | null = null;
+    if (candidateBase) {
+      if (candidateBase !== initialBranchName) {
+        effectiveBaseBranch = candidateBase;
+      } else {
+        // Inherit prior effective_base_branch within the same (parent_thread_id, activation)
+        // when adopting a subsequent plan part on the feature branch.
+        const prevIntake = sqlite
+          .prepare(
+            "SELECT effective_base_branch FROM aifh_thread_intake WHERE parent_thread_id = ? AND activation = ? AND effective_base_branch IS NOT NULL AND TRIM(effective_base_branch) <> '' ORDER BY updated_at DESC LIMIT 1",
+          )
+          .get(input.row.parent_thread_id, input.row.activation) as
+          | { effective_base_branch: string }
+          | undefined;
+        const inheritedBase = prevIntake?.effective_base_branch?.trim() || null;
+        if (inheritedBase && inheritedBase !== initialBranchName) {
+          effectiveBaseBranch = inheritedBase;
+        }
+      }
+    }
     upsertThreadIntake(sqlite, {
       id: input.intakeId,
       parentThreadId: input.row.parent_thread_id,
@@ -2528,10 +2549,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       cursorSeq: input.seq,
       briefJson: input.brief ? JSON.stringify(input.brief) : null,
       errorText: null,
-      effectiveBaseBranch:
-        latestSettings?.effectiveBaseBranch && latestSettings.effectiveBaseBranch !== initialBranchName
-          ? latestSettings.effectiveBaseBranch
-          : null,
+      effectiveBaseBranch,
       now: nowIso,
     });
 

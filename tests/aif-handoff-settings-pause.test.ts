@@ -5973,9 +5973,10 @@ test('useBbBranch hybrid Git override: detached HEAD, aif-chat-worktree, global-
 
     const started = await startTaskInBridge(h);
     const taskId = started.id;
-    // Clear persisted effective_base_branch to test dynamic resolveGitOverride fallback scenarios below
+    // Clear persisted effective_base_branch and task.branchName to test pre-branch dynamic resolveGitOverride fallback scenarios below
     const db = h.bb.storage.database();
     db.prepare('UPDATE aifh_thread_intake SET effective_base_branch = NULL WHERE task_id = ?').run(taskId);
+    db.prepare('UPDATE tasks SET branch_name = NULL WHERE id = ?').run(taskId);
 
     // 1. useBbBranch=false -> keeps configured baseBranch ('main') and createBranches (true)
     await h.rpc('setHandoffSettings', {
@@ -6282,6 +6283,7 @@ test('useBbBranch on regular checkout persists actual starting baseBranch for ah
 });
 
 test('useBbBranch adopt via handoffLaunchPlan on feature branch does not persist feature branch as effective_base_branch', async () => {
+  const { resolveGitOverride } = await import('../lib/handoff-core/seam/settings-overlay.ts');
   const ws = await createTempWorkspace();
   let countBetweenArgs: any[] = [];
   const h = await createSettingsHarness({
@@ -6334,6 +6336,11 @@ test('useBbBranch adopt via handoffLaunchPlan on feature branch does not persist
     const task = findTaskById(intakeRow.task_id);
     assert.equal(task?.branchName, 'feature/existing-plan');
 
+    // resolveGitOverride must agree with resolveEffectiveBaseBranch and keep configured baseBranch ('main')
+    const override = await resolveGitOverride({ taskId: intakeRow.task_id, projectRoot: ws.root });
+    assert.ok(override);
+    assert.equal(override.base_branch, 'main');
+
     db.prepare('UPDATE tasks SET status = ? WHERE id = ?').run('done', intakeRow.task_id);
     countBetweenArgs = [];
     const statusView = await h.rpc<any>('handoffStatus', { threadId: launched.threadId });
@@ -6343,6 +6350,119 @@ test('useBbBranch adopt via handoffLaunchPlan on feature branch does not persist
     assert.equal(countBetweenArgs.length, 1);
     assert.equal(countBetweenArgs[0].baseSha, 'refs/heads/main');
     assert.equal(countBetweenArgs[0].headSha, 'refs/heads/feature/existing-plan');
+  } finally {
+    await h.cleanup();
+    await ws.cleanup();
+  }
+});
+
+test('useBbBranch adopt within same (parent_thread_id, activation) inherits prior effective_base_branch', async () => {
+  const { resolveGitOverride } = await import('../lib/handoff-core/seam/settings-overlay.ts');
+  const { createHandoffThreadBridge } = await import('../lib/handoff-core/seam/thread-bridge.ts');
+  const ws = await createTempWorkspace();
+  await fs.writeFile(
+    path.join(ws.root, '.ai-factory', 'plans', 'part-2.md'),
+    '# Plan Part 2\n\n- [ ] Task 2: Continue feature\n',
+  );
+  let currentBranch = 'develop';
+  const h = await createSettingsHarness({
+    root: ws.root,
+    onHwaCall: async (method) => {
+      if (method === 'hwaGetCurrentBranch') {
+        return { ok: true, value: currentBranch };
+      }
+      return undefined;
+    },
+  });
+  try {
+    h.harness.sdk.stub('environments.get', async ({ environmentId }: { environmentId: string }) => ({
+      id: environmentId,
+      projectId: h.projectId,
+      hostId: 'host_1',
+      path: ws.root,
+      status: 'ready',
+      lifecycle: { phase: 'active' },
+      environmentProviderId: 'project-checkout',
+    }) as any);
+
+    await h.rpc('setHandoffSettings', {
+      projectId: h.projectId,
+      scope: 'project',
+      patch: { git: true, useBbBranch: true, baseBranch: 'main', createBranches: true },
+    });
+
+    // Part 1 starts on 'develop' and persists effective_base_branch = 'develop'
+    const part1 = await startTaskInBridge(h);
+    const db = h.bb.storage.database();
+    currentBranch = 'feature/part-1';
+    db.prepare('UPDATE tasks SET branch_name = ?, status = ? WHERE id = ?')
+      .run('feature/part-1', 'done', part1.id);
+
+    const part1Intake = db
+      .prepare('SELECT activation, effective_base_branch FROM aifh_thread_intake WHERE task_id = ?')
+      .get(part1.id) as { activation: string; effective_base_branch: string | null } | undefined;
+    assert.equal(part1Intake?.effective_base_branch, 'develop');
+
+    // Prepare a pending intake in the same (parent_thread_id, activation) so ensureIntake adopts part 2 on feature/part-1
+    const pendingIntakeId = 'intake_part2_pending';
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO aifh_thread_intake (id, parent_thread_id, activation, root_request_id, task_id, route, state, cursor_seq, brief_json, error_text, effective_base_branch, created_at, updated_at)
+       VALUES (?, ?, ?, NULL, NULL, 'adopt', 'pending', 0, NULL, NULL, NULL, ?, ?)`,
+    ).run(pendingIntakeId, h.threadId, part1Intake!.activation, nowIso, nowIso);
+    db.prepare('UPDATE aifh_thread_bridge_state SET active_intake_id = ?, state = ? WHERE parent_thread_id = ?')
+      .run(pendingIntakeId, 'armed', h.threadId);
+    const n = h.nextTurnSeq();
+    const baseSeq = (n - 1) * 10 + 100;
+    h.setParentEvents([
+      {
+        seq: baseSeq + 1,
+        type: 'client/turn/requested',
+        scope: { kind: 'turn', turnId: `turn_part2_${n}` },
+        data: {
+          requestId: `req_part2_${n}`,
+          initiator: 'user',
+          input: [{ type: 'text', text: '/aif-implement .ai-factory/plans/part-2.md', mentions: [] }],
+        },
+      },
+      {
+        seq: baseSeq + 2,
+        type: 'turn/input/accepted',
+        scope: { kind: 'turn', turnId: `turn_part2_${n}` },
+        data: { clientRequestId: `req_part2_${n}` },
+      },
+    ]);
+
+    const bridge = createHandoffThreadBridge({
+      sqlite: db,
+      sdk: h.bb.sdk,
+      resolveIntakeSettings: async () => ({
+        autoMode: false,
+        plannerMode: 'fast',
+        initialBranchName: 'feature/part-1',
+        effectiveBaseBranch: 'feature/part-1',
+      }),
+    });
+    const adoptedView = await bridge.ensureIntake(h.threadId);
+    assert.ok(adoptedView.taskId && adoptedView.taskId !== part1.id, 'part 2 task must be created via adopt');
+    assert.equal(adoptedView.effectiveBaseBranch, 'develop');
+
+    const part2Intake = db
+      .prepare('SELECT activation, route, effective_base_branch FROM aifh_thread_intake WHERE task_id = ?')
+      .get(adoptedView.taskId) as { activation: string; route: string; effective_base_branch: string | null } | undefined;
+    assert.equal(part2Intake?.activation, part1Intake?.activation);
+    assert.equal(part2Intake?.route, 'adopt');
+    assert.equal(part2Intake?.effective_base_branch, 'develop');
+
+    // Both handoffStatus and resolveGitOverride must keep targeting 'develop' (not fall back to 'main')
+    db.prepare('UPDATE tasks SET status = ? WHERE id = ?').run('done', adoptedView.taskId);
+    const statusView = await h.rpc<any>('handoffStatus', { threadId: h.threadId });
+    assert.equal(statusView.branchName, 'feature/part-1');
+    assert.equal(statusView.baseBranch, 'develop');
+
+    const override = await resolveGitOverride({ taskId: adoptedView.taskId, projectRoot: ws.root });
+    assert.ok(override);
+    assert.equal(override.base_branch, 'develop');
   } finally {
     await h.cleanup();
     await ws.cleanup();

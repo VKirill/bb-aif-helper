@@ -4295,15 +4295,16 @@ export default async function plugin(bb: BbPluginApi) {
           const currentBranch = await readLiveGitBranch(rootPath, hostId);
           if (currentBranch) resolvedBaseBranch = currentBranch;
         } else {
-          const intakeBaseRow = taskId && tableExists('aifh_thread_intake')
+          const intakeRow = taskId && tableExists('aifh_thread_intake')
             ? (db
                 .prepare(
-                  'SELECT effective_base_branch FROM aifh_thread_intake WHERE task_id = ? AND effective_base_branch IS NOT NULL ORDER BY updated_at DESC LIMIT 1',
+                  'SELECT effective_base_branch, route FROM aifh_thread_intake WHERE task_id = ? ORDER BY updated_at DESC LIMIT 1',
                 )
-                .get(taskId) as { effective_base_branch: string } | undefined)
+                .get(taskId) as { effective_base_branch: string | null; route: string | null } | undefined)
             : undefined;
-          const persistedBase = intakeBaseRow?.effective_base_branch?.trim() || null;
-          const resolved = persistedBase ?? (await readLiveGitBranch(rootPath, hostId));
+          const persistedBase = intakeRow?.effective_base_branch?.trim() || null;
+          const skipLiveFallback = Boolean(task?.branchName?.trim()) || intakeRow?.route === 'adopt';
+          const resolved = persistedBase ?? (skipLiveFallback ? null : await readLiveGitBranch(rootPath, hostId));
           if (resolved) resolvedBaseBranch = resolved;
         }
       }
