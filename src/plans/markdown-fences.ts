@@ -33,6 +33,8 @@ export interface CommitReceiptStripperResult {
   keptBytes: number;
   strippedBlocks: number;
   exceeded: boolean;
+  unterminatedReceipt: boolean;
+  error: string | null;
 }
 
 /**
@@ -118,15 +120,21 @@ export function createCommitReceiptStripper(maxKeptBytes: number) {
       return true;
     },
     finish(): CommitReceiptStripperResult {
-      if (!exceeded && !inReceipt && tail) {
+      const unterminatedReceipt = !exceeded && (inReceipt || tail.includes(RECEIPT_START));
+      if (!exceeded && !unterminatedReceipt && tail) {
         emit(tail);
       }
       tail = '';
+      const error = unterminatedReceipt
+        ? 'Незакрытый блок aif:commit-receipt в файле плана (отсутствует закрывающий маркер aif:commit-receipt:end).'
+        : null;
       return {
-        text: exceeded ? '' : out.join(''),
+        text: exceeded || unterminatedReceipt ? '' : out.join(''),
         keptBytes,
         strippedBlocks,
         exceeded,
+        unterminatedReceipt,
+        error,
       };
     },
   };

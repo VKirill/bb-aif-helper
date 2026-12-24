@@ -161,6 +161,9 @@ export class Reader {
         throw new Error(`Артефакт не является файлом или больше 1 MiB: ${rel}`);
       }
       const stripped = stripper.finish();
+      if (stripped.unterminatedReceipt) {
+        throw new Error(`Незакрытый блок aif:commit-receipt в файле плана: ${rel}`);
+      }
       if (stripped.exceeded) {
         throw new Error(`Артефакт не является файлом или больше 1 MiB: ${rel}`);
       }

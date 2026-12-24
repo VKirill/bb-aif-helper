@@ -1,15 +1,16 @@
 --- a/packages/agent/src/autoQueueCommit.ts
 +++ b/lib/handoff-core/agent/autoQueueCommit.ts
-@@ -12,6 +12,8 @@ import {
+@@ -12,6 +12,9 @@ import {
  } from "@aif/shared";
  import { executeSubagentQuery } from "./subagentQuery.js";
  import { StageManualBlockError } from "./stageErrorHandler.js";
 +import { notifyTaskBroadcast } from "./notifier.js";
 +import { resolveGitOverride } from "../seam/settings-overlay.js";
++import { verifyCommitPushed } from "../seam/host-git.js";
  
  const log = logger("auto-queue-commit");
  const PROJECT_SCOPE_APPEND =
-@@ -42,6 +44,7 @@ function recordCommitOutcome(
+@@ -42,34 +45,41 @@ function recordCommitOutcome(
        ? `[${completedAt}] [auto-queue-commit] Commit verified: ${outcome.commitSha}`
        : `[${completedAt}] [auto-queue-commit] ${outcome.status}`,
    );
@@ -17,7 +18,23 @@
    log.info(
      { taskId, status: outcome.status, commitSha: outcome.commitSha },
      "Auto-queue commit gate completed",
-@@ -58,18 +61,19 @@ function blockForCommitFailure(taskId: string, reason: string, err?: unknown): n
+   );
+ }
+ 
+-function blockForCommitFailure(taskId: string, reason: string, err?: unknown): never {
++function blockForCommitFailure(
++  taskId: string,
++  reason: string,
++  err?: unknown,
++  options?: { preserveCommitSha?: string | null },
++): never {
+   const failedAt = new Date().toISOString();
+   setTaskFields(taskId, {
+     autoQueueCommitStatus: "failed",
+-    commitSha: null,
++    commitSha: options?.preserveCommitSha ?? null,
+     autoQueueCommitError: reason,
+     autoQueueCommitCompletedAt: null,
      updatedAt: failedAt,
    });
    appendTaskActivityLog(taskId, `[${failedAt}] [auto-queue-commit] Failed: ${reason}`);
@@ -40,7 +57,7 @@
  }
  
  function reconcileCleanTree(input: {
-@@ -91,12 +95,25 @@ function reconcileCleanTree(input: {
+@@ -91,12 +101,25 @@ function reconcileCleanTree(input: {
  export async function ensureAutoQueueTaskCommit(input: {
    taskId: string;
    projectRoot: string;
@@ -66,7 +83,7 @@
      log.debug(
        { taskId: task.id, executionOwner: task.executionOwner },
        "Auto-queue commit skipped for human-owned task",
-@@ -114,39 +131,58 @@ export async function ensureAutoQueueTaskCommit(input: {
+@@ -114,39 +137,58 @@ export async function ensureAutoQueueTaskCommit(input: {
      return { status: task.autoQueueCommitStatus, commitSha: null };
    }
  
@@ -133,7 +150,7 @@
    log.info(
      {
        taskId: task.id,
-@@ -155,11 +191,12 @@ export async function ensureAutoQueueTaskCommit(input: {
+@@ -155,11 +197,16 @@ export async function ensureAutoQueueTaskCommit(input: {
        baseSha,
        currentSha,
        dirty: Boolean(dirtyBefore),
@@ -143,18 +160,36 @@
    );
  
 -  if (!dirtyBefore) {
-+  if (!dirtyBefore && !(shouldPush && currentSha && currentSha !== baseSha)) {
++  const hasCommittedWorkOnCleanTree =
++    !dirtyBefore &&
++    Boolean(currentSha && ((baseSha && currentSha !== baseSha) || task.commitSha === currentSha));
++
++  if (!dirtyBefore && !(shouldPush && hasCommittedWorkOnCleanTree)) {
      return reconcileCleanTree({
        taskId: task.id,
        projectRoot: executionRoot,
-@@ -173,8 +210,16 @@ export async function ensureAutoQueueTaskCommit(input: {
+@@ -168,13 +215,30 @@ export async function ensureAutoQueueTaskCommit(input: {
+     });
+   }
+ 
++  if (hasCommittedWorkOnCleanTree && shouldPush && currentSha) {
++    const prePushCheck = await verifyCommitPushed(executionRoot, currentSha, task.branchName);
++    throwIfAborted();
++    if (prePushCheck.pushed) {
++      recordCommitOutcome(task.id, { status: "committed", commitSha: currentSha });
++      return { status: "committed", commitSha: currentSha };
++    }
++  }
++
+   setTaskFields(task.id, {
+     autoQueueCommitStatus: "running",
      autoQueueCommitError: null,
      updatedAt: new Date().toISOString(),
    });
 +  void notifyTaskBroadcast(task.id, "task:updated", {});
  
 -  const prompt = buildCommitPrompt(false);
-+  const pushOnlyCleanTree = !dirtyBefore && shouldPush && Boolean(currentSha && currentSha !== baseSha);
++  const pushOnlyCleanTree = hasCommittedWorkOnCleanTree && shouldPush;
 +  const prompt = pushOnlyCleanTree
 +    ? [
 +        "All task changes are already committed on the current branch and the working tree is clean.",
@@ -165,7 +200,7 @@
    const workflowSpec = createRuntimeWorkflowSpec({
      workflowKind: "commit",
      prompt,
-@@ -187,6 +232,14 @@ export async function ensureAutoQueueTaskCommit(input: {
+@@ -187,6 +251,14 @@ export async function ensureAutoQueueTaskCommit(input: {
    try {
      const executionBoundaryTask = findTaskById(task.id);
      if (!executionBoundaryTask || executionBoundaryTask.executionOwner !== "ai") {
@@ -180,7 +215,7 @@
        log.warn(
          {
            taskId: task.id,
-@@ -212,11 +265,13 @@ export async function ensureAutoQueueTaskCommit(input: {
+@@ -212,11 +284,13 @@ export async function ensureAutoQueueTaskCommit(input: {
    } catch (err) {
      runtimeError = err;
    }
@@ -195,7 +230,7 @@
        return blockForCommitFailure(
          task.id,
          "Auto-queue commit changed the task branch. Restore the task branch and retry.",
-@@ -224,12 +279,28 @@ export async function ensureAutoQueueTaskCommit(input: {
+@@ -224,12 +298,52 @@ export async function ensureAutoQueueTaskCommit(input: {
        );
      }
    }
@@ -208,23 +243,47 @@
 +  const dirtyAfter = await describeDirtyWorkingTree(executionRoot);
 +  throwIfAborted();
 +  if (pushOnlyCleanTree) {
-+    if (!runtimeError && !dirtyAfter && afterSha && afterSha === currentSha) {
-+      recordCommitOutcome(task.id, { status: "committed", commitSha: afterSha });
-+      return { status: "committed", commitSha: afterSha };
++    const preservedSha = !dirtyAfter && afterSha && afterSha === currentSha ? afterSha : null;
++    if (!runtimeError && preservedSha) {
++      const pushCheck = await verifyCommitPushed(executionRoot, preservedSha, task.branchName);
++      throwIfAborted();
++      if (pushCheck.pushed) {
++        recordCommitOutcome(task.id, { status: "committed", commitSha: preservedSha });
++        return { status: "committed", commitSha: preservedSha };
++      }
++      const unverifiedReason = pushCheck.reason
++        ? `Auto-queue git push could not be verified on remote (${pushCheck.reason}). Local commit ${preservedSha.slice(0, 12)} was preserved for retry.`
++        : `Auto-queue git push could not be verified on remote. Local commit ${preservedSha.slice(0, 12)} was preserved for retry.`;
++      return blockForCommitFailure(task.id, unverifiedReason, undefined, {
++        preserveCommitSha: preservedSha,
++      });
 +    }
 +    const pushReason = runtimeError
 +      ? "Auto-queue git push failed after task commits were created. Inspect agent logs and retry."
 +      : "Auto-queue git push altered the working tree or HEAD unexpectedly. Inspect git status and retry.";
-+    return blockForCommitFailure(task.id, pushReason, runtimeError);
++    return blockForCommitFailure(task.id, pushReason, runtimeError, {
++      preserveCommitSha: preservedSha,
++    });
 +  }
 +  const commitVerified =
 +    Boolean(afterSha) &&
 +    !dirtyAfter &&
-+    ((await isVerifiedSingleCommit(executionRoot, currentSha, afterSha)) ||
-+      (!runtimeError && afterSha === currentSha && Boolean(baseSha && afterSha !== baseSha)));
++    (await isVerifiedSingleCommit(executionRoot, currentSha, afterSha));
  
 -  if (commitVerified) {
 +  if (commitVerified && afterSha) {
++    if (shouldPush) {
++      const pushCheck = await verifyCommitPushed(executionRoot, afterSha, task.branchName);
++      throwIfAborted();
++      if (!pushCheck.pushed) {
++        const pushReason = pushCheck.reason
++          ? `Auto-queue commit ${afterSha.slice(0, 12)} succeeded locally, but git push could not be verified (${pushCheck.reason}). Retry to push without re-committing.`
++          : `Auto-queue commit ${afterSha.slice(0, 12)} succeeded locally, but git push could not be verified. Retry to push without re-committing.`;
++        return blockForCommitFailure(task.id, pushReason, runtimeError, {
++          preserveCommitSha: afterSha,
++        });
++      }
++    }
      recordCommitOutcome(task.id, { status: "committed", commitSha: afterSha });
      return { status: "committed", commitSha: afterSha };
    }
