@@ -1841,6 +1841,134 @@ test("commit_and_push blocks on missing or rejecting remote, preserves local com
   assert.match(spawnedCalls[3]?.promptText ?? "", /already committed/, "retry must stay push-only");
 });
 
+test("commit_and_push verifies same-named remote branch when local branch tracks a differently-named upstream", async (t) => {
+  let repoRoot = "";
+  let taskIdForTurn = "";
+  const bareDir = fs.mkdtempSync(path.join(os.tmpdir(), "aif-handoff-bare-mismatched-upstream-"));
+  t.after(() => fs.rmSync(bareDir, { recursive: true, force: true }));
+  runGit(bareDir, ["init", "--bare"]);
+
+  const { project, spawnedCalls } = setupStageEnv(
+    t,
+    [
+      // 1. Implementer commits locally on `feature/foo` (which tracks `origin/develop`)
+      {
+        type: "ok",
+        text: "Implemented locally on feature/foo",
+        onTurn: () => {
+          fs.mkdirSync(path.join(repoRoot, ".ai-factory"), { recursive: true });
+          fs.writeFileSync(path.join(repoRoot, ".ai-factory", "PLAN.md"), "# Plan\n- [x] Ship gitflow branch\n", "utf8");
+          setTaskFields(taskIdForTurn, { plan: "# Plan\n- [x] Ship gitflow branch" });
+          fs.writeFileSync(path.join(repoRoot, "gitflow.ts"), "export const gitflow = true;\n", "utf8");
+          runGit(repoRoot, ["add", "gitflow.ts"]);
+          runGit(repoRoot, ["commit", "--no-verify", "-m", "feat: gitflow commit"]);
+        },
+      },
+      // 2. Push-only commit turn pushes by branch name without rewriting upstream config
+      {
+        type: "ok",
+        text: "Pushed feature/foo to origin",
+        onTurn: () => {
+          runGit(repoRoot, ["push", "origin", "feature/foo"]);
+        },
+      },
+    ],
+    { gitRepo: true },
+  );
+  repoRoot = project.rootPath;
+  runGit(repoRoot, ["remote", "add", "origin", bareDir]);
+  runGit(repoRoot, ["push", "origin", "HEAD:refs/heads/develop"]);
+  runGit(repoRoot, ["fetch", "origin"]);
+  runGit(repoRoot, ["checkout", "-b", "feature/foo", "--track", "origin/develop"]);
+  assert.equal(runGit(repoRoot, ["config", "--get", "branch.feature/foo.merge"]), "refs/heads/develop");
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+  setHandoffRuntimeSettingsResolver({
+    resolveGitOverride: () => ({
+      enabled: true,
+      base_branch: "develop",
+      branch_prefix: "feature/",
+      create_branches: false,
+      skip_push_after_commit: false,
+      commitMode: "commit_and_push",
+    }),
+  });
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Mismatched Upstream Branch Push",
+    description: "Verify push when branch tracks differently-named upstream",
+    autoMode: true,
+    skipReview: true,
+    useSubagents: false,
+    runPostVerify: false,
+  });
+  assert.ok(task);
+  taskIdForTurn = task.id;
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "implementing", {
+    plannerMode: "fast",
+    branchName: "feature/foo",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Plan\n- [ ] Ship gitflow branch",
+  });
+
+  await pollAndProcess();
+  const current = findTaskById(task.id)!;
+  const localHead = runGit(repoRoot, ["rev-parse", "HEAD"]);
+  assert.equal(spawnedCalls.length, 2);
+  assert.equal(current.status, "done", "pushing to refs/heads/feature/foo must pass verification even when tracking origin/develop");
+  assert.equal(current.autoQueueCommitStatus, "committed");
+  assert.equal(current.commitSha, localHead);
+  assert.equal(runGit(bareDir, ["rev-parse", "refs/heads/feature/foo"]), localHead);
+  // Upstream config remained unchanged (`origin/develop`), still at older base commit
+  assert.equal(runGit(repoRoot, ["config", "--get", "branch.feature/foo.merge"]), "refs/heads/develop");
+  assert.notEqual(runGit(bareDir, ["rev-parse", "refs/heads/develop"]), localHead);
+
+  // Verify direct host handler also accepts upstream-configured ref as fallback when pushed there directly
+  const verifySameName = await hwaHandlers.hwaVerifyCommitPushed(
+    { projectRoot: repoRoot, expectedSha: localHead, branchName: "feature/foo" },
+    {} as never,
+  );
+  assert.equal(verifySameName.ok, true);
+  if (verifySameName.ok) {
+    assert.equal(verifySameName.value.pushed, true);
+    assert.equal(verifySameName.value.remoteBranch, "refs/heads/feature/foo");
+  }
+
+  runGit(repoRoot, ["push", "origin", ":refs/heads/feature/foo"]);
+  const verifyMissing = await hwaHandlers.hwaVerifyCommitPushed(
+    { projectRoot: repoRoot, expectedSha: localHead, branchName: "feature/foo" },
+    {} as never,
+  );
+  assert.equal(verifyMissing.ok, true);
+  if (verifyMissing.ok) {
+    assert.equal(verifyMissing.value.pushed, false);
+    assert.match(verifyMissing.value.reason ?? "", /refs\/heads\/feature\/foo/);
+  }
+
+  runGit(repoRoot, ["push", "origin", "HEAD:refs/heads/develop"]);
+  const verifyUpstreamFallback = await hwaHandlers.hwaVerifyCommitPushed(
+    { projectRoot: repoRoot, expectedSha: localHead, branchName: "feature/foo" },
+    {} as never,
+  );
+  assert.equal(verifyUpstreamFallback.ok, true);
+  if (verifyUpstreamFallback.ok) {
+    assert.equal(verifyUpstreamFallback.value.pushed, true);
+    assert.equal(verifyUpstreamFallback.value.remoteBranch, "refs/heads/develop");
+  }
+});
+
 test("commitMode=commit rejects dirty-tree commit turn that discards edits without moving HEAD, while still reconciling initially clean commits", async (t) => {
   let repoRoot = "";
   let taskIdForTurn = "";

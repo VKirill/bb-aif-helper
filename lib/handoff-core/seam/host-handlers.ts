@@ -275,16 +275,20 @@ function verifyCommitPushedOnHost(
     };
   }
 
-  let remoteRef = `refs/heads/${localBranch}`;
+  const sameNameRef = `refs/heads/${localBranch}`;
+  const candidateRefs: string[] = [sameNameRef];
   if (!pushRemote && branchRemote && branchMerge) {
-    remoteRef = branchMerge.startsWith("refs/heads/")
+    const upstreamRef = branchMerge.startsWith("refs/heads/")
       ? branchMerge
       : `refs/heads/${branchMerge.replace(/^refs\/remotes\/[^/]+\//, "")}`;
+    if (upstreamRef && upstreamRef !== sameNameRef) {
+      candidateRefs.push(upstreamRef);
+    }
   }
 
   let lsRemoteOut = "";
   try {
-    lsRemoteOut = execFileSync("git", ["ls-remote", "--heads", "--", remote, remoteRef], {
+    lsRemoteOut = execFileSync("git", ["ls-remote", "--heads", "--", remote, ...candidateRefs], {
       cwd: projectRoot,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -295,72 +299,75 @@ function verifyCommitPushedOnHost(
     return {
       pushed: false,
       remote,
-      remoteBranch: remoteRef,
+      remoteBranch: sameNameRef,
       remoteSha: null,
-      reason: `Failed to query remote "${remote}" for "${remoteRef}": ${detail.slice(0, 200)}`,
+      reason: `Failed to query remote "${remote}" for "${sameNameRef}": ${detail.slice(0, 200)}`,
     };
   }
 
-  let remoteSha: string | null = null;
+  const remoteShasByRef = new Map<string, string>();
   for (const line of lsRemoteOut.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     const [sha, ref] = trimmed.split(/\s+/);
-    if (sha && ref === remoteRef) {
-      remoteSha = sha;
-      break;
+    if (sha && ref && candidateRefs.includes(ref) && !remoteShasByRef.has(ref)) {
+      remoteShasByRef.set(ref, sha);
     }
   }
-  if (!remoteSha) {
+
+  for (const candidateRef of candidateRefs) {
+    const remoteSha = remoteShasByRef.get(candidateRef);
+    if (!remoteSha) continue;
+    if (remoteSha === expectedSha) {
+      return {
+        pushed: true,
+        remote,
+        remoteBranch: candidateRef,
+        remoteSha,
+        reason: null,
+      };
+    }
+    if (!/^[0-9a-f]{40,64}$/i.test(remoteSha)) continue;
+    try {
+      execFileSync("git", ["merge-base", "--is-ancestor", expectedSha, remoteSha], {
+        cwd: projectRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: GIT_STATUS_TIMEOUT_MS,
+      });
+      return {
+        pushed: true,
+        remote,
+        remoteBranch: candidateRef,
+        remoteSha,
+        reason: null,
+      };
+    } catch {
+      // Check any remaining candidate refs before failing.
+    }
+  }
+
+  const primarySha = remoteShasByRef.get(sameNameRef) ?? null;
+  if (primarySha) {
     return {
       pushed: false,
       remote,
-      remoteBranch: remoteRef,
-      remoteSha: null,
-      reason: `Remote branch "${remoteRef}" was not found on remote "${remote}".`,
+      remoteBranch: sameNameRef,
+      remoteSha: primarySha,
+      reason: `Remote "${remote}" ${sameNameRef} is at ${primarySha.slice(0, 12)}, expected ${expectedSha.slice(0, 12)}.`,
     };
   }
-  if (remoteSha === expectedSha) {
-    return {
-      pushed: true,
-      remote,
-      remoteBranch: remoteRef,
-      remoteSha,
-      reason: null,
-    };
-  }
-  if (!/^[0-9a-f]{40,64}$/i.test(remoteSha)) {
-    return {
-      pushed: false,
-      remote,
-      remoteBranch: remoteRef,
-      remoteSha,
-      reason: `Unexpected remote commit SHA "${remoteSha.slice(0, 20)}" on "${remote}".`,
-    };
-  }
-  try {
-    execFileSync("git", ["merge-base", "--is-ancestor", expectedSha, remoteSha], {
-      cwd: projectRoot,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: GIT_STATUS_TIMEOUT_MS,
-    });
-    return {
-      pushed: true,
-      remote,
-      remoteBranch: remoteRef,
-      remoteSha,
-      reason: null,
-    };
-  } catch {
-    return {
-      pushed: false,
-      remote,
-      remoteBranch: remoteRef,
-      remoteSha,
-      reason: `Remote "${remote}" ${remoteRef} is at ${remoteSha.slice(0, 12)}, expected ${expectedSha.slice(0, 12)}.`,
-    };
-  }
+  const checkedRef = candidateRefs[1] ?? sameNameRef;
+  const fallbackSha = remoteShasByRef.get(checkedRef) ?? null;
+  return {
+    pushed: false,
+    remote,
+    remoteBranch: sameNameRef,
+    remoteSha: fallbackSha,
+    reason: fallbackSha
+      ? `Remote branch "${sameNameRef}" was not found on remote "${remote}" (upstream "${checkedRef}" is at ${fallbackSha.slice(0, 12)}, expected ${expectedSha.slice(0, 12)}).`
+      : `Remote branch "${sameNameRef}" was not found on remote "${remote}".`,
+  };
 }
 
 function isStrictlyInsideRoot(realRoot: string, realTarget: string): boolean {
