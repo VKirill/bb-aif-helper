@@ -19,6 +19,7 @@ import {
   updateTaskStatus,
 } from "../lib/handoff-core/data/index.ts";
 import { pollAndProcess } from "../lib/handoff-core/agent/coordinator.ts";
+import { ensureAutoQueueTaskCommit } from "../lib/handoff-core/agent/autoQueueCommit.ts";
 import { computePermittedActionsForTask } from "../src/handoff/handoff-server-bridge.ts";
 import { handleAutoReviewGate } from "../lib/handoff-core/agent/autoReviewHandler.ts";
 import {
@@ -1581,6 +1582,10 @@ test("coordinator rework_requested with auto-queue commit gate disabled keeps au
 test("coordinator runs auto-commit and git push before done when UI commitMode is commit_and_push even with auto-queue disabled", async (t) => {
   let repoRoot = "";
   let taskIdForTurn = "";
+  const bareDir = fs.mkdtempSync(path.join(os.tmpdir(), "aif-handoff-bare-push-"));
+  t.after(() => fs.rmSync(bareDir, { recursive: true, force: true }));
+  runGit(bareDir, ["init", "--bare"]);
+
   const { project, spawnedCalls } = setupStageEnv(
     t,
     [
@@ -1611,15 +1616,20 @@ test("coordinator runs auto-commit and git push before done when UI commitMode i
           "- none",
         ].join("\n"),
       },
-      // 3. Auto-commit gate runs push-only prompt because coder already committed locally and commitMode === commit_and_push
+      // 3. Auto-commit gate runs push-only prompt and pushes the branch to the local bare origin
       {
         type: "ok",
         text: "Pushed branch to origin",
+        onTurn: () => {
+          const branch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+          runGit(repoRoot, ["push", "-u", "origin", branch]);
+        },
       },
     ],
     { gitRepo: true },
   );
   repoRoot = project.rootPath;
+  runGit(repoRoot, ["remote", "add", "origin", bareDir]);
 
   t.after(() => {
     setHandoffRuntimeSettingsResolver(null);
@@ -1641,6 +1651,7 @@ test("coordinator runs auto-commit and git push before done when UI commitMode i
     title: "UI Auto Commit And Push",
     description: "Auto commit and push before done",
     autoMode: true,
+    skipReview: false,
     useSubagents: false,
     runPostVerify: false,
   });
@@ -1668,11 +1679,276 @@ test("coordinator runs auto-commit and git push before done when UI commitMode i
     current = findTaskById(task.id)!;
   }
 
+  assert.equal(spawnedCalls.length, 3, "all 3 turns (implementer, reviewer, push-only commit) must execute");
+  assert.match(spawnedCalls[1]?.promptText ?? "", /review/i, "second turn must be the reviewer stage");
   assert.equal(current.status, "done");
   assert.equal(current.autoQueueCommitStatus, "committed");
-  assert.ok(current.commitSha && current.commitSha.length >= 7);
+  const localHead = runGit(repoRoot, ["rev-parse", "HEAD"]);
+  const branch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const remoteHead = runGit(bareDir, ["rev-parse", `refs/heads/${branch}`]);
+  assert.equal(current.commitSha, localHead);
+  assert.equal(remoteHead, localHead, "bare origin must contain the verified pushed commit");
   const lastSpawnPrompt = spawnedCalls[spawnedCalls.length - 1]?.promptText ?? "";
   assert.match(lastSpawnPrompt, /git push/, "commit_and_push must run git push even when coder already committed locally");
+});
+
+test("commit_and_push blocks on missing or rejecting remote, preserves local commit for push-only retry, and succeeds once bare remote accepts push", async (t) => {
+  let repoRoot = "";
+  let taskIdForTurn = "";
+  const rejectingBare = fs.mkdtempSync(path.join(os.tmpdir(), "aif-handoff-bare-reject-"));
+  const acceptingBare = fs.mkdtempSync(path.join(os.tmpdir(), "aif-handoff-bare-accept-"));
+  const divergedClone = fs.mkdtempSync(path.join(os.tmpdir(), "aif-handoff-diverged-"));
+  t.after(() => {
+    fs.rmSync(rejectingBare, { recursive: true, force: true });
+    fs.rmSync(acceptingBare, { recursive: true, force: true });
+    fs.rmSync(divergedClone, { recursive: true, force: true });
+  });
+  runGit(rejectingBare, ["init", "--bare"]);
+  runGit(acceptingBare, ["init", "--bare"]);
+
+  const { project, spawnedCalls } = setupStageEnv(
+    t,
+    [
+      // 1. Implementer commits locally on a repo with NO configured remote
+      {
+        type: "ok",
+        text: "Implemented locally",
+        onTurn: () => {
+          fs.mkdirSync(path.join(repoRoot, ".ai-factory"), { recursive: true });
+          fs.writeFileSync(path.join(repoRoot, ".ai-factory", "PLAN.md"), "# Plan\n- [x] Ship feature\n", "utf8");
+          setTaskFields(taskIdForTurn, { plan: "# Plan\n- [x] Ship feature" });
+          fs.writeFileSync(path.join(repoRoot, "ship.ts"), "export const shipped = 1;\n", "utf8");
+          runGit(repoRoot, ["add", "ship.ts"]);
+          runGit(repoRoot, ["commit", "--no-verify", "-m", "feat: ship"]);
+        },
+      },
+      // 2. Push-only attempt 1: agent completes turn reporting missing push destination
+      {
+        type: "ok",
+        text: "git push failed. No configured push destination.",
+      },
+      // 3. Push-only retry 2: remote rejects non-fast-forward push (agent finishes turn without updating remote)
+      {
+        type: "ok",
+        text: "git push rejected (non-fast-forward)",
+        onTurn: () => {
+          const branch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+          let rejected = false;
+          try {
+            runGit(repoRoot, ["push", "origin", branch]);
+          } catch {
+            rejected = true;
+          }
+          assert.equal(rejected, true, "diverged bare remote must reject non-fast-forward push");
+        },
+      },
+      // 4. Push-only retry 3: accepting bare remote succeeds without creating any new commit
+      {
+        type: "ok",
+        text: "Pushed branch to origin",
+        onTurn: () => {
+          const branch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+          runGit(repoRoot, ["push", "-u", "origin", branch]);
+        },
+      },
+    ],
+    { gitRepo: true },
+  );
+  repoRoot = project.rootPath;
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+  setHandoffRuntimeSettingsResolver({
+    resolveGitOverride: () => ({
+      enabled: true,
+      base_branch: "main",
+      branch_prefix: "feature/",
+      create_branches: false,
+      skip_push_after_commit: false,
+      commitMode: "commit_and_push",
+    }),
+  });
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Verify Push Before Done",
+    description: "Push verification and push-only retry",
+    autoMode: true,
+    skipReview: true,
+    useSubagents: false,
+    runPostVerify: false,
+  });
+  assert.ok(task);
+  taskIdForTurn = task.id;
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Plan\n- [ ] Ship feature",
+  });
+
+  // Attempt 1: missing remote -> must block, never reach done, and preserve local commitSha
+  await pollAndProcess();
+  const localHead = runGit(repoRoot, ["rev-parse", "HEAD"]);
+  const branch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const afterMissingRemote = findTaskById(task.id)!;
+  assert.equal(afterMissingRemote.status, "blocked_external");
+  assert.equal(afterMissingRemote.autoQueueCommitStatus, "failed");
+  assert.equal(afterMissingRemote.commitSha, localHead, "local commitSha must be preserved for push-only retry");
+  assert.match(afterMissingRemote.autoQueueCommitError ?? "", /No configured git push remote/i);
+
+  // Prepare rejecting bare remote with an unrelated commit on the same branch name
+  runGit(divergedClone, ["init"]);
+  runGit(divergedClone, ["config", "user.email", "test@example.com"]);
+  runGit(divergedClone, ["config", "user.name", "Test"]);
+  runGit(divergedClone, ["checkout", "-B", branch]);
+  fs.writeFileSync(path.join(divergedClone, "remote-only.txt"), "conflict\n", "utf8");
+  runGit(divergedClone, ["add", "remote-only.txt"]);
+  runGit(divergedClone, ["commit", "--no-verify", "-m", "remote diverged commit"]);
+  runGit(divergedClone, ["remote", "add", "origin", rejectingBare]);
+  runGit(divergedClone, ["push", "origin", branch]);
+  runGit(repoRoot, ["remote", "add", "origin", rejectingBare]);
+
+  // Attempt 2: push-only retry against rejecting remote -> still blocked, local commitSha preserved
+  await assert.rejects(
+    () => ensureAutoQueueTaskCommit({ taskId: task.id, projectRoot: repoRoot }),
+    StageManualBlockError,
+  );
+  const afterRejectedRemote = findTaskById(task.id)!;
+  assert.equal(afterRejectedRemote.autoQueueCommitStatus, "failed");
+  assert.equal(afterRejectedRemote.commitSha, localHead);
+  assert.equal(runGit(repoRoot, ["rev-parse", "HEAD"]), localHead, "push-only retry must not create another commit");
+  assert.match(spawnedCalls[2]?.promptText ?? "", /already committed/, "retry must use push-only prompt");
+
+  // Attempt 3: switch origin to clean bare remote -> push-only retry succeeds and verifies remote SHA
+  runGit(repoRoot, ["remote", "set-url", "origin", acceptingBare]);
+  const outcome = await ensureAutoQueueTaskCommit({ taskId: task.id, projectRoot: repoRoot });
+  assert.deepEqual(outcome, { status: "committed", commitSha: localHead });
+  const afterAccepted = findTaskById(task.id)!;
+  assert.equal(afterAccepted.autoQueueCommitStatus, "committed");
+  assert.equal(afterAccepted.commitSha, localHead);
+  assert.equal(runGit(acceptingBare, ["rev-parse", `refs/heads/${branch}`]), localHead);
+  assert.equal(runGit(repoRoot, ["rev-parse", "HEAD"]), localHead);
+  assert.match(spawnedCalls[3]?.promptText ?? "", /already committed/, "retry must stay push-only");
+});
+
+test("commitMode=commit rejects dirty-tree commit turn that discards edits without moving HEAD, while still reconciling initially clean commits", async (t) => {
+  let repoRoot = "";
+  let taskIdForTurn = "";
+  const { project } = setupStageEnv(
+    t,
+    [
+      // 1. Implementer makes commit #1, then writes a second tracked edit leaving a dirty tree
+      {
+        type: "ok",
+        text: "Committed first edit and wrote second edit",
+        onTurn: () => {
+          fs.mkdirSync(path.join(repoRoot, ".ai-factory"), { recursive: true });
+          fs.writeFileSync(path.join(repoRoot, ".ai-factory", "PLAN.md"), "# Plan\n- [x] Edit file\n", "utf8");
+          setTaskFields(taskIdForTurn, { plan: "# Plan\n- [x] Edit file" });
+          fs.writeFileSync(path.join(repoRoot, "tracked.ts"), "export const v = 1;\n", "utf8");
+          runGit(repoRoot, ["add", "tracked.ts"]);
+          runGit(repoRoot, ["commit", "--no-verify", "-m", "feat: first edit"]);
+          fs.writeFileSync(path.join(repoRoot, "tracked.ts"), "export const v = 2;\n", "utf8");
+        },
+      },
+      // 2. Commit turn discards the pending edit instead of committing it (tree becomes clean, HEAD unchanged!)
+      {
+        type: "ok",
+        text: "Restored tracked.ts without committing",
+        onTurn: () => {
+          runGit(repoRoot, ["checkout", "--", "tracked.ts"]);
+        },
+      },
+    ],
+    { gitRepo: true },
+  );
+  repoRoot = project.rootPath;
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+  setHandoffRuntimeSettingsResolver({
+    resolveGitOverride: () => ({
+      enabled: true,
+      base_branch: "main",
+      branch_prefix: "feature/",
+      create_branches: false,
+      skip_push_after_commit: true,
+      commitMode: "commit",
+    }),
+  });
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Reject Discarded Dirty Edits",
+    description: "Ensure earlier commit cannot mask discarded edits",
+    autoMode: true,
+    skipReview: true,
+    useSubagents: false,
+    runPostVerify: false,
+  });
+  assert.ok(task);
+  taskIdForTurn = task.id;
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Plan\n- [ ] Edit file",
+  });
+
+  await pollAndProcess();
+  const blocked = findTaskById(task.id)!;
+  assert.equal(blocked.status, "blocked_external", "discarding pending diff without advancing HEAD must stop the queue");
+  assert.equal(blocked.autoQueueCommitStatus, "failed");
+  assert.equal(blocked.commitSha, null);
+  assert.match(blocked.autoQueueCommitError ?? "", /did not create exactly one commit/i);
+
+  // Initially clean path still reconciles an already-created commit ahead of baseSha
+  const cleanTask = await createTask({
+    projectId: project.id,
+    title: "Reconcile Initially Clean Commit",
+    description: "Clean tree ahead of baseSha reconciles to committed",
+    autoMode: true,
+    skipReview: true,
+    useSubagents: false,
+    runPostVerify: false,
+  });
+  assert.ok(cleanTask);
+  handoffTaskExecution({
+    taskId: cleanTask.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: cleanTask.ownershipRevision,
+    expectedExecutionOwner: cleanTask.executionOwner,
+    expectedStatus: cleanTask.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  const baseBeforeCleanCommit = runGit(repoRoot, ["rev-parse", "HEAD~1"]);
+  const currentCleanHead = runGit(repoRoot, ["rev-parse", "HEAD"]);
+  setTaskFields(cleanTask.id, {
+    autoQueueCommitStatus: "pending",
+    autoQueueCommitBaseSha: baseBeforeCleanCommit,
+  });
+  const cleanOutcome = await ensureAutoQueueTaskCommit({ taskId: cleanTask.id, projectRoot: repoRoot });
+  assert.deepEqual(cleanOutcome, { status: "committed", commitSha: currentCleanHead });
 });
 
 test("overlapping poll cycles run independent sections/projects concurrently without waiting on each other", async (t) => {

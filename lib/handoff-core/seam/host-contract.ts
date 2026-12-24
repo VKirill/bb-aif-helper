@@ -150,6 +150,15 @@ export const hwaGitStatusSchema = z.object({
 });
 export type HwaGitStatus = z.infer<typeof hwaGitStatusSchema>;
 
+export const hwaVerifyCommitPushedResultSchema = z.object({
+  pushed: z.boolean(),
+  remote: z.string().nullable(),
+  remoteBranch: z.string().nullable(),
+  remoteSha: z.string().nullable(),
+  reason: z.string().nullable(),
+});
+export type HwaVerifyCommitPushedResult = z.infer<typeof hwaVerifyCommitPushedResultSchema>;
+
 export const hwaHostContract = defineRpcContract({
   hwaIsGitRepo: {
     input: projectRootInputSchema,
@@ -359,6 +368,17 @@ export const hwaHostContract = defineRpcContract({
       })
       .strict(),
     output: hwaResultSchema(z.array(z.string())),
+    experimental_retryable: true,
+  },
+  hwaVerifyCommitPushed: {
+    input: z
+      .object({
+        projectRoot: pathSchema,
+        expectedSha: z.string().min(7).max(64),
+        branchName: z.string().nullable().optional(),
+      })
+      .strict(),
+    output: hwaResultSchema(hwaVerifyCommitPushedResultSchema),
     experimental_retryable: true,
   },
 });

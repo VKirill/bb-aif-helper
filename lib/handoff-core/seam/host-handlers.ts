@@ -45,6 +45,7 @@ import type {
   HwaHostContract,
   HwaMethodName,
   HwaResult,
+  HwaVerifyCommitPushedResult,
 } from "./host-contract.js";
 
 const GIT_STATUS_TIMEOUT_MS = 30_000;
@@ -75,6 +76,9 @@ function readMarkdownPlanWithoutReceiptsSync(realTarget: string, rawSize: number
     throw new Error(`File exceeds 2 MiB limit (${rawSize} bytes).`);
   }
   const res = stripper.finish();
+  if (res.unterminatedReceipt) {
+    throw new Error("Malformed plan: unterminated aif:commit-receipt block.");
+  }
   if (res.exceeded) {
     throw new Error(`File exceeds 2 MiB limit (${rawSize} bytes).`);
   }
@@ -184,6 +188,178 @@ function safeGetCurrentBranch(projectRoot: string): string | null {
     return getCurrentBranch(projectRoot);
   } catch {
     return null;
+  }
+}
+
+function readGitConfigValue(projectRoot: string, key: string): string | null {
+  try {
+    const out = execFileSync("git", ["config", "--get", key], {
+      cwd: projectRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: GIT_STATUS_TIMEOUT_MS,
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+function verifyCommitPushedOnHost(
+  projectRoot: string,
+  expectedSha: string,
+  branchName?: string | null,
+): HwaVerifyCommitPushedResult {
+  assertAbsoluteProjectRoot(projectRoot);
+  if (!/^[0-9a-f]{7,64}$/i.test(expectedSha)) {
+    return {
+      pushed: false,
+      remote: null,
+      remoteBranch: null,
+      remoteSha: null,
+      reason: "Invalid commit SHA for push verification.",
+    };
+  }
+  if (!isGitRepo(projectRoot)) {
+    return {
+      pushed: false,
+      remote: null,
+      remoteBranch: null,
+      remoteSha: null,
+      reason: "Target directory is not a git repository.",
+    };
+  }
+  const localBranch = (branchName?.trim() || safeGetCurrentBranch(projectRoot) || "").trim();
+  if (!localBranch) {
+    return {
+      pushed: false,
+      remote: null,
+      remoteBranch: null,
+      remoteSha: null,
+      reason: "Detached HEAD: cannot determine target remote branch for push verification.",
+    };
+  }
+
+  const pushRemote =
+    readGitConfigValue(projectRoot, `branch.${localBranch}.pushRemote`) ||
+    readGitConfigValue(projectRoot, "remote.pushDefault");
+  const branchRemote = readGitConfigValue(projectRoot, `branch.${localBranch}.remote`);
+  const branchMerge = readGitConfigValue(projectRoot, `branch.${localBranch}.merge`);
+
+  let remote = pushRemote || branchRemote;
+  if (!remote) {
+    try {
+      const remotes = execFileSync("git", ["remote"], {
+        cwd: projectRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: GIT_STATUS_TIMEOUT_MS,
+      })
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (remotes.includes("origin")) {
+        remote = "origin";
+      }
+    } catch {
+      remote = null;
+    }
+  }
+  if (!remote) {
+    return {
+      pushed: false,
+      remote: null,
+      remoteBranch: null,
+      remoteSha: null,
+      reason: `No configured git push remote for branch "${localBranch}".`,
+    };
+  }
+
+  let remoteRef = `refs/heads/${localBranch}`;
+  if (!pushRemote && branchRemote && branchMerge) {
+    remoteRef = branchMerge.startsWith("refs/heads/")
+      ? branchMerge
+      : `refs/heads/${branchMerge.replace(/^refs\/remotes\/[^/]+\//, "")}`;
+  }
+
+  let lsRemoteOut = "";
+  try {
+    lsRemoteOut = execFileSync("git", ["ls-remote", "--heads", "--", remote, remoteRef], {
+      cwd: projectRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: GIT_STATUS_TIMEOUT_MS,
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      pushed: false,
+      remote,
+      remoteBranch: remoteRef,
+      remoteSha: null,
+      reason: `Failed to query remote "${remote}" for "${remoteRef}": ${detail.slice(0, 200)}`,
+    };
+  }
+
+  let remoteSha: string | null = null;
+  for (const line of lsRemoteOut.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const [sha, ref] = trimmed.split(/\s+/);
+    if (sha && ref === remoteRef) {
+      remoteSha = sha;
+      break;
+    }
+  }
+  if (!remoteSha) {
+    return {
+      pushed: false,
+      remote,
+      remoteBranch: remoteRef,
+      remoteSha: null,
+      reason: `Remote branch "${remoteRef}" was not found on remote "${remote}".`,
+    };
+  }
+  if (remoteSha === expectedSha) {
+    return {
+      pushed: true,
+      remote,
+      remoteBranch: remoteRef,
+      remoteSha,
+      reason: null,
+    };
+  }
+  if (!/^[0-9a-f]{40,64}$/i.test(remoteSha)) {
+    return {
+      pushed: false,
+      remote,
+      remoteBranch: remoteRef,
+      remoteSha,
+      reason: `Unexpected remote commit SHA "${remoteSha.slice(0, 20)}" on "${remote}".`,
+    };
+  }
+  try {
+    execFileSync("git", ["merge-base", "--is-ancestor", expectedSha, remoteSha], {
+      cwd: projectRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: GIT_STATUS_TIMEOUT_MS,
+    });
+    return {
+      pushed: true,
+      remote,
+      remoteBranch: remoteRef,
+      remoteSha,
+      reason: null,
+    };
+  } catch {
+    return {
+      pushed: false,
+      remote,
+      remoteBranch: remoteRef,
+      remoteSha,
+      reason: `Remote "${remote}" ${remoteRef} is at ${remoteSha.slice(0, 12)}, expected ${expectedSha.slice(0, 12)}.`,
+    };
   }
 }
 
@@ -585,4 +761,9 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
       );
       return stdout.split("\0").filter(Boolean);
     }),
+
+  hwaVerifyCommitPushed: (input) =>
+    runGuarded("hwaVerifyCommitPushed", () =>
+      verifyCommitPushedOnHost(input.projectRoot, input.expectedSha, input.branchName),
+    ),
 };

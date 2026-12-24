@@ -611,10 +611,30 @@ test('createCommitReceiptStripper strips chunk-split receipt blocks and caps non
   }
   const res = stripper.finish();
   assert.equal(res.exceeded, false);
+  assert.equal(res.unterminatedReceipt, false);
+  assert.equal(res.error, null);
   assert.equal(res.strippedBlocks, 1);
   assert.match(res.text, /Task 1/);
   assert.match(res.text, /Task 2/);
   assert.doesNotMatch(res.text, /manifest_b64/);
+
+  // Unterminated receipt block must fail explicitly instead of silently truncating trailing tasks
+  const unterminatedSample = [
+    '# Plan',
+    '- [x] Task 1',
+    '<!-- aif:commit-receipt:start id="classic-1" -->',
+    `{"manifest_b64":"${'A'.repeat(20_000)}"}`,
+    '- [ ] Task 2',
+  ].join('\n');
+  const unterminatedStripper = createCommitReceiptStripper(256);
+  for (let i = 0; i < unterminatedSample.length; i += 11) {
+    assert.equal(unterminatedStripper.push(unterminatedSample.slice(i, i + 11)), true);
+  }
+  const unterminatedRes = unterminatedStripper.finish();
+  assert.equal(unterminatedRes.exceeded, false);
+  assert.equal(unterminatedRes.unterminatedReceipt, true);
+  assert.equal(unterminatedRes.text, '');
+  assert.match(unterminatedRes.error ?? '', /aif:commit-receipt/);
 
   // Non-receipt text exceeding limit must still be rejected
   const over = createCommitReceiptStripper(100);
@@ -666,7 +686,35 @@ test('plans with multi-megabyte commit-receipt load in collectSnapshot and hwaRe
       assert.doesNotMatch(hwaRes.value ?? '', /manifest_b64/);
     }
 
-    // 2) Genuine >1 MiB non-receipt plan still marks invalid AND puts the real error at diagnostics[0] (not the shared-skills info note!)
+    // 2) Unterminated multi-megabyte commit-receipt must fail in BOTH collectSnapshot and hwaReadTextFile instead of silently dropping trailing unchecked tasks
+    const unterminatedPlan = [
+      '# Unterminated Receipt Plan',
+      '## Tasks',
+      '- [x] 1 Completed task',
+      '',
+      '<!-- aif:commit-receipt:start id="classic-1" -->',
+      bigReceipt,
+      '- [ ] 2 Pending task that must not be silently lost',
+      '',
+    ].join('\n');
+    await f.write('.ai-factory/plans/unterminated-receipt.md', unterminatedPlan);
+
+    const unterminatedSnap = await collectSnapshot(input(f.root, '.ai-factory/plans/unterminated-receipt.md'));
+    assert.equal(unterminatedSnap.profile, 'invalid');
+    assert.equal(unterminatedSnap.target, null);
+    assert.match(unterminatedSnap.diagnostics[0] ?? '', /aif:commit-receipt/);
+
+    const unterminatedHwa = await hwaHandlers.hwaReadTextFile(
+      { projectRoot: f.root, targetPath: '.ai-factory/plans/unterminated-receipt.md' },
+      {} as never,
+    );
+    assert.equal(unterminatedHwa.ok, false);
+    if (!unterminatedHwa.ok) {
+      assert.match(unterminatedHwa.error.message, /unterminated aif:commit-receipt/i);
+    }
+
+    // 3) Genuine >1 MiB non-receipt plan still marks invalid AND puts the real error at diagnostics[0] (not the shared-skills info note!)
+    await f.write('.ai-factory/plans/unterminated-receipt.md', '# Clean valid plan\n- [x] 1 Done\n');
     await f.write('.ai-factory/plans/huge-receipt.md', `# Real Huge Plan\n${'x'.repeat(1_200_000)}\n`);
     const badSnap = await collectSnapshot(input(f.root, '.ai-factory/plans/huge-receipt.md'));
     assert.equal(badSnap.profile, 'invalid');
