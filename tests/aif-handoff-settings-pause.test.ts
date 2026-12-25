@@ -4,17 +4,23 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import Database from 'better-sqlite3';
 import { createFakePluginHost, makePluginAgentConfigurationContext, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin, { resolveThreadEnvironmentId } from '../src/server.ts';
-import { hasActiveHandoffRunOnCheckout, readTaskRevision, recordHandoffThreadLink } from '../src/handoff/handoff-server-bridge.ts';
+import { buildHandoffBlockInfo, hasActiveHandoffRunOnCheckout, readTaskRevision, recordHandoffThreadLink } from '../src/handoff/handoff-server-bridge.ts';
+import { handoffBlockGuidance } from '../src/handoff/handoff-recovery-view.ts';
+import { resolveEffectiveSettings } from '../src/handoff/handoff-settings.ts';
 import { readDelegation, writeDelegation } from '../src/handoff/delegation.ts';
 import { DEFAULT_AIF_PROJECT_CONFIG } from '../src/project/aif-config.ts';
 import { cleanRpcObject } from '../src/model.ts';
 import { threadRuntime } from './fixtures.ts';
-import { findTaskById, handoffTaskExecution, setTaskFields, transitionTaskStatus } from '../lib/handoff-core/data/index.ts';
+import { createProject, createTask, findTaskById, handoffTaskExecution, setTaskFields, transitionTaskStatus } from '../lib/handoff-core/data/index.ts';
 import type { TaskStatus } from '../lib/handoff-core/shared/types.ts';
 import { executeSubagentQuery } from '../lib/handoff-core/agent/subagentQuery.ts';
 import { getActiveStageAbortController } from '../lib/handoff-core/agent/stageAbort.ts';
+import { bindProject, initHandoffCoreDb } from '../lib/handoff-core/seam/bindings.ts';
+import type { RuntimeCallRecord } from '../lib/handoff-core/seam/call-journal.ts';
+import { setHandoffHostClient } from '../lib/handoff-core/seam/host-client.ts';
 import { getBbRuntimeAdapterDeps } from '../lib/handoff-core/seam/runtime-bootstrap.ts';
 import { hwaHandlers } from '../lib/handoff-core/seam/host-handlers.ts';
 import { resetHandoffEnv } from '../lib/handoff-core/seam/env-source.ts';
@@ -5907,6 +5913,148 @@ test('round-20 regressions (Handoff): R20-01 turn.failed payload.threadId, R20-0
     await h.cleanup();
     await ws.cleanup();
   }
+});
+
+test('buildHandoffBlockInfo and handoffBlockGuidance render inactivity timeout cards with and without hungCommand', async (t) => {
+  const sqlite = new Database(':memory:');
+  const rootPath = '/tmp/inactivity-block';
+  initHandoffCoreDb(sqlite, 'ef2170dc22ed2b1714ea92132094e80b81b8d0a4');
+  setHandoffHostClient({
+    call: async (method, input) => {
+      const handler = (hwaHandlers as unknown as Record<string, (arg: unknown, ctx?: unknown) => unknown>)[method];
+      return (await handler(input, {})) as never;
+    },
+  });
+  t.after(() => {
+    resetHandoffEnv();
+    setHandoffHostClient(null);
+    unbindDb();
+    sqlite.close();
+  });
+
+  const project = createProject({ name: 'Inactivity Block Project', rootPath });
+  assert.ok(project);
+  bindProject({
+    projectId: project.id,
+    hostId: 'host_1',
+    rootPath,
+    pathFlavor: process.platform === 'win32' ? 'win32' : 'posix',
+    bbProjectId: 'proj_inactivity',
+    bbEnvironmentId: 'env_inactivity',
+  });
+  const task = await createTask({
+    projectId: project.id,
+    title: 'Inactivity Timeout Task',
+    description: 'Verifies recovery card for bb_inactivity_timeout',
+  });
+  assert.ok(task);
+
+  const effective = resolveEffectiveSettings({});
+  const makeCancelledInactivityCall = (opts: {
+    callId: string;
+    message: string;
+    hungCommand?: string;
+  }): RuntimeCallRecord => ({
+    callId: opts.callId,
+    taskId: task.id,
+    stageAttemptId: 'att_inactivity_1',
+    workflowKind: 'implementer',
+    logicalSlot: 'implementer:1',
+    iteration: 1,
+    bbThreadId: 'thr_child_inactivity',
+    environmentId: 'env_1',
+    switchedEnvironmentId: null,
+    providerId: 'codex',
+    model: 'gpt-5.4',
+    reasoningLevel: 'medium',
+    serviceTier: null,
+    rootRequestId: 'req_1',
+    turnId: 'turn_1',
+    pendingEnvSwitchTurnId: null,
+    confirmedEnvSwitchCount: 0,
+    providerThreadId: 'prov_1',
+    marker: 'aifh_marker_1',
+    cursorSeq: 5,
+    state: 'cancelled',
+    stopRequested: true,
+    archivedAt: null,
+    archiveSkippedAt: null,
+    resultText: null,
+    errorJson: null,
+    blockInfoJson: JSON.stringify({
+      category: 'timeout',
+      adapterCode: 'bb_inactivity_timeout',
+      providerCode: 'inactivity_timeout',
+      ...(opts.hungCommand ? { hungCommand: opts.hungCommand } : {}),
+      message: opts.message,
+      updatedAt: '2026-12-25T00:00:00.000Z',
+    }),
+    lastActivityAt: '2026-12-24T23:40:00.000Z',
+    activeItemsJson: null,
+    createdAt: '2026-12-24T23:30:00.000Z',
+    updatedAt: '2026-12-25T00:00:00.000Z',
+  });
+
+  // 1. Cancelled call without hungCommand -> timeout category, hungCommand=null, Russian inactivity summary + actions
+  forceTaskState(task.id, {
+    status: 'blocked_external',
+    blockedFromStatus: 'implementing',
+    blockedReason: 'Runtime request timed out. Task will retry automatically.',
+    retryAfter: '2026-12-25T00:05:00.000Z',
+  });
+  setTaskFields(task.id, { stageAttemptId: 'att_inactivity_1' });
+
+  const plainBlock = await buildHandoffBlockInfo({
+    task: findTaskById(task.id)!,
+    calls: [
+      makeCancelledInactivityCall({
+        callId: 'call_inactivity_plain',
+        message: 'BB child thread had no activity for 20m (inactivity limit 20m)',
+      }),
+    ],
+    effective,
+    projectRoot: '/tmp/inactivity-block',
+    baseBranch: 'main',
+  });
+  assert.equal(plainBlock.errorCategory, 'timeout');
+  assert.equal(plainBlock.hungCommand, null);
+  assert.equal(plainBlock.canSwitchModel, true);
+
+  const plainGuidance = handoffBlockGuidance(plainBlock);
+  assert.equal(plainGuidance.errorCategory, 'timeout');
+  assert.equal(plainGuidance.hungCommand, null);
+  assert.match(plainGuidance.summary, /порога тишины/);
+  assert.deepEqual(
+    plainGuidance.actions.map((a) => a.kind),
+    ['retry_from_blocked', 'switch_model', 'stop_handoff'],
+  );
+
+  // 2. Cancelled call WITH hungCommand="npm run build" -> hungCommand populated and rendered in Russian summary
+  const hungBlock = await buildHandoffBlockInfo({
+    task: findTaskById(task.id)!,
+    calls: [
+      makeCancelledInactivityCall({
+        callId: 'call_inactivity_hung',
+        message: 'BB child thread was silent for 60m while "npm run build" stayed active (command silence limit 60m)',
+        hungCommand: 'npm run build',
+      }),
+    ],
+    effective,
+    projectRoot: '/tmp/inactivity-block',
+    baseBranch: 'main',
+  });
+  assert.equal(hungBlock.errorCategory, 'timeout');
+  assert.equal(hungBlock.hungCommand, 'npm run build');
+
+  const hungGuidance = handoffBlockGuidance(hungBlock);
+  assert.equal(hungGuidance.errorCategory, 'timeout');
+  assert.equal(hungGuidance.hungCommand, 'npm run build');
+  assert.match(hungGuidance.summary, /npm run build/);
+  assert.match(hungGuidance.summary, /лимиту тишины/);
+  assert.deepEqual(
+    hungGuidance.actions.map((a) => a.kind),
+    ['retry_from_blocked', 'switch_model', 'stop_handoff'],
+  );
 });
 
 test('useBbBranch hybrid Git override: detached HEAD, aif-chat-worktree, global->project->task inheritance, inheritKeys, and hwaGetCurrentBranch', async () => {

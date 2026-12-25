@@ -846,7 +846,7 @@ test("restorePersistedBranch honors gitOverride.enabled=true when config.yaml ha
     "git:\n  enabled: false\n  base_branch: main\n  create_branches: false\n",
     "utf8",
   );
-  runGitLocal(repoDir, ["add", ".ai-factory/config.yaml"]);
+  runGitLocal(repoDir, ["add", "-f", ".ai-factory/config.yaml"]);
   runGitLocal(repoDir, ["commit", "-m", "disable git in config.yaml"]);
   runGitLocal(repoDir, ["checkout", "-b", "worktree/feat-override"]);
   runGitLocal(repoDir, ["checkout", "main"]);

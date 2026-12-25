@@ -4028,7 +4028,7 @@ test("Orphaned child thread stopped with manual-stop cancels the call and pauses
   assert.equal(updatedTask?.stageAttemptId, null);
 });
 
-test("Orphaned running child thread exceeding AGENT_STAGE_RUN_TIMEOUT_MS is stopped and released instead of hanging forever", async (t) => {
+test("Orphaned running child thread exceeding inactivity timeout is stopped and released instead of hanging forever", async (t) => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aif-orphan-timeout-"));
   const sqlite = new Database(":memory:");
   t.after(() => {
@@ -4044,7 +4044,7 @@ test("Orphaned running child thread exceeding AGENT_STAGE_RUN_TIMEOUT_MS is stop
 
   const taskId = "task_orphan_timeout";
   const createdMs = Date.parse("2026-12-10T02:00:00.000Z");
-  const nowMs = createdMs + 65 * 60 * 1000; // 65 minutes > 60 min stage timeout
+  const nowMs = createdMs + 65 * 60 * 1000; // 65 minutes > 20 min inactivity timeout
   const createdIso = new Date(createdMs).toISOString();
   sqlite
     .prepare(
@@ -4115,7 +4115,13 @@ test("Orphaned running child thread exceeding AGENT_STAGE_RUN_TIMEOUT_MS is stop
 
   const failedCall = getRuntimeCallById(sqlite, call.callId);
   assert.equal(failedCall?.state, "failed");
-  assert.match(failedCall?.errorJson ?? "", /stage_timeout/);
+  assert.match(failedCall?.errorJson ?? "", /inactivity_timeout/);
+  const blockInfo = JSON.parse(failedCall?.blockInfoJson ?? "{}") as {
+    adapterCode?: string;
+    category?: string;
+  };
+  assert.equal(blockInfo.adapterCode, "bb_inactivity_timeout");
+  assert.equal(blockInfo.category, "timeout");
 
   const releasedTask = findTaskById(taskId);
   assert.equal(releasedTask?.lockedBy, null);
@@ -7574,4 +7580,1864 @@ test("Explore edge cases: silent Explore ignores prose '?', signature-matched js
   cancelVisibleSeq = 5;
   const afterCancel = await cancelBridge.ensureIntake(cancelTid);
   assert.equal(afterCancel.grillingTurnHasQuestion, false);
+});
+
+// ---------------------------------------------------------------------------
+// Controlled-Clock Inactivity Timeout, Silent Command, Manual Stop & Restart Tests
+// ---------------------------------------------------------------------------
+
+function evWithCreatedAt(event: ThreadEventRow, createdAt: number): ThreadEventRow {
+  return { ...event, createdAt };
+}
+
+function evAgentMessageDeltaAt(
+  threadId: string,
+  seq: number,
+  turnId: string,
+  delta: string,
+  createdAt: number,
+): ThreadEventRow {
+  return {
+    id: `ev_${threadId}_${seq}`,
+    threadId,
+    seq,
+    createdAt,
+    scope: { kind: "turn", turnId },
+    type: "item/agentMessage/delta",
+    data: {
+      providerThreadId: "prov_thr_1",
+      itemId: `msg_${seq}`,
+      delta,
+    },
+  } as ThreadEventRow;
+}
+
+function evToolCallProgressAt(
+  threadId: string,
+  seq: number,
+  turnId: string,
+  itemId: string,
+  createdAt: number,
+): ThreadEventRow {
+  return {
+    id: `ev_${threadId}_${seq}`,
+    threadId,
+    seq,
+    createdAt,
+    scope: { kind: "turn", turnId },
+    type: "item/toolCall/progress",
+    data: {
+      providerThreadId: "prov_thr_1",
+      itemId,
+      message: "working",
+    },
+  } as ThreadEventRow;
+}
+
+function evCommandStartedAt(
+  threadId: string,
+  seq: number,
+  turnId: string,
+  itemId: string,
+  command: string,
+  createdAt: number,
+): ThreadEventRow {
+  return {
+    id: `ev_${threadId}_${seq}`,
+    threadId,
+    seq,
+    createdAt,
+    scope: { kind: "turn", turnId },
+    type: "item/started",
+    data: {
+      providerThreadId: "prov_thr_1",
+      item: {
+        type: "commandExecution",
+        id: itemId,
+        command,
+        cwd: "/tmp",
+        status: "pending",
+        approvalStatus: null,
+      },
+    },
+  };
+}
+
+function evCommandCompletedAt(
+  threadId: string,
+  seq: number,
+  turnId: string,
+  itemId: string,
+  command: string,
+  createdAt: number,
+): ThreadEventRow {
+  return {
+    id: `ev_${threadId}_${seq}`,
+    threadId,
+    seq,
+    createdAt,
+    scope: { kind: "turn", turnId },
+    type: "item/completed",
+    data: {
+      providerThreadId: "prov_thr_1",
+      item: {
+        type: "commandExecution",
+        id: itemId,
+        command,
+        cwd: "/tmp",
+        status: "completed",
+        approvalStatus: null,
+        exitCode: 0,
+      },
+    },
+  };
+}
+
+function getLatestCallForTask(sqlite: Database.Database, taskId: string) {
+  const row = sqlite
+    .prepare("SELECT call_id FROM aifh_runtime_calls WHERE task_id = ? ORDER BY created_at DESC LIMIT 1")
+    .get(taskId) as { call_id: string } | undefined;
+  return row ? getRuntimeCallById(sqlite, row.call_id) : null;
+}
+
+test("Inactivity Test A: Active stage exceeding 60 minutes completes cleanly without timeout", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  const startMs = Date.parse("2026-12-10T02:00:00.000Z");
+  let nowMs = startMs;
+  const childThreadId = "thr_inact_active_long";
+  const events: ThreadEventRow[] = [];
+  let seq = 0;
+  let stopCalls = 0;
+  let threadStatus: "active" | "idle" = "active";
+  let pollStep = 0;
+  let latestEventMs = startMs;
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (args) => {
+        const marker = extractMarkerFromSpawnInput(
+          args.input as Array<{ type: string; text?: string; visibility?: string }>,
+        );
+        assert.ok(marker);
+        events.push(
+          evWithCreatedAt(evRequested(childThreadId, ++seq, { requestId: "req_long_1", marker }), nowMs),
+          evWithCreatedAt(evTurnStarted(childThreadId, ++seq, "turn_long_1"), nowMs),
+          evWithCreatedAt(evAccepted(childThreadId, ++seq, "req_long_1", "turn_long_1"), nowMs),
+        );
+        return makeThreadResponse({
+          id: childThreadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_long",
+          environmentId: "env_1",
+          status: "active",
+          runtime: threadRuntime("active"),
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_long",
+          environmentId: "env_1",
+          status: threadStatus,
+          runtime: threadRuntime(threadStatus),
+        }),
+      stop: async () => {
+        stopCalls += 1;
+        threadStatus = "idle";
+        return stopOk();
+      },
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: {
+        list: async (args) => {
+          const after = Number(args.afterSeq ?? 0);
+          // Emit periodic owned activity every 10 minutes across 80 minutes (> 75 min > 60 min)
+          if (after >= 3 && threadStatus === "active") {
+            pollStep += 1;
+            if (pollStep <= 8) {
+              nowMs += 10 * 60 * 1000;
+              latestEventMs = nowMs;
+              if (pollStep % 2 === 1) {
+                events.push(evAgentMessageDeltaAt(childThreadId, ++seq, "turn_long_1", `chunk-${pollStep}`, nowMs));
+              } else {
+                events.push(evToolCallProgressAt(childThreadId, ++seq, "turn_long_1", `tool_${pollStep}`, nowMs));
+              }
+            } else if (pollStep === 9) {
+              nowMs += 60 * 1000;
+              latestEventMs = nowMs;
+              events.push(
+                evWithCreatedAt(
+                  evAgentMessage(childThreadId, ++seq, "turn_long_1", "completed after 81 active minutes"),
+                  nowMs,
+                ),
+                evWithCreatedAt(evTurnCompleted(childThreadId, ++seq, "turn_long_1", "completed"), nowMs),
+              );
+              threadStatus = "idle";
+            }
+          }
+          return queryMockEvents(events, args);
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_long",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+    pollIntervalMs: 5,
+    now: () => nowMs,
+  });
+
+  const result = await adapter.run({
+    runtimeId: "codex",
+    providerId: "codex",
+    transport: RuntimeTransport.SDK,
+    cwd: tmpRoot,
+    projectRoot: tmpRoot,
+    prompt: "run long active stage",
+    workflowKind: "implementer",
+    usageContext: { source: UsageSource.SUBAGENT, taskId: "task_inact_a" },
+    execution: {
+      inactivityTimeoutMs: 20 * 60 * 1000,
+      commandSilenceTimeoutMs: 60 * 60 * 1000,
+    },
+  });
+
+  assert.equal(result.outputText, "completed after 81 active minutes");
+  assert.equal(stopCalls, 0, "active thread must never be stopped");
+  assert.ok(nowMs - startMs >= 75 * 60 * 1000, "virtual elapsed time must exceed 75 minutes");
+
+  const call = getLatestCallForTask(sqlite, "task_inact_a");
+  assert.equal(call?.state, "completed");
+  assert.equal(call?.lastActivityAt, new Date(latestEventMs).toISOString());
+});
+
+test("Inactivity Test B: Silent stalled thread with no active command stops at inactivityTimeoutMs", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  const startMs = Date.parse("2026-12-10T03:00:00.000Z");
+  let nowMs = startMs;
+  const customInactivityMs = 15 * 60 * 1000;
+  const childThreadId = "thr_inact_silent_stall";
+  const events: ThreadEventRow[] = [];
+  let seq = 0;
+  let stopCalls = 0;
+  let threadStatus: "active" | "idle" = "active";
+  let getCount = 0;
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (args) => {
+        const marker = extractMarkerFromSpawnInput(
+          args.input as Array<{ type: string; text?: string; visibility?: string }>,
+        );
+        assert.ok(marker);
+        events.push(
+          evWithCreatedAt(evRequested(childThreadId, ++seq, { requestId: "req_sil_1", marker }), nowMs),
+          evWithCreatedAt(evTurnStarted(childThreadId, ++seq, "turn_sil_1"), nowMs),
+          evWithCreatedAt(evAccepted(childThreadId, ++seq, "req_sil_1", "turn_sil_1"), nowMs),
+        );
+        return makeThreadResponse({
+          id: childThreadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_sil",
+          environmentId: "env_1",
+          status: "active",
+          runtime: threadRuntime("active"),
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) => {
+        getCount += 1;
+        if (getCount === 1) {
+          // 5 minutes silent (< 15 min threshold) — must stay alive
+          nowMs = startMs + 5 * 60 * 1000;
+        } else if (getCount === 2) {
+          // Advance past custom 15 min inactivity limit
+          nowMs = startMs + customInactivityMs + 1_000;
+        }
+        return makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_sil",
+          environmentId: "env_1",
+          status: threadStatus,
+          runtime: threadRuntime(threadStatus),
+        });
+      },
+      stop: async () => {
+        stopCalls += 1;
+        threadStatus = "idle";
+        return stopOk();
+      },
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: { list: async (args) => queryMockEvents(events, args) },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_sil",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+    pollIntervalMs: 5,
+    now: () => nowMs,
+  });
+
+  await assert.rejects(
+    () =>
+      adapter.run({
+        runtimeId: "codex",
+        providerId: "codex",
+        transport: RuntimeTransport.SDK,
+        cwd: tmpRoot,
+        projectRoot: tmpRoot,
+        prompt: "stalled stage",
+        workflowKind: "implementer",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "task_inact_b" },
+        execution: {
+          inactivityTimeoutMs: customInactivityMs,
+          commandSilenceTimeoutMs: 60 * 60 * 1000,
+        },
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof RuntimeExecutionError, "must throw RuntimeExecutionError");
+      assert.equal(err.category, "timeout");
+      assert.equal(err.adapterCode, "bb_inactivity_timeout");
+      return true;
+    },
+  );
+
+  assert.equal(stopCalls, 1, "must call threads.stop once on inactivity timeout");
+  const call = getLatestCallForTask(sqlite, "task_inact_b");
+  assert.ok(call);
+  assert.equal(call.stopRequested, true);
+  const errorJson = JSON.parse(call.errorJson ?? "{}") as { providerCode?: string; message?: string };
+  assert.equal(errorJson.providerCode, "inactivity_timeout");
+  const blockInfo = JSON.parse(call.blockInfoJson ?? "{}") as {
+    adapterCode?: string;
+    category?: string;
+    message?: string;
+    hungCommand?: string | null;
+  };
+  assert.equal(blockInfo.adapterCode, "bb_inactivity_timeout");
+  assert.equal(blockInfo.category, "timeout");
+  assert.match(blockInfo.message ?? "", /no activity for 15m/i);
+  assert.equal(blockInfo.hungCommand ?? null, null);
+});
+
+test("Inactivity Test C: Silent long foreground and background commands are protected past 20 min", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+
+  // (a) Foreground commandExecution active & silent for 30 minutes (> 20m, < 60m)
+  {
+    const startMs = Date.parse("2026-12-10T04:00:00.000Z");
+    let nowMs = startMs;
+    const childThreadId = "thr_inact_fg_cmd";
+    const events: ThreadEventRow[] = [];
+    let seq = 0;
+    let stopCalls = 0;
+    let threadStatus: "active" | "idle" = "active";
+    let getCount = 0;
+    let persistedActiveItemsAt30m: string | null = null;
+
+    const sdk: BbRuntimeSdk = {
+      providers: {
+        list: async () => [makeProvider("codex")],
+        models: async () => makeModelsResponse("gpt-5.4"),
+      },
+      projects: { commands: async () => ({ commands: [] }) },
+      threads: {
+        spawn: async (args) => {
+          const marker = extractMarkerFromSpawnInput(
+            args.input as Array<{ type: string; text?: string; visibility?: string }>,
+          );
+          assert.ok(marker);
+          events.push(
+            evWithCreatedAt(evRequested(childThreadId, ++seq, { requestId: "req_fg_1", marker }), nowMs),
+            evWithCreatedAt(evTurnStarted(childThreadId, ++seq, "turn_fg_1"), nowMs),
+            evWithCreatedAt(evAccepted(childThreadId, ++seq, "req_fg_1", "turn_fg_1"), nowMs),
+            evCommandStartedAt(
+              childThreadId,
+              ++seq,
+              "turn_fg_1",
+              "cmd_1",
+              "npm test -- --token=supersecret123",
+              nowMs,
+            ),
+          );
+          return makeThreadResponse({
+            id: childThreadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_fg",
+            environmentId: "env_1",
+            status: "active",
+            runtime: threadRuntime("active"),
+          });
+        },
+        send: async () => {
+          throw new Error("unexpected send");
+        },
+        get: async ({ threadId }) => {
+          getCount += 1;
+          if (getCount === 1) {
+            // Advance 30 minutes silent (> 20m inactivity limit, < 60m command ceiling)
+            nowMs = startMs + 30 * 60 * 1000;
+          } else if (getCount === 2) {
+            // Verify watchdog deferred at 30m without stopping and persisted activeItemsJson
+            assert.equal(stopCalls, 0, "foreground command must not be stopped at 30m");
+            persistedActiveItemsAt30m = getLatestCallForTask(sqlite, "task_inact_c_fg")?.activeItemsJson ?? null;
+            nowMs = startMs + 31 * 60 * 1000;
+            events.push(
+              evCommandCompletedAt(
+                childThreadId,
+                ++seq,
+                "turn_fg_1",
+                "cmd_1",
+                "npm test -- --token=supersecret123",
+                nowMs,
+              ),
+              evWithCreatedAt(
+                evAgentMessage(childThreadId, ++seq, "turn_fg_1", "foreground command succeeded"),
+                nowMs,
+              ),
+              evWithCreatedAt(evTurnCompleted(childThreadId, ++seq, "turn_fg_1", "completed"), nowMs),
+            );
+            threadStatus = "idle";
+          }
+          return makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_fg",
+            environmentId: "env_1",
+            status: threadStatus,
+            runtime: threadRuntime(threadStatus),
+          });
+        },
+        stop: async () => {
+          stopCalls += 1;
+          threadStatus = "idle";
+          return stopOk();
+        },
+        list: async () => [],
+        output: async () => ({ output: null }),
+        events: { list: async (args) => queryMockEvents(events, args) },
+        queuedMessages: { list: async () => [] },
+      },
+    };
+
+    const adapter = createBbRuntimeAdapter({
+      sdk,
+      sqlite,
+      resolveTaskThreadContext: () => ({
+        projectId: "bb_proj_1",
+        parentThreadId: "thr_parent_fg",
+        environmentId: "env_1",
+        hostId: "host_1",
+        rootPath: tmpRoot,
+      }),
+      resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+      pollIntervalMs: 5,
+      now: () => nowMs,
+    });
+
+    const result = await adapter.run({
+      runtimeId: "codex",
+      providerId: "codex",
+      transport: RuntimeTransport.SDK,
+      cwd: tmpRoot,
+      projectRoot: tmpRoot,
+      prompt: "run silent foreground test command",
+      workflowKind: "implementer",
+      usageContext: { source: UsageSource.SUBAGENT, taskId: "task_inact_c_fg" },
+      execution: {
+        inactivityTimeoutMs: 20 * 60 * 1000,
+        commandSilenceTimeoutMs: 60 * 60 * 1000,
+      },
+    });
+
+    assert.equal(result.outputText, "foreground command succeeded");
+    assert.equal(stopCalls, 0);
+    assert.ok(persistedActiveItemsAt30m, "activeItemsJson must be persisted while command runs");
+    assert.match(persistedActiveItemsAt30m, /cmd_1/);
+    assert.match(persistedActiveItemsAt30m, /npm test/);
+    assert.doesNotMatch(persistedActiveItemsAt30m, /supersecret123/);
+  }
+
+  // (b) Background command reported via threads.list activity while silent for 30 minutes
+  {
+    const startMs = Date.parse("2026-12-10T05:00:00.000Z");
+    let nowMs = startMs;
+    const childThreadId = "thr_inact_bg_cmd";
+    const events: ThreadEventRow[] = [];
+    let seq = 0;
+    let stopCalls = 0;
+    let listCalls = 0;
+    let threadStatus: "active" | "idle" = "active";
+    let getCount = 0;
+
+    const sdk: BbRuntimeSdk = {
+      providers: {
+        list: async () => [makeProvider("codex")],
+        models: async () => makeModelsResponse("gpt-5.4"),
+      },
+      projects: { commands: async () => ({ commands: [] }) },
+      threads: {
+        spawn: async (args) => {
+          const marker = extractMarkerFromSpawnInput(
+            args.input as Array<{ type: string; text?: string; visibility?: string }>,
+          );
+          assert.ok(marker);
+          events.push(
+            evWithCreatedAt(evRequested(childThreadId, ++seq, { requestId: "req_bg_1", marker }), nowMs),
+            evWithCreatedAt(evTurnStarted(childThreadId, ++seq, "turn_bg_1"), nowMs),
+            evWithCreatedAt(evAccepted(childThreadId, ++seq, "req_bg_1", "turn_bg_1"), nowMs),
+          );
+          return makeThreadResponse({
+            id: childThreadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_bg",
+            environmentId: "env_1",
+            status: "active",
+            runtime: threadRuntime("active"),
+          });
+        },
+        send: async () => {
+          throw new Error("unexpected send");
+        },
+        get: async ({ threadId }) => {
+          getCount += 1;
+          if (getCount === 1) {
+            nowMs = startMs + 30 * 60 * 1000;
+          } else if (getCount === 2) {
+            assert.equal(stopCalls, 0, "background command must not be stopped at 30m");
+            assert.ok(listCalls >= 1, "threads.list must be queried for background command activity");
+            nowMs = startMs + 31 * 60 * 1000;
+            events.push(
+              evWithCreatedAt(
+                evAgentMessage(childThreadId, ++seq, "turn_bg_1", "background command succeeded"),
+                nowMs,
+              ),
+              evWithCreatedAt(evTurnCompleted(childThreadId, ++seq, "turn_bg_1", "completed"), nowMs),
+            );
+            threadStatus = "idle";
+          }
+          return makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_bg",
+            environmentId: "env_1",
+            status: threadStatus,
+            runtime: threadRuntime(threadStatus),
+          });
+        },
+        stop: async () => {
+          stopCalls += 1;
+          threadStatus = "idle";
+          return stopOk();
+        },
+        list: async () => {
+          listCalls += 1;
+          return [
+            {
+              ...makeThreadResponse({
+                id: childThreadId,
+                projectId: "bb_proj_1",
+                parentThreadId: "thr_parent_bg",
+                environmentId: "env_1",
+                status: threadStatus,
+                runtime: threadRuntime(threadStatus),
+              }),
+              activity: {
+                activeWorkflowCount: 0,
+                activeBackgroundAgentCount: 0,
+                activeBackgroundCommandCount: 1,
+                activePlanModeCount: 0,
+              },
+            } as unknown as Awaited<ReturnType<BbRuntimeSdk["threads"]["list"]>>[number],
+          ];
+        },
+        output: async () => ({ output: null }),
+        events: { list: async (args) => queryMockEvents(events, args) },
+        queuedMessages: { list: async () => [] },
+      },
+    };
+
+    const adapter = createBbRuntimeAdapter({
+      sdk,
+      sqlite,
+      resolveTaskThreadContext: () => ({
+        projectId: "bb_proj_1",
+        parentThreadId: "thr_parent_bg",
+        environmentId: "env_1",
+        hostId: "host_1",
+        rootPath: tmpRoot,
+      }),
+      resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+      pollIntervalMs: 5,
+      now: () => nowMs,
+    });
+
+    const result = await adapter.run({
+      runtimeId: "codex",
+      providerId: "codex",
+      transport: RuntimeTransport.SDK,
+      cwd: tmpRoot,
+      projectRoot: tmpRoot,
+      prompt: "run silent background command",
+      workflowKind: "implementer",
+      usageContext: { source: UsageSource.SUBAGENT, taskId: "task_inact_c_bg" },
+      execution: {
+        inactivityTimeoutMs: 20 * 60 * 1000,
+        commandSilenceTimeoutMs: 60 * 60 * 1000,
+      },
+    });
+
+    assert.equal(result.outputText, "background command succeeded");
+    assert.equal(stopCalls, 0);
+  }
+});
+
+test("Inactivity Test D: Genuinely hung silent command stops at commandSilenceTimeoutMs with redacted hungCommand", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  const startMs = Date.parse("2026-12-10T06:00:00.000Z");
+  let nowMs = startMs;
+  const childThreadId = "thr_inact_hung_cmd";
+  const events: ThreadEventRow[] = [];
+  let seq = 0;
+  let stopCalls = 0;
+  let threadStatus: "active" | "idle" = "active";
+  let getCount = 0;
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (args) => {
+        const marker = extractMarkerFromSpawnInput(
+          args.input as Array<{ type: string; text?: string; visibility?: string }>,
+        );
+        assert.ok(marker);
+        events.push(
+          evWithCreatedAt(evRequested(childThreadId, ++seq, { requestId: "req_hung_1", marker }), nowMs),
+          evWithCreatedAt(evTurnStarted(childThreadId, ++seq, "turn_hung_1"), nowMs),
+          evWithCreatedAt(evAccepted(childThreadId, ++seq, "req_hung_1", "turn_hung_1"), nowMs),
+          evCommandStartedAt(
+            childThreadId,
+            ++seq,
+            "turn_hung_1",
+            "cmd_hung_1",
+            "API_KEY=secret npm run build --token=xyz",
+            nowMs,
+          ),
+        );
+        return makeThreadResponse({
+          id: childThreadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_hung",
+          environmentId: "env_1",
+          status: "active",
+          runtime: threadRuntime("active"),
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) => {
+        getCount += 1;
+        if (getCount === 1) {
+          // 30 minutes silent: still protected by command ceiling
+          nowMs = startMs + 30 * 60 * 1000;
+        } else if (getCount === 2) {
+          assert.equal(stopCalls, 0, "must still be alive at 30 minutes");
+          // Advance past 60 min commandSilenceTimeoutMs
+          nowMs = startMs + 61 * 60 * 1000;
+        }
+        return makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_hung",
+          environmentId: "env_1",
+          status: threadStatus,
+          runtime: threadRuntime(threadStatus),
+        });
+      },
+      stop: async () => {
+        stopCalls += 1;
+        threadStatus = "idle";
+        return stopOk();
+      },
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: { list: async (args) => queryMockEvents(events, args) },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_hung",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+    pollIntervalMs: 5,
+    now: () => nowMs,
+  });
+
+  await assert.rejects(
+    () =>
+      adapter.run({
+        runtimeId: "codex",
+        providerId: "codex",
+        transport: RuntimeTransport.SDK,
+        cwd: tmpRoot,
+        projectRoot: tmpRoot,
+        prompt: "run hung build command",
+        workflowKind: "implementer",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "task_inact_d" },
+        execution: {
+          inactivityTimeoutMs: 20 * 60 * 1000,
+          commandSilenceTimeoutMs: 60 * 60 * 1000,
+        },
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof RuntimeExecutionError, "must throw RuntimeExecutionError");
+      assert.equal(err.category, "timeout");
+      assert.equal(err.adapterCode, "bb_inactivity_timeout");
+      return true;
+    },
+  );
+
+  assert.equal(stopCalls, 1, "must stop hung command after commandSilenceTimeoutMs");
+  const call = getLatestCallForTask(sqlite, "task_inact_d");
+  assert.ok(call);
+  const blockInfo = JSON.parse(call.blockInfoJson ?? "{}") as {
+    adapterCode?: string;
+    category?: string;
+    hungCommand?: string | null;
+    message?: string;
+  };
+  assert.equal(blockInfo.adapterCode, "bb_inactivity_timeout");
+  assert.equal(blockInfo.category, "timeout");
+  assert.ok(typeof blockInfo.hungCommand === "string" && blockInfo.hungCommand.includes("npm run"));
+  assert.doesNotMatch(blockInfo.hungCommand, /secret|xyz/i);
+  assert.doesNotMatch(blockInfo.message ?? "", /secret|xyz/i);
+  assert.doesNotMatch(call.errorJson ?? "", /secret|xyz/i);
+});
+
+test("Inactivity Test E: Manual owner_stop during active silent command stays bb_stopped", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  const startMs = Date.parse("2026-12-10T07:00:00.000Z");
+  let nowMs = startMs;
+  const childThreadId = "thr_inact_owner_stop";
+  const events: ThreadEventRow[] = [];
+  let seq = 0;
+  let stopCalls = 0;
+  let threadStatus: "active" | "idle" = "active";
+  let getCount = 0;
+  const abortController = new AbortController();
+
+  const sdk: BbRuntimeSdk = {
+    providers: {
+      list: async () => [makeProvider("codex")],
+      models: async () => makeModelsResponse("gpt-5.4"),
+    },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async (args) => {
+        const marker = extractMarkerFromSpawnInput(
+          args.input as Array<{ type: string; text?: string; visibility?: string }>,
+        );
+        assert.ok(marker);
+        events.push(
+          evWithCreatedAt(evRequested(childThreadId, ++seq, { requestId: "req_stop_1", marker }), nowMs),
+          evWithCreatedAt(evTurnStarted(childThreadId, ++seq, "turn_stop_1"), nowMs),
+          evWithCreatedAt(evAccepted(childThreadId, ++seq, "req_stop_1", "turn_stop_1"), nowMs),
+          evCommandStartedAt(childThreadId, ++seq, "turn_stop_1", "cmd_abort_1", "npm test", nowMs),
+        );
+        return makeThreadResponse({
+          id: childThreadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_stop",
+          environmentId: "env_1",
+          status: "active",
+          runtime: threadRuntime("active"),
+        });
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) => {
+        getCount += 1;
+        if (getCount === 1) {
+          // Silent for 25 minutes while command is active (protected past 20m)
+          nowMs = startMs + 25 * 60 * 1000;
+        } else if (getCount === 2 && !abortController.signal.aborted) {
+          abortController.abort(new Error("owner_stop"));
+        }
+        return makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_stop",
+          environmentId: "env_1",
+          status: threadStatus,
+          runtime: threadRuntime(threadStatus),
+        });
+      },
+      stop: async () => {
+        stopCalls += 1;
+        threadStatus = "idle";
+        return stopOk();
+      },
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: { list: async (args) => queryMockEvents(events, args) },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const adapter = createBbRuntimeAdapter({
+    sdk,
+    sqlite,
+    resolveTaskThreadContext: () => ({
+      projectId: "bb_proj_1",
+      parentThreadId: "thr_parent_stop",
+      environmentId: "env_1",
+      hostId: "host_1",
+      rootPath: tmpRoot,
+    }),
+    resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+    pollIntervalMs: 5,
+    now: () => nowMs,
+  });
+
+  await assert.rejects(
+    () =>
+      adapter.run({
+        runtimeId: "codex",
+        providerId: "codex",
+        transport: RuntimeTransport.SDK,
+        cwd: tmpRoot,
+        projectRoot: tmpRoot,
+        prompt: "abortable silent command",
+        workflowKind: "implementer",
+        usageContext: { source: UsageSource.SUBAGENT, taskId: "task_inact_e" },
+        execution: {
+          abortController,
+          inactivityTimeoutMs: 20 * 60 * 1000,
+          commandSilenceTimeoutMs: 60 * 60 * 1000,
+        },
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof RuntimeExecutionError, "must throw RuntimeExecutionError");
+      assert.equal(err.adapterCode, "bb_stopped");
+      assert.equal(err.category, "unknown");
+      assert.notEqual(err.adapterCode, "bb_inactivity_timeout");
+      return true;
+    },
+  );
+
+  assert.equal(stopCalls, 1);
+  const call = getLatestCallForTask(sqlite, "task_inact_e");
+  assert.equal(call?.state, "cancelled");
+  assert.equal(call?.stopRequested, true);
+  assert.doesNotMatch(call?.errorJson ?? "", /inactivity_timeout/);
+  assert.doesNotMatch(call?.blockInfoJson ?? "", /bb_inactivity_timeout/);
+});
+
+test("Inactivity Test F: Post-restart engine.reconcileNow handles 75m active orphan, seq-0 pre-upgrade silent command, and truly silent orphan", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+  const project = createProject({ name: "Reconcile Inactivity", rootPath: tmpRoot })!;
+  assert.ok(project);
+
+  const createdMs = Date.parse("2026-12-10T02:00:00.000Z");
+  const nowMs = createdMs + 75 * 60 * 1000; // 75 minutes after call.createdAt
+  const createdIso = new Date(createdMs).toISOString();
+  const staleLockIso = new Date(nowMs - 10 * 60 * 1000).toISOString();
+
+  // (a) Active orphan past 60 min with recent activity 5 min ago
+  const taskA = "task_reconcile_f_active";
+  sqlite
+    .prepare(
+      `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, locked_by, locked_until, last_heartbeat_at, stage_attempt_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'implementing', 'ai', 0, 'old_coord', ?, ?, 'attempt_f_a', ?, ?)`,
+    )
+    .run(taskA, project.id, "Active orphan 75m", staleLockIso, createdIso, createdIso, createdIso);
+
+  const callA = createRuntimeCall(sqlite, {
+    taskId: taskA,
+    stageAttemptId: "attempt_f_a",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    bbThreadId: "thr_reconcile_f_active",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "aifh_f_active",
+    cursorSeq: 3,
+    lastActivityAt: new Date(nowMs - 5 * 60 * 1000).toISOString(),
+    state: "running",
+    now: createdIso,
+  });
+
+  // (b) Pre-upgrade row (lastActivityAt: null, cursorSeq > 0) with in-flight silent command 25 min ago
+  const taskB = "task_reconcile_f_preupgrade";
+  sqlite
+    .prepare(
+      `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, locked_by, locked_until, last_heartbeat_at, stage_attempt_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'implementing', 'ai', 0, 'old_coord', ?, ?, 'attempt_f_b', ?, ?)`,
+    )
+    .run(taskB, project.id, "Pre-upgrade silent cmd", staleLockIso, createdIso, createdIso, createdIso);
+
+  const cmdStartedAtMs = nowMs - 25 * 60 * 1000;
+  const callB = createRuntimeCall(sqlite, {
+    taskId: taskB,
+    stageAttemptId: "attempt_f_b",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    bbThreadId: "thr_reconcile_f_preupgrade",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "aifh_f_preupgrade",
+    cursorSeq: 4,
+    lastActivityAt: null,
+    activeItemsJson: null,
+    state: "running",
+    now: createdIso,
+  });
+
+  // (c) Truly silent orphan: last activity 25 min ago (> 20m limit), no active items or background commands
+  const taskC = "task_reconcile_f_silent";
+  sqlite
+    .prepare(
+      `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, locked_by, locked_until, last_heartbeat_at, stage_attempt_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'implementing', 'ai', 0, 'old_coord', ?, ?, 'attempt_f_c', ?, ?)`,
+    )
+    .run(taskC, project.id, "Truly silent orphan", staleLockIso, createdIso, createdIso, createdIso);
+
+  const callC = createRuntimeCall(sqlite, {
+    taskId: taskC,
+    stageAttemptId: "attempt_f_c",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    bbThreadId: "thr_reconcile_f_silent",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "aifh_f_silent",
+    cursorSeq: 3,
+    lastActivityAt: new Date(nowMs - 25 * 60 * 1000).toISOString(),
+    activeItemsJson: null,
+    state: "running",
+    now: createdIso,
+  });
+
+  const eventsByThread: Record<string, ThreadEventRow[]> = {
+    thr_reconcile_f_active: [
+      evWithCreatedAt(evRequested("thr_reconcile_f_active", 1, { requestId: "req_fa", marker: "aifh_f_active" }), createdMs),
+      evWithCreatedAt(evTurnStarted("thr_reconcile_f_active", 2, "turn_fa"), createdMs + 1_000),
+      evWithCreatedAt(evAccepted("thr_reconcile_f_active", 3, "req_fa", "turn_fa"), createdMs + 2_000),
+    ],
+    thr_reconcile_f_preupgrade: [
+      evWithCreatedAt(evRequested("thr_reconcile_f_preupgrade", 1, { requestId: "req_fb", marker: "aifh_f_preupgrade" }), createdMs),
+      evWithCreatedAt(evTurnStarted("thr_reconcile_f_preupgrade", 2, "turn_fb"), createdMs + 1_000),
+      evWithCreatedAt(evAccepted("thr_reconcile_f_preupgrade", 3, "req_fb", "turn_fb"), createdMs + 2_000),
+      evCommandStartedAt(
+        "thr_reconcile_f_preupgrade",
+        4,
+        "turn_fb",
+        "cmd_pre_upgrade",
+        "pnpm build --token=secret999",
+        cmdStartedAtMs,
+      ),
+    ],
+    thr_reconcile_f_silent: [
+      evWithCreatedAt(evRequested("thr_reconcile_f_silent", 1, { requestId: "req_fc", marker: "aifh_f_silent" }), createdMs),
+      evWithCreatedAt(evTurnStarted("thr_reconcile_f_silent", 2, "turn_fc"), createdMs + 1_000),
+      evWithCreatedAt(evAccepted("thr_reconcile_f_silent", 3, "req_fc", "turn_fc"), createdMs + 2_000),
+    ],
+  };
+
+  const stoppedThreads: string[] = [];
+  const afterSeqByThread: Record<string, string[]> = {};
+
+  const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: { list: async () => [], models: async () => makeModelsResponse("gpt-5.4") },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => {
+        throw new Error("unexpected spawn");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) => {
+        const stopped = stoppedThreads.includes(threadId);
+        return makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_f",
+          environmentId: "env_1",
+          status: stopped ? "idle" : "active",
+          runtime: threadRuntime(stopped ? "idle" : "active"),
+        });
+      },
+      stop: async ({ threadId }) => {
+        stoppedThreads.push(threadId);
+        return stopOk();
+      },
+      archive: async ({ threadId }) => ({ ok: true, archivedThreadIds: [threadId] }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: {
+        list: async (args) => {
+          const list = afterSeqByThread[args.threadId] ?? [];
+          list.push(String(args.afterSeq ?? ""));
+          afterSeqByThread[args.threadId] = list;
+          return queryMockEvents(eventsByThread[args.threadId] ?? [], args);
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk,
+    autoStart: false,
+    pollIntervalMs: 60_000,
+    upstreamSha: UPSTREAM_SHA,
+    now: () => nowMs,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  const summary = await engine.reconcileNow();
+  assert.equal(summary.heldBarriers, 2, "active orphan (a) and pre-upgrade command (b) must both hold barriers");
+  assert.equal(summary.settledOrphaned, 1, "only truly silent orphan (c) must be settled");
+  assert.deepEqual(stoppedThreads, ["thr_reconcile_f_silent"]);
+
+  // Verify (a): active orphan past 60m kept alive & lock/heartbeat refreshed to the future
+  const refreshedCallA = getRuntimeCallById(sqlite, callA.callId);
+  assert.equal(refreshedCallA?.state, "running");
+  const refreshedTaskA = findTaskById(taskA);
+  assert.ok(refreshedTaskA?.lockedUntil, "lockedUntil must be refreshed");
+  assert.ok(Date.parse(refreshedTaskA.lockedUntil) > nowMs, "lockedUntil must be extended into the future");
+  assert.equal(refreshedTaskA.lastHeartbeatAt, new Date(nowMs).toISOString());
+
+  // Verify (b): pre-upgrade row replayed from seq 0, recovered activeItems + lastActivityAt, held barrier
+  assert.ok(
+    (afterSeqByThread.thr_reconcile_f_preupgrade ?? []).includes("0"),
+    "pre-upgrade row with null lastActivityAt and cursorSeq > 0 must replay from seq 0",
+  );
+  const refreshedCallB = getRuntimeCallById(sqlite, callB.callId);
+  assert.equal(refreshedCallB?.state, "running");
+  assert.equal(refreshedCallB?.lastActivityAt, new Date(cmdStartedAtMs).toISOString());
+  assert.ok(refreshedCallB?.activeItemsJson, "activeItemsJson must be persisted after seq-0 replay");
+  assert.match(refreshedCallB.activeItemsJson, /cmd_pre_upgrade/);
+  assert.match(refreshedCallB.activeItemsJson, /pnpm build/);
+  assert.doesNotMatch(refreshedCallB.activeItemsJson, /secret999/);
+  const refreshedTaskB = findTaskById(taskB);
+  assert.ok(refreshedTaskB?.lockedUntil && Date.parse(refreshedTaskB.lockedUntil) > nowMs);
+
+  // Verify (c): truly silent orphan stopped, settled as failed with inactivity_timeout, NOT paused
+  const failedCallC = getRuntimeCallById(sqlite, callC.callId);
+  assert.equal(failedCallC?.state, "failed");
+  const errorJsonC = JSON.parse(failedCallC?.errorJson ?? "{}") as { providerCode?: string };
+  assert.equal(errorJsonC.providerCode, "inactivity_timeout");
+  const blockInfoC = JSON.parse(failedCallC?.blockInfoJson ?? "{}") as {
+    adapterCode?: string;
+    category?: string;
+  };
+  assert.equal(blockInfoC.adapterCode, "bb_inactivity_timeout");
+  assert.equal(blockInfoC.category, "timeout");
+  const releasedTaskC = findTaskById(taskC);
+  assert.equal(releasedTaskC?.lockedBy, null);
+  assert.equal(releasedTaskC?.stageAttemptId, null);
+  assert.equal(releasedTaskC?.paused, false, "inactivity timeout must NOT misclassify task as owner-paused");
+});
+
+test("Inactivity Regression 1: reconcileNow holds barrier and does not stop active orphan when events.list transiently fails", async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aif-reconcile-events-fail-"));
+  const sqlite = new Database(":memory:");
+  t.after(() => {
+    unbindDb();
+    sqlite.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    resetHandoffEnv();
+  });
+
+  initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  const project = createProject({ name: "Reconcile Events Fail", rootPath: tmpRoot })!;
+  assert.ok(project);
+
+  const createdMs = Date.parse("2026-12-25T02:00:00.000Z");
+  const nowMs = createdMs + 75 * 60 * 1000;
+  const createdIso = new Date(createdMs).toISOString();
+  const taskId = "task_reconcile_events_fail";
+  sqlite
+    .prepare(
+      `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, locked_by, locked_until, stage_attempt_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'implementing', 'ai', 0, 'old_coord', ?, 'att_ev_fail', ?, ?)`,
+    )
+    .run(taskId, project.id, "Events temporarily unavailable", new Date(nowMs + 60_000).toISOString(), createdIso, createdIso);
+
+  const call = createRuntimeCall(sqlite, {
+    taskId,
+    stageAttemptId: "att_ev_fail",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    bbThreadId: "thr_reconcile_events_fail",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "aifh_ev_fail",
+    cursorSeq: 3,
+    lastActivityAt: createdIso,
+    activeItemsJson: null,
+    state: "running",
+    now: createdIso,
+  });
+
+  let stopCalls = 0;
+  const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: { list: async () => [], models: async () => makeModelsResponse("gpt-5.4") },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => {
+        throw new Error("unexpected spawn");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_ev_fail",
+          environmentId: "env_1",
+          status: "active",
+          runtime: threadRuntime("active"),
+        }),
+      stop: async () => {
+        stopCalls += 1;
+        return stopOk();
+      },
+      archive: async ({ threadId }) => ({ ok: true, archivedThreadIds: [threadId] }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: {
+        list: async () => {
+          throw new Error("HTTP 503: events service temporarily unavailable");
+        },
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk,
+    autoStart: false,
+    pollIntervalMs: 60_000,
+    upstreamSha: UPSTREAM_SHA,
+    now: () => nowMs,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  const summary = await engine.reconcileNow();
+  assert.equal(stopCalls, 0, "must NOT stop active orphan when events.list failed transiently");
+  assert.equal(summary.heldBarriers, 1, "must hold barrier until events freshness is confirmed");
+  assert.equal(summary.settledOrphaned, 0);
+  const refreshedCall = getRuntimeCallById(sqlite, call.callId);
+  assert.equal(refreshedCall?.state, "running");
+  const refreshedTask = findTaskById(taskId);
+  assert.ok(refreshedTask?.lockedUntil && Date.parse(refreshedTask.lockedUntil) > nowMs);
+});
+
+test("Inactivity Regression 2: reconcileNow does not stop active orphan when event history exceeds 5000 events and latest activity is past page 50", async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aif-reconcile-long-hist-"));
+  const sqlite = new Database(":memory:");
+  t.after(() => {
+    unbindDb();
+    sqlite.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    resetHandoffEnv();
+  });
+
+  initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  const project = createProject({ name: "Reconcile Long History", rootPath: tmpRoot })!;
+  assert.ok(project);
+
+  const createdMs = Date.parse("2026-12-25T03:00:00.000Z");
+  const nowMs = createdMs + 65 * 60 * 1000;
+  const recentActivityMs = nowMs - 60 * 1000; // 1 minute ago
+  const createdIso = new Date(createdMs).toISOString();
+  const taskId = "task_reconcile_long_hist";
+  sqlite
+    .prepare(
+      `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, locked_by, locked_until, stage_attempt_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'implementing', 'ai', 0, 'old_coord', ?, 'att_long_hist', ?, ?)`,
+    )
+    .run(taskId, project.id, "Long event stream orphan", new Date(nowMs + 60_000).toISOString(), createdIso, createdIso);
+
+  const call = createRuntimeCall(sqlite, {
+    taskId,
+    stageAttemptId: "att_long_hist",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    bbThreadId: "thr_reconcile_long_hist",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "aifh_long_hist",
+    rootRequestId: "req_lh",
+    turnId: "turn_lh",
+    cursorSeq: 3,
+    lastActivityAt: createdIso,
+    activeItemsJson: null,
+    state: "running",
+    now: createdIso,
+  });
+
+  const allEvents: ThreadEventRow[] = [
+    evWithCreatedAt(evRequested("thr_reconcile_long_hist", 1, { requestId: "req_lh", marker: "aifh_long_hist" }), createdMs),
+    evWithCreatedAt(evTurnStarted("thr_reconcile_long_hist", 2, "turn_lh"), createdMs + 1_000),
+    evWithCreatedAt(evAccepted("thr_reconcile_long_hist", 3, "req_lh", "turn_lh"), createdMs + 2_000),
+  ];
+  for (let seq = 4; seq <= 5100; seq += 1) {
+    allEvents.push(evAgentMessageDeltaAt("thr_reconcile_long_hist", seq, "turn_lh", `chunk-${seq}`, createdMs + 5_000));
+  }
+  allEvents.push(evAgentMessageDeltaAt("thr_reconcile_long_hist", 5101, "turn_lh", "recent-chunk", recentActivityMs));
+
+  let stopCalls = 0;
+  const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: { list: async () => [], models: async () => makeModelsResponse("gpt-5.4") },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => {
+        throw new Error("unexpected spawn");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_lh",
+          environmentId: "env_1",
+          status: stopCalls === 0 ? "active" : "idle",
+          runtime: threadRuntime(stopCalls === 0 ? "active" : "idle"),
+        }),
+      stop: async () => {
+        stopCalls += 1;
+        return stopOk();
+      },
+      archive: async ({ threadId }) => ({ ok: true, archivedThreadIds: [threadId] }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: {
+        list: async (args) => queryMockEvents(allEvents, args),
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk,
+    autoStart: false,
+    pollIntervalMs: 60_000,
+    upstreamSha: UPSTREAM_SHA,
+    now: () => nowMs,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  // Pass 1: hits the 50-page cap (5000 rows fetched) -> must NOT stop active orphan, must advance cursor and hold barrier
+  const pass1 = await engine.reconcileNow();
+  assert.equal(stopCalls, 0, "must NOT stop active orphan when event drain hit the page limit");
+  assert.equal(pass1.heldBarriers, 1);
+  assert.equal(pass1.settledOrphaned, 0);
+  const callAfterPass1 = getRuntimeCallById(sqlite, call.callId);
+  assert.equal(callAfterPass1?.state, "running");
+  assert.ok((callAfterPass1?.cursorSeq ?? 0) >= 5000, "cursorSeq must advance across truncated batch");
+
+  // Pass 2: finishes draining remaining events (up to seq 5101, 1 min ago) -> still running, fresh lastActivityAt
+  const pass2 = await engine.reconcileNow();
+  assert.equal(stopCalls, 0, "must keep running after draining latest activity at seq 5101");
+  assert.equal(pass2.heldBarriers, 1);
+  assert.equal(pass2.settledOrphaned, 0);
+  const callAfterPass2 = getRuntimeCallById(sqlite, call.callId);
+  assert.equal(callAfterPass2?.state, "running");
+  assert.equal(callAfterPass2?.cursorSeq, 5101);
+  assert.equal(callAfterPass2?.lastActivityAt, new Date(recentActivityMs).toISOString());
+});
+
+test("Inactivity Regression 3: reconcileNow completes settled orphan with environment-directory-updated continuation past 5000 events without replay livelock", async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aif-reconcile-env-switch-5000-"));
+  const sqlite = new Database(":memory:");
+  t.after(() => {
+    unbindDb();
+    sqlite.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    resetHandoffEnv();
+  });
+
+  initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  const project = createProject({ name: "Reconcile Long EnvSwitch", rootPath: tmpRoot })!;
+  assert.ok(project);
+
+  const createdMs = Date.parse("2026-12-25T04:00:00.000Z");
+  const nowMs = createdMs + 40 * 60 * 1000;
+  const createdIso = new Date(createdMs).toISOString();
+  const taskId = "task_reconcile_env_switch_5000";
+  sqlite
+    .prepare(
+      `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, locked_by, locked_until, stage_attempt_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'implementing', 'ai', 0, 'old_coord', ?, 'att_env_5000', ?, ?)`,
+    )
+    .run(taskId, project.id, "Long history + env switch", new Date(nowMs + 60_000).toISOString(), createdIso, createdIso);
+
+  const call = createRuntimeCall(sqlite, {
+    taskId,
+    stageAttemptId: "att_env_5000",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    bbThreadId: "thr_reconcile_env_5000",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "aifh_env_5000",
+    rootRequestId: "req_env_1",
+    turnId: "turn_env_1",
+    cursorSeq: 3,
+    lastActivityAt: createdIso,
+    activeItemsJson: null,
+    state: "running",
+    now: createdIso,
+  });
+
+  const allEvents: ThreadEventRow[] = [
+    evWithCreatedAt(evRequested("thr_reconcile_env_5000", 1, { requestId: "req_env_1", marker: "aifh_env_5000" }), createdMs),
+    evWithCreatedAt(evTurnStarted("thr_reconcile_env_5000", 2, "turn_env_1"), createdMs + 1_000),
+    evWithCreatedAt(evAccepted("thr_reconcile_env_5000", 3, "req_env_1", "turn_env_1"), createdMs + 2_000),
+  ];
+  for (let seq = 4; seq <= 5001; seq += 1) {
+    allEvents.push(evAgentMessageDeltaAt("thr_reconcile_env_5000", seq, "turn_env_1", `chunk-${seq}`, createdMs + 5_000));
+  }
+  allEvents.push(
+    evWithCreatedAt(
+      {
+        id: "ev_thr_reconcile_env_5000_5002",
+        threadId: "thr_reconcile_env_5000",
+        seq: 5002,
+        createdAt: createdMs + 10_000,
+        scope: { kind: "turn", turnId: "turn_env_1" },
+        type: "item/completed",
+        data: {
+          providerThreadId: "prov_thr_1",
+          item: {
+            type: "toolCall",
+            id: "tool_env_upd",
+            tool: "bb-bridge:update_environment_directory",
+            status: "completed",
+            result: "Environment directory updated to /tmp/worktree",
+          },
+        },
+      } as ThreadEventRow,
+      createdMs + 10_000,
+    ),
+    evWithCreatedAt(evAgentMessage("thr_reconcile_env_5000", 5003, "turn_env_1", "Switching directory"), createdMs + 11_000),
+    evWithCreatedAt(evTurnCompleted("thr_reconcile_env_5000", 5004, "turn_env_1", "completed"), createdMs + 12_000),
+    evWithCreatedAt(
+      {
+        id: "ev_thr_reconcile_env_5000_5005",
+        threadId: "thr_reconcile_env_5000",
+        seq: 5005,
+        createdAt: nowMs - 120_000,
+        scope: { kind: "thread" },
+        type: "client/turn/requested",
+        data: {
+          requestId: "req_env_2",
+          initiator: "system",
+          systemMessageKind: "environment-directory-updated",
+          systemMessageSubject: { kind: "directory", path: "/tmp/worktree" },
+          input: [{ type: "text", text: "Continue in updated directory" }],
+        },
+      } as ThreadEventRow,
+      nowMs - 120_000,
+    ),
+    evWithCreatedAt(evTurnStarted("thr_reconcile_env_5000", 5006, "turn_env_2"), nowMs - 110_000),
+    evWithCreatedAt(evAccepted("thr_reconcile_env_5000", 5007, "req_env_2", "turn_env_2"), nowMs - 109_000),
+    evWithCreatedAt(evAgentMessage("thr_reconcile_env_5000", 5008, "turn_env_2", "finished successfully"), nowMs - 65_000),
+    evWithCreatedAt(evTurnCompleted("thr_reconcile_env_5000", 5009, "turn_env_2", "completed"), nowMs - 60_000),
+  );
+
+  const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: { list: async () => [], models: async () => makeModelsResponse("gpt-5.4") },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => {
+        throw new Error("unexpected spawn");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_env_5000",
+          environmentId: "env_2",
+          status: "idle",
+          runtime: threadRuntime("idle"),
+        }),
+      stop: async () => {
+        throw new Error("unexpected stop on already-completed orphan");
+      },
+      archive: async ({ threadId }) => ({ ok: true, archivedThreadIds: [threadId] }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: {
+        list: async (args) => queryMockEvents(allEvents, args),
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk,
+    autoStart: false,
+    pollIntervalMs: 60_000,
+    upstreamSha: UPSTREAM_SHA,
+    now: () => nowMs,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  // Pass 1 hits 50-page cap (seq 5003), holds barrier; Pass 2 sees continuation past 5000, replays full history, and completes!
+  await engine.reconcileNow();
+  await engine.reconcileNow();
+
+  const settled = getRuntimeCallById(sqlite, call.callId);
+  assert.equal(settled?.state, "completed", "must settle completed continuation past 5000 events without livelock");
+  assert.equal(settled?.resultText, "finished successfully");
+  assert.equal(settled?.cursorSeq, 5009);
+  assert.equal(settled?.switchedEnvironmentId, "env_2");
+  const taskRow = findTaskById(taskId);
+  assert.equal(taskRow?.lockedBy, null, "task barrier must be released after completed orphan settles");
+});
+
+test("Inactivity Regression 4: positional command secrets are never persisted in activeItemsJson, blockInfoJson, errorJson, or logs", async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aif-cmd-redact-"));
+  const sqlite = new Database(":memory:");
+  t.after(() => {
+    unbindDb();
+    sqlite.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    resetHandoffEnv();
+  });
+
+  initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  const project = createProject({ name: "Command Redaction", rootPath: tmpRoot })!;
+  assert.ok(project);
+
+  const syntheticSecret = "synthetic-private-deploy-token";
+  const createdMs = Date.parse("2026-12-25T05:00:00.000Z");
+  const cmdStartedMs = createdMs + 10_000;
+  const nowMs = cmdStartedMs + 61 * 60 * 1000; // 61 min > 60 min command ceiling
+  const createdIso = new Date(createdMs).toISOString();
+  const taskId = "task_cmd_redact";
+  sqlite
+    .prepare(
+      `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, locked_by, locked_until, stage_attempt_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'implementing', 'ai', 0, 'old_coord', ?, 'att_redact', ?, ?)`,
+    )
+    .run(taskId, project.id, "Redact positional secrets", new Date(nowMs + 60_000).toISOString(), createdIso, createdIso);
+
+  const call = createRuntimeCall(sqlite, {
+    taskId,
+    stageAttemptId: "att_redact",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    bbThreadId: "thr_cmd_redact",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "aifh_cmd_redact",
+    rootRequestId: "req_redact",
+    turnId: "turn_redact",
+    cursorSeq: 3,
+    lastActivityAt: createdIso,
+    activeItemsJson: null,
+    state: "running",
+    now: createdIso,
+  });
+
+  const events: ThreadEventRow[] = [
+    evWithCreatedAt(evRequested("thr_cmd_redact", 1, { requestId: "req_redact", marker: "aifh_cmd_redact" }), createdMs),
+    evWithCreatedAt(evTurnStarted("thr_cmd_redact", 2, "turn_redact"), createdMs + 1_000),
+    evWithCreatedAt(evAccepted("thr_cmd_redact", 3, "req_redact", "turn_redact"), createdMs + 2_000),
+    evCommandStartedAt(
+      "thr_cmd_redact",
+      4,
+      "turn_redact",
+      "cmd_deploy",
+      `./deploy.sh ${syntheticSecret}`,
+      cmdStartedMs,
+    ),
+  ];
+
+  // Also verify reducer directly strips arbitrary positional args for non-subcommands while keeping safe subcommands
+  const directState = reduceCallEvents(
+    createInitialCallReducerState({ marker: "aifh_cmd_redact", bbThreadId: "thr_cmd_redact" }),
+    [
+      ...events,
+      evCommandStartedAt("thr_cmd_redact", 5, "turn_redact", "cmd_node", `node ${syntheticSecret}`, cmdStartedMs + 100),
+      evCommandStartedAt("thr_cmd_redact", 6, "turn_redact", "cmd_npm", "npm test -- --token=xyz", cmdStartedMs + 200),
+    ],
+  );
+  assert.equal(directState.activeItems["turn_redact:cmd_deploy"]?.label, "deploy.sh");
+  assert.equal(directState.activeItems["turn_redact:cmd_node"]?.label, "node");
+  assert.equal(directState.activeItems["turn_redact:cmd_npm"]?.label, "npm test");
+
+  const capturedLogs: Array<{ level: string; line: string }> = [];
+  const logSink = {
+    debug: (line: string) => capturedLogs.push({ level: "debug", line }),
+    info: (line: string) => capturedLogs.push({ level: "info", line }),
+    warn: (line: string) => capturedLogs.push({ level: "warn", line }),
+    error: (line: string) => capturedLogs.push({ level: "error", line }),
+  };
+
+  let stopCalls = 0;
+  const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: { list: async () => [], models: async () => makeModelsResponse("gpt-5.4") },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => {
+        throw new Error("unexpected spawn");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_redact",
+          environmentId: "env_1",
+          status: stopCalls === 0 ? "active" : "idle",
+          runtime: threadRuntime(stopCalls === 0 ? "active" : "idle"),
+        }),
+      stop: async () => {
+        stopCalls += 1;
+        return stopOk();
+      },
+      archive: async ({ threadId }) => ({ ok: true, archivedThreadIds: [threadId] }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: {
+        list: async (args) => queryMockEvents(events, args),
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk,
+    logSink,
+    autoStart: false,
+    pollIntervalMs: 60_000,
+    upstreamSha: UPSTREAM_SHA,
+    now: () => nowMs,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  const summary = await engine.reconcileNow();
+  assert.equal(stopCalls, 1);
+  assert.equal(summary.settledOrphaned, 1);
+
+  const failedCall = getRuntimeCallById(sqlite, call.callId);
+  assert.equal(failedCall?.state, "failed");
+  assert.doesNotMatch(failedCall?.activeItemsJson ?? "", new RegExp(syntheticSecret));
+  assert.doesNotMatch(failedCall?.blockInfoJson ?? "", new RegExp(syntheticSecret));
+  assert.doesNotMatch(failedCall?.errorJson ?? "", new RegExp(syntheticSecret));
+
+  const blockInfo = JSON.parse(failedCall?.blockInfoJson ?? "{}") as {
+    adapterCode?: string;
+    hungCommand?: string | null;
+  };
+  assert.equal(blockInfo.adapterCode, "bb_inactivity_timeout");
+  assert.equal(blockInfo.hungCommand, "deploy.sh");
+
+  for (const entry of capturedLogs) {
+    assert.doesNotMatch(
+      entry.line,
+      new RegExp(syntheticSecret),
+      `positional secret leaked into ${entry.level} log`,
+    );
+  }
+});
+
+test("Inactivity Regression 5: quoted or unparseable executables fail closed and never leak following positional arguments", async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aif-cmd-quoted-"));
+  const sqlite = new Database(":memory:");
+  t.after(() => {
+    unbindDb();
+    sqlite.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    resetHandoffEnv();
+  });
+
+  initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  const project = createProject({ name: "Quoted Command Redaction", rootPath: tmpRoot })!;
+  assert.ok(project);
+
+  const syntheticSecret = "synthetic-private-deploy-token";
+  const createdMs = Date.parse("2026-12-25T06:00:00.000Z");
+  const cmdStartedMs = createdMs + 10_000;
+  const nowMs = cmdStartedMs + 61 * 60 * 1000;
+  const createdIso = new Date(createdMs).toISOString();
+  const taskId = "task_cmd_quoted";
+  sqlite
+    .prepare(
+      `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, locked_by, locked_until, stage_attempt_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'implementing', 'ai', 0, 'old_coord', ?, 'att_quoted', ?, ?)`,
+    )
+    .run(taskId, project.id, "Fail-closed quoted command redaction", new Date(nowMs + 60_000).toISOString(), createdIso, createdIso);
+
+  const call = createRuntimeCall(sqlite, {
+    taskId,
+    stageAttemptId: "att_quoted",
+    workflowKind: "implementer",
+    logicalSlot: "implementer",
+    iteration: 1,
+    bbThreadId: "thr_cmd_quoted",
+    environmentId: "env_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "aifh_cmd_quoted",
+    rootRequestId: "req_quoted",
+    turnId: "turn_quoted",
+    cursorSeq: 3,
+    lastActivityAt: createdIso,
+    activeItemsJson: null,
+    state: "running",
+    now: createdIso,
+  });
+
+  const events: ThreadEventRow[] = [
+    evWithCreatedAt(evRequested("thr_cmd_quoted", 1, { requestId: "req_quoted", marker: "aifh_cmd_quoted" }), createdMs),
+    evWithCreatedAt(evTurnStarted("thr_cmd_quoted", 2, "turn_quoted"), createdMs + 1_000),
+    evWithCreatedAt(evAccepted("thr_cmd_quoted", 3, "req_quoted", "turn_quoted"), createdMs + 2_000),
+    evCommandStartedAt(
+      "thr_cmd_quoted",
+      4,
+      "turn_quoted",
+      "cmd_quoted_double",
+      `"./deploy.sh" ${syntheticSecret}`,
+      cmdStartedMs,
+    ),
+  ];
+
+  // Direct reducer checks across quoted, subshell, and shell-escaped forms
+  const directState = reduceCallEvents(
+    createInitialCallReducerState({ marker: "aifh_cmd_quoted", bbThreadId: "thr_cmd_quoted" }),
+    [
+      ...events,
+      evCommandStartedAt(
+        "thr_cmd_quoted",
+        5,
+        "turn_quoted",
+        "cmd_quoted_single",
+        `'./deploy.sh' ${syntheticSecret}`,
+        cmdStartedMs + 100,
+      ),
+      evCommandStartedAt(
+        "thr_cmd_quoted",
+        6,
+        "turn_quoted",
+        "cmd_subshell",
+        `$(which deploy) ${syntheticSecret}`,
+        cmdStartedMs + 200,
+      ),
+      evCommandStartedAt(
+        "thr_cmd_quoted",
+        7,
+        "turn_quoted",
+        "cmd_quoted_env",
+        `FOO="a ${syntheticSecret} b" ./deploy.sh`,
+        cmdStartedMs + 300,
+      ),
+      evCommandStartedAt(
+        "thr_cmd_quoted",
+        8,
+        "turn_quoted",
+        "cmd_escaped_env",
+        `FOO=a\\ ${syntheticSecret} ./deploy.sh`,
+        cmdStartedMs + 400,
+      ),
+      evCommandStartedAt(
+        "thr_cmd_quoted",
+        9,
+        "turn_quoted",
+        "cmd_env_quoted_exec",
+        `env "./deploy.sh" ${syntheticSecret}`,
+        cmdStartedMs + 500,
+      ),
+    ],
+  );
+  for (const key of [
+    "turn_quoted:cmd_quoted_double",
+    "turn_quoted:cmd_quoted_single",
+    "turn_quoted:cmd_subshell",
+    "turn_quoted:cmd_quoted_env",
+    "turn_quoted:cmd_escaped_env",
+    "turn_quoted:cmd_env_quoted_exec",
+  ]) {
+    assert.equal(
+      directState.activeItems[key]?.label ?? null,
+      null,
+      `${key} must fail closed instead of picking a following argument`,
+    );
+  }
+
+  const capturedLogs: Array<{ level: string; line: string }> = [];
+  const logSink = {
+    debug: (line: string) => capturedLogs.push({ level: "debug", line }),
+    info: (line: string) => capturedLogs.push({ level: "info", line }),
+    warn: (line: string) => capturedLogs.push({ level: "warn", line }),
+    error: (line: string) => capturedLogs.push({ level: "error", line }),
+  };
+
+  let stopCalls = 0;
+  const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+    providers: { list: async () => [], models: async () => makeModelsResponse("gpt-5.4") },
+    projects: { commands: async () => ({ commands: [] }) },
+    threads: {
+      spawn: async () => {
+        throw new Error("unexpected spawn");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      get: async ({ threadId }) =>
+        makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_quoted",
+          environmentId: "env_1",
+          status: stopCalls === 0 ? "active" : "idle",
+          runtime: threadRuntime(stopCalls === 0 ? "active" : "idle"),
+        }),
+      stop: async () => {
+        stopCalls += 1;
+        return stopOk();
+      },
+      archive: async ({ threadId }) => ({ ok: true, archivedThreadIds: [threadId] }),
+      list: async () => [],
+      output: async () => ({ output: null }),
+      events: {
+        list: async (args) => queryMockEvents(events, args),
+      },
+      queuedMessages: { list: async () => [] },
+    },
+  };
+
+  const engine = startHandoffCore({
+    sqlite,
+    sdk,
+    logSink,
+    autoStart: false,
+    pollIntervalMs: 60_000,
+    upstreamSha: UPSTREAM_SHA,
+    now: () => nowMs,
+  });
+  t.after(async () => {
+    await engine.stop();
+  });
+
+  const summary = await engine.reconcileNow();
+  assert.equal(stopCalls, 1);
+  assert.equal(summary.settledOrphaned, 1);
+
+  const failedCall = getRuntimeCallById(sqlite, call.callId);
+  assert.equal(failedCall?.state, "failed");
+  assert.doesNotMatch(failedCall?.activeItemsJson ?? "", new RegExp(syntheticSecret));
+  assert.doesNotMatch(failedCall?.blockInfoJson ?? "", new RegExp(syntheticSecret));
+  assert.doesNotMatch(failedCall?.errorJson ?? "", new RegExp(syntheticSecret));
+
+  const blockInfo = JSON.parse(failedCall?.blockInfoJson ?? "{}") as {
+    adapterCode?: string;
+    hungCommand?: string | null;
+  };
+  assert.equal(blockInfo.adapterCode, "bb_inactivity_timeout");
+  assert.equal(blockInfo.hungCommand, "command");
+
+  for (const entry of capturedLogs) {
+    assert.doesNotMatch(
+      entry.line,
+      new RegExp(syntheticSecret),
+      `positional secret leaked into ${entry.level} log`,
+    );
+  }
 });

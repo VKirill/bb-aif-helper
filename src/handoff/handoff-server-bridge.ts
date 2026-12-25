@@ -2094,6 +2094,9 @@ function parseBranchIsolationKind(reason: string): HandoffErrorCategory | null {
 
 function mapCallBlockCategory(block: RuntimeCallBlockInfo): HandoffErrorCategory {
   const code = block.adapterCode ?? '';
+  if (code === 'bb_inactivity_timeout' || block.providerCode === 'inactivity_timeout') {
+    return 'timeout';
+  }
   if (
     code === 'bb_spawn_rejected' ||
     code === 'bb_environment_not_found' ||
@@ -2138,7 +2141,12 @@ export async function buildHandoffBlockInfo(input: {
 }): Promise<HandoffBlockInfo> {
   const { task, calls, effective, projectRoot, baseBranch } = input;
   const blockedFromStatus: AifHandoffCoreStatus = task.blockedFromStatus ?? 'implementing';
-  const failedCalls = calls.filter(c => c.state === 'failed' || c.state === 'uncertain');
+  const failedCalls = calls.filter(
+    c =>
+      c.state === 'failed' ||
+      c.state === 'uncertain' ||
+      (c.state === 'cancelled' && Boolean(c.blockInfoJson)),
+  );
   const attemptFailed = task.stageAttemptId
     ? failedCalls.filter(c => c.stageAttemptId === task.stageAttemptId)
     : [];
@@ -2157,7 +2165,7 @@ export async function buildHandoffBlockInfo(input: {
     Math.max(1, latestCall?.iteration ?? 1),
     { reworkRequested: Boolean(task.reworkRequested) },
   );
-  const blockedReason = task.blockedReason ?? 'Выполнение поставлено на паузу.';
+  const rawBlockedReason = task.blockedReason ?? 'Выполнение поставлено на паузу.';
 
   let errorCategory: HandoffErrorCategory = 'unknown';
   let parsedCallBlock: RuntimeCallBlockInfo | null = null;
@@ -2168,6 +2176,17 @@ export async function buildHandoffBlockInfo(input: {
       parsedCallBlock = null;
     }
   }
+
+  const isGenericTimeoutReason =
+    !task.blockedReason?.trim() ||
+    rawBlockedReason.trim() === 'Runtime request timed out. Task will retry automatically.' ||
+    rawBlockedReason.trim() === 'Выполнение поставлено на паузу.';
+  const blockedReason =
+    parsedCallBlock?.adapterCode === 'bb_inactivity_timeout' &&
+    parsedCallBlock.message?.trim() &&
+    isGenericTimeoutReason
+      ? parsedCallBlock.message
+      : rawBlockedReason;
 
   const branchKind = parseBranchIsolationKind(blockedReason);
   const mappedCallBlock = parsedCallBlock ? mapCallBlockCategory(parsedCallBlock) : 'unknown';
@@ -2280,7 +2299,7 @@ export async function buildHandoffBlockInfo(input: {
     canSwitchModel: !GIT_BLOCK_CATEGORIES.has(errorCategory),
     dirtyFiles,
     branch,
-    hungCommand: null,
+    hungCommand: parsedCallBlock?.hungCommand ?? null,
     gateBlockers,
   });
 }

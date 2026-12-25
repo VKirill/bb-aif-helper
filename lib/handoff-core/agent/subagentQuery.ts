@@ -59,6 +59,7 @@ import { createStderrCollector } from "./stderrCollector.js";
 import { writeQueryAudit } from "./queryAudit.js";
 import { getActiveStageAbortController } from "./stageAbort.js";
 import { notifyProjectRuntimeLimitBroadcast } from "./notifier.js";
+import { resolveStageInactivityTimeoutMsOverride } from "../seam/settings-overlay.js";
 
 const log = logger("subagent-query");
 
@@ -85,6 +86,7 @@ function assertAiExecutionOwner(taskId: string): void {
 const HEARTBEAT_INTERVAL_MS = 30_000;
 
 const FIRST_ACTIVITY_TIMEOUT_ERROR = "first_activity_timeout";
+const INACTIVITY_TIMEOUT_ERROR = "inactivity_timeout";
 const FIRST_ACTIVITY_MAX_RETRIES = 2;
 const runtimeLimitStateCache = createRuntimeMemoryCache<string>({ defaultTtlMs: 30_000 });
 const runtimeLimitBroadcastCache = createRuntimeMemoryCache<string>({ defaultTtlMs: 30_000 });
@@ -303,8 +305,64 @@ function refreshRuntimeProfileLimitState(input: {
   }
 }
 
-function getLockRenewalMs(): number {
-  return Math.max(getEnv().AGENT_STAGE_RUN_TIMEOUT_MS, 60_000) + 5 * 60 * 1000;
+function getLockRenewalMs(inactivityTimeoutMs?: number): number {
+  const effectiveMs = inactivityTimeoutMs ?? getEnv().AGENT_INACTIVITY_TIMEOUT_MS;
+  return Math.max(effectiveMs, 15 * 60 * 1000) + 5 * 60 * 1000;
+}
+
+/**
+ * Per-attempt resettable inactivity watchdog for non-BB / scripted runtimes.
+ * Resets its timer on every runtime event, tool use, subagent start, or stderr chunk,
+ * and aborts the attempt if no activity arrives within `timeoutMs`.
+ */
+function createInactivityWatchdog(
+  timeoutMs: number,
+  abortController: AbortController | undefined,
+  onTimeout: () => void,
+): { clear: () => void; touch: () => void; didFire: boolean } {
+  if (timeoutMs <= 0) {
+    return { clear: () => {}, touch: () => {}, didFire: false };
+  }
+
+  let fired = false;
+  let cleared = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const arm = () => {
+    if (fired || cleared) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (cleared || fired) return;
+      fired = true;
+      timer = null;
+      onTimeout();
+      if (abortController && !abortController.signal.aborted) {
+        abortController.abort(new Error(INACTIVITY_TIMEOUT_ERROR));
+      }
+    }, timeoutMs);
+  };
+
+  arm();
+
+  return {
+    get didFire() {
+      return fired;
+    },
+    touch() {
+      if (!fired && !cleared) {
+        arm();
+      }
+    },
+    clear() {
+      if (!cleared) {
+        cleared = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      }
+    },
+  };
 }
 
 /**
@@ -785,6 +843,8 @@ function buildExecutionIntent(
   systemPromptAppend: string,
   agentDefinitionName: string | undefined,
   stderr: (chunk: string) => void,
+  inactivityTimeoutMs: number,
+  commandSilenceTimeoutMs: number,
 ): import("@aif/runtime").RuntimeExecutionIntent {
   const env = getEnv();
   const bypassPermissions = env.AGENT_BYPASS_PERMISSIONS;
@@ -804,6 +864,8 @@ function buildExecutionIntent(
     startTimeoutMs: options.queryStartTimeoutMs ?? env.AGENT_QUERY_START_TIMEOUT_MS,
     startRetryDelayMs: options.queryStartRetryDelayMs ?? env.AGENT_QUERY_START_RETRY_DELAY_MS,
     runTimeoutMs: env.AGENT_STAGE_RUN_TIMEOUT_MS,
+    inactivityTimeoutMs,
+    commandSilenceTimeoutMs,
     includePartialMessages: options.includePartialMessages ?? false,
     agentDefinitionName,
     systemPromptAppend,
@@ -847,16 +909,24 @@ export async function executeSubagentQuery(
   const { taskId, projectRoot, agentName } = options;
   assertAiExecutionOwner(taskId);
   const stderrCollector = createStderrCollector();
-  const heartbeatTimer = startHeartbeat(taskId);
+  const liveEnv = getEnv();
+  const overrideInactivityMs = await resolveStageInactivityTimeoutMsOverride(taskId);
+  const inactivityTimeoutMs = overrideInactivityMs ?? liveEnv.AGENT_INACTIVITY_TIMEOUT_MS;
+  const commandSilenceTimeoutMs = Math.max(
+    liveEnv.AGENT_COMMAND_SILENCE_TIMEOUT_MS,
+    inactivityTimeoutMs,
+  );
+  const heartbeatTimer = startHeartbeat(taskId, getLockRenewalMs(inactivityTimeoutMs));
 
-  let runtimeIdForError = getEnv().AIF_DEFAULT_RUNTIME_ID;
-  let providerIdForError = getEnv().AIF_DEFAULT_PROVIDER_ID;
+  let runtimeIdForError = liveEnv.AIF_DEFAULT_RUNTIME_ID;
+  let providerIdForError = liveEnv.AIF_DEFAULT_PROVIDER_ID;
   let runtimeProfileIdForError: string | null = null;
   let workflowKindForError: string | null = null;
   let latestLimitSnapshot: RuntimeLimitSnapshot | null = null;
   let adapter: RuntimeAdapter | null = null;
   let watchdog: ReturnType<typeof createFirstActivityWatchdog> | null = null;
-  const runtimeUsageLimitsEnabled = getEnv().AIF_USAGE_LIMITS_ENABLED;
+  let inactivityWatchdog: ReturnType<typeof createInactivityWatchdog> | null = null;
+  const runtimeUsageLimitsEnabled = liveEnv.AIF_USAGE_LIMITS_ENABLED;
 
   try {
     const context = await resolveExecutionContext(options);
@@ -895,6 +965,19 @@ export async function executeSubagentQuery(
 
     const registry = await getRuntimeRegistry();
     adapter = registry.resolveRuntime(context.runtimeId);
+    const isBbNativeAdapter = adapter.descriptor.displayName === "BB Native Runtime";
+    log.debug(
+      {
+        taskId,
+        agentName,
+        workflowKind: context.workflow.workflowKind,
+        runtimeId: context.runtimeId,
+        inactivityTimeoutMs,
+        commandSilenceTimeoutMs,
+        lockDurationMs: getLockRenewalMs(inactivityTimeoutMs),
+      },
+      "Resolved per-attempt inactivity budget",
+    );
     let warmupSourceSessionId: string | null = null;
     let warmupId: string | null = null;
     let usedWarmupFork = false;
@@ -1019,6 +1102,8 @@ export async function executeSubagentQuery(
         context.systemPromptAppend,
         context.agentDefinitionName,
         stderrCollector.onStderr,
+        inactivityTimeoutMs,
+        commandSilenceTimeoutMs,
       );
       // Override the abort controller with our per-attempt one
       executionIntent.abortController = attemptAbort;
@@ -1044,15 +1129,37 @@ export async function executeSubagentQuery(
         );
       });
 
+      // BB Native Runtime enforces silence + silent-command timeouts inside
+      // BbRuntimeAdapter.observeUntilDone using executionIntent.inactivityTimeoutMs
+      // and commandSilenceTimeoutMs. Non-BB / scripted adapters use this outer watchdog.
+      inactivityWatchdog =
+        !isBbNativeAdapter && context.transport !== "api"
+          ? createInactivityWatchdog(inactivityTimeoutMs, attemptAbort, () => {
+              const timeoutSec = Math.round(inactivityTimeoutMs / 1000);
+              logActivity(
+                taskId,
+                "Agent",
+                `${agentName} timed out — no runtime activity within ${timeoutSec}s (attempt ${attempt + 1}/${maxStallRetries + 1})`,
+              );
+              log.warn(
+                { taskId, agentName, inactivityTimeoutMs, attempt: attempt + 1 },
+                "Inactivity watchdog triggered: aborting non-BB subagent",
+              );
+            })
+          : null;
+
       // Install an onEvent bridge even when the caller did not request
       // streamed events directly: the watchdog needs a callback to observe
       // runtime activity for tool-less workflows such as checklist sync.
       const wd = watchdog!;
+      const inactivityWd = inactivityWatchdog;
       const originalOnEvent = executionIntent.onEvent ?? (() => undefined);
       const originalOnToolUse = executionIntent.onToolUse;
       const originalOnSubagentStart = executionIntent.onSubagentStart;
+      const originalOnStderr = executionIntent.onStderr;
       executionIntent.onEvent = (event) => {
         wd.markActivity();
+        inactivityWd?.touch();
         if (runtimeUsageLimitsEnabled) {
           latestLimitSnapshot = observeRuntimeLimitEvent(event, latestLimitSnapshot, {
             logger: log,
@@ -1072,13 +1179,21 @@ export async function executeSubagentQuery(
       if (originalOnToolUse) {
         executionIntent.onToolUse = (toolName, detail) => {
           wd.markActivity();
+          inactivityWd?.touch();
           originalOnToolUse(toolName, detail);
         };
       }
       if (originalOnSubagentStart) {
         executionIntent.onSubagentStart = (name, id) => {
           wd.markActivity();
+          inactivityWd?.touch();
           originalOnSubagentStart(name, id);
+        };
+      }
+      if (originalOnStderr) {
+        executionIntent.onStderr = (chunk) => {
+          inactivityWd?.touch();
+          originalOnStderr(chunk);
         };
       }
 
@@ -1126,12 +1241,26 @@ export async function executeSubagentQuery(
         assertTaskAttemptCurrent(taskId);
         // Success — break out of retry loop
         watchdog.clear();
+        inactivityWatchdog?.clear();
         break;
       } catch (err) {
+        const firedInactivity = inactivityWatchdog?.didFire ?? false;
         const stalledByWatchdog = watchdog.didFire;
         watchdog.clear();
+        inactivityWatchdog?.clear();
         assertTaskAttemptCurrent(taskId);
         if (err instanceof SupersededTaskAttemptError) throw err;
+        if (firedInactivity) {
+          if (findRuntimeExecutionError(err)) {
+            throw err;
+          }
+          throw new RuntimeExecutionError(
+            `${agentName} timed out after ${inactivityTimeoutMs}ms of inactivity`,
+            err,
+            "timeout",
+            { adapterCode: INACTIVITY_TIMEOUT_ERROR },
+          );
+        }
         if (stalledByWatchdog && attempt < maxStallRetries) {
           // Agent stalled — kill and retry
           log.info(
@@ -1142,6 +1271,9 @@ export async function executeSubagentQuery(
         }
         // Not a stall or retries exhausted — re-throw
         throw err;
+      } finally {
+        watchdog.clear();
+        inactivityWatchdog?.clear();
       }
     }
 
@@ -1305,6 +1437,11 @@ export async function executeSubagentQuery(
       // safety guard
     }
     try {
+      inactivityWatchdog?.clear();
+    } catch {
+      // safety guard
+    }
+    try {
       clearInterval(heartbeatTimer);
     } catch {
       // safety guard
@@ -1319,7 +1456,7 @@ export function setCoordinatorId(id: string): void {
 }
 
 /** Start a periodic heartbeat that updates the task's lastHeartbeatAt and renews the lock. */
-export function startHeartbeat(taskId: string): NodeJS.Timeout {
+export function startHeartbeat(taskId: string, lockRenewalMs?: number): NodeJS.Timeout {
   const attempt = getTaskAttempt();
   const beat = () => {
     if (!isTaskAttemptCurrent(taskId)) {
@@ -1329,7 +1466,7 @@ export function startHeartbeat(taskId: string): NodeJS.Timeout {
     try {
       updateTaskHeartbeat(taskId);
       if (_coordinatorId) {
-        renewTaskClaim(taskId, _coordinatorId, getLockRenewalMs());
+        renewTaskClaim(taskId, _coordinatorId, lockRenewalMs ?? getLockRenewalMs());
       }
     } catch (error) {
       if (error instanceof SupersededTaskAttemptError) clearInterval(timer);

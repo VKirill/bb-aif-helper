@@ -1,9 +1,16 @@
 diff --git a/a/lib/handoff-core/agent/subagents/verifier.ts b/b/lib/handoff-core/agent/subagents/verifier.ts
-index 33ad8ea..0836b2c 100644
+index 33ad8ea..fc40ae1 100644
 --- a/a/lib/handoff-core/agent/subagents/verifier.ts
 +++ b/b/lib/handoff-core/agent/subagents/verifier.ts
-@@ -5,49 +5,110 @@ import { assertCurrentBranch, getCurrentBranch, restorePersistedBranch } from ".
+@@ -1,53 +1,139 @@
+-import { findProjectById, findTaskById, setTaskFields } from "@aif/data";
+-import { createRuntimeWorkflowSpec } from "@aif/runtime";
++import { findProjectById, findTaskById, setTaskFields, SupersededTaskAttemptError } from "@aif/data";
++import { createRuntimeWorkflowSpec, RuntimeExecutionError } from "@aif/runtime";
+ import { getEnv, logger } from "@aif/shared";
+ import { assertCurrentBranch, getCurrentBranch, restorePersistedBranch } from "../gitBranch.js";
  import { logActivity } from "../hooks.js";
++import { getActiveStageAbortController } from "../stageAbort.js";
  import { StageManualBlockError } from "../stageErrorHandler.js";
  import { executeSubagentQuery } from "../subagentQuery.js";
 +import { resolveVerifyMaxFixAttemptsOverride } from "../../seam/settings-overlay.js";
@@ -11,6 +18,30 @@ index 33ad8ea..0836b2c 100644
  const log = logger("verifier");
  
 -interface VerifyGateResult {
++function isOwnerStopCancellation(taskId: string, err: unknown): boolean {
++  if (err instanceof SupersededTaskAttemptError) return true;
++  if (err instanceof RuntimeExecutionError && err.adapterCode === "bb_stopped") return true;
++  if (
++    err instanceof Error &&
++    err.cause instanceof RuntimeExecutionError &&
++    err.cause.adapterCode === "bb_stopped"
++  ) {
++    return true;
++  }
++  const stageAbort = getActiveStageAbortController(taskId);
++  if (stageAbort?.signal.aborted) {
++    const reason = stageAbort.signal.reason;
++    if (reason instanceof RuntimeExecutionError && reason.category === "timeout") {
++      return false;
++    }
++    const reasonText = reason instanceof Error ? reason.message : String(reason ?? "");
++    if (!/inactivity_timeout|stage_timeout|first_activity_timeout|timed out/i.test(reasonText)) {
++      return true;
++    }
++  }
++  return false;
++}
++
 +export interface VerifyGateResult {
    status?: "pass" | "warn" | "fail";
    blocking?: boolean;
@@ -69,7 +100,8 @@ index 33ad8ea..0836b2c 100644
 +      if (kind === "explicit") lastExplicit = { body: [], end: -1, closed: false };
 +      else if (kind === "json") lastJson = { body: [], end: -1, closed: false };
 +    }
-+  }
+   }
+-  if (!fence) return null;
 +
 +  let bodyText: string | null = null;
 +  let fromJsonFallback = false;
@@ -84,8 +116,7 @@ index 33ad8ea..0836b2c 100644
 +      bodyText = lastJson.body.join("\n").trim();
 +      fromJsonFallback = true;
 +    }
-   }
--  if (!fence) return null;
++  }
 +  if (!bodyText) return null;
  
    try {
@@ -130,7 +161,7 @@ index 33ad8ea..0836b2c 100644
        suggestedCommand:
          suggested &&
          typeof suggested === "object" &&
-@@ -80,7 +141,7 @@ export async function runVerifier(taskId: string, projectRoot: string): Promise<
+@@ -80,7 +166,7 @@ export async function runVerifier(taskId: string, projectRoot: string): Promise<
    const remediationEnabled = getEnv().AIF_AGENT_VERIFY_REMEDIATION_ENABLED;
  
    if (task.branchName && !task.isFix) {
@@ -139,7 +170,7 @@ index 33ad8ea..0836b2c 100644
        projectRoot,
        taskId,
        persistedBranchName: task.branchName,
-@@ -91,12 +152,13 @@ export async function runVerifier(taskId: string, projectRoot: string): Promise<
+@@ -91,12 +177,13 @@ export async function runVerifier(taskId: string, projectRoot: string): Promise<
      task.branchName && !task.isFix
        ? task.branchName
        : remediationEnabled
@@ -155,7 +186,19 @@ index 33ad8ea..0836b2c 100644
    const verifySlashCommand = "/aif-verify";
    const verificationScope = `IMPORTANT: Your working directory is ${projectRoot}
  All file reads, searches, and verification commands must stay within this directory. Do NOT navigate to parent directories or other projects.`;
-@@ -152,12 +214,12 @@ Task description: ${task.description}`;
+@@ -145,19 +232,23 @@ Task description: ${task.description}`;
+         fallbackSlashCommand: verifySlashCommand,
+       }));
+     } catch (err) {
++      if (isOwnerStopCancellation(taskId, err)) throw err;
+       if (fixAttempts === 0) throw err;
+-      log.error({ taskId, fixAttempts, err }, "Verification failed after remediation");
++      log.warn(
++        { taskId, fixAttempts, err },
++        "Verification interrupted or failed after remediation; manual inspection required",
++      );
+       throw new StageManualBlockError(
+         "Verification failed after remediation. The working tree may contain changes; inspect it before retrying.",
        );
      }
      if (!remediationEnabled && expectedBranch) {
@@ -170,7 +213,7 @@ index 33ad8ea..0836b2c 100644
      }
  
      const gate = extractVerifyGateResult(resultText, remediationEnabled);
-@@ -174,11 +236,17 @@ Task description: ${task.description}`;
+@@ -174,11 +265,17 @@ Task description: ${task.description}`;
      if (gate.status !== "fail" && gate.blocking !== true) break;
  
      log.warn({ taskId, fixAttempts, maxFixAttempts }, "Verify stage returned blocking result");
@@ -189,7 +232,7 @@ index 33ad8ea..0836b2c 100644
      if (!canFix || fixAttempts >= maxFixAttempts || task.useSubagents) {
        if (!remediationEnabled) {
          throw new StageManualBlockError(
-@@ -242,7 +310,7 @@ ${JSON.stringify({ blockers: gate.blockers ?? [] })}`;
+@@ -242,12 +339,13 @@ ${JSON.stringify({ blockers: gate.blockers ?? [] })}`;
        });
        saveReport(taskId, `Verify remediation ${fixAttempts + 1}`, fixResult.resultText);
        if (expectedBranch) {
@@ -197,4 +240,12 @@ index 33ad8ea..0836b2c 100644
 +        await assertCurrentBranch(projectRoot, expectedBranch);
        }
      } catch (err) {
-       log.error(
+-      log.error(
++      if (isOwnerStopCancellation(taskId, err)) throw err;
++      log.warn(
+         { taskId, fixAttempt: fixAttempts + 1, err },
+-        "Verify remediation failed; manual inspection required",
++        "Verify remediation interrupted or failed; manual inspection required",
+       );
+       throw new StageManualBlockError(
+         "Verify remediation failed. The working tree may contain partial changes; inspect it before retrying. Automatic retry is disabled.",

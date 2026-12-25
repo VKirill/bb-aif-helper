@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { PluginBbSdk, PluginTurnFailedEvent } from "@get-bb/plugin-sdk";
 import type { RuntimeErrorCategory } from "../runtime/errors.js";
+import { writeHandoffLog } from "./log-sink.js";
 
 export type ProviderErrorInfo = NonNullable<PluginTurnFailedEvent["errorInfo"]>;
 export type ProviderRateLimitState = NonNullable<PluginTurnFailedEvent["rateLimits"]>;
@@ -25,6 +26,7 @@ export interface HandoffBlockInfo {
   resetAt?: string | null;
   retryAfterSeconds?: number | null;
   manualHold?: boolean;
+  hungCommand?: string | null;
   message: string;
   updatedAt: string;
 }
@@ -89,6 +91,8 @@ export interface RuntimeCallRecord {
   resultText: string | null;
   errorJson: string | null;
   blockInfoJson: string | null;
+  lastActivityAt: string | null;
+  activeItemsJson: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -137,6 +141,8 @@ interface RuntimeCallDbRow {
   result_text: string | null;
   error_json: string | null;
   block_info_json: string | null;
+  last_activity_at?: string | null;
+  active_items_json?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -186,6 +192,8 @@ function rowToRuntimeCall(row: RuntimeCallDbRow): RuntimeCallRecord {
     resultText: row.result_text,
     errorJson: row.error_json,
     blockInfoJson: row.block_info_json,
+    lastActivityAt: row.last_activity_at ?? null,
+    activeItemsJson: row.active_items_json ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -254,6 +262,8 @@ export function ensureRuntimeJournalTables(sqlite: Database.Database): void {
       result_text TEXT,
       error_json TEXT,
       block_info_json TEXT,
+      last_activity_at TEXT,
+      active_items_json TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       UNIQUE(stage_attempt_id, workflow_kind, logical_slot, iteration)
@@ -290,6 +300,8 @@ export function ensureRuntimeJournalTables(sqlite: Database.Database): void {
   ensureColumn(sqlite, "aifh_runtime_calls", "pending_env_switch_turn_id", "TEXT");
   ensureColumn(sqlite, "aifh_runtime_calls", "confirmed_env_switch_count", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(sqlite, "aifh_runtime_calls", "archive_skipped_at", "TEXT");
+  ensureColumn(sqlite, "aifh_runtime_calls", "last_activity_at", "TEXT");
+  ensureColumn(sqlite, "aifh_runtime_calls", "active_items_json", "TEXT");
   ensureColumn(sqlite, "aifh_thread_intake", "effective_base_branch", "TEXT");
 }
 
@@ -316,6 +328,8 @@ export interface CreateRuntimeCallInput {
   cursorSeq?: number;
   state: RuntimeCallState;
   stopRequested?: boolean;
+  lastActivityAt?: string | null;
+  activeItemsJson?: string | null;
   now?: string;
 }
 
@@ -336,9 +350,9 @@ export function createRuntimeCall(
         reasoning_level, service_tier, root_request_id, turn_id, pending_env_switch_turn_id,
         confirmed_env_switch_count, provider_thread_id, marker, cursor_seq,
         state, stop_requested, archived_at, archive_skipped_at, result_text, error_json, block_info_json,
-        created_at, updated_at
+        last_activity_at, active_items_json, created_at, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?)
       `,
     )
     .run(
@@ -364,6 +378,8 @@ export function createRuntimeCall(
       input.cursorSeq ?? 0,
       input.state,
       input.stopRequested ? 1 : 0,
+      input.lastActivityAt ?? null,
+      input.activeItemsJson ?? null,
       now,
       now,
     );
@@ -514,6 +530,8 @@ export interface UpdateRuntimeCallPatch {
   resultText?: string | null;
   errorJson?: string | null;
   blockInfoJson?: string | null;
+  lastActivityAt?: string | null;
+  activeItemsJson?: string | null;
   now?: string;
 }
 
@@ -585,6 +603,20 @@ export function updateRuntimeCall(
   if (patch.blockInfoJson !== undefined) {
     sets.push("block_info_json = ?");
     values.push(patch.blockInfoJson);
+  }
+  if (patch.lastActivityAt !== undefined) {
+    if (patch.lastActivityAt === null) {
+      sets.push("last_activity_at = NULL");
+    } else {
+      sets.push(
+        "last_activity_at = CASE WHEN last_activity_at IS NULL OR ? > last_activity_at THEN ? ELSE last_activity_at END",
+      );
+      values.push(patch.lastActivityAt, patch.lastActivityAt);
+    }
+  }
+  if (patch.activeItemsJson !== undefined) {
+    sets.push("active_items_json = ?");
+    values.push(patch.activeItemsJson);
   }
 
   sets.push("updated_at = ?");
@@ -906,6 +938,291 @@ export function listThreadIntakesByParent(
 }
 
 // ---------------------------------------------------------------------------
+// Active Item Tracking & Serialization Helpers
+// ---------------------------------------------------------------------------
+
+export type TrackedActiveItemType =
+  | "commandExecution"
+  | "toolCall"
+  | "mcpToolCall"
+  | "backgroundTask"
+  | "delegation";
+
+export interface ActiveCallItem {
+  itemId: string;
+  turnId: string;
+  type: TrackedActiveItemType;
+  label?: string | null;
+  startedAtMs: number;
+}
+
+const TRACKED_ACTIVE_ITEM_TYPES: ReadonlySet<string> = new Set<TrackedActiveItemType>([
+  "commandExecution",
+  "toolCall",
+  "mcpToolCall",
+  "backgroundTask",
+  "delegation",
+]);
+
+const MAX_ACTIVE_ITEM_LABEL_LENGTH = 80;
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SAFE_COMMAND_TOKEN_RE = /^[A-Za-z0-9._:@/+~-]+$/;
+const SHELL_CONTROL_RE = /[|&;<>`$"()\\']/;
+const SECRET_LIKE_TOKEN_RE = /^(sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|aiza[a-z0-9_-]{12,})$/i;
+const SAFE_SUBCOMMAND_EXECUTABLES: ReadonlySet<string> = new Set([
+  "npm",
+  "pnpm",
+  "yarn",
+  "bun",
+  "npx",
+  "pnpx",
+  "cargo",
+  "go",
+  "git",
+  "docker",
+  "kubectl",
+  "make",
+  "just",
+  "uv",
+  "pip",
+  "pip3",
+  "poetry",
+  "pytest",
+  "vitest",
+  "jest",
+  "tsx",
+  "bb",
+  "gh",
+  "dotnet",
+  "gradle",
+  "mvn",
+  "composer",
+  "bundle",
+  "mix",
+  "flutter",
+  "swift",
+  "xcodebuild",
+]);
+const SAFE_COMMAND_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "test",
+  "build",
+  "run",
+  "check",
+  "typecheck",
+  "lint",
+  "ci",
+  "install",
+  "dev",
+  "start",
+  "fmt",
+  "format",
+  "vet",
+  "clippy",
+  "compile",
+  "pack",
+  "publish",
+  "verify",
+  "status",
+  "diff",
+  "log",
+  "fetch",
+  "pull",
+  "push",
+  "checkout",
+  "merge",
+  "rebase",
+  "apply",
+  "clean",
+  "exec",
+  "audit",
+  "outdated",
+  "update",
+  "upgrade",
+  "sync",
+  "compose",
+  "ps",
+  "logs",
+  "plugin",
+  "thread",
+]);
+
+function isTrackedActiveItemType(value: unknown): value is TrackedActiveItemType {
+  return typeof value === "string" && TRACKED_ACTIVE_ITEM_TYPES.has(value);
+}
+
+export function parseIsoTimestampMs(raw: string | null | undefined): number | null {
+  if (!raw || typeof raw !== "string") return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function parseActiveItemsJson(
+  raw: string | null | undefined,
+): Record<string, ActiveCallItem> {
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    writeHandoffLog(
+      "debug",
+      "[handoff:journal]",
+      "Failed to parse persisted active_items_json; falling back to empty set",
+      { rawLength: raw.length },
+    );
+    return {};
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    writeHandoffLog(
+      "debug",
+      "[handoff:journal]",
+      "Failed to parse persisted active_items_json; falling back to empty set",
+      { rawLength: raw.length },
+    );
+    return {};
+  }
+
+  const result: Record<string, ActiveCallItem> = {};
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const entry = value as Record<string, unknown>;
+    if (
+      typeof entry.itemId !== "string" ||
+      !entry.itemId ||
+      typeof entry.turnId !== "string" ||
+      !isTrackedActiveItemType(entry.type) ||
+      typeof entry.startedAtMs !== "number" ||
+      !Number.isFinite(entry.startedAtMs)
+    ) {
+      continue;
+    }
+    if (
+      entry.label !== undefined &&
+      entry.label !== null &&
+      typeof entry.label !== "string"
+    ) {
+      continue;
+    }
+    result[key] = {
+      itemId: entry.itemId,
+      turnId: entry.turnId,
+      type: entry.type,
+      ...(entry.label !== undefined ? { label: entry.label } : {}),
+      startedAtMs: entry.startedAtMs,
+    };
+  }
+  return result;
+}
+
+export function serializeActiveItems(
+  items: Readonly<Record<string, ActiveCallItem>>,
+): string | null {
+  if (Object.keys(items).length === 0) return null;
+  return JSON.stringify(items);
+}
+
+function truncateActiveItemLabel(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const cleaned = value.replace(/[\r\n\t]+/g, " ").trim();
+  if (!cleaned) return null;
+  if (cleaned.length <= MAX_ACTIVE_ITEM_LABEL_LENGTH) return cleaned;
+  return `${cleaned.slice(0, MAX_ACTIVE_ITEM_LABEL_LENGTH - 3)}...`;
+}
+
+function extractSafeCommandLabel(command: string): string | null {
+  const cleaned = command.replace(/[\r\n\t]+/g, " ").trim();
+  if (!cleaned) return null;
+
+  const rawTokens = cleaned.split(/\s+/);
+  const picked: string[] = [];
+
+  for (const raw of rawTokens) {
+    if (!raw) continue;
+    if (SHELL_CONTROL_RE.test(raw)) {
+      if (picked.length === 0) {
+        writeHandoffLog(
+          "debug",
+          "[handoff:journal]",
+          "[FIX] Refused command label extraction because leading executable token contains shell syntax or quotes",
+          { tokenCount: rawTokens.length },
+        );
+      }
+      break;
+    }
+    if (picked.length === 0 && ENV_ASSIGNMENT_RE.test(raw)) {
+      continue;
+    }
+    if (raw.startsWith("-")) {
+      break;
+    }
+    if (raw.includes("=") || raw.includes("://") || SECRET_LIKE_TOKEN_RE.test(raw)) {
+      break;
+    }
+    if (!SAFE_COMMAND_TOKEN_RE.test(raw)) {
+      break;
+    }
+
+    if (picked.length === 0) {
+      const base = raw.includes("/") ? raw.slice(raw.lastIndexOf("/") + 1) : raw;
+      if (!base || SECRET_LIKE_TOKEN_RE.test(base)) break;
+      if (base === "env") continue;
+      picked.push(base);
+    } else {
+      const executableLower = picked[0]!.toLowerCase();
+      const candidateLower = raw.toLowerCase();
+      if (
+        SAFE_SUBCOMMAND_EXECUTABLES.has(executableLower) &&
+        SAFE_COMMAND_SUBCOMMANDS.has(candidateLower)
+      ) {
+        picked.push(candidateLower);
+      } else {
+        writeHandoffLog(
+          "debug",
+          "[handoff:journal]",
+          "[FIX] Omitted non-allowlisted positional command argument from active item label",
+          { executable: picked[0] },
+        );
+      }
+      break;
+    }
+  }
+
+  return picked.length > 0 ? truncateActiveItemLabel(picked.join(" ")) : null;
+}
+
+function extractSafeActiveItemLabel(item: Record<string, unknown>): string | null {
+  const type = item.type;
+  if (type === "commandExecution") {
+    return typeof item.command === "string" ? extractSafeCommandLabel(item.command) : null;
+  }
+  if (type === "toolCall") {
+    return typeof item.tool === "string" ? truncateActiveItemLabel(item.tool) : null;
+  }
+  if (type === "mcpToolCall") {
+    const server = typeof item.server === "string" ? item.server.trim() : "";
+    const tool = typeof item.tool === "string" ? item.tool.trim() : "";
+    if (server && tool) return truncateActiveItemLabel(`${server}:${tool}`);
+    if (tool) return truncateActiveItemLabel(tool);
+    return null;
+  }
+  if (type === "backgroundTask") {
+    const workflowName = typeof item.workflowName === "string" ? item.workflowName.trim() : "";
+    const taskType = typeof item.taskType === "string" ? item.taskType.trim() : "";
+    return truncateActiveItemLabel(workflowName || taskType || "backgroundTask");
+  }
+  if (type === "delegation") {
+    const label =
+      (typeof item.label === "string" && item.label.trim()) ||
+      (typeof item.title === "string" && item.title.trim()) ||
+      (typeof item.role === "string" && item.role.trim()) ||
+      (typeof item.agent === "string" && item.agent.trim()) ||
+      "delegation";
+    return truncateActiveItemLabel(label);
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // Pure Event Reducer
 // ---------------------------------------------------------------------------
 
@@ -965,6 +1282,8 @@ export interface CallReducerState {
   latestTokenUsage: CallReducerTokenUsage | null;
   hasProviderActivity: boolean;
   lastActivitySeq: number;
+  lastActivityAtMs: number | null;
+  activeItems: Record<string, ActiveCallItem>;
   lastFailureSeq: number;
   lastInterruptedReason: string | null;
   lastInterruptedCause: string | null;
@@ -986,6 +1305,39 @@ export interface CreateInitialCallReducerStateInput {
   turnId?: string | null;
   providerThreadId?: string | null;
   pendingEnvSwitchContinuationTurnId?: string | null;
+  lastActivityAt?: string | null;
+  lastActivityAtMs?: number | null;
+  activeItemsJson?: string | null;
+  activeItems?: Record<string, ActiveCallItem> | null;
+}
+
+export function hydrateCallReducerState(
+  call: Pick<
+    RuntimeCallRecord,
+    | "marker"
+    | "cursorSeq"
+    | "bbThreadId"
+    | "rootRequestId"
+    | "turnId"
+    | "providerThreadId"
+    | "pendingEnvSwitchTurnId"
+    | "lastActivityAt"
+    | "activeItemsJson"
+  >,
+  overrides?: Partial<CreateInitialCallReducerStateInput>,
+): CallReducerState {
+  return createInitialCallReducerState({
+    marker: call.marker,
+    cursorSeq: call.cursorSeq,
+    bbThreadId: call.bbThreadId,
+    rootRequestId: call.rootRequestId,
+    turnId: call.turnId,
+    providerThreadId: call.providerThreadId,
+    pendingEnvSwitchContinuationTurnId: call.pendingEnvSwitchTurnId,
+    lastActivityAt: call.lastActivityAt,
+    activeItemsJson: call.activeItemsJson,
+    ...overrides,
+  });
 }
 
 export function createInitialCallReducerState(
@@ -996,6 +1348,18 @@ export function createInitialCallReducerState(
     requestGraph[input.rootRequestId] = null;
   }
   const acceptedTurnIds = input.turnId ? [input.turnId] : [];
+  const lastActivityAtMs =
+    typeof input.lastActivityAtMs === "number" && Number.isFinite(input.lastActivityAtMs)
+      ? input.lastActivityAtMs
+      : parseIsoTimestampMs(input.lastActivityAt);
+  const activeItems: Record<string, ActiveCallItem> = {};
+  if (input.activeItems) {
+    for (const [key, item] of Object.entries(input.activeItems)) {
+      activeItems[key] = { ...item };
+    }
+  } else if (input.activeItemsJson) {
+    Object.assign(activeItems, parseActiveItemsJson(input.activeItemsJson));
+  }
   return {
     marker: input.marker,
     minSeq: input.minSeq ?? 0,
@@ -1029,6 +1393,8 @@ export function createInitialCallReducerState(
     latestTokenUsage: null,
     hasProviderActivity: false,
     lastActivitySeq: 0,
+    lastActivityAtMs,
+    activeItems,
     lastFailureSeq: 0,
     lastInterruptedReason: null,
     lastInterruptedCause: null,
@@ -1045,6 +1411,10 @@ function cloneReducerState(state: CallReducerState): CallReducerState {
   for (const [k, v] of Object.entries(state.agentMessagesByTurn)) {
     agentMessagesByTurn[k] = [...v];
   }
+  const activeItems: Record<string, ActiveCallItem> = {};
+  for (const [k, v] of Object.entries(state.activeItems)) {
+    activeItems[k] = { ...v };
+  }
   return {
     ...state,
     requestGraph: { ...state.requestGraph },
@@ -1053,6 +1423,7 @@ function cloneReducerState(state: CallReducerState): CallReducerState {
     completedTurnIds: [...state.completedTurnIds],
     turnStatuses: { ...state.turnStatuses },
     agentMessagesByTurn,
+    activeItems,
     competingCompletedTurnIds: [...state.competingCompletedTurnIds],
     failures: [...state.failures],
     modelFallbacks: [...state.modelFallbacks],
@@ -1158,6 +1529,40 @@ function isRequestInFamily(
 
 function addUnique(list: string[], value: string): void {
   if (!list.includes(value)) list.push(value);
+}
+
+function recordOwnedActivityTimestamp(state: CallReducerState, event: ThreadEventRow): void {
+  if (
+    typeof event.createdAt === "number" &&
+    Number.isFinite(event.createdAt) &&
+    event.createdAt > 0
+  ) {
+    state.lastActivityAtMs =
+      state.lastActivityAtMs === null
+        ? event.createdAt
+        : Math.max(state.lastActivityAtMs, event.createdAt);
+  }
+}
+
+function recordOwnedActivity(state: CallReducerState, event: ThreadEventRow): void {
+  state.hasProviderActivity = true;
+  state.lastActivitySeq = event.seq;
+  recordOwnedActivityTimestamp(state, event);
+}
+
+function removeActiveItem(
+  state: CallReducerState,
+  turnId: string | null,
+  itemId: string,
+): void {
+  if (turnId) {
+    delete state.activeItems[`${turnId}:${itemId}`];
+  }
+  for (const [key, entry] of Object.entries(state.activeItems)) {
+    if (entry.itemId === itemId) {
+      delete state.activeItems[key];
+    }
+  }
 }
 
 /**
@@ -1361,8 +1766,7 @@ export function reduceCallEvents(
             state.turnId = scope.turnId;
             state.activeTurnId = scope.turnId;
             state.pendingThreadScopeRequestId = null;
-            state.hasProviderActivity = true;
-            state.lastActivitySeq = event.seq;
+            recordOwnedActivity(state, event);
             // Real BB providers emit `turn/started` (seq N) immediately before `turn/input/accepted` (seq N+1).
             // Retroactively clear the tentative foreign-turn mark once `turn/input/accepted` proves ownership.
             if (state.activeForeignTurnId === scope.turnId) {
@@ -1373,6 +1777,7 @@ export function reduceCallEvents(
             }
           } else {
             state.pendingThreadScopeRequestId = clientRequestId;
+            recordOwnedActivityTimestamp(state, event);
           }
         }
         break;
@@ -1388,15 +1793,13 @@ export function reduceCallEvents(
             state.turnId = turnId;
             state.activeTurnId = turnId;
             state.activeForeignTurnId = null;
-            state.hasProviderActivity = true;
-            state.lastActivitySeq = event.seq;
+            recordOwnedActivity(state, event);
           } else if (state.pendingThreadScopeRequestId && !state.foreignActivityDetected) {
             addUnique(state.acceptedTurnIds, turnId);
             state.turnId = turnId;
             state.activeTurnId = turnId;
             state.pendingThreadScopeRequestId = null;
-            state.hasProviderActivity = true;
-            state.lastActivitySeq = event.seq;
+            recordOwnedActivity(state, event);
           } else if (state.rootRequestId) {
             if (state.activeForeignTurnId && state.activeForeignTurnId !== turnId) {
               state.confirmedForeignActivity = true;
@@ -1413,10 +1816,17 @@ export function reduceCallEvents(
           state.providerThreadId = event.data.providerThreadId;
         }
         const turnId = event.scope.kind === "turn" ? event.scope.turnId : state.activeTurnId;
-        const owned = turnId != null && state.acceptedTurnIds.includes(turnId) && !state.activeForeignTurnId;
-        if (owned && turnId) {
-          state.hasProviderActivity = true;
-          state.lastActivitySeq = event.seq;
+        const turnOwned =
+          turnId != null && state.acceptedTurnIds.includes(turnId) && !state.activeForeignTurnId;
+        const threadOwned =
+          event.scope.kind === "thread" &&
+          state.rootRequestId != null &&
+          !state.activeForeignTurnId;
+        if (turnOwned && turnId) {
+          recordOwnedActivity(state, event);
+          if (typeof event.data.item.id === "string") {
+            removeActiveItem(state, turnId, event.data.item.id);
+          }
           if (event.data.item.type === "agentMessage" && !event.data.item.parentToolCallId) {
             const list = state.agentMessagesByTurn[turnId] ?? [];
             list.push(event.data.item.text);
@@ -1425,11 +1835,75 @@ export function reduceCallEvents(
           if (isSuccessfulEnvDirectoryUpdateToolCall(event.data.item)) {
             addUnique(state.envSwitchRequestedTurnIds, turnId);
           }
+        } else if (threadOwned) {
+          recordOwnedActivity(state, event);
+          if (typeof event.data.item.id === "string") {
+            removeActiveItem(state, turnId, event.data.item.id);
+          }
         }
         break;
       }
 
-      case "item/started":
+      case "item/started": {
+        if (event.data.providerThreadId) {
+          state.providerThreadId = event.data.providerThreadId;
+        }
+        const turnId = event.scope.kind === "turn" ? event.scope.turnId : state.activeTurnId;
+        const owned =
+          (turnId != null &&
+            state.acceptedTurnIds.includes(turnId) &&
+            !state.activeForeignTurnId) ||
+          (event.scope.kind === "thread" &&
+            state.rootRequestId != null &&
+            !state.activeForeignTurnId);
+        if (owned) {
+          recordOwnedActivity(state, event);
+          const item = event.data.item as unknown as Record<string, unknown>;
+          const itemType = item.type;
+          const itemId = item.id;
+          if (isTrackedActiveItemType(itemType) && typeof itemId === "string" && itemId.length > 0) {
+            const effectiveTurnId = turnId ?? "";
+            const key = effectiveTurnId ? `${effectiveTurnId}:${itemId}` : `thread:${itemId}`;
+            state.activeItems[key] = {
+              itemId,
+              turnId: effectiveTurnId,
+              type: itemType,
+              label: extractSafeActiveItemLabel(item),
+              startedAtMs:
+                typeof event.createdAt === "number" && Number.isFinite(event.createdAt)
+                  ? event.createdAt
+                  : 0,
+            };
+          }
+        }
+        break;
+      }
+
+      case "item/backgroundTask/progress":
+      case "item/backgroundTask/completed":
+      case "item/delegation/progress":
+      case "item/delegation/completed": {
+        const turnId = event.scope.kind === "turn" ? event.scope.turnId : state.activeTurnId;
+        const owned =
+          (turnId != null &&
+            state.acceptedTurnIds.includes(turnId) &&
+            !state.activeForeignTurnId) ||
+          (event.scope.kind === "thread" &&
+            state.rootRequestId != null &&
+            !state.activeForeignTurnId);
+        if (owned) {
+          recordOwnedActivity(state, event);
+          if (
+            (event.type === "item/backgroundTask/completed" ||
+              event.type === "item/delegation/completed") &&
+            typeof event.data.item?.id === "string"
+          ) {
+            removeActiveItem(state, turnId, event.data.item.id);
+          }
+        }
+        break;
+      }
+
       case "item/agentMessage/delta":
       case "item/reasoning/summaryTextDelta":
       case "item/reasoning/textDelta":
@@ -1438,17 +1912,12 @@ export function reduceCallEvents(
       case "item/fileChange/outputDelta":
       case "item/mcpToolCall/progress":
       case "item/toolCall/progress":
-      case "item/backgroundTask/progress":
-      case "item/backgroundTask/completed":
-      case "item/delegation/progress":
-      case "item/delegation/completed":
       case "turn/diff/updated":
       case "turn/plan/updated": {
         const turnId = event.scope.kind === "turn" ? event.scope.turnId : state.activeTurnId;
         const owned = turnId != null && state.acceptedTurnIds.includes(turnId) && !state.activeForeignTurnId;
         if (owned) {
-          state.hasProviderActivity = true;
-          state.lastActivitySeq = event.seq;
+          recordOwnedActivity(state, event);
         }
         break;
       }
@@ -1460,6 +1929,8 @@ export function reduceCallEvents(
             state.rootRequestId != null &&
             !state.activeForeignTurnId);
         if (owned) {
+          state.lastActivitySeq = event.seq;
+          recordOwnedActivityTimestamp(state, event);
           const last = event.data.tokenUsage.last;
           const total = event.data.tokenUsage.total;
           const source =
@@ -1488,6 +1959,8 @@ export function reduceCallEvents(
             state.rootRequestId != null &&
             !state.activeForeignTurnId);
         if (owned) {
+          state.lastActivitySeq = event.seq;
+          recordOwnedActivityTimestamp(state, event);
           state.modelFallbacks.push({
             originalModel: event.data.originalModel,
             fallbackModel: event.data.fallbackModel,
@@ -1545,6 +2018,7 @@ export function reduceCallEvents(
           state.lastInterruptedReason = event.data.reason;
           state.lastInterruptedCause = event.data.cause ?? null;
           state.activeTurnId = null;
+          state.activeItems = {};
           state.lastFailureSeq = event.seq;
           state.failures.push({
             op: "thread_interrupted",
@@ -1564,6 +2038,12 @@ export function reduceCallEvents(
         }
         const turnId = event.scope.kind === "turn" ? event.scope.turnId : null;
         if (turnId && state.acceptedTurnIds.includes(turnId)) {
+          recordOwnedActivityTimestamp(state, event);
+          for (const [key, entry] of Object.entries(state.activeItems)) {
+            if (entry.turnId === turnId) {
+              delete state.activeItems[key];
+            }
+          }
           state.turnStatuses[turnId] = event.data.status;
           if (state.activeTurnId === turnId) {
             state.activeTurnId = null;

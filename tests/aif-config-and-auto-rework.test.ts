@@ -21,6 +21,7 @@ import { clearProjectConfigCache } from '../lib/handoff-core/shared/projectConfi
 import {
   computeFixAttemptIndex,
   DEFAULT_HANDOFF_SETTINGS,
+  parseStoredProfile,
   resolveEffectiveSettings,
   resolveRoleForStage,
   selectFixModel,
@@ -610,4 +611,63 @@ test('projectConfigToHandoffLayer preserves global commit_and_push when skip_pus
     clearProjectConfigCache(tmp);
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('inactivityTimeoutMinutes defaults to 20, parses stored profiles safely, and merges global -> project -> task layers', () => {
+  assert.equal(DEFAULT_HANDOFF_SETTINGS.inactivityTimeoutMinutes, 20);
+  assert.equal(resolveEffectiveSettings({}).inactivityTimeoutMinutes, 20);
+
+  // Legacy stored profile lacking inactivityTimeoutMinutes omits the field so effective falls back to 20
+  const legacyProfile = parseStoredProfile({
+    planMode: 'fast',
+    autoMode: true,
+    maxReviewIterations: 4,
+  });
+  assert.equal(Object.hasOwn(legacyProfile, 'inactivityTimeoutMinutes'), false);
+  assert.equal(
+    resolveEffectiveSettings({ global: legacyProfile }).inactivityTimeoutMinutes,
+    20,
+  );
+
+  // Boundary & valid values 5..120 are accepted
+  assert.equal(parseStoredProfile({ inactivityTimeoutMinutes: 5 }).inactivityTimeoutMinutes, 5);
+  assert.equal(parseStoredProfile({ inactivityTimeoutMinutes: 20 }).inactivityTimeoutMinutes, 20);
+  assert.equal(parseStoredProfile({ inactivityTimeoutMinutes: 120 }).inactivityTimeoutMinutes, 120);
+
+  // Invalid values are ignored without discarding valid sibling fields
+  for (const bad of [4, 121, 15.5, '20']) {
+    const parsed = parseStoredProfile({
+      planMode: 'fast',
+      inactivityTimeoutMinutes: bad,
+    });
+    assert.equal(parsed.planMode, 'fast');
+    assert.equal(
+      Object.hasOwn(parsed, 'inactivityTimeoutMinutes'),
+      false,
+      `Invalid inactivityTimeoutMinutes (${JSON.stringify(bad)}) must be ignored`,
+    );
+  }
+
+  // 3-layer precedence: global -> project -> task
+  assert.equal(
+    resolveEffectiveSettings({
+      global: { inactivityTimeoutMinutes: 30 },
+    }).inactivityTimeoutMinutes,
+    30,
+  );
+  assert.equal(
+    resolveEffectiveSettings({
+      global: { inactivityTimeoutMinutes: 30 },
+      project: { inactivityTimeoutMinutes: 45 },
+    }).inactivityTimeoutMinutes,
+    45,
+  );
+  assert.equal(
+    resolveEffectiveSettings({
+      global: { inactivityTimeoutMinutes: 30 },
+      project: { inactivityTimeoutMinutes: 45 },
+      task: { inactivityTimeoutMinutes: 15 },
+    }).inactivityTimeoutMinutes,
+    15,
+  );
 });

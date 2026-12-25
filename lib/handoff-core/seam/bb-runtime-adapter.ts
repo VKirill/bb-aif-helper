@@ -37,8 +37,11 @@ import {
   findReusableChildThreadCall,
   getNextCallIteration,
   getRuntimeCallById,
+  hydrateCallReducerState,
   listCompletedCallsBySlot,
+  parseIsoTimestampMs,
   reduceCallEvents,
+  serializeActiveItems,
   updateRuntimeCall,
   type BbFailure,
   type CallReducerState,
@@ -47,6 +50,7 @@ import {
   type ProviderRateLimitState,
   type RuntimeCallRecord,
 } from "./call-journal.js";
+import { getEnv } from "../shared/env.js";
 import { getCachedArtifactsLanguage } from "./host-config.js";
 import { readSdkErrorDetails } from "./child-archiver.js";
 import { writeHandoffLog } from "./log-sink.js";
@@ -514,6 +518,15 @@ export function mapBbFailureToRuntimeError(
     category = "permission";
   } else if (CONTENT_FILTER_CODES.has(codeLower)) {
     category = "content_filter";
+  } else if (codeLower === "inactivity_timeout") {
+    category = "timeout";
+    adapterCode = "bb_inactivity_timeout";
+  } else if (codeLower === "stage_timeout") {
+    category = "timeout";
+    adapterCode = "bb_run_timeout";
+  } else if (codeLower === "first_activity_timeout") {
+    category = "timeout";
+    adapterCode = "bb_first_activity_stall";
   }
 
   const limitResult = mapProviderRateLimitToSnapshot(
@@ -571,16 +584,29 @@ export function mapBbFailureToRuntimeError(
   return { error, blockInfo };
 }
 
+type AbortKind = "stall" | "inactivity_timeout" | "timeout" | "owner_stop";
+
 function isAbortErrorLike(signal: AbortSignal | undefined): boolean {
   return Boolean(signal?.aborted);
 }
 
-function resolveAbortKind(signal: AbortSignal | undefined): "stall" | "timeout" | "owner_stop" {
+function resolveAbortKind(signal: AbortSignal | undefined): AbortKind {
   const reason = signal?.reason;
   const msg = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "";
   if (msg.includes("first_activity_timeout")) return "stall";
+  if (msg.includes("inactivity_timeout")) return "inactivity_timeout";
   if (msg.includes("timeout")) return "timeout";
   return "owner_stop";
+}
+
+function formatTimeoutDuration(ms: number): string {
+  if (ms >= 60_000) {
+    return `${Math.round(ms / 60_000)}m`;
+  }
+  if (ms >= 1_000) {
+    return `${Math.max(1, Math.round(ms / 1_000))}s`;
+  }
+  return `${Math.max(0, Math.round(ms))}ms`;
 }
 
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
@@ -1558,11 +1584,20 @@ export function createBbRuntimeAdapter(
     call: RuntimeCallRecord,
     bbThreadId: string | null,
     reducerState: CallReducerState,
-    abortKind: "stall" | "timeout" | "owner_stop",
+    abortKind: AbortKind,
+    detail?: {
+      reason?: string;
+      silentMs?: number;
+      thresholdMs?: number;
+      hungCommand?: string | null;
+    },
   ): Promise<never> {
     const nowFn = deps.now ?? Date.now;
     const pollMs = deps.pollIntervalMs ?? 250;
     const confirmTimeoutMs = deps.stopConfirmTimeoutMs ?? 5_000;
+
+    const inactivityMessage =
+      readNonEmptyString(detail?.reason) ?? "BB child stopped due to inactivity timeout";
 
     const internalStopFailure: BbFailure | null =
       abortKind === "stall"
@@ -1571,18 +1606,37 @@ export function createBbRuntimeAdapter(
             providerCode: "first_activity_timeout",
             message: "BB child stalled before first activity and was stopped",
           }
-        : abortKind === "timeout"
+        : abortKind === "inactivity_timeout"
           ? {
               op: "stop",
-              providerCode: "stage_timeout",
-              message: "BB child timed out and was stopped",
+              providerCode: "inactivity_timeout",
+              message: inactivityMessage,
             }
-          : null;
+          : abortKind === "timeout"
+            ? {
+                op: "stop",
+                providerCode: "stage_timeout",
+                message: "BB child timed out and was stopped",
+              }
+            : null;
+
+    const inactivityBlockInfo: HandoffBlockInfo | null =
+      abortKind === "inactivity_timeout"
+        ? {
+            category: "timeout",
+            adapterCode: "bb_inactivity_timeout",
+            providerCode: "inactivity_timeout",
+            ...(detail?.hungCommand ? { hungCommand: detail.hungCommand } : {}),
+            message: inactivityMessage,
+            updatedAt: new Date(nowFn()).toISOString(),
+          }
+        : null;
 
     updateRuntimeCall(deps.sqlite, call.callId, {
       stopRequested: true,
       state: "stop_pending",
       ...(internalStopFailure ? { errorJson: JSON.stringify(internalStopFailure) } : {}),
+      ...(inactivityBlockInfo ? { blockInfoJson: JSON.stringify(inactivityBlockInfo) } : {}),
       now: new Date(nowFn()).toISOString(),
     });
 
@@ -1648,8 +1702,34 @@ export function createBbRuntimeAdapter(
         state: "cancelled",
         stopRequested: true,
         ...(archivedAt ? { archivedAt } : {}),
+        ...(inactivityBlockInfo
+          ? {
+              blockInfoJson: JSON.stringify({
+                ...inactivityBlockInfo,
+                updatedAt: stoppedAt,
+              } satisfies HandoffBlockInfo),
+            }
+          : {}),
         now: stoppedAt,
       });
+      if (abortKind === "inactivity_timeout") {
+        writeHandoffLog("info", LOG_PREFIX, "Finalized child thread stop after inactivity timeout", {
+          callId: call.callId,
+          taskId: call.taskId,
+          bbThreadId,
+          abortKind,
+          adapterCode: "bb_inactivity_timeout",
+          hungCommand: detail?.hungCommand ?? null,
+        });
+        throw new RuntimeExecutionError(inactivityMessage, undefined, "timeout", {
+          adapterCode: "bb_inactivity_timeout",
+          providerMeta: {
+            op: "stop",
+            providerCode: "inactivity_timeout",
+            ...(detail?.hungCommand ? { hungCommand: detail.hungCommand } : {}),
+          },
+        });
+      }
       const category: RuntimeErrorCategory = abortKind === "owner_stop" ? "unknown" : "timeout";
       const adapterCode =
         abortKind === "stall"
@@ -1912,6 +1992,20 @@ export function createBbRuntimeAdapter(
     const retryGraceMs = deps.retryDecisionGraceMs ?? 1_500;
     const envSwitchWaitMs = deps.envSwitchContinuationWaitMs ?? 15_000;
     const abortSignal = runInput.execution?.abortController?.signal;
+    const env = getEnv();
+    const inactivityTimeoutMs =
+      typeof runInput.execution?.inactivityTimeoutMs === "number" &&
+      Number.isFinite(runInput.execution.inactivityTimeoutMs) &&
+      runInput.execution.inactivityTimeoutMs > 0
+        ? runInput.execution.inactivityTimeoutMs
+        : env.AGENT_INACTIVITY_TIMEOUT_MS;
+    const rawCommandSilenceMs =
+      typeof runInput.execution?.commandSilenceTimeoutMs === "number" &&
+      Number.isFinite(runInput.execution.commandSilenceTimeoutMs) &&
+      runInput.execution.commandSilenceTimeoutMs > 0
+        ? runInput.execution.commandSilenceTimeoutMs
+        : env.AGENT_COMMAND_SILENCE_TIMEOUT_MS;
+    const commandSilenceTimeoutMs = Math.max(rawCommandSilenceMs, inactivityTimeoutMs);
 
     let state = input.initialState;
     let hydratedFromZero = state.cursorSeq === 0;
@@ -1919,6 +2013,12 @@ export function createBbRuntimeAdapter(
     let retryWaitStartedAtMs: number | null = null;
     let retryGraceStartedAtMs: number | null = null;
     let lastEmittedCursorSeq = state.cursorSeq;
+    let lastOwnedActivityAtMs =
+      Math.max(state.lastActivityAtMs ?? 0, parseIsoTimestampMs(call.lastActivityAt) ?? 0) ||
+      input.startedAtMs;
+    let lastPersistedActiveItemsJson: string | null = call.activeItemsJson;
+    let lastPersistedActivityAtMs = parseIsoTimestampMs(call.lastActivityAt) ?? 0;
+    let lastSilenceDeferralHeartbeatAtMs = 0;
     let lastPersistedPendingEnvSwitchTurnId: string | null = call.pendingEnvSwitchTurnId;
     let lastObservedEnvironmentId: string = call.switchedEnvironmentId ?? call.environmentId;
     let persistedSwitchedEnvironmentId: string | null = call.switchedEnvironmentId;
@@ -2036,6 +2136,23 @@ export function createBbRuntimeAdapter(
           });
         }
 
+        if (
+          state.lastActivitySeq > prev.lastActivitySeq ||
+          (state.lastActivityAtMs ?? 0) > (prev.lastActivityAtMs ?? 0)
+        ) {
+          const activityMs =
+            state.lastActivityAtMs != null && state.lastActivityAtMs > 0
+              ? state.lastActivityAtMs
+              : nowFn();
+          if (activityMs > lastOwnedActivityAtMs) {
+            lastOwnedActivityAtMs = activityMs;
+          }
+        }
+
+        const nextActiveItemsJson = serializeActiveItems(state.activeItems);
+        const shouldPersistActivityAt = lastOwnedActivityAtMs > lastPersistedActivityAtMs;
+        const shouldPersistActiveItems = nextActiveItemsJson !== lastPersistedActiveItemsJson;
+
         const pendingEnvSwitchChanged =
           state.pendingEnvSwitchContinuationTurnId !== lastPersistedPendingEnvSwitchTurnId;
         updateRuntimeCall(deps.sqlite, call.callId, {
@@ -2046,10 +2163,20 @@ export function createBbRuntimeAdapter(
           ...(pendingEnvSwitchChanged
             ? { pendingEnvSwitchTurnId: state.pendingEnvSwitchContinuationTurnId }
             : {}),
+          ...(shouldPersistActivityAt
+            ? { lastActivityAt: new Date(lastOwnedActivityAtMs).toISOString() }
+            : {}),
+          ...(shouldPersistActiveItems ? { activeItemsJson: nextActiveItemsJson } : {}),
           now: new Date(nowFn()).toISOString(),
         });
         if (pendingEnvSwitchChanged) {
           lastPersistedPendingEnvSwitchTurnId = state.pendingEnvSwitchContinuationTurnId;
+        }
+        if (shouldPersistActivityAt) {
+          lastPersistedActivityAtMs = lastOwnedActivityAtMs;
+        }
+        if (shouldPersistActiveItems) {
+          lastPersistedActiveItemsJson = nextActiveItemsJson;
         }
 
         projectActivityCallbacks(runInput, prev, state, input.providerId, nowFn());
@@ -2741,6 +2868,129 @@ export function createBbRuntimeAdapter(
         retryGraceStartedAtMs = null;
       }
 
+      // Event-driven inactivity watchdog with silent-command protection
+      if (liveOwnedQueue.length === 0 && retryWaitStartedAtMs === null) {
+        const nowMs = nowFn();
+        const silentMs = Math.max(0, nowMs - lastOwnedActivityAtMs);
+        if (silentMs >= inactivityTimeoutMs) {
+          const activeEntries = Object.values(state.activeItems);
+          const hasActiveItems = activeEntries.length > 0;
+          const hasBgAgents = (thread.activeBackgroundAgentCount ?? 0) > 0;
+          let activeBgCommandCount = 0;
+          let listBgAgentCount = 0;
+
+          if (!hasActiveItems && !hasBgAgents && typeof deps.sdk.threads.list === "function") {
+            try {
+              const listRows = await deps.sdk.threads.list({
+                threadIds: [bbThreadId],
+                includeHidden: true,
+                limit: 1,
+              } as Parameters<BbRuntimeSdk["threads"]["list"]>[0]);
+              const match = Array.isArray(listRows)
+                ? listRows.find((row) => row.id === bbThreadId)
+                : undefined;
+              const activity =
+                match && typeof match === "object" && "activity" in match
+                  ? (
+                      match as {
+                        activity?: {
+                          activeBackgroundCommandCount?: unknown;
+                          activeBackgroundAgentCount?: unknown;
+                        };
+                      }
+                    ).activity
+                  : undefined;
+              if (
+                typeof activity?.activeBackgroundCommandCount === "number" &&
+                Number.isFinite(activity.activeBackgroundCommandCount) &&
+                activity.activeBackgroundCommandCount > 0
+              ) {
+                activeBgCommandCount = activity.activeBackgroundCommandCount;
+              }
+              if (
+                typeof activity?.activeBackgroundAgentCount === "number" &&
+                Number.isFinite(activity.activeBackgroundAgentCount) &&
+                activity.activeBackgroundAgentCount > 0
+              ) {
+                listBgAgentCount = activity.activeBackgroundAgentCount;
+              }
+            } catch {
+              // Ignore optional threads.list probe errors
+            }
+          }
+
+          const hasSilentCommandWork =
+            hasActiveItems || hasBgAgents || activeBgCommandCount > 0 || listBgAgentCount > 0;
+          const activeCommandLabel =
+            activeEntries.find((e) => e.type === "commandExecution")?.label ??
+            activeEntries[0]?.label ??
+            (activeBgCommandCount > 0
+              ? "background command"
+              : hasBgAgents || listBgAgentCount > 0
+                ? "background agent"
+                : null);
+
+          if (hasSilentCommandWork && silentMs < commandSilenceTimeoutMs) {
+            const heartbeatIntervalMs = Math.min(30_000, Math.max(pollMs, 1_000));
+            if (nowMs - lastSilenceDeferralHeartbeatAtMs >= heartbeatIntervalMs) {
+              lastSilenceDeferralHeartbeatAtMs = nowMs;
+              writeHandoffLog(
+                "debug",
+                LOG_PREFIX,
+                "Deferring inactivity timeout while active command/tool runs",
+                {
+                  callId: call.callId,
+                  bbThreadId,
+                  activeItemCount: activeEntries.length,
+                  activeBackgroundCommandCount: activeBgCommandCount,
+                  silentMs,
+                  commandSilenceTimeoutMs,
+                },
+              );
+              runInput.execution?.onEvent?.({
+                type: "bb:activity",
+                timestamp: new Date(nowMs).toISOString(),
+                level: "debug",
+                message: "BB child thread active command heartbeat",
+                data: {
+                  bbThreadId,
+                  turnId: state.turnId,
+                  cursorSeq: state.cursorSeq,
+                  activeItemCount: activeEntries.length,
+                },
+              });
+            }
+          } else {
+            const thresholdMs = hasSilentCommandWork
+              ? commandSilenceTimeoutMs
+              : inactivityTimeoutMs;
+            const hungCommand = hasSilentCommandWork ? (activeCommandLabel ?? "command") : null;
+            const reason = hungCommand
+              ? `BB child thread was silent for ${formatTimeoutDuration(silentMs)} while "${hungCommand}" stayed active (command silence limit ${formatTimeoutDuration(thresholdMs)})`
+              : `BB child thread had no activity for ${formatTimeoutDuration(silentMs)} (inactivity limit ${formatTimeoutDuration(thresholdMs)})`;
+            writeHandoffLog(
+              "warn",
+              LOG_PREFIX,
+              "Stopping BB child thread due to inactivity timeout",
+              {
+                callId: call.callId,
+                taskId: call.taskId,
+                bbThreadId,
+                silentMs,
+                thresholdMs,
+                hungCommand,
+              },
+            );
+            return await confirmStopProtocol(deps, call, bbThreadId, state, "inactivity_timeout", {
+              reason,
+              silentMs,
+              thresholdMs,
+              hungCommand,
+            });
+          }
+        }
+      }
+
       // Use `events.wait` if provided and idle/waiting (accelerated by `experimental_thread.settled`), otherwise sleep `pollMs`
       await waitNextPoll();
     }
@@ -2822,15 +3072,7 @@ export function createBbRuntimeAdapter(
         }
       }
 
-      const reducerInit = createInitialCallReducerState({
-        marker: existingInFlight.marker,
-        cursorSeq: existingInFlight.cursorSeq,
-        bbThreadId,
-        rootRequestId: existingInFlight.rootRequestId,
-        turnId: existingInFlight.turnId,
-        providerThreadId: existingInFlight.providerThreadId,
-        pendingEnvSwitchContinuationTurnId: existingInFlight.pendingEnvSwitchTurnId,
-      });
+      const reducerInit = hydrateCallReducerState(existingInFlight, { bbThreadId });
 
       if (existingInFlight.stopRequested || existingInFlight.state === "stop_pending" || isAbortErrorLike(abortSignal)) {
         return confirmStopProtocol(
