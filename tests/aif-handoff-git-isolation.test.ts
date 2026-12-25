@@ -834,3 +834,41 @@ test("ensureFeatureBranch does not overwrite gitignored local file when branchin
   );
   assert.equal(fs.readFileSync(localIgnoredPath, "utf8"), "local-secret-value\n");
 });
+
+test("restorePersistedBranch honors gitOverride.enabled=true when config.yaml has git.enabled=false", async (t) => {
+  const { repoDir } = setupHostEnv(t);
+
+  // Commit .ai-factory/config.yaml with git.enabled: false so working tree stays clean
+  const aifDir = path.join(repoDir, ".ai-factory");
+  fs.mkdirSync(aifDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(aifDir, "config.yaml"),
+    "git:\n  enabled: false\n  base_branch: main\n  create_branches: false\n",
+    "utf8",
+  );
+  runGitLocal(repoDir, ["add", ".ai-factory/config.yaml"]);
+  runGitLocal(repoDir, ["commit", "-m", "disable git in config.yaml"]);
+  runGitLocal(repoDir, ["checkout", "-b", "worktree/feat-override"]);
+  runGitLocal(repoDir, ["checkout", "main"]);
+
+  // Without gitOverride -> fails with git_disabled_with_persisted_branch
+  await assert.rejects(
+    () =>
+      restorePersistedBranch({
+        projectRoot: repoDir,
+        taskId: "task-restore-override",
+        persistedBranchName: "worktree/feat-override",
+      }),
+    (err: unknown) =>
+      err instanceof BranchIsolationError && err.kind === "git_disabled_with_persisted_branch",
+  );
+
+  // With gitOverride.enabled=true -> switches back to persisted branch cleanly
+  await restorePersistedBranch({
+    projectRoot: repoDir,
+    taskId: "task-restore-override",
+    persistedBranchName: "worktree/feat-override",
+    gitOverride: { enabled: true },
+  });
+  assert.equal(await getCurrentBranch(repoDir), "worktree/feat-override");
+});

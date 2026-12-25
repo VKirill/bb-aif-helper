@@ -1,6 +1,6 @@
 --- a/packages/shared/src/gitIsolation.ts
 +++ b/lib/handoff-core/shared/gitIsolation.ts
-@@ -55,6 +55,7 @@ export interface EnsureFeatureBranchInput {
+@@ -55,6 +55,7 @@
    title: string;
    explicitBranchName?: string | null;
    switchOnly?: boolean;
@@ -8,7 +8,7 @@
  }
  
  export interface EnsureFeatureBranchResult {
-@@ -69,6 +70,7 @@ export interface EnsureTaskWorktreeInput {
+@@ -69,6 +70,7 @@
    title: string;
    explicitBranchName?: string | null;
    explicitWorktreePath?: string | null;
@@ -16,7 +16,7 @@
  }
  
  export interface EnsureTaskWorktreeResult {
-@@ -126,6 +128,7 @@ function runGit(
+@@ -126,6 +128,7 @@
      cwd,
      encoding: "utf8",
      stdio: ["ignore", "pipe", "pipe"],
@@ -24,7 +24,7 @@
    };
    try {
      const stdout = execFileSync("git", args, options);
-@@ -289,8 +292,12 @@ export function validateBranchName(projectRoot: string, branchName: string): voi
+@@ -289,8 +292,12 @@
    }
  }
  
@@ -39,7 +39,7 @@
  }
  
  function hasProjectConfigFile(projectRoot: string): boolean {
-@@ -411,14 +418,90 @@ function handleBaseBranchRefreshResult(input: {
+@@ -411,14 +418,90 @@
    );
  }
  
@@ -132,7 +132,7 @@
    const args =
      current === baseBranch
        ? ["pull", "--ff-only", "origin", baseBranch]
-@@ -432,15 +515,22 @@ function refreshBaseBranchForWorktree(input: {
+@@ -432,15 +515,22 @@
      result,
      operation: `git ${args.join(" ")}`,
    });
@@ -159,7 +159,7 @@
  }
  
  function copyPathIfExists(source: string, destination: string): void {
-@@ -537,8 +627,8 @@ function copyProjectContextToWorktree(projectRoot: string, worktreePath: string)
+@@ -537,8 +627,8 @@
  }
  
  export function ensureTaskWorktree(input: EnsureTaskWorktreeInput): EnsureTaskWorktreeResult {
@@ -170,7 +170,7 @@
  
    if (!config.enabled) {
      return { action: "skipped", branchName: null, worktreePath: null, reason: "git.enabled=false" };
-@@ -585,7 +675,7 @@ export function ensureTaskWorktree(input: EnsureTaskWorktreeInput): EnsureTaskWo
+@@ -585,7 +675,7 @@
    const resolvedBaseBranch = resolveBaseBranch(
      projectRoot,
      config.base_branch,
@@ -179,7 +179,7 @@
    );
    const baseRef = resolvedBaseBranch.createFromRemote
      ? `origin/${resolvedBaseBranch.branchName}`
-@@ -602,18 +692,20 @@ export function ensureTaskWorktree(input: EnsureTaskWorktreeInput): EnsureTaskWo
+@@ -602,18 +692,20 @@
      );
    }
  
@@ -202,7 +202,7 @@
    const { status, stderr } = runGit(projectRoot, args, { ignoreExit: true });
    if (status !== 0) {
      throw new BranchIsolationError(
-@@ -630,8 +722,8 @@ export function ensureTaskWorktree(input: EnsureTaskWorktreeInput): EnsureTaskWo
+@@ -630,8 +722,8 @@
  }
  
  export function ensureFeatureBranch(input: EnsureFeatureBranchInput): EnsureFeatureBranchResult {
@@ -213,7 +213,7 @@
  
    if (!config.enabled) {
      return { action: "skipped", branchName: null, reason: "git.enabled=false" };
-@@ -690,9 +782,10 @@ export function ensureFeatureBranch(input: EnsureFeatureBranchInput): EnsureFeat
+@@ -690,9 +782,10 @@
    const resolvedBaseBranch = resolveBaseBranch(
      projectRoot,
      config.base_branch,
@@ -225,7 +225,7 @@
    if (current !== baseBranch) {
      if (!branchExists(projectRoot, baseBranch)) {
        if (!resolvedBaseBranch.createFromRemote) {
-@@ -728,6 +821,18 @@ export function ensureFeatureBranch(input: EnsureFeatureBranchInput): EnsureFeat
+@@ -728,6 +821,18 @@
          { projectRoot, branchName: baseBranch, remoteBranch: `origin/${baseBranch}` },
          "Created local base branch from origin default branch",
        );
@@ -244,7 +244,7 @@
      } else {
        const { status: checkoutStatus, stderr: checkoutErr } = runGit(
          projectRoot,
-@@ -755,25 +860,30 @@ export function ensureFeatureBranch(input: EnsureFeatureBranchInput): EnsureFeat
+@@ -755,25 +860,30 @@
    // opt into strict mode via `git.strict_base_update: true` — pull failure
    // becomes a hard BranchIsolationError("base_update_failed") classified as
    // blocked_external by the coordinator.
@@ -288,3 +288,18 @@
        projectRoot,
        branchName,
      );
+@@ -804,11 +914,12 @@
+   projectRoot: string;
+   taskId: string;
+   persistedBranchName: string;
++  gitOverride?: Partial<AifProjectGit>;
+ }
+ 
+ export function restorePersistedBranch(input: RestorePersistedBranchInput): void {
+-  const { projectRoot, taskId, persistedBranchName } = input;
+-  const config = resolveGitConfig(projectRoot);
++  const { projectRoot, taskId, persistedBranchName, gitOverride } = input;
++  const config = resolveGitConfig(projectRoot, gitOverride);
+ 
+   if (!config.enabled) {
+     throw new BranchIsolationError(

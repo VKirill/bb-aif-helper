@@ -1959,10 +1959,21 @@ export function projectConfigToHandoffLayer(cfg: HwaProjectConfig | null | undef
   return out;
 }
 
-export function projectConfigToInheritedGit(cfg: HwaProjectConfig | null | undefined): ProjectGit {
-  if (!cfg) return DEFAULT_PROJECT_GIT;
+export function resolveEffectiveBaseBranch(
+  effective: Pick<HandoffSettings, 'useBbBranch' | 'baseBranch'>,
+  bridgeView: Pick<HandoffThreadBridgeView, 'effectiveBaseBranch'>,
+): string {
+  return (effective.useBbBranch ? bridgeView.effectiveBaseBranch?.trim() : '') || effective.baseBranch?.trim() || '';
+}
+
+export function projectConfigToInheritedGit(
+  cfg: HwaProjectConfig | null | undefined,
+  globalUseBbBranch = false,
+): ProjectGit {
+  if (!cfg) return { ...DEFAULT_PROJECT_GIT, useBbBranch: globalUseBbBranch };
   return {
     git: cfg.git.enabled,
+    useBbBranch: globalUseBbBranch,
     baseBranch: cfg.git.base_branch,
     branchPrefix: cfg.git.branch_prefix,
     createBranches: cfg.git.create_branches,
@@ -2700,6 +2711,7 @@ export async function buildHandoffRunView(input: {
   const uiStatus: HandoffUiStatus =
     bridgeView.mode === 'stopped' ? 'stopped' : task.status;
 
+  const effectiveBaseBranch = resolveEffectiveBaseBranch(effective, bridgeView);
   const block =
     uiStatus === 'blocked_external'
       ? await buildHandoffBlockInfo({
@@ -2707,7 +2719,7 @@ export async function buildHandoffRunView(input: {
           calls,
           effective,
           projectRoot: bridgeView.rootPath,
-          baseBranch: effective.baseBranch,
+          baseBranch: effectiveBaseBranch,
         })
       : null;
 
@@ -2805,7 +2817,7 @@ export async function buildHandoffRunView(input: {
     plannerMode: task.plannerMode === 'full' ? 'full' : 'fast',
     planPath: task.planPath,
     branchName: task.branchName ?? null,
-    baseBranch: effective.baseBranch ?? null,
+    baseBranch: effectiveBaseBranch || null,
     ...(aheadOfBase !== undefined ? { aheadOfBase } : {}),
     ...(startedAt !== null ? { startedAt } : {}),
     reworkRequested: Boolean(task.reworkRequested),
