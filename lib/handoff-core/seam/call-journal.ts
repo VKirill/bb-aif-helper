@@ -108,6 +108,7 @@ export interface ThreadIntakeRecord {
   cursorSeq: number;
   briefJson: string | null;
   errorText: string | null;
+  effectiveBaseBranch?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -157,6 +158,7 @@ interface ThreadIntakeDbRow {
   cursor_seq: number;
   brief_json: string | null;
   error_text: string | null;
+  effective_base_branch?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -209,6 +211,7 @@ function rowToThreadIntake(row: ThreadIntakeDbRow): ThreadIntakeRecord {
     cursorSeq: row.cursor_seq,
     briefJson: row.brief_json,
     errorText: row.error_text,
+    effectiveBaseBranch: row.effective_base_branch ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -299,6 +302,7 @@ export function ensureRuntimeJournalTables(sqlite: Database.Database): void {
   ensureColumn(sqlite, "aifh_runtime_calls", "archive_skipped_at", "TEXT");
   ensureColumn(sqlite, "aifh_runtime_calls", "last_activity_at", "TEXT");
   ensureColumn(sqlite, "aifh_runtime_calls", "active_items_json", "TEXT");
+  ensureColumn(sqlite, "aifh_thread_intake", "effective_base_branch", "TEXT");
 }
 
 export interface CreateRuntimeCallInput {
@@ -842,6 +846,7 @@ export interface UpsertThreadIntakeInput {
   cursorSeq?: number;
   briefJson?: string | null;
   errorText?: string | null;
+  effectiveBaseBranch?: string | null;
   now?: string;
 }
 
@@ -856,9 +861,9 @@ export function upsertThreadIntake(
       `
       INSERT INTO aifh_thread_intake (
         id, parent_thread_id, activation, root_request_id, task_id,
-        route, state, cursor_seq, brief_json, error_text, created_at, updated_at
+        route, state, cursor_seq, brief_json, error_text, effective_base_branch, created_at, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         root_request_id = COALESCE(excluded.root_request_id, aifh_thread_intake.root_request_id),
         task_id = COALESCE(excluded.task_id, aifh_thread_intake.task_id),
@@ -867,6 +872,7 @@ export function upsertThreadIntake(
         cursor_seq = MAX(aifh_thread_intake.cursor_seq, excluded.cursor_seq),
         brief_json = COALESCE(excluded.brief_json, aifh_thread_intake.brief_json),
         error_text = excluded.error_text,
+        effective_base_branch = COALESCE(excluded.effective_base_branch, aifh_thread_intake.effective_base_branch),
         updated_at = excluded.updated_at
       `,
     )
@@ -881,6 +887,7 @@ export function upsertThreadIntake(
       input.cursorSeq ?? 0,
       input.briefJson ?? null,
       input.errorText ?? null,
+      input.effectiveBaseBranch ?? null,
       now,
       now,
     );

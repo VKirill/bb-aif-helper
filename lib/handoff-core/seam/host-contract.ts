@@ -276,6 +276,7 @@ export const hwaHostContract = defineRpcContract({
         projectRoot: pathSchema,
         taskId: z.string(),
         persistedBranchName: z.string(),
+        gitOverride: hwaGitOverrideSchema.optional(),
       })
       .strict(),
     output: hwaResultSchema(z.null()),

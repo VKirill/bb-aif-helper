@@ -205,6 +205,7 @@ export interface HandoffThreadBridgeView {
   route: string | null;
   taskId: string | null;
   taskStatus: TaskStatus | null;
+  effectiveBaseBranch?: string | null;
   grillingTurnHasQuestion?: boolean;
   grillingStallKind: GrillingStallKind | null;
   brief: HandoffBrief | null;
@@ -223,6 +224,8 @@ export interface IntakeSettings {
   planTests?: boolean;
   planDocs?: boolean;
   useSubagents?: boolean;
+  initialBranchName?: string | null;
+  effectiveBaseBranch?: string | null;
 }
 
 export interface ThreadBridgeDeps {
@@ -230,7 +233,10 @@ export interface ThreadBridgeDeps {
   sdk: ThreadBridgeSdk;
   wake?: (reason: string) => void | Promise<void>;
   invalidateThread?: (threadId: string) => void;
-  resolveIntakeSettings?: (threadId: string) =>
+  resolveIntakeSettings?: (
+    threadId: string,
+    options?: { forTaskStart?: boolean },
+  ) =>
     | Promise<IntakeSettings | null>
     | IntakeSettings
     | null;
@@ -1469,6 +1475,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       route: intake?.route ?? null,
       taskId: intake?.taskId ?? null,
       taskStatus: task?.status ?? null,
+      effectiveBaseBranch: intake?.effectiveBaseBranch ?? null,
       grillingTurnHasQuestion: row.grilling_turn_has_question === 1,
       grillingStallKind: stallKind,
       brief,
@@ -2464,7 +2471,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     });
 
     const latestSettings = deps.resolveIntakeSettings
-      ? await deps.resolveIntakeSettings(input.row.parent_thread_id)
+      ? await deps.resolveIntakeSettings(input.row.parent_thread_id, { forTaskStart: true })
       : null;
     if (isBridgeStoppedOrSuperseded()) {
       return null;
@@ -2539,15 +2546,21 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       return markCheckoutBusy(created.id);
     }
 
-    let freshTask: ReturnType<typeof findTaskById>;
+    const initialBranchName = !input.isFix
+      ? ((input.route === "adopt" ? input.branchName : null) || latestSettings?.initialBranchName || null)
+      : null;
+
     const event = input.route === "adopt" ? "accept_existing_plan" : "start_ai";
+    let freshTask: ReturnType<typeof findTaskById>;
     try {
       if (input.route === "adopt" && input.planPath) {
         setTaskFields(created.id, {
           planPath: input.planPath,
           ...(input.planContent !== undefined ? { plan: input.planContent } : {}),
-          ...(input.branchName && !input.isFix ? { branchName: input.branchName } : {}),
+          ...(initialBranchName ? { branchName: initialBranchName } : {}),
         });
+      } else if (initialBranchName) {
+        setTaskFields(created.id, { branchName: initialBranchName });
       }
 
       freshTask = findTaskById(created.id)!;
@@ -2599,6 +2612,27 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       }
 
       const nowIso = new Date(nowFn()).toISOString();
+      const candidateBase = latestSettings?.effectiveBaseBranch?.trim() || null;
+      let effectiveBaseBranch: string | null = null;
+      if (candidateBase) {
+        if (candidateBase !== initialBranchName) {
+          effectiveBaseBranch = candidateBase;
+        } else {
+          // Inherit prior effective_base_branch within the same (parent_thread_id, activation)
+          // when adopting a subsequent plan part on the feature branch.
+          const prevIntake = sqlite
+            .prepare(
+              "SELECT effective_base_branch FROM aifh_thread_intake WHERE parent_thread_id = ? AND activation = ? AND effective_base_branch IS NOT NULL AND TRIM(effective_base_branch) <> '' ORDER BY updated_at DESC LIMIT 1",
+            )
+            .get(input.row.parent_thread_id, input.row.activation) as
+            | { effective_base_branch: string }
+            | undefined;
+          const inheritedBase = prevIntake?.effective_base_branch?.trim() || null;
+          if (inheritedBase && inheritedBase !== initialBranchName) {
+            effectiveBaseBranch = inheritedBase;
+          }
+        }
+      }
       upsertThreadIntake(sqlite, {
         id: input.intakeId,
         parentThreadId: input.row.parent_thread_id,
@@ -2610,6 +2644,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         cursorSeq: input.seq,
         briefJson: input.brief ? JSON.stringify(input.brief) : null,
         errorText: null,
+        effectiveBaseBranch,
         now: nowIso,
       });
     } catch (err) {

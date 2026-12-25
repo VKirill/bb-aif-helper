@@ -29,8 +29,10 @@ import {
   type HandoffWorkerChip,
   type SidebarThreadStatusBadge,
 } from '../model.ts';
+import { normalizeGateBlocker } from '../checks/gate.ts';
 import { executeSubagentQuery } from '../../lib/handoff-core/agent/subagentQuery.ts';
 import { normalizeMarkdownFence } from '../../lib/handoff-core/agent/subagents/planChecker.ts';
+import { extractVerifyGateResult } from '../../lib/handoff-core/agent/subagents/verifier.ts';
 import {
   clearTaskActiveRuntimeSelection,
   clearTaskRuntimeLimitSnapshot,
@@ -1957,10 +1959,21 @@ export function projectConfigToHandoffLayer(cfg: HwaProjectConfig | null | undef
   return out;
 }
 
-export function projectConfigToInheritedGit(cfg: HwaProjectConfig | null | undefined): ProjectGit {
-  if (!cfg) return DEFAULT_PROJECT_GIT;
+export function resolveEffectiveBaseBranch(
+  effective: Pick<HandoffSettings, 'useBbBranch' | 'baseBranch'>,
+  bridgeView: Pick<HandoffThreadBridgeView, 'effectiveBaseBranch'>,
+): string {
+  return (effective.useBbBranch ? bridgeView.effectiveBaseBranch?.trim() : '') || effective.baseBranch?.trim() || '';
+}
+
+export function projectConfigToInheritedGit(
+  cfg: HwaProjectConfig | null | undefined,
+  globalUseBbBranch = false,
+): ProjectGit {
+  if (!cfg) return { ...DEFAULT_PROJECT_GIT, useBbBranch: globalUseBbBranch };
   return {
     git: cfg.git.enabled,
+    useBbBranch: globalUseBbBranch,
     baseBranch: cfg.git.base_branch,
     branchPrefix: cfg.git.branch_prefix,
     createBranches: cfg.git.create_branches,
@@ -2247,26 +2260,29 @@ export async function buildHandoffBlockInfo(input: {
 
   const gateBlockers: HandoffBlockGateBlocker[] = [];
   if (errorCategory === 'verify_blocking_gate' && task.reviewComments) {
-    const gateFence = /```aif-gate-result\s*\n([\s\S]*?)```/.exec(task.reviewComments);
-    if (gateFence) {
-      try {
-        const parsedGate = JSON.parse(gateFence[1]!.trim()) as { blockers?: unknown[] };
-        if (Array.isArray(parsedGate.blockers)) {
-          for (const item of parsedGate.blockers) {
-            if (!item || typeof item !== 'object') continue;
-            const rec = item as Record<string, unknown>;
-            if (typeof rec.id === 'string' && typeof rec.summary === 'string') {
-              gateBlockers.push({
-                id: rec.id,
-                severity: rec.severity === 'warning' ? 'warning' : 'error',
-                file: typeof rec.file === 'string' ? rec.file : null,
-                summary: rec.summary,
-              });
-            }
-          }
+    const verifyHeadings = [...task.reviewComments.matchAll(/^## Verification[ \t]*\r?\n/gm)];
+    let latestVerifySection = task.reviewComments;
+    if (verifyHeadings.length > 0) {
+      const lastHeading = verifyHeadings.at(-1)!;
+      const bodyStart = (lastHeading.index ?? 0) + lastHeading[0].length;
+      const tail = task.reviewComments.slice(bodyStart);
+      const nextReport = /^## (?:Verification|Verify remediation \d+)[ \t]*$/m.exec(tail);
+      latestVerifySection = nextReport ? tail.slice(0, nextReport.index) : tail;
+    }
+    const parsedGate = extractVerifyGateResult(latestVerifySection, true);
+    if (Array.isArray(parsedGate?.blockers)) {
+      for (const [index, rawItem] of parsedGate.blockers.entries()) {
+        const item = normalizeGateBlocker(rawItem, index);
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.id === 'string' && typeof rec.summary === 'string' && rec.summary.length > 0) {
+          gateBlockers.push({
+            id: rec.id,
+            severity: rec.severity === 'warning' ? 'warning' : 'error',
+            file: typeof rec.file === 'string' ? rec.file : null,
+            summary: rec.summary,
+          });
         }
-      } catch {
-        // Ignore malformed gate fence in comments
       }
     }
   }
@@ -2714,6 +2730,7 @@ export async function buildHandoffRunView(input: {
   const uiStatus: HandoffUiStatus =
     bridgeView.mode === 'stopped' ? 'stopped' : task.status;
 
+  const effectiveBaseBranch = resolveEffectiveBaseBranch(effective, bridgeView);
   const block =
     uiStatus === 'blocked_external'
       ? await buildHandoffBlockInfo({
@@ -2721,7 +2738,7 @@ export async function buildHandoffRunView(input: {
           calls,
           effective,
           projectRoot: bridgeView.rootPath,
-          baseBranch: effective.baseBranch,
+          baseBranch: effectiveBaseBranch,
         })
       : null;
 
@@ -2819,7 +2836,7 @@ export async function buildHandoffRunView(input: {
     plannerMode: task.plannerMode === 'full' ? 'full' : 'fast',
     planPath: task.planPath,
     branchName: task.branchName ?? null,
-    baseBranch: effective.baseBranch ?? null,
+    baseBranch: effectiveBaseBranch || null,
     ...(aheadOfBase !== undefined ? { aheadOfBase } : {}),
     ...(startedAt !== null ? { startedAt } : {}),
     reworkRequested: Boolean(task.reworkRequested),

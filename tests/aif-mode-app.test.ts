@@ -1498,3 +1498,51 @@ test('NewAifStarterCard arms starter mode via setAifStarter RPC while keeping co
     assert.deepEqual(codexCalls[codexCalls.length - 1], { projectId: 'proj_codex_att', mode: 'chat', grilling: false }),
   );
 });
+
+test('new-thread Handoff toggle survives composer re-renders while prepareHandoffDraft is in flight', async () => {
+  const draftId = '22222222-2222-4222-8222-222222222222';
+  const projectId = 'proj_rerender_inflight';
+  const selection = { providerId: 'acp-antigravity', model: 'gemini-4-neon', reasoningLevel: 'high', environment: { type: 'reuse' as const, environmentId: 'env_rerender' } };
+  const selected = { providerId: 'acp-antigravity', model: 'gemini-4-neon', reasoningLevel: 'high', serviceTier: null };
+  let wfMode: 'off' | 'aif' | 'handoff' = 'aif';
+  let resolveDraft!: (v: unknown) => void;
+  let draftInFlight = false;
+
+  const slot = renderSlot(modeAction, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'new-thread', projectId }, selection },
+    rpc: {
+      aifMode: () => modeView(wfMode === 'aif'),
+      workflowMode: () => workflowView(wfMode, projectId),
+      handoffDraft: () => null,
+      prepareHandoffDraft: () => {
+        draftInFlight = true;
+        return new Promise(resolve => { resolveDraft = resolve; });
+      },
+      setWorkflowMode: (input: any) => { wfMode = input.mode ?? 'off'; return workflowView(wfMode, projectId); },
+    },
+  });
+  try {
+    const button = await slot.findByRole('button', { name: 'Режим работы AI Factory' }) as HTMLButtonElement;
+    await waitFor(() => assert.equal(button.getAttribute('data-mode'), 'aif'));
+    fireEvent.click(button);
+    await waitFor(() => assert.equal(draftInFlight, true));
+
+    // Simulate BB returning a fresh composer object while prepareHandoffDraft is still in flight
+    // (e.g. from setInputLock(true) or draft/selection state update).
+    await slot.behavior.setComposerText('draft');
+
+    await act(async () => {
+      resolveDraft({
+        id: draftId,
+        projectId,
+        research: { explore: true, grilling: true, exploreModel: null },
+        offered: false,
+        previous: selected,
+        selected,
+      });
+    });
+
+    await waitFor(() => assert.equal(button.getAttribute('data-mode'), 'handoff'));
+  } finally { slot.lifecycle.unmount(); }
+});

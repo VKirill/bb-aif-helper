@@ -3278,9 +3278,10 @@ function HandoffSettingsForm({
     : scope === 'task'
       ? 'наследуется от проекта'
       : 'из проекта / .ai-factory/config.yaml';
+  const gitBranchSummary = s.useBbBranch ? 'Ветка BB' : s.baseBranch;
   const gitSummary = gitModeInherited
-    ? (s.git ? `${gitSourceLabel} · ${s.baseBranch}` : `${gitSourceLabel} · выкл`)
-    : (s.git ? `Свои · ${s.baseBranch}` : 'Свои · выкл');
+    ? (s.git ? `${gitSourceLabel} · ${gitBranchSummary}` : `${gitSourceLabel} · выкл`)
+    : (s.git ? `Свои · ${gitBranchSummary}` : 'Свои · выкл');
 
   const cycleFormContent = (
     <form
@@ -3582,7 +3583,7 @@ function HandoffSettingsForm({
               <>
                 <p className="m-0 py-2 text-xs text-muted-foreground">
                   {s.git
-                    ? `Базовая ветка ${s.baseBranch} · ${s.createBranches ? 'отдельная ветка задачи' : 'текущая ветка'} · ${s.commitMode === 'commit_and_push' ? 'коммит и push' : s.commitMode === 'commit' ? 'автокоммит' : 'без автокоммита'} (${gitSourceDetail})`
+                    ? `${s.useBbBranch ? 'Ветка BB' : `Базовая ветка ${s.baseBranch}`} · ${s.createBranches ? 'отдельная ветка задачи' : 'текущая ветка'} · ${s.commitMode === 'commit_and_push' ? 'коммит и push' : s.commitMode === 'commit' ? 'автокоммит' : 'без автокоммита'} (${gitSourceDetail})`
                     : `Git отключён (${gitSourceDetail})`}
                 </p>
                 {s.git && (
@@ -3614,16 +3615,32 @@ function HandoffSettingsForm({
                 />
                 {s.git && (
                   <>
-                    <label className={handoffSettingRow}>
-                      <span>Базовая ветка</span>
-                      <Input
-                        className="h-8 w-32 max-w-full"
-                        required
-                        disabled={cycleDisabled}
-                        value={s.baseBranch}
-                        onChange={e => change('baseBranch', e.target.value)}
-                      />
-                    </label>
+                    <FlagToggleRow
+                      id={formId + 'useBbBranch'}
+                      label="Использовать ветку BB"
+                      description="В worktree BB работать прямо в его ветке; в обычном checkout — ветвиться от текущей ветки вместо базовой"
+                      checked={s.useBbBranch}
+                      disabled={cycleDisabled}
+                      onChange={v => change('useBbBranch', v)}
+                    />
+                    <div className="py-2">
+                      <label htmlFor={formId + 'baseBranch'} className="flex min-w-0 items-center justify-between gap-2 text-xs text-foreground">
+                        <span>Базовая ветка</span>
+                        <Input
+                          id={formId + 'baseBranch'}
+                          className="h-8 w-32 max-w-full"
+                          required
+                          disabled={cycleDisabled}
+                          value={s.baseBranch}
+                          onChange={e => change('baseBranch', e.target.value)}
+                        />
+                      </label>
+                      {s.useBbBranch && (
+                        <p className="m-0 mt-1 text-[11px] leading-snug text-muted-foreground">
+                          Целевая ветка для слияния в worktree BB и запасная ветка при detached HEAD
+                        </p>
+                      )}
+                    </div>
                     <FlagToggleRow
                       id={formId + 'createBranches'}
                       label="Создавать ветку для задачи"
@@ -3692,7 +3709,7 @@ function HandoffSettingsForm({
       {activeMode !== 'handoff' ? (
         <DisclosureRow
           title="Параметры цикла"
-          summary={`${planModeLabel} · ${controlLabel} · ${s.git ? s.baseBranch : 'без Git'}`}
+          summary={`${planModeLabel} · ${controlLabel} · ${s.git ? gitBranchSummary : 'без Git'}`}
           hint="Настройки автоматического цикла Handoff"
           showHint={showHints}
           open={cycleExpanded}
@@ -4338,6 +4355,7 @@ function summarizeHandoffCycleDefaults(profile: HandoffProfile): string[] {
   if (profile.git !== undefined) items.push(`Git: ${profile.git ? 'вкл' : 'выкл'}`);
   if (profile.baseBranch !== undefined) items.push(`Ветка: ${profile.baseBranch}`);
   if (profile.branchPrefix !== undefined) items.push(`Префикс: ${profile.branchPrefix}`);
+  if (profile.useBbBranch !== undefined) items.push(`Ветка BB: ${profile.useBbBranch ? 'вкл' : 'выкл'}`);
   if (profile.createBranches !== undefined) items.push(`Ветки плана: ${profile.createBranches ? 'вкл' : 'выкл'}`);
   if (profile.commitMode !== undefined) {
     items.push(`Коммиты: ${profile.commitMode === 'none' ? 'выкл' : profile.commitMode === 'commit' ? 'коммит' : 'коммит и push'}`);
@@ -5808,13 +5826,18 @@ function useNewHandoff(composer: PluginComposerApi) {
     setError('');
   }, [projectId, envHintResetKey]);
 
+  const composerRef = useRef(composer);
+  composerRef.current = composer;
+
   useEffect(() => {
     if (!projectId) return;
-    const unsubscribe = composer.onSubmitted(() => {
+    const boundComposer = composerRef.current;
+    const unsubscribe = boundComposer.onSubmitted(() => {
       const changes = newHandoffChanges.get(key);
       newHandoffChanges.delete(key);
       changes?.wake?.();
-      composer.setInputLock?.(false);
+      const target = composerRef.current.key === key ? composerRef.current : boundComposer;
+      target.setInputLock?.(false);
       emitNewHandoff();
     });
     return () => {
@@ -5824,10 +5847,11 @@ function useNewHandoff(composer: PluginComposerApi) {
       const operation = changes.operation;
       delete changes.operation;
       changes.wake?.();
-      composer.setInputLock?.(false);
-      removeModePills(composer, m => isPreparingHandoff(m) && m.kind === 'plugin' && m.id === operation);
+      const target = composerRef.current.key === key ? composerRef.current : boundComposer;
+      target.setInputLock?.(false);
+      removeModePills(target, m => isPreparingHandoff(m) && m.kind === 'plugin' && m.id === operation);
     };
-  }, [composer, key, projectId]);
+  }, [key, projectId]);
 
   useEffect(() => {
     if (!projectId || submitting) return;
@@ -5902,18 +5926,20 @@ function useNewHandoff(composer: PluginComposerApi) {
       const changes = newHandoffChanges.get(key) ?? {};
       if (draft && !changes.draft) changes.draft = draft;
       const prevDraftId = id;
-      const operation = 'preparing/' + crypto.randomUUID();
+      const operation = 'preparing/' + (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
       changes.wake?.();
       changes.operation = operation;
       ownOperation.current = operation;
       newHandoffChanges.set(key, changes);
       emitNewHandoff();
       const isOwner = () => newHandoffChanges.get(key)?.operation === operation &&
-        composer.scope.kind === 'new-thread' && composer.scope.projectId === projectId;
+        composerRef.current.scope.kind === 'new-thread' && composerRef.current.scope.projectId === projectId;
       async function isCurrent() {
-        while (isOwner() && composer.isSubmitting) await new Promise<void>(resolve => { changes.wake = resolve; });
+        while (isOwner() && composerRef.current.isSubmitting) await new Promise<void>(resolve => { changes.wake = resolve; });
         const currentCached = newHandoffChanges.get(key)?.draft;
-        const currentId = currentCached?.projectId === projectId ? currentCached.id : newHandoffId(composer);
+        const currentId = currentCached?.projectId === projectId ? currentCached.id : newHandoffId(composerRef.current);
         return isOwner() && currentId === prevDraftId;
       }
       setError('');
@@ -5933,8 +5959,8 @@ function useNewHandoff(composer: PluginComposerApi) {
         const previous: HandoffSelection | null = draft?.previous ?? (selected.model ? {
           providerId: selected.providerId,
           model: selected.model,
-          reasoningLevel: selected.reasoningLevel ?? null,
-          serviceTier: selected.serviceTier ?? null,
+          reasoningLevel: selected.reasoningLevel?.trim() || null,
+          serviceTier: selected.serviceTier?.trim() || null,
         } : null);
         const envHint = composerEnvHint(selected.environment);
         const next = await rpc.call('prepareHandoffDraft', cleanRpcObject({
@@ -9201,26 +9227,30 @@ function AifModeAction() {
 
   async function toggleMode() {
     await lock.runLocked('aif-mode-toggle', async () => {
-      const nextMode = nextWorkflowModeCycle(currentMode, { canHandoff: canCycleToHandoff });
-      if (nextMode === 'aif') {
-        await setAifEnabledInner(true);
-        return;
-      }
-      if (nextMode === 'handoff') {
-        if (localFactory) removeModePills(composer, isLocalFactoryPill);
-        await enableHandoffInner();
-        return;
-      }
-      if (currentMode === 'handoff') {
-        if (threadId && !handoffTaskVerified && (mode?.mode === 'active' || mode?.mode === 'grilling')) {
-          setConfirm(true);
+      try {
+        const nextMode = nextWorkflowModeCycle(currentMode, { canHandoff: canCycleToHandoff });
+        if (nextMode === 'aif') {
+          await setAifEnabledInner(true);
           return;
         }
-        await stopHandoffInner(false);
-        return;
-      }
-      if (currentMode === 'aif') {
-        await setAifEnabledInner(false);
+        if (nextMode === 'handoff') {
+          if (localFactory) removeModePills(composer, isLocalFactoryPill);
+          await enableHandoffInner();
+          return;
+        }
+        if (currentMode === 'handoff') {
+          if (threadId && !handoffTaskVerified && (mode?.mode === 'active' || mode?.mode === 'grilling')) {
+            setConfirm(true);
+            return;
+          }
+          await stopHandoffInner(false);
+          return;
+        }
+        if (currentMode === 'aif') {
+          await setAifEnabledInner(false);
+        }
+      } catch (e) {
+        if (mounted.current) setError(e instanceof Error ? e.message : String(e));
       }
     });
   }
@@ -9241,6 +9271,7 @@ function AifModeAction() {
       : undefined;
   const showHandoffIcon = currentMode === 'handoff';
   const triggerTitle = error
+    || fresh.error
     || mode?.reason
     || (!threadId && !projectId ? 'Сначала выберите проект' : '')
     || (currentMode === 'off' && threadId && view?.configured === false ? 'В проекте нет AI Factory — откройте вкладку, чтобы установить' : '')
