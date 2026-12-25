@@ -9,6 +9,16 @@ const allowed: Record<GateResult['gate'], readonly string[]> = {
 export const blockedByGate = (id: string, gate: GateResult | null, warning?: string | null) => !!(gate?.blocking || warning)
   && ['aif-commit', 'aif-done', 'aif-archive', 'aif-implement'].includes(id);
 
+/** Normalize a human-readable string blocker to the canonical object shape. */
+export function normalizeGateBlocker(blocker: unknown, index: number): unknown {
+  if (typeof blocker !== 'string') return blocker;
+  const trimmed = blocker.trim();
+  const label = trimmed.match(/^([\w.-]{1,200}):\s*/);
+  if (label) return { id: label[1], severity: 'error', summary: trimmed.slice(label[0].length).trim() };
+  if (/^[\w.-]{1,100}$/.test(trimmed)) return { id: trimmed, severity: 'error', summary: trimmed };
+  return { id: `blocker-${index + 1}`, severity: 'error', summary: trimmed };
+}
+
 /** Parse the last real, terminal gate fence. Quoted/nested examples are not results. */
 export function parseReplyGate(text: string): { gate: GateResult | null; error: string | null; warning: string | null; prose: string } {
   const lines = text.slice(0, 1024 * 1024).split(/\r?\n/);
@@ -46,14 +56,7 @@ export function parseReplyGate(text: string): { gate: GateResult | null; error: 
   // Some agents emit human-readable blocker strings. Adapt only that input
   // shape; keep one canonical object contract for RPC, history and rendering.
   if (value && typeof value === 'object' && 'blockers' in value && Array.isArray(value.blockers)) {
-    value = { ...value, blockers: value.blockers.map((blocker: unknown, index: number) => {
-      if (typeof blocker !== 'string') return blocker;
-      const trimmed = blocker.trim();
-      const label = trimmed.match(/^([\w.-]{1,200}):\s*/);
-      if (label) return { id: label[1], severity: 'error', summary: trimmed.slice(label[0].length).trim() };
-      if (/^[\w.-]{1,100}$/.test(trimmed)) return { id: trimmed, severity: 'error', summary: trimmed };
-      return { id: `blocker-${index + 1}`, severity: 'error', summary: trimmed };
-    }) };
+    value = { ...value, blockers: value.blockers.map(normalizeGateBlocker) };
   }
   const parsed = gateResultSchema.safeParse(value);
   if (!parsed.success) return result(null, 'Gate не соответствует схеме v1: проверьте gate, status, blockers и suggested_next.');

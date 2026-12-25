@@ -1733,3 +1733,186 @@ test('C2-02, C2-03 & C1-10: atomic transaction rollback on handoffTaskExecution/
     await ws.cleanup();
   }
 });
+
+test('buildHandoffBlockInfo extracts latest validated Verify blockers from trailing json fallback and across retries with earlier reports', async () => {
+  const ws = await createTempWorkspace();
+  const sqlite = new Database(':memory:');
+  setHandoffLogSink({ debug() {}, info() {}, warn() {}, error() {} });
+  initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+  ensureHandoffServerTables(sqlite);
+  setHandoffHostClient({
+    call: async (method, input) => {
+      const handler = (hwaHandlers as unknown as Record<string, (arg: unknown, ctx?: unknown) => unknown>)[method];
+      return (await handler(input, {})) as never;
+    },
+  });
+  try {
+    const project = createProject({ name: 'P-Verify-Blockers', rootPath: ws.root });
+    assert.ok(project);
+    bindProject({
+      projectId: project.id,
+      hostId: 'host_1',
+      rootPath: ws.root,
+      pathFlavor: process.platform === 'win32' ? 'win32' : 'posix',
+      bbProjectId: 'proj_1',
+      bbEnvironmentId: 'env_1',
+    });
+    const task = await createTask({ projectId: project.id, title: 'Verify JSON Blockers', description: 'D' });
+    assert.ok(task);
+    const effective = resolveEffectiveSettings({});
+
+    // 1. Single trailing ```json Verify FAIL report (no suggested_next)
+    const jsonOnlyFail = [
+      '## Verification',
+      '',
+      'Verification found a blocking issue.',
+      '',
+      '```json',
+      JSON.stringify({
+        schema_version: 1,
+        gate: 'verify',
+        status: 'fail',
+        blocking: true,
+        blockers: [{ id: 'B1', severity: 'error', file: 'src/auth.ts', summary: 'Missing export in auth.ts' }],
+        affected_files: ['src/auth.ts'],
+      }),
+      '```',
+    ].join('\n');
+
+    forceTaskState(task.id, {
+      status: 'blocked_external',
+      blockedFromStatus: 'verify',
+      blockedReason: 'Verify stage returned a blocking gate result. No supported automatic remediation command.',
+      reviewComments: jsonOnlyFail,
+    });
+    const blockSingle = await buildHandoffBlockInfo({
+      task: findTaskById(task.id)!,
+      calls: [],
+      effective,
+      projectRoot: '/repo',
+      baseBranch: 'main',
+    });
+    assert.equal(blockSingle.errorCategory, 'verify_blocking_gate');
+    assert.deepEqual(blockSingle.gateBlockers, [
+      { id: 'B1', severity: 'error', file: 'src/auth.ts', summary: 'Missing export in auth.ts' },
+    ]);
+
+    // 2. Retry after an earlier aif-gate-result report with different blockers -> latest trailing json wins
+    const retryAfterExplicit = [
+      '## Verification',
+      '',
+      'Earlier failed attempt.',
+      '',
+      '```aif-gate-result',
+      JSON.stringify({
+        schema_version: 1,
+        gate: 'verify',
+        status: 'fail',
+        blocking: true,
+        blockers: [{ id: 'B0', severity: 'error', file: 'src/old.ts', summary: 'Stale blocker from attempt 1' }],
+        suggested_next: { command: '/aif-fix', reason: 'Fix B0' },
+      }),
+      '```',
+      '',
+      '## Verify remediation 1',
+      '',
+      'Fixed B0.',
+      '',
+      jsonOnlyFail,
+    ].join('\n');
+
+    forceTaskState(task.id, {
+      reviewComments: retryAfterExplicit,
+    });
+    const blockRetryJson = await buildHandoffBlockInfo({
+      task: findTaskById(task.id)!,
+      calls: [],
+      effective,
+      projectRoot: '/repo',
+      baseBranch: 'main',
+    });
+    assert.equal(blockRetryJson.errorCategory, 'verify_blocking_gate');
+    assert.deepEqual(blockRetryJson.gateBlockers, [
+      { id: 'B1', severity: 'error', file: 'src/auth.ts', summary: 'Missing export in auth.ts' },
+    ]);
+
+    // 3. Retry after an earlier trailing json report -> latest explicit aif-gate-result wins
+    const retryToExplicit = [
+      jsonOnlyFail,
+      '',
+      '## Verification',
+      '',
+      'Retry found a new explicit blocker.',
+      '',
+      '```aif-gate-result',
+      JSON.stringify({
+        schema_version: 1,
+        gate: 'verify',
+        status: 'fail',
+        blocking: true,
+        blockers: [{ id: 'B2', severity: 'error', file: 'src/new.ts', summary: 'Latest explicit blocker' }],
+      }),
+      '```',
+    ].join('\n');
+
+    forceTaskState(task.id, {
+      reviewComments: retryToExplicit,
+    });
+    const blockRetryExplicit = await buildHandoffBlockInfo({
+      task: findTaskById(task.id)!,
+      calls: [],
+      effective,
+      projectRoot: '/repo',
+      baseBranch: 'main',
+    });
+    assert.equal(blockRetryExplicit.errorCategory, 'verify_blocking_gate');
+    assert.deepEqual(blockRetryExplicit.gateBlockers, [
+      { id: 'B2', severity: 'error', file: 'src/new.ts', summary: 'Latest explicit blocker' },
+    ]);
+
+    // 4. Mixed string + object blockers in latest trailing json report reuse gate.ts string normalization
+    const mixedBlockersJson = [
+      '## Verification',
+      '',
+      'Mixed blockers report.',
+      '',
+      '```json',
+      JSON.stringify({
+        schema_version: 1,
+        gate: 'verify',
+        status: 'fail',
+        blocking: true,
+        blockers: [
+          'B1: broken',
+          'B2',
+          'Unhandled edge case in parser',
+          { id: 'B4', severity: 'warning', file: 'src/parser.ts', summary: 'Structured object blocker' },
+        ],
+        affected_files: ['src/parser.ts'],
+      }),
+      '```',
+    ].join('\n');
+
+    forceTaskState(task.id, {
+      reviewComments: `${retryToExplicit}\n\n${mixedBlockersJson}`,
+    });
+    const blockMixed = await buildHandoffBlockInfo({
+      task: findTaskById(task.id)!,
+      calls: [],
+      effective,
+      projectRoot: '/repo',
+      baseBranch: 'main',
+    });
+    assert.equal(blockMixed.errorCategory, 'verify_blocking_gate');
+    assert.deepEqual(blockMixed.gateBlockers, [
+      { id: 'B1', severity: 'error', file: null, summary: 'broken' },
+      { id: 'B2', severity: 'error', file: null, summary: 'B2' },
+      { id: 'blocker-3', severity: 'error', file: null, summary: 'Unhandled edge case in parser' },
+      { id: 'B4', severity: 'warning', file: 'src/parser.ts', summary: 'Structured object blocker' },
+    ]);
+  } finally {
+    setHandoffHostClient(null);
+    sqlite.close();
+    await ws.cleanup();
+  }
+});

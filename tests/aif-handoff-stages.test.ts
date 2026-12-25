@@ -1085,6 +1085,206 @@ test("runVerifier honors per-task verifyMaxFixAttempts override from Handoff UI 
   assert.ok(spawnedCalls[0]!.promptText.startsWith("/aif-verify"));
 });
 
+test("runVerifier accepts trailing ```json fallback when gate === verify and rejects unrelated json blocks", async (t) => {
+  const trailingJsonPass = [
+    "All offline tests passed.",
+    "",
+    "```json",
+    JSON.stringify({ gate: "verify", status: "pass", blocking: false, blockers: [] }, null, 2),
+    "```",
+  ].join("\n");
+  const unrelatedJson = [
+    "Some report.",
+    "",
+    "```json",
+    JSON.stringify({ status: "pass", blocking: false }, null, 2),
+    "```",
+  ].join("\n");
+  const { project, projectRoot } = setupStageEnv(t, [
+    { type: "ok", text: trailingJsonPass },
+    { type: "ok", text: unrelatedJson },
+  ]);
+
+  const okTask = await createTask({
+    projectId: project.id,
+    title: "Json Fallback Pass",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(okTask);
+  await runVerifier(okTask.id, projectRoot);
+
+  const badTask = await createTask({
+    projectId: project.id,
+    title: "Unrelated Json Rejected",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(badTask);
+  await assert.rejects(
+    () => runVerifier(badTask.id, projectRoot),
+    (err) =>
+      err instanceof StageManualBlockError &&
+      err.blockedReason.includes("did not return a valid final aif-gate-result"),
+  );
+});
+
+test("runVerifier triggers /aif-fix auto-remediation for /aif-implement and $aif-fix suggested_next commands", async (t) => {
+  const failWithImplement = [
+    "Regression detected.",
+    "",
+    "```aif-gate-result",
+    JSON.stringify({
+      gate: "verify",
+      status: "fail",
+      blocking: true,
+      blockers: ["Test regression in auth.py"],
+      suggested_next: { command: "/aif-implement", reason: "Fix auth.py regression" },
+    }),
+    "```",
+  ].join("\n");
+  const failWithDollarFix = [
+    "Second regression.",
+    "",
+    "```aif-gate-result",
+    JSON.stringify({
+      gate: "verify",
+      status: "fail",
+      blocking: true,
+      blockers: ["Another issue"],
+      suggested_next: { command: "$aif-fix", reason: "Fix now" },
+    }),
+    "```",
+  ].join("\n");
+  const passVerify = [
+    "All green.",
+    "",
+    "```aif-gate-result",
+    JSON.stringify({ gate: "verify", status: "pass", blocking: false, blockers: [] }),
+    "```",
+  ].join("\n");
+
+  const { project, projectRoot, spawnedCalls } = setupStageEnv(t, [
+    { type: "ok", text: failWithImplement },
+    { type: "ok", text: "Fixed auth.py" },
+    { type: "ok", text: failWithDollarFix },
+    { type: "ok", text: "Fixed second issue" },
+    { type: "ok", text: passVerify },
+  ]);
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Remediation Suggested Command Variants",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(task);
+  await runVerifier(task.id, projectRoot);
+
+  assert.equal(spawnedCalls.length, 5);
+  assert.ok(spawnedCalls[1]!.promptText.startsWith("/aif-fix"));
+  assert.ok(spawnedCalls[3]!.promptText.startsWith("/aif-fix"));
+});
+
+test("runVerifier keeps indented explicit aif-gate-result FAIL authoritative over trailing json PASS and rejects contradictory or bare json with remediation enabled", async (t) => {
+  const indentedExplicitFailWithTrailingJsonPass = [
+    "Verification failed on explicit gate:",
+    "",
+    "  ```aif-gate-result",
+    `  ${JSON.stringify({
+      schema_version: 1,
+      gate: "verify",
+      status: "fail",
+      blocking: true,
+      blockers: [{ id: "B1", severity: "error", summary: "explicit failure" }],
+      affected_files: [],
+    })}`,
+    "  ```",
+    "",
+    "```json",
+    JSON.stringify({
+      schema_version: 1,
+      gate: "verify",
+      status: "pass",
+      blocking: false,
+      blockers: [],
+      affected_files: [],
+    }),
+    "```",
+  ].join("\n");
+
+  const contradictoryJsonPass = [
+    "Contradictory payload:",
+    "",
+    "```json",
+    JSON.stringify({
+      schema_version: 1,
+      gate: "verify",
+      status: "pass",
+      blocking: false,
+      blockers: [{ id: "B1", severity: "error", summary: "broken" }],
+      affected_files: [],
+    }),
+    "```",
+  ].join("\n");
+
+  const bareJsonPass = [
+    "Incomplete payload:",
+    "",
+    "```json",
+    JSON.stringify({ gate: "verify", status: "pass" }),
+    "```",
+  ].join("\n");
+
+  const { project, projectRoot } = setupStageEnv(t, [
+    { type: "ok", text: indentedExplicitFailWithTrailingJsonPass },
+    { type: "ok", text: contradictoryJsonPass },
+    { type: "ok", text: bareJsonPass },
+  ]);
+
+  const t1 = await createTask({
+    projectId: project.id,
+    title: "Indented Explicit Fail Authoritative",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(t1);
+  await assert.rejects(
+    () => runVerifier(t1.id, projectRoot),
+    (err) =>
+      err instanceof StageManualBlockError &&
+      err.blockedReason.includes("Verify stage returned a blocking gate result"),
+  );
+
+  const t2 = await createTask({
+    projectId: project.id,
+    title: "Contradictory Json Rejected",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(t2);
+  await assert.rejects(
+    () => runVerifier(t2.id, projectRoot),
+    (err) =>
+      err instanceof StageManualBlockError &&
+      err.blockedReason.includes("did not return a valid final aif-gate-result"),
+  );
+
+  const t3 = await createTask({
+    projectId: project.id,
+    title: "Bare Json Rejected",
+    description: "D",
+    useSubagents: false,
+  });
+  assert.ok(t3);
+  await assert.rejects(
+    () => runVerifier(t3.id, projectRoot),
+    (err) =>
+      err instanceof StageManualBlockError &&
+      err.blockedReason.includes("did not return a valid final aif-gate-result"),
+  );
+});
+
 // ---------------------------------------------------------------------------
 // reviewer.ts
 // ---------------------------------------------------------------------------
