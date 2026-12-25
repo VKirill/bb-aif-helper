@@ -22,6 +22,8 @@ import {
   delegationDefaultsSchema,
   delegationRoleSchema,
   delegationStateSchema,
+  handoffCheckoutBlockerSchema,
+  handoffCheckoutReleaseResultSchema,
   handoffLinkedRunViewSchema,
   handoffRecoveryFixKindSchema,
   handoffRunViewSchema,
@@ -29,9 +31,10 @@ import {
   sidebarThreadStatusBadgeSchema,
   systemOneConnectionSchema,
 } from './model.ts';
-import { phaseSchema, requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
+import { launchModeSchema, phaseSchema, requestSchema, runSchema, snapshotSchema, hostInputSchema, suggestionRequestSchema, suggestionActionSchema, suggestionsSchema, gateResultSchema, cardVisibilitySchema } from './model.ts';
 import { SKIPPABLE_STEPS } from './workflow/readiness.ts';
 import { WORKFLOW_MODES } from './workflow/aif-mode.ts';
+import { AIF_STARTER_MODES } from './workflow/aif-starter.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './project/live-updates.ts';
 import { hwaHostContract } from '../lib/handoff-core/seam/host-contract.ts';
 import { TASK_EVENTS } from '../lib/handoff-core/shared/types.ts';
@@ -231,6 +234,7 @@ export const handoffModeViewSchema = z.object({
     status: z.string(),
     title: z.string(),
   }).nullable().optional(),
+  checkoutBlockers: z.array(handoffCheckoutBlockerSchema).optional(),
 });
 export const handoffModeView = handoffModeViewSchema;
 export type HandoffModeView = z.infer<typeof handoffModeViewSchema>;
@@ -315,11 +319,17 @@ export const handoffRpcContract = defineRpcContract({
       planTitle: z.string().max(300).optional(),
       planKind: z.enum(['fast', 'full', 'fix', 'classic']).optional(),
       verifyOnly: z.boolean().optional(),
+      queuePlans: z.array(z.object({
+        planPath: z.string().min(1).max(1000),
+        planTitle: z.string().max(300).optional(),
+        partNumber: z.number().int().positive().optional(),
+      }).strict()).max(30).optional(),
     }).strict(),
     output: z.object({
       threadId: z.string(),
       taskId: z.string(),
       status: z.string(),
+      queuedCount: z.number().int().positive().optional(),
     }),
   },
   handoffMode: {
@@ -394,6 +404,24 @@ export const handoffRpcContract = defineRpcContract({
     }).strict(),
     output: handoffSettingsViewSchema,
   },
+  handoffCheckoutBlockers: {
+    input: z.object({ threadId: z.string() }),
+    output: z.object({
+      hostId: z.string().nullable(),
+      rootPath: z.string().nullable(),
+      blockers: z.array(handoffCheckoutBlockerSchema),
+    }),
+    tags: (input: { threadId: string }) => [threadTag(input.threadId)],
+  },
+  handoffReleaseCheckoutLock: {
+    input: z.object({
+      threadId: z.string(),
+      taskId: z.string().min(1),
+      expectedParentThreadId: z.string().nullable().optional(),
+      expectedRevision: z.string().nullable().optional(),
+    }),
+    output: handoffCheckoutReleaseResultSchema,
+  },
 });
 
 export const rpcContract = defineRpcContract({
@@ -408,7 +436,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({ visible: z.boolean() }) },
   cardVisibility: { input: cardVisibilitySchema, output: z.object({ state: z.enum(['current', 'superseded', 'hidden']) }),
     tags: input => [threadTag(input.threadId)] },
-  run: { input: runSchema, output: dispatchResult.extend({ newTask: z.boolean().optional() }) },
+  run: { input: runSchema, output: dispatchResult.extend({ newTask: z.boolean().optional(), spawnedThreadId: z.string().optional() }) },
   suggestions: { input: suggestionRequestSchema, output: suggestionsSchema,
     tags: input => [threadTag(input.threadId)] },
   dismissSuggestion: { input: suggestionActionSchema, output: z.object({ dismissed: z.literal(true) }) },
@@ -425,12 +453,21 @@ export const rpcContract = defineRpcContract({
   setChipScoring: { input: chipScoringInput, output: chipScoringViewSchema },
   checkChipScoring: { input: z.object({}).strict(), output: chipScoringViewSchema, experimental_retryable: false },
   setReadinessSkip: { input: z.object({ threadId: z.string().min(1).max(200), stepId: z.enum(SKIPPABLE_STEPS), skipped: z.boolean() }).strict(), output: z.object({ ok: z.literal(true) }) },
-  runSuggestion: { input: suggestionActionSchema.extend({ fingerprint: z.string().length(64), requestId: z.string().uuid() }), output: dispatchResult.extend({
+  runSuggestion: { input: suggestionActionSchema.extend({ fingerprint: z.string().length(64), requestId: z.string().uuid(), launchMode: launchModeSchema.optional(), draftText: z.string().max(96000).optional() }), output: dispatchResult.extend({
     command: z.string().optional(),
-    data: z.object({ source: z.literal('aif-chat'), sourceKey: z.string(), commandId: z.string(), fingerprint: z.string(), gate: gateResultSchema.nullable() }).optional() }) },
+    data: z.object({ source: z.literal('aif-chat'), sourceKey: z.string(), commandId: z.string(), fingerprint: z.string(), gate: gateResultSchema.nullable() }).optional(),
+    spawnedThreadId: z.string().optional(),
+    consumedDraft: z.boolean().optional() }) },
   aifMode: { input: workflowModeScopeInput, output: aifModeViewSchema, experimental_retryable: true,
     tags: (input, output) => [projectTag(output.projectId), ...(input.threadId ? [threadTag(input.threadId)] : [])] },
   setAifMode: { input: workflowModeScopeInput.extend({ on: z.boolean(), remember: z.boolean().optional() }).strict(), output: aifModeViewSchema },
+  setAifStarter: {
+    input: workflowModeScopeInput.extend({
+      mode: z.enum(AIF_STARTER_MODES),
+      grilling: z.boolean().default(false),
+    }).strict(),
+    output: z.object({ mode: z.enum(AIF_STARTER_MODES), grilling: z.boolean() }).strict(),
+  },
   workflowMode: { input: workflowModeScopeInput, output: workflowModeViewSchema, experimental_retryable: true,
     tags: (input, output) => [projectTag(output.projectId), ...(input.threadId ? [threadTag(input.threadId)] : [])] },
   setWorkflowMode: { input: workflowModeScopeInput.extend({ mode: workflowModeSchema.nullable(), targetScope: z.enum(['auto', 'project', 'section']).optional() }).strict(), output: workflowModeViewSchema },

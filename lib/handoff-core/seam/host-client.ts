@@ -56,6 +56,7 @@ const HWA_POLICY: Record<HwaMethodName, { timeoutMs: number; retryable: boolean 
   hwaReadTextFile: { timeoutMs: 30_000, retryable: true },
   hwaGitStatus: { timeoutMs: 60_000, retryable: true },
   hwaGitChangedFiles: { timeoutMs: 60_000, retryable: true },
+  hwaVerifyCommitPushed: { timeoutMs: 60_000, retryable: true },
 };
 
 const branchIsolationMetadata = new WeakMap<BranchIsolationError, BranchIsolationMetadata>();

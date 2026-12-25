@@ -4652,7 +4652,7 @@ test('active child workers mark status busy and block duplicate run/handoff; cro
         threadId: 'thr_test',
         planPath,
       }),
-      /план уже выполняется в другом чате/,
+      { message: `План «${planPath}» уже выполняется в другом чате (AIF · services-site · 5). Дождитесь завершения или откройте тот чат.` },
     );
 
     // 3. Once thr_other_worker finishes (idle), stale lock auto-clears and thr_test is unlocked

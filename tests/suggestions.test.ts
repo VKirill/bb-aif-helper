@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractAifCommands, extractAifInvocations, analyzeReply, chipDraft, compactSuggestionLabel, isCommandDraft, nextStepItems, withTopic, rulesSyncCommand, suggestionTooltip } from '../src/chat/suggestions.ts';
+import { extractAifCommands, extractAifInvocations, analyzeReply, canLaunchSuggestionInNewThread, chipDraft, compactSuggestionLabel, isCommandDraft, nextStepItems, withTopic, rulesSyncCommand, suggestionTooltip } from '../src/chat/suggestions.ts';
 
 test('stale generated rules use only an exact, scoped sync invocation in completed code', () => {
   const command = 'ai-factory aifhub-mode sync --change "268-demo" --json';
@@ -365,6 +365,63 @@ test('chipDraft keeps standalone maintenance chips (/aif-commit, /aif-archive, /
     assert.deepEqual(
       chipDraft({ text: 'Сделай полный архитектурный рефакторинг', mentions: [{ from: 0, to: 5, id: 'x' }] }, `/${id}`, id),
       { text: `/${id}`, mentions: [], submit: true },
+    );
+  }
+});
+
+test('new-thread suggestion eligibility needs a submittable chip and never takes improve-approval', () => {
+  const empty = { text: '', mentions: [] as const };
+  const selfContained = [
+    ['aif-implement', '/aif-implement "@.ai-factory/plans/demo.md"'],
+    ['aif-verify', '/aif-verify'],
+    ['aif-commit', '/aif-commit'],
+    ['aif-fix', '/aif-fix "broken auth"'],
+  ] as const;
+  for (const [id, command] of selfContained) {
+    assert.equal(canLaunchSuggestionInNewThread({ id, command, available: true }, empty), true, id);
+  }
+  assert.equal(canLaunchSuggestionInNewThread({ id: 'aif-verify', command: '/aif-verify', available: false }, empty), false);
+  assert.equal(canLaunchSuggestionInNewThread(
+    { id: 'apply-improvements', command: 'Apply plan edits', available: true, kind: 'improve-approval' as const }, empty), false);
+  const pill = (text: string) => ({ text,
+    mentions: [{ from: 0, to: text.length, kind: 'plugin', provider: 'aif-mode', id: 'aif-mode' }] as const });
+  for (const id of ['aif-fix', 'aif-plan', 'aif-explore', 'aif-scout']) {
+    assert.equal(canLaunchSuggestionInNewThread({ id, command: `/${id}`, available: true }, empty), false, `${id} empty`);
+    assert.equal(canLaunchSuggestionInNewThread({ id, command: `/${id}`, available: true }, pill('@aif-mode ')), false, `${id} pill-only`);
+  }
+  assert.equal(canLaunchSuggestionInNewThread(
+    { id: 'aif-fix', command: '/aif-fix', available: true }, { text: 'fix login crash', mentions: [] }), true);
+});
+
+test('isCommandDraft, chipDraft, and canLaunchSuggestionInNewThread strip manual starter pills while preserving foreign mentions', () => {
+  for (const starterId of ['start/explore:slash', 'start/explore+grilling:dollar', 'start/plan:slash'] as const) {
+    const starterCmdDraft = {
+      text: '@Explore /aif-plan сделать кэш',
+      mentions: [{ from: 0, to: 8, kind: 'plugin', provider: 'aif-mode', id: starterId }],
+    };
+    assert.equal(isCommandDraft(starterCmdDraft), true, `${starterId} must be stripped by isCommandDraft`);
+
+    const foreignDraft = {
+      text: '@Explore ускорить @server.ts',
+      mentions: [
+        { from: 0, to: 8, kind: 'plugin', provider: 'aif-mode', id: starterId },
+        { from: 18, to: 28, kind: 'file', id: 'server.ts' },
+      ],
+    };
+    assert.equal(isCommandDraft(foreignDraft), false);
+    const merged = chipDraft(foreignDraft, '/aif-fix', 'aif-fix');
+    assert.equal(merged.text, '/aif-fix ускорить @server.ts');
+    assert.equal(merged.submit, true);
+    assert.deepEqual(merged.mentions, [{ from: 18, to: 28, kind: 'file', id: 'server.ts' }]);
+
+    const starterOnly = {
+      text: '@Explore ',
+      mentions: [{ from: 0, to: 8, kind: 'plugin', provider: 'aif-mode', id: starterId }],
+    };
+    assert.equal(
+      canLaunchSuggestionInNewThread({ id: 'aif-fix', command: '/aif-fix', available: true }, starterOnly),
+      false,
+      `${starterId}-only draft must count as empty for bare topic chips`,
     );
   }
 });

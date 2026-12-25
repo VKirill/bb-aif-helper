@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { DelegationChoice, DelegationRole, DelegationState } from './delegation.ts';
 import {
@@ -15,6 +16,7 @@ import {
   type DirtyFileEntry,
   type HandoffBlockGateBlocker,
   type HandoffBlockInfo,
+  type HandoffCheckoutBlockerReason,
   type HandoffErrorCategory,
   type HandoffFailedStage,
   type HandoffLinkedRunView,
@@ -204,10 +206,209 @@ export function ensureHandoffServerTables(db: Database.Database): void {
       ON aifh_thread_links (origin_thread_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_aifh_thread_links_task
       ON aifh_thread_links (task_id);
+    CREATE TABLE IF NOT EXISTS aifh_plan_series_queue (
+      handoff_thread_id TEXT PRIMARY KEY,
+      origin_thread_id TEXT,
+      host_id TEXT NOT NULL,
+      root_key TEXT NOT NULL,
+      current_index INTEGER NOT NULL DEFAULT 0,
+      total_count INTEGER NOT NULL DEFAULT 1,
+      items_json TEXT NOT NULL,
+      verify_only INTEGER NOT NULL DEFAULT 0,
+      state TEXT NOT NULL DEFAULT 'active',
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_aifh_plan_series_queue_scope
+      ON aifh_plan_series_queue (host_id, root_key, state);
   `);
   ensureColumnExists(db, 'aif_active_plan_workers', 'origin_thread_id', 'TEXT');
   ensureColumnExists(db, 'aifh_manual_review_timers', 'review_entered_at', 'TEXT');
   ensureColumnExists(db, 'aifh_manual_review_timers', 'delay_minutes', 'INTEGER');
+}
+
+export interface StoredPlanSeriesItem {
+  planPath: string;
+  planTitle: string;
+  isFix: boolean;
+  partNumber: number | null;
+}
+
+export interface PlanSeriesQueueState {
+  handoffThreadId: string;
+  originThreadId: string | null;
+  hostId: string;
+  rootKey: string;
+  currentIndex: number;
+  totalCount: number;
+  items: StoredPlanSeriesItem[];
+  verifyOnly: boolean;
+  state: 'active' | 'completed' | 'stopped';
+  updatedAt: string;
+}
+
+export function savePlanSeriesQueue(
+  db: Database.Database,
+  input: {
+    handoffThreadId: string;
+    originThreadId: string | null;
+    hostId: string;
+    rootPath: string;
+    items: StoredPlanSeriesItem[];
+    verifyOnly: boolean;
+  },
+): void {
+  ensureHandoffServerTables(db);
+  const now = new Date().toISOString();
+  const rootKey = canonicalCheckoutKey(input.rootPath);
+  db.prepare(
+    `INSERT INTO aifh_plan_series_queue (
+      handoff_thread_id, origin_thread_id, host_id, root_key, current_index, total_count, items_json, verify_only, state, updated_at
+    ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'active', ?)
+    ON CONFLICT(handoff_thread_id) DO UPDATE SET
+      origin_thread_id = excluded.origin_thread_id,
+      host_id = excluded.host_id,
+      root_key = excluded.root_key,
+      current_index = 0,
+      total_count = excluded.total_count,
+      items_json = excluded.items_json,
+      verify_only = excluded.verify_only,
+      state = 'active',
+      updated_at = excluded.updated_at`,
+  ).run(
+    input.handoffThreadId,
+    input.originThreadId,
+    input.hostId,
+    rootKey,
+    input.items.length,
+    JSON.stringify(input.items),
+    input.verifyOnly ? 1 : 0,
+    now,
+  );
+}
+
+export function getPlanSeriesQueue(
+  db: Database.Database,
+  handoffThreadId: string,
+): PlanSeriesQueueState | null {
+  if (!tableExists(db, 'aifh_plan_series_queue')) return null;
+  const row = db
+    .prepare('SELECT * FROM aifh_plan_series_queue WHERE handoff_thread_id = ?')
+    .get(handoffThreadId) as
+    | {
+        handoff_thread_id: string;
+        origin_thread_id: string | null;
+        host_id: string;
+        root_key: string;
+        current_index: number;
+        total_count: number;
+        items_json: string;
+        verify_only: number;
+        state: string;
+        updated_at: string;
+      }
+    | undefined;
+  if (!row) return null;
+  let items: StoredPlanSeriesItem[] = [];
+  try {
+    const parsed = JSON.parse(row.items_json) as unknown;
+    if (Array.isArray(parsed)) {
+      items = parsed.filter(
+        (item): item is StoredPlanSeriesItem =>
+          Boolean(item && typeof item === 'object' && typeof (item as StoredPlanSeriesItem).planPath === 'string'),
+      );
+    }
+  } catch {
+    return null;
+  }
+  if (items.length < 2) return null;
+  const state =
+    row.state === 'completed' || row.state === 'stopped' ? row.state : 'active';
+  return {
+    handoffThreadId: row.handoff_thread_id,
+    originThreadId: row.origin_thread_id ?? null,
+    hostId: row.host_id,
+    rootKey: row.root_key,
+    currentIndex: Math.max(0, Math.min(row.current_index, items.length - 1)),
+    totalCount: items.length,
+    items,
+    verifyOnly: row.verify_only === 1,
+    state,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function advancePlanSeriesQueueIndex(
+  db: Database.Database,
+  handoffThreadId: string,
+  expectedCurrentIndex: number,
+  nextState: 'active' | 'completed',
+): boolean {
+  if (!tableExists(db, 'aifh_plan_series_queue')) return false;
+  const now = new Date().toISOString();
+  const nextIndex = nextState === 'completed' ? expectedCurrentIndex : expectedCurrentIndex + 1;
+  const res = db
+    .prepare(
+      `UPDATE aifh_plan_series_queue
+       SET current_index = ?, state = ?, updated_at = ?
+       WHERE handoff_thread_id = ? AND current_index = ? AND state = 'active'`,
+    )
+    .run(nextIndex, nextState, now, handoffThreadId, expectedCurrentIndex);
+  return res.changes > 0;
+}
+
+export function rollbackAndStopPlanSeriesQueue(
+  db: Database.Database,
+  handoffThreadId: string,
+  restoredIndex: number,
+): void {
+  if (!tableExists(db, 'aifh_plan_series_queue')) return;
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE aifh_plan_series_queue
+     SET current_index = ?, state = 'stopped', updated_at = ?
+     WHERE handoff_thread_id = ?`,
+  ).run(Math.max(0, restoredIndex), now, handoffThreadId);
+}
+
+export function stopPlanSeriesQueue(db: Database.Database, handoffThreadId: string): void {
+  if (!tableExists(db, 'aifh_plan_series_queue')) return;
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE aifh_plan_series_queue SET state = 'stopped', updated_at = ?
+     WHERE handoff_thread_id = ? AND state = 'active'`,
+  ).run(now, handoffThreadId);
+}
+
+export function deletePlanSeriesQueue(db: Database.Database, handoffThreadId: string): void {
+  if (!tableExists(db, 'aifh_plan_series_queue')) return;
+  db.prepare('DELETE FROM aifh_plan_series_queue WHERE handoff_thread_id = ?').run(handoffThreadId);
+}
+
+export function buildPlanSeriesView(
+  db: Database.Database,
+  handoffThreadId: string,
+  uiStatus: HandoffUiStatus,
+): NonNullable<HandoffRunView['series']> | null {
+  const queue = getPlanSeriesQueue(db, handoffThreadId);
+  if (!queue) return null;
+  const allCompleted =
+    queue.state === 'completed' && (uiStatus === 'done' || uiStatus === 'verified');
+  return {
+    currentIndex: queue.currentIndex,
+    totalCount: queue.totalCount,
+    state: queue.state,
+    items: queue.items.map((item, idx) => ({
+      planPath: item.planPath,
+      planTitle: item.planTitle,
+      partNumber: item.partNumber ?? null,
+      status:
+        allCompleted || idx < queue.currentIndex
+          ? 'completed'
+          : idx === queue.currentIndex
+            ? 'active'
+            : 'queued',
+    })),
+  };
 }
 
 export interface HandoffThreadLinkRow {
@@ -503,26 +704,49 @@ export interface ManualReviewTimerState {
   autoReworkCancelled: boolean;
 }
 
-const LIVE_CHECKOUT_CALL_STATES = "'prepared', 'dispatch_unknown', 'running', 'stop_pending', 'uncertain'";
-
-function hasLiveCallForTask(db: Database.Database, taskId: string, hasCalls: boolean): boolean {
-  if (!hasCalls) return false;
-  const hit = db
-    .prepare(
-      'SELECT 1 AS hit FROM aifh_runtime_calls WHERE task_id = ? AND state IN ('
-        + LIVE_CHECKOUT_CALL_STATES
-        + ') LIMIT 1',
-    )
-    .get(taskId) as { hit: number } | undefined;
-  return Boolean(hit);
+export interface ParsedAutoReviewGateSummary {
+  handoffReason: HandoffManualReviewInfo['handoffReason'];
+  totalBlockingFindings: number | null;
 }
 
-function hasLiveRecoveryForTask(db: Database.Database, taskId: string, hasRecovery: boolean): boolean {
-  if (!hasRecovery) return false;
-  const hit = db
-    .prepare("SELECT 1 AS hit FROM aifh_recovery_fixes WHERE task_id = ? AND state IN ('running', 'stopping') LIMIT 1")
-    .get(taskId) as { hit: number } | undefined;
-  return Boolean(hit);
+export function readLatestAutoReviewGateSummary(
+  db: Database.Database,
+  taskId: string,
+): ParsedAutoReviewGateSummary | null {
+  if (!tableExists(db, 'task_comments')) return null;
+  const row = db
+    .prepare(
+      `SELECT message FROM task_comments
+       WHERE task_id = ? AND message LIKE '## Auto Review Gate Summary%'
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 1`,
+    )
+    .get(taskId) as { message: string } | undefined;
+  if (!row?.message) return null;
+
+  let handoffReason: HandoffManualReviewInfo['handoffReason'] = null;
+  let totalBlockingFindings: number | null = null;
+  for (const rawLine of row.message.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith('- Handoff reason: ')) {
+      const value = line.slice('- Handoff reason: '.length).trim();
+      if (
+        value === 'max_iterations' ||
+        value === 'new_blockers_after_rework' ||
+        value === 'malformed_review_output_fallback'
+      ) {
+        handoffReason = value;
+      }
+    } else if (line.startsWith('- Total blocking findings: ')) {
+      const parsed = Number.parseInt(line.slice('- Total blocking findings: '.length).trim(), 10);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        totalBlockingFindings = parsed;
+      }
+    }
+    if (line === '## Blocking Findings') break;
+  }
+
+  return { handoffReason, totalBlockingFindings };
 }
 
 export function isTaskEligibleForManualReviewAutoRework(
@@ -538,6 +762,16 @@ export function isTaskEligibleForManualReviewAutoRework(
     task.paused ||
     task.executionOwner !== 'human' ||
     bridgeMode !== 'active'
+  ) {
+    return false;
+  }
+  if (task.autoReviewState && task.autoReviewState.findings.length === 0) {
+    return false;
+  }
+  const latestGate = readLatestAutoReviewGateSummary(db, task.id);
+  if (
+    latestGate?.handoffReason === 'malformed_review_output_fallback' ||
+    latestGate?.totalBlockingFindings === 0
   ) {
     return false;
   }
@@ -897,6 +1131,336 @@ export function clearPausedTaskRoleOverridesForProject(
 }
 
 /**
+ * Structured checkout blocker enumerator (raw server-side DB state, before any
+ * async BB thread probing). `parentThreadId` is the exact owning thread from
+ * persisted `aifh_thread_intake` / `aifh_thread_bridge_state` rows, never a
+ * project-level fallback.
+ */
+export interface ActiveCheckoutHandoffRun {
+  taskId: string;
+  hostId: string;
+  rootPath: string;
+  worktreePath: string | null;
+  parentThreadId: string | null;
+  title: string | null;
+  status: string;
+  paused: boolean;
+  commitStatus: string | null;
+  reasons: HandoffCheckoutBlockerReason[];
+  updatedAt: string;
+  bridgeState: string | null;
+  intakeState: string | null;
+  revision: string | null;
+  hasLiveCommitCall: boolean;
+}
+
+interface CheckoutHandoffCandidateRow {
+  task_id: string;
+  status: string;
+  paused: number;
+  commit_status: string | null;
+  title: string | null;
+  updated_at: string;
+  worktree_path: string | null;
+  host_id: string;
+  root_path: string;
+}
+
+const LIVE_CHECKOUT_CALL_STATES = "'prepared', 'dispatch_unknown', 'running', 'stop_pending', 'uncertain'";
+
+interface CheckoutHandoffTableFlags {
+  hasIntake: boolean;
+  hasBridge: boolean;
+  hasCalls: boolean;
+  hasRecovery: boolean;
+}
+
+function checkoutHandoffTables(db: Database.Database): CheckoutHandoffTableFlags {
+  return {
+    hasIntake: tableExists(db, 'aifh_thread_intake'),
+    hasBridge: tableExists(db, 'aifh_thread_bridge_state'),
+    hasCalls: tableExists(db, 'aifh_runtime_calls'),
+    hasRecovery: tableExists(db, 'aifh_recovery_fixes'),
+  };
+}
+
+function isCheckoutTaskStopped(db: Database.Database, taskId: string, tables: CheckoutHandoffTableFlags): boolean {
+  if (tables.hasIntake) {
+    try {
+      const hit = db
+        .prepare("SELECT 1 AS hit FROM aifh_thread_intake WHERE task_id = ? AND state = 'stopped' LIMIT 1")
+        .get(taskId) as { hit: number } | undefined;
+      if (hit) return true;
+    } catch {
+      // Conservative: treat lookup failure as not stopped.
+    }
+  }
+  if (tables.hasIntake && tables.hasBridge) {
+    try {
+      const hit = db
+        .prepare(
+          'SELECT 1 AS hit FROM aifh_thread_bridge_state s '
+            + 'JOIN aifh_thread_intake i2 ON i2.id = s.active_intake_id '
+            + "WHERE i2.task_id = ? AND s.state = 'stopped' LIMIT 1",
+        )
+        .get(taskId) as { hit: number } | undefined;
+      if (hit) return true;
+    } catch {
+      // Conservative: treat lookup failure as not stopped.
+    }
+  }
+  return false;
+}
+
+function readCheckoutTaskOwner(
+  db: Database.Database,
+  taskId: string,
+  tables: CheckoutHandoffTableFlags,
+): { parentThreadId: string | null; intakeState: string | null; bridgeState: string | null } {
+  if (tables.hasIntake && tables.hasBridge) {
+    try {
+      const active = db
+        .prepare(
+          'SELECT i.parent_thread_id AS parent_thread_id, i.state AS intake_state, s.state AS bridge_state '
+            + 'FROM aifh_thread_bridge_state s '
+            + 'JOIN aifh_thread_intake i ON i.id = s.active_intake_id '
+            + 'WHERE i.task_id = ? ORDER BY s.updated_at DESC LIMIT 1',
+        )
+        .get(taskId) as
+        | { parent_thread_id: string | null; intake_state: string | null; bridge_state: string | null }
+        | undefined;
+      if (active) {
+        return {
+          parentThreadId: active.parent_thread_id ?? null,
+          intakeState: active.intake_state ?? null,
+          bridgeState: active.bridge_state ?? null,
+        };
+      }
+    } catch {
+      // Fall through to the intake fallback below.
+    }
+  }
+  if (tables.hasIntake) {
+    try {
+      const recent = db
+        .prepare('SELECT parent_thread_id, state FROM aifh_thread_intake WHERE task_id = ? ORDER BY updated_at DESC LIMIT 1')
+        .get(taskId) as { parent_thread_id: string | null; state: string | null } | undefined;
+      if (recent) {
+        return {
+          parentThreadId: recent.parent_thread_id ?? null,
+          intakeState: recent.state ?? null,
+          bridgeState: null,
+        };
+      }
+    } catch {
+      // Fall through to empty ownership.
+    }
+  }
+  return { parentThreadId: null, intakeState: null, bridgeState: null };
+}
+
+function hasLiveCallForTask(db: Database.Database, taskId: string, hasCalls: boolean): boolean {
+  if (!hasCalls) return false;
+  const hit = db
+    .prepare(
+      'SELECT 1 AS hit FROM aifh_runtime_calls WHERE task_id = ? AND state IN ('
+        + LIVE_CHECKOUT_CALL_STATES
+        + ') LIMIT 1',
+    )
+    .get(taskId) as { hit: number } | undefined;
+  return Boolean(hit);
+}
+
+function hasLiveCommitCallForTask(db: Database.Database, taskId: string, hasCalls: boolean): boolean {
+  if (!hasCalls) return false;
+  const hit = db
+    .prepare(
+      "SELECT 1 AS hit FROM aifh_runtime_calls WHERE task_id = ? AND workflow_kind = 'commit' AND state IN ("
+        + LIVE_CHECKOUT_CALL_STATES
+        + ') LIMIT 1',
+    )
+    .get(taskId) as { hit: number } | undefined;
+  return Boolean(hit);
+}
+
+function hasLiveRecoveryForTask(db: Database.Database, taskId: string, hasRecovery: boolean): boolean {
+  if (!hasRecovery) return false;
+  const hit = db
+    .prepare("SELECT 1 AS hit FROM aifh_recovery_fixes WHERE task_id = ? AND state IN ('running', 'stopping') LIMIT 1")
+    .get(taskId) as { hit: number } | undefined;
+  return Boolean(hit);
+}
+
+function classifyCheckoutHandoffRow(
+  db: Database.Database,
+  row: CheckoutHandoffCandidateRow,
+  tables: CheckoutHandoffTableFlags,
+): ActiveCheckoutHandoffRun | null {
+  const isStopped = isCheckoutTaskStopped(db, row.task_id, tables);
+  const owner = readCheckoutTaskOwner(db, row.task_id, tables);
+  const hasLiveCall = hasLiveCallForTask(db, row.task_id, tables.hasCalls);
+  const hasLiveCommitCall = hasLiveCommitCallForTask(db, row.task_id, tables.hasCalls);
+  const hasLiveRecovery = hasLiveRecoveryForTask(db, row.task_id, tables.hasRecovery);
+  const commitStatus = row.commit_status ?? null;
+  const reasons: HandoffCheckoutBlockerReason[] = [];
+  if ((ACTIVE_PIPELINE_STATUSES as readonly string[]).includes(row.status) && !isStopped) {
+    reasons.push('pipeline');
+  }
+  if (
+    (commitStatus === 'pending' || commitStatus === 'running')
+    && (!isStopped || commitStatus === 'running' || hasLiveCommitCall)
+  ) {
+    reasons.push('commit');
+  }
+  if (hasLiveCall) reasons.push('call');
+  if (hasLiveRecovery) reasons.push('recovery');
+  if (reasons.length === 0) return null;
+  let revision: string | null = null;
+  try {
+    revision = peekTaskRevisionToken(db, row.task_id);
+  } catch {
+    revision = null;
+  }
+  return {
+    taskId: row.task_id,
+    hostId: row.host_id,
+    rootPath: row.root_path,
+    worktreePath: row.worktree_path ?? null,
+    parentThreadId: owner.parentThreadId,
+    title: row.title ?? null,
+    status: row.status,
+    paused: row.paused === 1,
+    commitStatus,
+    reasons,
+    updatedAt: row.updated_at,
+    bridgeState: owner.bridgeState,
+    intakeState: owner.intakeState,
+    revision,
+    hasLiveCommitCall,
+  };
+}
+
+function collectCheckoutHandoffRuns(
+  db: Database.Database,
+  options?: { hostId?: string; targetKey?: string; excludeTaskId?: string },
+): ActiveCheckoutHandoffRun[] {
+  if (!tableExists(db, 'tasks') || !tableExists(db, 'aifh_project_bindings')) return [];
+  const tables = checkoutHandoffTables(db);
+  const placeholders = ACTIVE_PIPELINE_STATUSES.map(() => '?').join(', ');
+  const activeCallClause = tables.hasCalls
+    ? `OR EXISTS (
+        SELECT 1 FROM aifh_runtime_calls c
+        WHERE c.task_id = t.id
+          AND c.state IN (${LIVE_CHECKOUT_CALL_STATES})
+      )`
+    : '';
+  const activeRecoveryClause = tables.hasRecovery
+    ? `OR EXISTS (
+        SELECT 1 FROM aifh_recovery_fixes rf
+        WHERE rf.task_id = t.id
+          AND rf.state IN ('running', 'stopping')
+      )`
+    : '';
+  const candidatePredicate =
+    `(t.status IN (${placeholders})`
+    + ` OR t.auto_queue_commit_status IN ('pending', 'running')`
+    + ` ${activeCallClause}`
+    + ` ${activeRecoveryClause})`;
+  const hostId = options?.hostId;
+  // Fail closed: propagate SQLite errors (e.g. SQLITE_BUSY) rather than pretending checkout is free.
+  const rows: CheckoutHandoffCandidateRow[] = hostId
+    ? (db
+        .prepare(
+          'SELECT t.id AS task_id, t.status AS status, t.paused AS paused, '
+            + 't.auto_queue_commit_status AS commit_status, t.title AS title, t.updated_at AS updated_at, '
+            + 't.worktree_path AS worktree_path, b.host_id AS host_id, b.root_path AS root_path '
+            + 'FROM tasks t JOIN aifh_project_bindings b ON b.project_id = t.project_id '
+            + `WHERE b.host_id = ? AND ${candidatePredicate}`,
+        )
+        .all(hostId, ...ACTIVE_PIPELINE_STATUSES) as CheckoutHandoffCandidateRow[])
+    : (db
+        .prepare(
+          'SELECT t.id AS task_id, t.status AS status, t.paused AS paused, '
+            + 't.auto_queue_commit_status AS commit_status, t.title AS title, t.updated_at AS updated_at, '
+            + 't.worktree_path AS worktree_path, b.host_id AS host_id, b.root_path AS root_path '
+            + 'FROM tasks t JOIN aifh_project_bindings b ON b.project_id = t.project_id '
+            + `WHERE ${candidatePredicate}`,
+        )
+        .all(...ACTIVE_PIPELINE_STATUSES) as CheckoutHandoffCandidateRow[]);
+  const targetKey = options?.targetKey;
+  const excludeTaskId = options?.excludeTaskId;
+  const out: ActiveCheckoutHandoffRun[] = [];
+  for (const row of rows) {
+    if (excludeTaskId && row.task_id === excludeTaskId) continue;
+    if (
+      targetKey
+      && canonicalCheckoutKey(row.root_path) !== targetKey
+      && !(row.worktree_path && canonicalCheckoutKey(row.worktree_path) === targetKey)
+    ) {
+      continue;
+    }
+    const classified = classifyCheckoutHandoffRow(db, row, tables);
+    if (classified) out.push(classified);
+  }
+  return out;
+}
+
+export function listAllActiveHandoffRuns(db: Database.Database): ActiveCheckoutHandoffRun[] {
+  return collectCheckoutHandoffRuns(db);
+}
+
+export function listActiveHandoffRunsOnCheckout(
+  db: Database.Database,
+  hostId: string,
+  rootPath: string,
+  excludeTaskId?: string,
+): ActiveCheckoutHandoffRun[] {
+  if (!hostId || !rootPath) return [];
+  const targetKey = canonicalCheckoutKey(rootPath);
+  return collectCheckoutHandoffRuns(db, { hostId, targetKey, excludeTaskId });
+}
+
+export function clearOrphanedCommitStatusForTask(
+  db: Database.Database,
+  taskId: string,
+  options: { hasLiveAbortController: boolean; now?: string },
+): { cleared: boolean; outcome: 'cleared_pending' | 'failed_running' | 'live_commit_busy' | 'not_stuck' } {
+  if (!taskId || !tableExists(db, 'tasks')) return { cleared: false, outcome: 'not_stuck' };
+  let status: string | null;
+  try {
+    const row = db
+      .prepare('SELECT auto_queue_commit_status AS commit_status FROM tasks WHERE id = ? LIMIT 1')
+      .get(taskId) as { commit_status: string | null } | undefined;
+    status = row?.commit_status ?? null;
+  } catch {
+    return { cleared: false, outcome: 'not_stuck' };
+  }
+  if (status !== 'pending' && status !== 'running') return { cleared: false, outcome: 'not_stuck' };
+  const tables = checkoutHandoffTables(db);
+  if (options.hasLiveAbortController) return { cleared: false, outcome: 'live_commit_busy' };
+  if (hasLiveCommitCallForTask(db, taskId, tables.hasCalls)) return { cleared: false, outcome: 'live_commit_busy' };
+  if (hasLiveRecoveryForTask(db, taskId, tables.hasRecovery)) return { cleared: false, outcome: 'live_commit_busy' };
+  const now = options.now ?? new Date().toISOString();
+  try {
+    if (status === 'pending') {
+      db.prepare('UPDATE tasks SET auto_queue_commit_status = NULL, auto_queue_commit_error = NULL, updated_at = ? WHERE id = ?').run(
+        now,
+        taskId,
+      );
+      return { cleared: true, outcome: 'cleared_pending' };
+    }
+    db.prepare(
+      "UPDATE tasks SET auto_queue_commit_status = 'failed', auto_queue_commit_error = '"
+      + 'Коммит не был завершён и сброшен при освобождении блокировки. Проверьте состояние Git.'
+      + "', updated_at = ? WHERE id = ?",
+    ).run(now, taskId);
+    return { cleared: true, outcome: 'failed_running' };
+  } catch {
+    return { cleared: false, outcome: 'not_stuck' };
+  }
+}
+
+/**
  * Returns `true` when any non-terminal, non-stopped Handoff Run is currently active
  * on the given `(hostId, rootPath)` checkout or a task worktree under it.
  */
@@ -908,60 +1472,7 @@ export function hasActiveHandoffRunOnCheckout(
 ): boolean {
   if (!hostId || !rootPath) return false;
   if (!tableExists(db, 'tasks') || !tableExists(db, 'aifh_project_bindings')) return false;
-
-  const targetKey = canonicalCheckoutKey(rootPath);
-  const placeholders = ACTIVE_PIPELINE_STATUSES.map(() => '?').join(', ');
-  const hasRuntimeCallsTable = tableExists(db, 'aifh_runtime_calls');
-  const activeCallClause = hasRuntimeCallsTable
-    ? `OR EXISTS (
-        SELECT 1 FROM aifh_runtime_calls c
-        WHERE c.task_id = t.id
-          AND c.state IN ('prepared', 'dispatch_unknown', 'running', 'stop_pending', 'uncertain')
-      )`
-    : '';
-  const hasRecoveryFixesTable = tableExists(db, 'aifh_recovery_fixes');
-  const activeRecoveryClause = hasRecoveryFixesTable
-    ? `OR EXISTS (
-        SELECT 1 FROM aifh_recovery_fixes rf
-        WHERE rf.task_id = t.id
-          AND rf.state IN ('running', 'stopping')
-      )`
-    : '';
-  const rows = db.prepare(`
-    SELECT t.id AS task_id, t.worktree_path AS worktree_path, b.root_path AS root_path
-    FROM tasks t
-    JOIN aifh_project_bindings b ON b.project_id = t.project_id
-    WHERE b.host_id = ?
-      AND (
-        (
-          t.status IN (${placeholders})
-          AND NOT EXISTS (
-            SELECT 1 FROM aifh_thread_intake i
-            WHERE i.task_id = t.id AND i.state = 'stopped'
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM aifh_thread_bridge_state s
-            JOIN aifh_thread_intake i2 ON i2.id = s.active_intake_id
-            WHERE i2.task_id = t.id AND s.state = 'stopped'
-          )
-        )
-        OR t.auto_queue_commit_status IN ('pending', 'running')
-        ${activeCallClause}
-        ${activeRecoveryClause}
-      )
-  `).all(hostId, ...ACTIVE_PIPELINE_STATUSES) as Array<{
-    task_id: string;
-    worktree_path: string | null;
-    root_path: string;
-  }>;
-
-  return rows.some(row =>
-    row.task_id !== excludeTaskId
-    && (
-      canonicalCheckoutKey(row.root_path) === targetKey
-      || (row.worktree_path ? canonicalCheckoutKey(row.worktree_path) === targetKey : false)
-    ),
-  );
+  return listActiveHandoffRunsOnCheckout(db, hostId, rootPath, excludeTaskId).length > 0;
 }
 
 export interface ActivePlanWorkerRow {
@@ -1071,76 +1582,81 @@ export function listActiveHandoffPlansOnCheckout(
   if (!tableExists(db, 'tasks') || !tableExists(db, 'aifh_project_bindings') || !tableExists(db, 'aifh_thread_intake')) {
     return [];
   }
-  const targetKey = canonicalCheckoutKey(rootPath);
-  const placeholders = ACTIVE_PIPELINE_STATUSES.map(() => '?').join(', ');
-  const hasRuntimeCallsTable = tableExists(db, 'aifh_runtime_calls');
-  const activeCallClause = hasRuntimeCallsTable
-    ? `OR EXISTS (
-        SELECT 1 FROM aifh_runtime_calls c
-        WHERE c.task_id = t.id
-          AND c.state IN ('prepared', 'dispatch_unknown', 'running', 'stop_pending', 'uncertain')
-      )`
-    : '';
-  const hasRecoveryFixesTable = tableExists(db, 'aifh_recovery_fixes');
-  const activeRecoveryClause = hasRecoveryFixesTable
-    ? `OR EXISTS (
-        SELECT 1 FROM aifh_recovery_fixes rf
-        WHERE rf.task_id = t.id
-          AND rf.state IN ('running', 'stopping')
-      )`
-    : '';
-  const rows = db.prepare(`
-    SELECT
-      t.plan_path AS plan_path,
-      t.title AS task_title,
-      t.worktree_path AS worktree_path,
-      b.root_path AS root_path,
-      (
-        SELECT i.parent_thread_id FROM aifh_thread_intake i
-        WHERE i.task_id = t.id AND i.state != 'stopped'
-        ORDER BY i.updated_at DESC LIMIT 1
-      ) AS parent_thread_id
-    FROM tasks t
-    JOIN aifh_project_bindings b ON b.project_id = t.project_id
-    WHERE b.host_id = ?
-      AND t.plan_path IS NOT NULL
-      AND TRIM(t.plan_path) != ''
-      AND (
-        (
-          t.status IN (${placeholders})
-          AND NOT EXISTS (
-            SELECT 1 FROM aifh_thread_intake i
-            WHERE i.task_id = t.id AND i.state = 'stopped'
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM aifh_thread_bridge_state s
-            JOIN aifh_thread_intake i2 ON i2.id = s.active_intake_id
-            WHERE i2.task_id = t.id AND s.state = 'stopped'
-          )
-        )
-        OR t.auto_queue_commit_status IN ('pending', 'running')
-        ${activeCallClause}
-        ${activeRecoveryClause}
-      )
-  `).all(hostId, ...ACTIVE_PIPELINE_STATUSES) as Array<{
-    plan_path: string;
-    task_title: string | null;
-    worktree_path: string | null;
-    root_path: string;
-    parent_thread_id: string | null;
-  }>;
+  // Shares the exact stopped-zombie `pending` commit guard with
+  // `listActiveHandoffRunsOnCheckout` by delegating to it, then attaches the
+  // stored plan path per blocking task plus any remaining queued parts in an active plan series.
+  const runs = listActiveHandoffRunsOnCheckout(db, hostId, rootPath);
   const out: Array<{ planPath: string; threadId: string; title: string | null }> = [];
-  for (const row of rows) {
-    if (!row.parent_thread_id || row.parent_thread_id === excludeParentThreadId) continue;
-    if (
-      canonicalCheckoutKey(row.root_path) === targetKey ||
-      (row.worktree_path ? canonicalCheckoutKey(row.worktree_path) === targetKey : false)
-    ) {
-      out.push({
-        planPath: row.plan_path,
-        threadId: row.parent_thread_id,
-        title: row.task_title,
-      });
+  const seenPaths = new Set<string>();
+  const pushPlan = (planPath: string, threadId: string, title: string | null) => {
+    const trimmed = planPath.trim();
+    if (!trimmed) return;
+    const norm = trimmed.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (seenPaths.has(norm)) return;
+    seenPaths.add(norm);
+    out.push({ planPath: trimmed, threadId, title });
+  };
+  for (const run of runs) {
+    if (!run.parentThreadId || run.parentThreadId === excludeParentThreadId) continue;
+    let planPath: string | null = null;
+    try {
+      const row = db
+        .prepare('SELECT plan_path AS plan_path FROM tasks WHERE id = ? LIMIT 1')
+        .get(run.taskId) as { plan_path: string | null } | undefined;
+      planPath = row?.plan_path ?? null;
+    } catch {
+      continue;
+    }
+    if (planPath) {
+      pushPlan(planPath, run.parentThreadId, run.title);
+    }
+    const series = getPlanSeriesQueue(db, run.parentThreadId);
+    if (series && series.state === 'active') {
+      for (let i = Math.max(0, series.currentIndex); i < series.items.length; i++) {
+        const item = series.items[i];
+        if (item?.planPath) {
+          pushPlan(item.planPath, run.parentThreadId, item.planTitle || run.title);
+        }
+      }
+    }
+  }
+  // Also protect upcoming queued parts while the current part is paused at `done` waiting for manual `approve_done`.
+  if (tableExists(db, 'aifh_plan_series_queue') && tableExists(db, 'aifh_thread_bridge_state')) {
+    try {
+      const rootKey = canonicalCheckoutKey(rootPath);
+      const activeQueues = db
+        .prepare(
+          "SELECT handoff_thread_id FROM aifh_plan_series_queue WHERE host_id = ? AND root_key = ? AND state = 'active'",
+        )
+        .all(hostId, rootKey) as Array<{ handoff_thread_id: string }>;
+      for (const qRow of activeQueues) {
+        if (!qRow.handoff_thread_id || qRow.handoff_thread_id === excludeParentThreadId) continue;
+        const series = getPlanSeriesQueue(db, qRow.handoff_thread_id);
+        if (!series || series.state !== 'active' || series.currentIndex + 1 >= series.items.length) continue;
+        const bridge = db
+          .prepare(
+            `SELECT s.state AS bridge_state, i.state AS intake_state, t.status AS task_status
+             FROM aifh_thread_bridge_state s
+             JOIN aifh_thread_intake i ON i.id = s.active_intake_id
+             JOIN tasks t ON t.id = i.task_id
+             WHERE s.parent_thread_id = ?
+             LIMIT 1`,
+          )
+          .get(qRow.handoff_thread_id) as
+          | { bridge_state: string; intake_state: string; task_status: string }
+          | undefined;
+        if (!bridge || bridge.bridge_state === 'stopped' || bridge.intake_state === 'stopped') continue;
+        if (bridge.task_status === 'done') {
+          for (let i = series.currentIndex + 1; i < series.items.length; i++) {
+            const item = series.items[i];
+            if (item?.planPath) {
+              pushPlan(item.planPath, qRow.handoff_thread_id, item.planTitle);
+            }
+          }
+        }
+      }
+    } catch {
+      // Best-effort queued series lookup
     }
   }
   return out;
@@ -1271,12 +1787,46 @@ export function overlayDelegationPendingSync(
   };
 }
 
-export function readTaskRevision(db: Database.Database, task: HydratedTaskRow): number {
-  ensureHandoffServerTables(db);
+function computeTaskRevisionState(
+  db: Database.Database,
+  task: HydratedTaskRow | string,
+): { taskId: string; stateSig: string } | { missingTaskId: string } {
+  let taskId: string;
+  let status: string;
+  let updatedAt: string;
+  let pausedFlag: number;
+  let manualReviewFlag: number;
+  let commitStatus: string;
+  if (typeof task === 'string') {
+    taskId = task;
+    let row: { status: string; updated_at: string; paused: number; manual_review_required: number; auto_queue_commit_status: string | null } | undefined;
+    try {
+      row = db
+        .prepare('SELECT status, updated_at, paused, manual_review_required, auto_queue_commit_status FROM tasks WHERE id = ? LIMIT 1')
+        .get(taskId) as typeof row;
+    } catch {
+      row = undefined;
+    }
+    if (!row) {
+      return { missingTaskId: taskId };
+    }
+    status = row.status;
+    updatedAt = row.updated_at;
+    pausedFlag = row.paused === 1 ? 1 : 0;
+    manualReviewFlag = row.manual_review_required === 1 ? 1 : 0;
+    commitStatus = row.auto_queue_commit_status ?? '';
+  } else {
+    taskId = task.id;
+    status = task.status;
+    updatedAt = task.updatedAt;
+    pausedFlag = task.paused ? 1 : 0;
+    manualReviewFlag = task.manualReviewRequired ? 1 : 0;
+    commitStatus = task.autoQueueCommitStatus ?? '';
+  }
   const intakeRow = tableExists(db, 'aifh_thread_intake')
     ? (db
         .prepare('SELECT state, stop_requested FROM aifh_thread_intake WHERE task_id = ? ORDER BY updated_at DESC LIMIT 1')
-        .get(task.id) as { state: string; stop_requested: number } | undefined)
+        .get(taskId) as { state: string; stop_requested: number } | undefined)
     : undefined;
   const bridgeRow =
     tableExists(db, 'aifh_thread_bridge_state') && tableExists(db, 'aifh_thread_intake')
@@ -1289,24 +1839,101 @@ export function readTaskRevision(db: Database.Database, task: HydratedTaskRow): 
              ORDER BY i.updated_at DESC
              LIMIT 1`,
           )
-          .get(task.id) as { state: string; stop_requested: number } | undefined)
+          .get(taskId) as { state: string; stop_requested: number } | undefined)
       : undefined;
   const recoveryRow = tableExists(db, 'aifh_recovery_fixes')
     ? (db
         .prepare('SELECT id, state FROM aifh_recovery_fixes WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
-        .get(task.id) as { id: string; state: string } | undefined)
+        .get(taskId) as { id: string; state: string } | undefined)
     : undefined;
-  const stateSig = `${task.status}:${task.updatedAt}:${task.paused ? 1 : 0}:${task.manualReviewRequired ? 1 : 0}:${intakeRow?.state ?? ''}:${intakeRow?.stop_requested ?? 0}:${bridgeRow?.state ?? ''}:${bridgeRow?.stop_requested ?? 0}:${recoveryRow?.id ?? ''}:${recoveryRow?.state ?? ''}`;
-  const existing = db
-    .prepare('SELECT revision, state_sig FROM aifh_task_revisions WHERE task_id = ?')
-    .get(task.id) as { revision: number; state_sig: string } | undefined;
-  if (!existing) {
-    db.prepare('INSERT INTO aifh_task_revisions (task_id, revision, state_sig) VALUES (?, 0, ?)').run(task.id, stateSig);
+  const activeCallRows = tableExists(db, 'aifh_runtime_calls')
+    ? (db
+        .prepare(
+          'SELECT call_id, workflow_kind, state, stop_requested FROM aifh_runtime_calls WHERE task_id = ? AND state IN ('
+            + LIVE_CHECKOUT_CALL_STATES
+            + ') ORDER BY call_id ASC',
+        )
+        .all(taskId) as Array<{ call_id: string; workflow_kind: string; state: string; stop_requested: number }>)
+    : [];
+  const callsSig = activeCallRows
+    .map((c) => `${c.call_id}/${c.workflow_kind}/${c.state}/${c.stop_requested}`)
+    .join(',');
+  const stateSig = `${status}:${updatedAt}:${pausedFlag}:${manualReviewFlag}:${intakeRow?.state ?? ''}:${intakeRow?.stop_requested ?? 0}:${bridgeRow?.state ?? ''}:${bridgeRow?.stop_requested ?? 0}:${recoveryRow?.id ?? ''}:${recoveryRow?.state ?? ''}:${commitStatus}:${callsSig}`;
+  return { taskId, stateSig };
+}
+
+function peekTaskRevisionFromComputed(
+  db: Database.Database,
+  computed: { taskId: string; stateSig: string } | { missingTaskId: string },
+): number {
+  const hasRevisionsTable = tableExists(db, 'aifh_task_revisions');
+  if ('missingTaskId' in computed) {
+    if (!hasRevisionsTable) return 0;
+    try {
+      const existing = db
+        .prepare('SELECT revision FROM aifh_task_revisions WHERE task_id = ?')
+        .get(computed.missingTaskId) as { revision: number } | undefined;
+      return existing?.revision ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+  if (!hasRevisionsTable) return 0;
+  try {
+    const existing = db
+      .prepare('SELECT revision, state_sig FROM aifh_task_revisions WHERE task_id = ?')
+      .get(computed.taskId) as { revision: number; state_sig: string } | undefined;
+    if (!existing) return 0;
+    return existing.state_sig !== computed.stateSig ? existing.revision + 1 : existing.revision;
+  } catch {
     return 0;
   }
-  if (existing.state_sig !== stateSig) {
+}
+
+/**
+ * Pure read-only revision lookup (never creates tables or writes to `aifh_task_revisions`).
+ * Matches the revision value `readTaskRevision` would return for the same DB state.
+ */
+export function peekTaskRevision(db: Database.Database, task: HydratedTaskRow | string): number {
+  return peekTaskRevisionFromComputed(db, computeTaskRevisionState(db, task));
+}
+
+/**
+ * Pure read-only revision token combining the monotonic revision number and a
+ * short fingerprint of the current `state_sig`. Detects consecutive multi-step
+ * state changes even when `aifh_task_revisions` has not been written between reads.
+ */
+export function peekTaskRevisionToken(db: Database.Database, task: HydratedTaskRow | string): string {
+  const computed = computeTaskRevisionState(db, task);
+  const rev = peekTaskRevisionFromComputed(db, computed);
+  if ('missingTaskId' in computed) return `${rev}:missing`;
+  const fingerprint = createHash('sha256').update(computed.stateSig).digest('hex').slice(0, 12);
+  return `${rev}:${fingerprint}`;
+}
+
+export function readTaskRevision(db: Database.Database, task: HydratedTaskRow | string): number {
+  ensureHandoffServerTables(db);
+  const computed = computeTaskRevisionState(db, task);
+  if ('missingTaskId' in computed) {
+    try {
+      const existing = db
+        .prepare('SELECT revision FROM aifh_task_revisions WHERE task_id = ?')
+        .get(computed.missingTaskId) as { revision: number } | undefined;
+      return existing?.revision ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+  const existing = db
+    .prepare('SELECT revision, state_sig FROM aifh_task_revisions WHERE task_id = ?')
+    .get(computed.taskId) as { revision: number; state_sig: string } | undefined;
+  if (!existing) {
+    db.prepare('INSERT INTO aifh_task_revisions (task_id, revision, state_sig) VALUES (?, 0, ?)').run(computed.taskId, computed.stateSig);
+    return 0;
+  }
+  if (existing.state_sig !== computed.stateSig) {
     const next = existing.revision + 1;
-    db.prepare('UPDATE aifh_task_revisions SET revision = ?, state_sig = ? WHERE task_id = ?').run(next, stateSig, task.id);
+    db.prepare('UPDATE aifh_task_revisions SET revision = ?, state_sig = ? WHERE task_id = ?').run(next, computed.stateSig, computed.taskId);
     return next;
   }
   return existing.revision;
@@ -1319,7 +1946,7 @@ export function projectConfigToHandoffLayer(cfg: HwaProjectConfig | null | undef
     baseBranch: cfg.git.base_branch,
     branchPrefix: cfg.git.branch_prefix,
     createBranches: cfg.git.create_branches,
-    commitMode: cfg.git.skip_push_after_commit ? 'commit' : 'none',
+    ...(cfg.git.skip_push_after_commit ? { commitMode: 'commit' as const } : {}),
   };
   if (cfg.task_defaults.autoMode !== null) out.autoMode = cfg.task_defaults.autoMode;
   if (cfg.task_defaults.plannerMode !== null) out.planMode = cfg.task_defaults.plannerMode;
@@ -2089,14 +2716,16 @@ export async function buildHandoffRunView(input: {
     const autoState = task.autoReviewState;
     const maxReviewIters = Math.max(1, task.maxReviewIterations ?? 3);
     const findingsCount = autoState?.findings.length ?? 0;
+    const latestGate = readLatestAutoReviewGateSummary(db, task.id);
     const handoffReason =
-      autoState?.iteration && autoState.iteration >= maxReviewIters
+      latestGate?.handoffReason ??
+      (autoState?.iteration && autoState.iteration >= maxReviewIters
         ? 'max_iterations'
         : task.reviewIterationCount > 0 && findingsCount > 0
           ? 'new_blockers_after_rework'
           : findingsCount === 0
             ? 'malformed_review_output_fallback'
-            : null;
+            : null);
     // Re-read live DB state AFTER async child-thread listing so a delayed handoffStatus never re-arms
     // an auto-rework timer on a task that was stopped, paused, AI-owned, or running calls/recovery in the meantime.
     const liveTask = findTaskById(task.id);
@@ -2218,6 +2847,7 @@ export async function buildHandoffRunView(input: {
     grillingAwaitingReply: false,
     commit,
     recentError: bridgeView.mode === 'error' ? (bridgeView.errorText ?? null) : null,
+    series: buildPlanSeriesView(db, threadId, uiStatus),
   });
 }
 

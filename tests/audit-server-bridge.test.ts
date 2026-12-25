@@ -1672,6 +1672,32 @@ test('C2-02, C2-03 & C1-10: atomic transaction rollback on handoffTaskExecution/
     assert.equal(listTaskComments(taskId).length, beforeComments, 'C2-03: createTaskComment must roll back atomically');
     db.exec('DROP TRIGGER IF EXISTS block_handoff_owner_write');
 
+    // 2b. Once trigger is dropped, auto-rework preserves autoReviewState ledger and pins reviewIterationCount to maxReviewIterations - 1 (focused closure pass)
+    setTaskFields(taskId, {
+      maxReviewIterations: 3,
+      reviewIterationCount: 3,
+      autoReviewState: {
+        strategy: 'closure_first',
+        iteration: 3,
+        findings: [{ id: 'f_keep_ledger', source: 'code_review', text: 'Preserve open blocker across auto-rework' }],
+      },
+    });
+    t.mock.timers.tick(15_000);
+    await tick(60);
+    const afterSuccessAutoRework = findTaskById(taskId)!;
+    const timerRowAfterSuccess = db
+      .prepare('SELECT auto_rounds_used FROM aifh_manual_review_timers WHERE task_id = ?')
+      .get(taskId) as { auto_rounds_used: number };
+    assert.equal(timerRowAfterSuccess.auto_rounds_used, 1);
+    assert.notEqual(afterSuccessAutoRework.status, 'review');
+    assert.equal(afterSuccessAutoRework.manualReviewRequired, false);
+    assert.equal(afterSuccessAutoRework.reviewIterationCount, 2, 'auto-rework must set reviewIterationCount to maxReviewIterations - 1 for a single closure_first check');
+    assert.deepEqual(
+      afterSuccessAutoRework.autoReviewState?.findings.map(f => f.id),
+      ['f_keep_ledger'],
+      'auto-rework must preserve autoReviewState findings ledger instead of wiping it to null',
+    );
+
     // 3. C1-10: In-flight chatChecks load (2nd events.list call inside status) resolving AFTER thread.deleted must NOT resurrect aif_chat_check_history rows
     let eventsCallCount = 0;
     let chatChecksEntered!: () => void;

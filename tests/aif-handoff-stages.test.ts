@@ -19,6 +19,7 @@ import {
   updateTaskStatus,
 } from "../lib/handoff-core/data/index.ts";
 import { pollAndProcess } from "../lib/handoff-core/agent/coordinator.ts";
+import { ensureAutoQueueTaskCommit } from "../lib/handoff-core/agent/autoQueueCommit.ts";
 import { computePermittedActionsForTask } from "../src/handoff/handoff-server-bridge.ts";
 import { handleAutoReviewGate } from "../lib/handoff-core/agent/autoReviewHandler.ts";
 import {
@@ -67,7 +68,16 @@ type ProviderInfo = Awaited<ReturnType<PluginBbSdk["providers"]["list"]>>[number
 type ProviderModelsResponse = Awaited<ReturnType<PluginBbSdk["providers"]["models"]>>;
 
 type MockReply =
-  | { type: "ok"; text: string; onTurn?: (ctx: { kind: "spawn" | "send"; promptText: string }) => void }
+  | {
+      type: "ok";
+      text: string;
+      waitBeforeComplete?: Promise<void>;
+      onTurn?: (ctx: { kind: "spawn" | "send"; promptText: string }) => void;
+    }
+  | {
+      type: "hang";
+      onTurn?: (ctx: { kind: "spawn" | "send"; promptText: string }) => void;
+    }
   | { type: "error"; httpStatus?: number; code?: string; message: string };
 
 function makeProvider(id: string): ProviderInfo {
@@ -216,7 +226,7 @@ function setupStageEnv(
   });
   assert.ok(project);
 
-  const pushTurnEvents = (
+  const pushTurnEvents = async (
     threadId: string,
     kind: "spawn" | "send",
     inputBlocks: Array<{ type: string; text?: string; visibility?: string }>,
@@ -234,6 +244,9 @@ function setupStageEnv(
       throw err;
     }
     reply.onTurn?.({ kind, promptText });
+    if (reply.type === "ok" && reply.waitBeforeComplete) {
+      await reply.waitBeforeComplete;
+    }
 
     const existing = childEvents.get(threadId) ?? [];
     const baseSeq = existing.length;
@@ -275,27 +288,31 @@ function setupStageEnv(
         type: "turn/input/accepted",
         data: { clientRequestId: requestId, providerThreadId: "prov_stages_1" },
       },
-      {
-        id: `ev_${threadId}_${baseSeq + 3}`,
-        threadId,
-        seq: baseSeq + 3,
-        createdAt: 10000 + baseSeq + 3,
-        scope: { kind: "turn", turnId },
-        type: "item/completed",
-        data: {
-          providerThreadId: "prov_stages_1",
-          item: { type: "agentMessage", id: `item_${threadId}_${baseSeq + 3}`, text: reply.text },
-        },
-      },
-      {
-        id: `ev_${threadId}_${baseSeq + 4}`,
-        threadId,
-        seq: baseSeq + 4,
-        createdAt: 10000 + baseSeq + 4,
-        scope: { kind: "turn", turnId },
-        type: "turn/completed",
-        data: { status: "completed", providerThreadId: "prov_stages_1" },
-      },
+      ...(reply.type === "ok"
+        ? ([
+            {
+              id: `ev_${threadId}_${baseSeq + 3}`,
+              threadId,
+              seq: baseSeq + 3,
+              createdAt: 10000 + baseSeq + 3,
+              scope: { kind: "turn", turnId },
+              type: "item/completed",
+              data: {
+                providerThreadId: "prov_stages_1",
+                item: { type: "agentMessage", id: `item_${threadId}_${baseSeq + 3}`, text: reply.text },
+              },
+            },
+            {
+              id: `ev_${threadId}_${baseSeq + 4}`,
+              threadId,
+              seq: baseSeq + 4,
+              createdAt: 10000 + baseSeq + 4,
+              scope: { kind: "turn", turnId },
+              type: "turn/completed",
+              data: { status: "completed", providerThreadId: "prov_stages_1" },
+            },
+          ] satisfies ThreadEventRow[])
+        : []),
     ];
     childEvents.set(threadId, [...existing, ...newEvents]);
     return { promptText, agentOnlyText };
@@ -314,6 +331,7 @@ function setupStageEnv(
           { name: "aif-fix", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
           { name: "aif-review", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
           { name: "aif-security-checklist", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
+          { name: "aif-commit", argumentHint: null, description: null, origin: "project", source: "skill", submitOnSelect: false },
         ],
       }),
     },
@@ -326,7 +344,7 @@ function setupStageEnv(
           text?: string;
           visibility?: string;
         }>;
-        const { promptText, agentOnlyText } = pushTurnEvents(
+        const { promptText, agentOnlyText } = await pushTurnEvents(
           threadId,
           "spawn",
           inputBlocks,
@@ -354,7 +372,7 @@ function setupStageEnv(
           text?: string;
           visibility?: string;
         }>;
-        const { promptText, agentOnlyText } = pushTurnEvents(
+        const { promptText, agentOnlyText } = await pushTurnEvents(
           args.threadId,
           "send",
           inputBlocks,
@@ -1759,4 +1777,766 @@ test("coordinator rework_requested with auto-queue commit gate disabled keeps au
   const actions = computePermittedActionsForTask(current);
   assert.ok(actions.includes("approve_done"), `expected approve_done in ${actions.join(",")}`);
   assert.ok(actions.includes("request_changes"));
+});
+
+test("coordinator runs auto-commit and git push before done when UI commitMode is commit_and_push even with auto-queue disabled", async (t) => {
+  let repoRoot = "";
+  let taskIdForTurn = "";
+  const bareDir = fs.mkdtempSync(path.join(os.tmpdir(), "aif-handoff-bare-push-"));
+  t.after(() => fs.rmSync(bareDir, { recursive: true, force: true }));
+  runGit(bareDir, ["init", "--bare"]);
+
+  const { project, spawnedCalls } = setupStageEnv(
+    t,
+    [
+      // 1. Implementer creates a local commit and marks plan [x] during implementation (leaving clean working tree, advanced HEAD!)
+      {
+        type: "ok",
+        text: "Implemented feature and committed locally",
+        onTurn: () => {
+          fs.mkdirSync(path.join(repoRoot, ".ai-factory"), { recursive: true });
+          fs.writeFileSync(path.join(repoRoot, ".ai-factory", "PLAN.md"), "# Plan\n- [x] Add feature\n", "utf8");
+          setTaskFields(taskIdForTurn, { plan: "# Plan\n- [x] Add feature" });
+          fs.writeFileSync(path.join(repoRoot, "feature.ts"), "export const ok = true;\n", "utf8");
+          runGit(repoRoot, ["add", "feature.ts"]);
+          runGit(repoRoot, ["commit", "--no-verify", "-m", "feat: add feature"]);
+        },
+      },
+      // 2. Reviewer passes with 0 blockers
+      {
+        type: "ok",
+        text: [
+          "## Blocking Findings",
+          "- none",
+          "",
+          "## Advisories",
+          "- none",
+          "",
+          "## Previous Findings",
+          "- none",
+        ].join("\n"),
+      },
+      // 3. Auto-commit gate runs push-only prompt and pushes the branch to the local bare origin
+      {
+        type: "ok",
+        text: "Pushed branch to origin",
+        onTurn: () => {
+          const branch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+          runGit(repoRoot, ["push", "-u", "origin", branch]);
+        },
+      },
+    ],
+    { gitRepo: true },
+  );
+  repoRoot = project.rootPath;
+  runGit(repoRoot, ["remote", "add", "origin", bareDir]);
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+  setHandoffRuntimeSettingsResolver({
+    resolveReviewSettings: () => ({ reviewStrategy: "closure_first", runSecurityAudit: false }),
+    resolveGitOverride: () => ({
+      enabled: true,
+      base_branch: "main",
+      branch_prefix: "feature/",
+      create_branches: false,
+      skip_push_after_commit: false,
+      commitMode: "commit_and_push",
+    }),
+  });
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "UI Auto Commit And Push",
+    description: "Auto commit and push before done",
+    autoMode: true,
+    skipReview: false,
+    useSubagents: false,
+    runPostVerify: false,
+  });
+  assert.ok(task);
+  taskIdForTurn = task.id;
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Plan\n- [ ] Add feature",
+  });
+
+  await pollAndProcess();
+  let current = findTaskById(task.id)!;
+  if (current.status === "review") {
+    await pollAndProcess();
+    current = findTaskById(task.id)!;
+  }
+
+  assert.equal(spawnedCalls.length, 3, "all 3 turns (implementer, reviewer, push-only commit) must execute");
+  assert.match(spawnedCalls[1]?.promptText ?? "", /review/i, "second turn must be the reviewer stage");
+  assert.equal(current.status, "done");
+  assert.equal(current.autoQueueCommitStatus, "committed");
+  const localHead = runGit(repoRoot, ["rev-parse", "HEAD"]);
+  const branch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const remoteHead = runGit(bareDir, ["rev-parse", `refs/heads/${branch}`]);
+  assert.equal(current.commitSha, localHead);
+  assert.equal(remoteHead, localHead, "bare origin must contain the verified pushed commit");
+  const lastSpawnPrompt = spawnedCalls[spawnedCalls.length - 1]?.promptText ?? "";
+  assert.match(lastSpawnPrompt, /git push/, "commit_and_push must run git push even when coder already committed locally");
+});
+
+test("commit_and_push blocks on missing or rejecting remote, preserves local commit for push-only retry, and succeeds once bare remote accepts push", async (t) => {
+  let repoRoot = "";
+  let taskIdForTurn = "";
+  const rejectingBare = fs.mkdtempSync(path.join(os.tmpdir(), "aif-handoff-bare-reject-"));
+  const acceptingBare = fs.mkdtempSync(path.join(os.tmpdir(), "aif-handoff-bare-accept-"));
+  const divergedClone = fs.mkdtempSync(path.join(os.tmpdir(), "aif-handoff-diverged-"));
+  t.after(() => {
+    fs.rmSync(rejectingBare, { recursive: true, force: true });
+    fs.rmSync(acceptingBare, { recursive: true, force: true });
+    fs.rmSync(divergedClone, { recursive: true, force: true });
+  });
+  runGit(rejectingBare, ["init", "--bare"]);
+  runGit(acceptingBare, ["init", "--bare"]);
+
+  const { project, spawnedCalls } = setupStageEnv(
+    t,
+    [
+      // 1. Implementer commits locally on a repo with NO configured remote
+      {
+        type: "ok",
+        text: "Implemented locally",
+        onTurn: () => {
+          fs.mkdirSync(path.join(repoRoot, ".ai-factory"), { recursive: true });
+          fs.writeFileSync(path.join(repoRoot, ".ai-factory", "PLAN.md"), "# Plan\n- [x] Ship feature\n", "utf8");
+          setTaskFields(taskIdForTurn, { plan: "# Plan\n- [x] Ship feature" });
+          fs.writeFileSync(path.join(repoRoot, "ship.ts"), "export const shipped = 1;\n", "utf8");
+          runGit(repoRoot, ["add", "ship.ts"]);
+          runGit(repoRoot, ["commit", "--no-verify", "-m", "feat: ship"]);
+        },
+      },
+      // 2. Push-only attempt 1: agent completes turn reporting missing push destination
+      {
+        type: "ok",
+        text: "git push failed. No configured push destination.",
+      },
+      // 3. Push-only retry 2: remote rejects non-fast-forward push (agent finishes turn without updating remote)
+      {
+        type: "ok",
+        text: "git push rejected (non-fast-forward)",
+        onTurn: () => {
+          const branch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+          let rejected = false;
+          try {
+            runGit(repoRoot, ["push", "origin", branch]);
+          } catch {
+            rejected = true;
+          }
+          assert.equal(rejected, true, "diverged bare remote must reject non-fast-forward push");
+        },
+      },
+      // 4. Push-only retry 3: accepting bare remote succeeds without creating any new commit
+      {
+        type: "ok",
+        text: "Pushed branch to origin",
+        onTurn: () => {
+          const branch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+          runGit(repoRoot, ["push", "-u", "origin", branch]);
+        },
+      },
+    ],
+    { gitRepo: true },
+  );
+  repoRoot = project.rootPath;
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+  setHandoffRuntimeSettingsResolver({
+    resolveGitOverride: () => ({
+      enabled: true,
+      base_branch: "main",
+      branch_prefix: "feature/",
+      create_branches: false,
+      skip_push_after_commit: false,
+      commitMode: "commit_and_push",
+    }),
+  });
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Verify Push Before Done",
+    description: "Push verification and push-only retry",
+    autoMode: true,
+    skipReview: true,
+    useSubagents: false,
+    runPostVerify: false,
+  });
+  assert.ok(task);
+  taskIdForTurn = task.id;
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Plan\n- [ ] Ship feature",
+  });
+
+  // Attempt 1: missing remote -> must block, never reach done, and preserve local commitSha
+  await pollAndProcess();
+  const localHead = runGit(repoRoot, ["rev-parse", "HEAD"]);
+  const branch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const afterMissingRemote = findTaskById(task.id)!;
+  assert.equal(afterMissingRemote.status, "blocked_external");
+  assert.equal(afterMissingRemote.autoQueueCommitStatus, "failed");
+  assert.equal(afterMissingRemote.commitSha, localHead, "local commitSha must be preserved for push-only retry");
+  assert.match(afterMissingRemote.autoQueueCommitError ?? "", /No configured git push remote/i);
+
+  // Prepare rejecting bare remote with an unrelated commit on the same branch name
+  runGit(divergedClone, ["init"]);
+  runGit(divergedClone, ["config", "user.email", "test@example.com"]);
+  runGit(divergedClone, ["config", "user.name", "Test"]);
+  runGit(divergedClone, ["checkout", "-B", branch]);
+  fs.writeFileSync(path.join(divergedClone, "remote-only.txt"), "conflict\n", "utf8");
+  runGit(divergedClone, ["add", "remote-only.txt"]);
+  runGit(divergedClone, ["commit", "--no-verify", "-m", "remote diverged commit"]);
+  runGit(divergedClone, ["remote", "add", "origin", rejectingBare]);
+  runGit(divergedClone, ["push", "origin", branch]);
+  runGit(repoRoot, ["remote", "add", "origin", rejectingBare]);
+
+  // Attempt 2: push-only retry against rejecting remote -> still blocked, local commitSha preserved
+  await assert.rejects(
+    () => ensureAutoQueueTaskCommit({ taskId: task.id, projectRoot: repoRoot }),
+    StageManualBlockError,
+  );
+  const afterRejectedRemote = findTaskById(task.id)!;
+  assert.equal(afterRejectedRemote.autoQueueCommitStatus, "failed");
+  assert.equal(afterRejectedRemote.commitSha, localHead);
+  assert.equal(runGit(repoRoot, ["rev-parse", "HEAD"]), localHead, "push-only retry must not create another commit");
+  assert.match(spawnedCalls[2]?.promptText ?? "", /already committed/, "retry must use push-only prompt");
+
+  // Attempt 3: switch origin to clean bare remote -> push-only retry succeeds and verifies remote SHA
+  runGit(repoRoot, ["remote", "set-url", "origin", acceptingBare]);
+  const outcome = await ensureAutoQueueTaskCommit({ taskId: task.id, projectRoot: repoRoot });
+  assert.deepEqual(outcome, { status: "committed", commitSha: localHead });
+  const afterAccepted = findTaskById(task.id)!;
+  assert.equal(afterAccepted.autoQueueCommitStatus, "committed");
+  assert.equal(afterAccepted.commitSha, localHead);
+  assert.equal(runGit(acceptingBare, ["rev-parse", `refs/heads/${branch}`]), localHead);
+  assert.equal(runGit(repoRoot, ["rev-parse", "HEAD"]), localHead);
+  assert.match(spawnedCalls[3]?.promptText ?? "", /already committed/, "retry must stay push-only");
+});
+
+test("commit_and_push verifies same-named remote branch when local branch tracks a differently-named upstream", async (t) => {
+  let repoRoot = "";
+  let taskIdForTurn = "";
+  const bareDir = fs.mkdtempSync(path.join(os.tmpdir(), "aif-handoff-bare-mismatched-upstream-"));
+  t.after(() => fs.rmSync(bareDir, { recursive: true, force: true }));
+  runGit(bareDir, ["init", "--bare"]);
+
+  const { project, spawnedCalls } = setupStageEnv(
+    t,
+    [
+      // 1. Implementer commits locally on `feature/foo` (which tracks `origin/develop`)
+      {
+        type: "ok",
+        text: "Implemented locally on feature/foo",
+        onTurn: () => {
+          fs.mkdirSync(path.join(repoRoot, ".ai-factory"), { recursive: true });
+          fs.writeFileSync(path.join(repoRoot, ".ai-factory", "PLAN.md"), "# Plan\n- [x] Ship gitflow branch\n", "utf8");
+          setTaskFields(taskIdForTurn, { plan: "# Plan\n- [x] Ship gitflow branch" });
+          fs.writeFileSync(path.join(repoRoot, "gitflow.ts"), "export const gitflow = true;\n", "utf8");
+          runGit(repoRoot, ["add", "gitflow.ts"]);
+          runGit(repoRoot, ["commit", "--no-verify", "-m", "feat: gitflow commit"]);
+        },
+      },
+      // 2. Push-only commit turn pushes by branch name without rewriting upstream config
+      {
+        type: "ok",
+        text: "Pushed feature/foo to origin",
+        onTurn: () => {
+          runGit(repoRoot, ["push", "origin", "feature/foo"]);
+        },
+      },
+    ],
+    { gitRepo: true },
+  );
+  repoRoot = project.rootPath;
+  runGit(repoRoot, ["remote", "add", "origin", bareDir]);
+  runGit(repoRoot, ["push", "origin", "HEAD:refs/heads/develop"]);
+  runGit(repoRoot, ["fetch", "origin"]);
+  runGit(repoRoot, ["checkout", "-b", "feature/foo", "--track", "origin/develop"]);
+  assert.equal(runGit(repoRoot, ["config", "--get", "branch.feature/foo.merge"]), "refs/heads/develop");
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+  setHandoffRuntimeSettingsResolver({
+    resolveGitOverride: () => ({
+      enabled: true,
+      base_branch: "develop",
+      branch_prefix: "feature/",
+      create_branches: false,
+      skip_push_after_commit: false,
+      commitMode: "commit_and_push",
+    }),
+  });
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Mismatched Upstream Branch Push",
+    description: "Verify push when branch tracks differently-named upstream",
+    autoMode: true,
+    skipReview: true,
+    useSubagents: false,
+    runPostVerify: false,
+  });
+  assert.ok(task);
+  taskIdForTurn = task.id;
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "implementing", {
+    plannerMode: "fast",
+    branchName: "feature/foo",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Plan\n- [ ] Ship gitflow branch",
+  });
+
+  await pollAndProcess();
+  const current = findTaskById(task.id)!;
+  const localHead = runGit(repoRoot, ["rev-parse", "HEAD"]);
+  assert.equal(spawnedCalls.length, 2);
+  assert.equal(current.status, "done", "pushing to refs/heads/feature/foo must pass verification even when tracking origin/develop");
+  assert.equal(current.autoQueueCommitStatus, "committed");
+  assert.equal(current.commitSha, localHead);
+  assert.equal(runGit(bareDir, ["rev-parse", "refs/heads/feature/foo"]), localHead);
+  // Upstream config remained unchanged (`origin/develop`), still at older base commit
+  assert.equal(runGit(repoRoot, ["config", "--get", "branch.feature/foo.merge"]), "refs/heads/develop");
+  assert.notEqual(runGit(bareDir, ["rev-parse", "refs/heads/develop"]), localHead);
+
+  // Verify direct host handler also accepts upstream-configured ref as fallback when pushed there directly
+  const verifySameName = await hwaHandlers.hwaVerifyCommitPushed(
+    { projectRoot: repoRoot, expectedSha: localHead, branchName: "feature/foo" },
+    {} as never,
+  );
+  assert.equal(verifySameName.ok, true);
+  if (verifySameName.ok) {
+    assert.equal(verifySameName.value.pushed, true);
+    assert.equal(verifySameName.value.remoteBranch, "refs/heads/feature/foo");
+  }
+
+  runGit(repoRoot, ["push", "origin", ":refs/heads/feature/foo"]);
+  const verifyMissing = await hwaHandlers.hwaVerifyCommitPushed(
+    { projectRoot: repoRoot, expectedSha: localHead, branchName: "feature/foo" },
+    {} as never,
+  );
+  assert.equal(verifyMissing.ok, true);
+  if (verifyMissing.ok) {
+    assert.equal(verifyMissing.value.pushed, false);
+    assert.match(verifyMissing.value.reason ?? "", /refs\/heads\/feature\/foo/);
+  }
+
+  runGit(repoRoot, ["push", "origin", "HEAD:refs/heads/develop"]);
+  const verifyUpstreamFallback = await hwaHandlers.hwaVerifyCommitPushed(
+    { projectRoot: repoRoot, expectedSha: localHead, branchName: "feature/foo" },
+    {} as never,
+  );
+  assert.equal(verifyUpstreamFallback.ok, true);
+  if (verifyUpstreamFallback.ok) {
+    assert.equal(verifyUpstreamFallback.value.pushed, true);
+    assert.equal(verifyUpstreamFallback.value.remoteBranch, "refs/heads/develop");
+  }
+});
+
+test("commitMode=commit rejects dirty-tree commit turn that discards edits without moving HEAD, while still reconciling initially clean commits", async (t) => {
+  let repoRoot = "";
+  let taskIdForTurn = "";
+  const { project } = setupStageEnv(
+    t,
+    [
+      // 1. Implementer makes commit #1, then writes a second tracked edit leaving a dirty tree
+      {
+        type: "ok",
+        text: "Committed first edit and wrote second edit",
+        onTurn: () => {
+          fs.mkdirSync(path.join(repoRoot, ".ai-factory"), { recursive: true });
+          fs.writeFileSync(path.join(repoRoot, ".ai-factory", "PLAN.md"), "# Plan\n- [x] Edit file\n", "utf8");
+          setTaskFields(taskIdForTurn, { plan: "# Plan\n- [x] Edit file" });
+          fs.writeFileSync(path.join(repoRoot, "tracked.ts"), "export const v = 1;\n", "utf8");
+          runGit(repoRoot, ["add", "tracked.ts"]);
+          runGit(repoRoot, ["commit", "--no-verify", "-m", "feat: first edit"]);
+          fs.writeFileSync(path.join(repoRoot, "tracked.ts"), "export const v = 2;\n", "utf8");
+        },
+      },
+      // 2. Commit turn discards the pending edit instead of committing it (tree becomes clean, HEAD unchanged!)
+      {
+        type: "ok",
+        text: "Restored tracked.ts without committing",
+        onTurn: () => {
+          runGit(repoRoot, ["checkout", "--", "tracked.ts"]);
+        },
+      },
+    ],
+    { gitRepo: true },
+  );
+  repoRoot = project.rootPath;
+
+  t.after(() => {
+    setHandoffRuntimeSettingsResolver(null);
+  });
+  setHandoffRuntimeSettingsResolver({
+    resolveGitOverride: () => ({
+      enabled: true,
+      base_branch: "main",
+      branch_prefix: "feature/",
+      create_branches: false,
+      skip_push_after_commit: true,
+      commitMode: "commit",
+    }),
+  });
+
+  const task = await createTask({
+    projectId: project.id,
+    title: "Reject Discarded Dirty Edits",
+    description: "Ensure earlier commit cannot mask discarded edits",
+    autoMode: true,
+    skipReview: true,
+    useSubagents: false,
+    runPostVerify: false,
+  });
+  assert.ok(task);
+  taskIdForTurn = task.id;
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Plan\n- [ ] Edit file",
+  });
+
+  await pollAndProcess();
+  const blocked = findTaskById(task.id)!;
+  assert.equal(blocked.status, "blocked_external", "discarding pending diff without advancing HEAD must stop the queue");
+  assert.equal(blocked.autoQueueCommitStatus, "failed");
+  assert.equal(blocked.commitSha, null);
+  assert.match(blocked.autoQueueCommitError ?? "", /did not create exactly one commit/i);
+
+  // Initially clean path still reconciles an already-created commit ahead of baseSha
+  const cleanTask = await createTask({
+    projectId: project.id,
+    title: "Reconcile Initially Clean Commit",
+    description: "Clean tree ahead of baseSha reconciles to committed",
+    autoMode: true,
+    skipReview: true,
+    useSubagents: false,
+    runPostVerify: false,
+  });
+  assert.ok(cleanTask);
+  handoffTaskExecution({
+    taskId: cleanTask.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: cleanTask.ownershipRevision,
+    expectedExecutionOwner: cleanTask.executionOwner,
+    expectedStatus: cleanTask.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  const baseBeforeCleanCommit = runGit(repoRoot, ["rev-parse", "HEAD~1"]);
+  const currentCleanHead = runGit(repoRoot, ["rev-parse", "HEAD"]);
+  setTaskFields(cleanTask.id, {
+    autoQueueCommitStatus: "pending",
+    autoQueueCommitBaseSha: baseBeforeCleanCommit,
+  });
+  const cleanOutcome = await ensureAutoQueueTaskCommit({ taskId: cleanTask.id, projectRoot: repoRoot });
+  assert.deepEqual(cleanOutcome, { status: "committed", commitSha: currentCleanHead });
+});
+
+test("overlapping poll cycles run independent sections/projects concurrently without waiting on each other", async (t) => {
+  let markSectionAInFlight!: () => void;
+  const sectionAInFlight = new Promise<void>((resolve) => {
+    markSectionAInFlight = resolve;
+  });
+  let releaseSectionA!: () => void;
+  const holdSectionA = new Promise<void>((resolve) => {
+    releaseSectionA = resolve;
+  });
+
+  const { project: sectionA } = setupStageEnv(t, [
+    {
+      type: "ok",
+      text: "Section A implemented",
+      waitBeforeComplete: holdSectionA,
+      onTurn: () => {
+        markSectionAInFlight();
+      },
+    },
+    {
+      type: "ok",
+      text: "Section B implemented",
+    },
+  ]);
+
+  const sectionBRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aifh-section-b-"));
+  t.after(() => {
+    fs.rmSync(sectionBRoot, { recursive: true, force: true });
+  });
+  const sectionB = createProject({
+    name: "Clients · Section B",
+    rootPath: sectionBRoot,
+  })!;
+  bindProject({
+    projectId: sectionB.id,
+    hostId: "host-local",
+    rootPath: sectionBRoot,
+    pathFlavor: process.platform === "win32" ? "win32" : "posix",
+    bbProjectId: "bb_proj_stages",
+    bbEnvironmentId: "env_section_b",
+  });
+
+  const taskA = (await createTask({
+    projectId: sectionA.id,
+    title: "Client A rollout",
+    description: "Long stage in section A",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: false,
+    skipReview: true,
+  }))!;
+  handoffTaskExecution({
+    taskId: taskA.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: taskA.ownershipRevision,
+    expectedExecutionOwner: taskA.executionOwner,
+    expectedStatus: taskA.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  fs.mkdirSync(path.join(sectionA.rootPath, ".ai-factory"), { recursive: true });
+  fs.writeFileSync(path.join(sectionA.rootPath, ".ai-factory", "PLAN.md"), "# Plan A\n- [x] Done A\n", "utf8");
+  updateTaskStatus(taskA.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Plan A\n- [ ] Do A",
+  });
+
+  // Start Cycle 1 for Section A (stays in flight inside threads.spawn)
+  const cycle1 = pollAndProcess();
+  await sectionAInFlight;
+
+  // While Section A is blocked in flight, resume/launch Section B in the same BB project
+  const taskB = (await createTask({
+    projectId: sectionB.id,
+    title: "Client B rollout",
+    description: "Parallel stage in section B",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: false,
+    skipReview: true,
+  }))!;
+  handoffTaskExecution({
+    taskId: taskB.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: taskB.ownershipRevision,
+    expectedExecutionOwner: taskB.executionOwner,
+    expectedStatus: taskB.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  fs.mkdirSync(path.join(sectionBRoot, ".ai-factory"), { recursive: true });
+  fs.writeFileSync(path.join(sectionBRoot, ".ai-factory", "PLAN.md"), "# Plan B\n- [x] Done B\n", "utf8");
+  updateTaskStatus(taskB.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Plan B\n- [ ] Do B",
+  });
+
+  // Cycle 2 MUST run Section B immediately to `done` while Section A is still active!
+  await pollAndProcess();
+  assert.equal(
+    findTaskById(taskB.id)?.status,
+    "done",
+    "Section B must complete in parallel without waiting for Section A",
+  );
+  assert.equal(findTaskById(taskA.id)?.status, "implementing");
+
+  releaseSectionA();
+  await cycle1;
+  assert.equal(findTaskById(taskA.id)?.status, "done");
+});
+
+test("stage_timeout resets revert counter when checklist items advance, while 2 zero-progress timeouts still block", async (t) => {
+  let repoRoot = "";
+  const { project } = setupStageEnv(
+    t,
+    [
+      // Hour 1: completes Task 1 on disk, then hits stage timeout
+      {
+        type: "hang",
+        onTurn: () => {
+          fs.writeFileSync(
+            path.join(repoRoot, ".ai-factory", "PLAN.md"),
+            "# Long Plan\n- [x] Step 1\n- [ ] Step 2\n- [ ] Step 3\n",
+            "utf8",
+          );
+        },
+      },
+      // Hour 2: completes Task 2 on disk, then hits stage timeout (would previously trigger MAX_CONSECUTIVE_STAGE_REVERTS=2!)
+      {
+        type: "hang",
+        onTurn: () => {
+          fs.writeFileSync(
+            path.join(repoRoot, ".ai-factory", "PLAN.md"),
+            "# Long Plan\n- [x] Step 1\n- [x] Step 2\n- [ ] Step 3\n",
+            "utf8",
+          );
+        },
+      },
+      // Hour 3: completes Task 3 on disk, then hits stage timeout (3rd consecutive timeout with progress!)
+      {
+        type: "hang",
+        onTurn: () => {
+          fs.writeFileSync(
+            path.join(repoRoot, ".ai-factory", "PLAN.md"),
+            "# Long Plan\n- [x] Step 1\n- [x] Step 2\n- [x] Step 3\n",
+            "utf8",
+          );
+        },
+      },
+      // Hour 4: sees all 3 steps [x] (or finishes final verification) -> done!
+      {
+        type: "ok",
+        text: "All 3 steps complete",
+      },
+      // Stuck Task: Hour 1 with ZERO progress
+      { type: "hang" },
+      // Stuck Task: Hour 2 with ZERO progress -> escalates to blocked_external!
+      { type: "hang" },
+    ],
+    { gitRepo: true },
+  );
+  repoRoot = project.rootPath;
+  configureHandoffEnv({ AGENT_STAGE_RUN_TIMEOUT_MS: 80 });
+
+  fs.mkdirSync(path.join(repoRoot, ".ai-factory"), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoRoot, ".ai-factory", "PLAN.md"),
+    "# Long Plan\n- [ ] Step 1\n- [ ] Step 2\n- [ ] Step 3\n",
+    "utf8",
+  );
+
+  const progressingTask = (await createTask({
+    projectId: project.id,
+    title: "Multi-hour progressing migration",
+    description: "Makes real checklist progress each hour",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: false,
+    skipReview: true,
+  }))!;
+  handoffTaskExecution({
+    taskId: progressingTask.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: progressingTask.ownershipRevision,
+    expectedExecutionOwner: progressingTask.executionOwner,
+    expectedStatus: progressingTask.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(progressingTask.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/PLAN.md",
+    plan: "# Long Plan\n- [ ] Step 1\n- [ ] Step 2\n- [ ] Step 3\n",
+  });
+
+  // 3 consecutive timeouts WITH progress must keep status === "implementing" and sync task.plan!
+  await pollAndProcess();
+  assert.equal(findTaskById(progressingTask.id)?.status, "implementing");
+  assert.match(findTaskById(progressingTask.id)?.plan ?? "", /- \[x\] Step 1/);
+
+  await pollAndProcess();
+  assert.equal(
+    findTaskById(progressingTask.id)?.status,
+    "implementing",
+    "2nd timeout WITH checklist progress must NOT escalate to blocked_external",
+  );
+  assert.match(findTaskById(progressingTask.id)?.plan ?? "", /- \[x\] Step 2/);
+
+  await pollAndProcess();
+  assert.equal(
+    findTaskById(progressingTask.id)?.status,
+    "implementing",
+    "3rd timeout WITH checklist progress must NOT escalate to blocked_external",
+  );
+  assert.match(findTaskById(progressingTask.id)?.plan ?? "", /- \[x\] Step 3/);
+
+  // 4th poll completes cleanly -> done!
+  await pollAndProcess();
+  assert.equal(findTaskById(progressingTask.id)?.status, "done");
+
+  // Contrast: a genuinely stuck task with ZERO progress across 2 timeouts MUST escalate to blocked_external
+  fs.writeFileSync(
+    path.join(repoRoot, ".ai-factory", "STUCK.md"),
+    "# Stuck Plan\n- [ ] Unfinished\n",
+    "utf8",
+  );
+  const stuckTask = (await createTask({
+    projectId: project.id,
+    title: "Stuck loop task",
+    description: "Zero progress",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: false,
+    skipReview: true,
+  }))!;
+  handoffTaskExecution({
+    taskId: stuckTask.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: stuckTask.ownershipRevision,
+    expectedExecutionOwner: stuckTask.executionOwner,
+    expectedStatus: stuckTask.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(stuckTask.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/STUCK.md",
+    plan: "# Stuck Plan\n- [ ] Unfinished\n",
+  });
+
+  await pollAndProcess();
+  assert.equal(findTaskById(stuckTask.id)?.status, "implementing");
+  await pollAndProcess();
+  assert.equal(
+    findTaskById(stuckTask.id)?.status,
+    "blocked_external",
+    "2 consecutive timeouts with zero progress must still escalate to blocked_external",
+  );
 });

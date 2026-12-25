@@ -1,6 +1,6 @@
 --- a/packages/agent/src/subagents/reviewer.ts
 +++ lib/handoff-core/agent/subagents/reviewer.ts
-@@ -3,6 +3,10 @@
+@@ -3,12 +3,18 @@ import { createRuntimeWorkflowSpec, type RuntimeWorkflowSpec } from "@aif/runtim
  import { getEnv, logger, formatAttachmentsForPrompt } from "@aif/shared";
  import { assertCurrentBranch, restorePersistedBranch } from "../gitBranch.js";
  import { logActivity } from "../hooks.js";
@@ -11,7 +11,15 @@
  import { executeSubagentQuery, startHeartbeat } from "../subagentQuery.js";
  import {
    buildStructuredReviewComments,
-@@ -68,7 +72,7 @@
++  createAutoReviewFindingId,
+   formatPreviousFindingsForPrompt,
+   parseStructuredSidecarOutput,
+ } from "../reviewContract.js";
++import { evaluateReviewCommentsForAutoMode } from "../reviewGate.js";
+ 
+ const log = logger("reviewer");
+ 
+@@ -68,7 +74,7 @@ export async function runReviewer(taskId: string, projectRoot: string): Promise<
    // Reviewer must diff against the task's feature branch — not whatever HEAD
    // happens to be. Same mandatory-restore contract as implementer/plan-checker.
    if (task.branchName && !task.isFix) {
@@ -20,7 +28,7 @@
        projectRoot,
        taskId,
        persistedBranchName: task.branchName,
-@@ -79,8 +83,16 @@
+@@ -79,8 +85,16 @@ export async function runReviewer(taskId: string, projectRoot: string): Promise<
    const project = findProjectById(task.projectId);
    const sidecarBudget = project?.reviewSidecarMaxBudgetUsd ?? null;
    const useSubagents = task.useSubagents;
@@ -38,7 +46,7 @@
    const previousFindings = task.autoReviewState?.findings ?? [];
    const reviewPreviousFindingState = previousFindings.filter((finding) =>
      ["code_review", "review_gate"].includes(finding.source),
-@@ -119,12 +131,20 @@
+@@ -119,12 +133,20 @@ or
  - none
  
  Rules:
@@ -61,7 +69,7 @@
    const reviewPromptBase = `Review the implementation for this task:
  
  ${scopeConstraint}
-@@ -141,7 +161,7 @@
+@@ -141,7 +163,7 @@ Auto-review strategy: ${strategy}
  Review iteration: ${reviewIteration}
  
  Previous Findings Input:
@@ -70,7 +78,7 @@
  
  Review changed code for correctness, regression risks, performance, and maintainability.
  
-@@ -160,7 +180,7 @@
+@@ -160,7 +182,7 @@ Auto-review strategy: ${strategy}
  Review iteration: ${reviewIteration}
  
  Previous Findings Input:
@@ -79,7 +87,7 @@
  
  Focus on auth, validation, secrets, injection, and unsafe shell/file handling in changed code.
  
-@@ -200,7 +220,19 @@
+@@ -200,7 +222,19 @@ ${reviewOutputContract}`;
      let reviewResult = "";
      let securityResult = "";
      try {
@@ -100,7 +108,7 @@
          [reviewResult, securityResult] = await Promise.all([
            runSidecar(
              reviewPrompt,
-@@ -255,21 +287,23 @@
+@@ -255,21 +289,81 @@ ${reviewOutputContract}`;
  
      // Post-run drift check: review sidecars must not have switched HEAD.
      if (task.branchName && !task.isFix) {
@@ -111,7 +119,8 @@
 -    log.info({ taskId }, "Review and security sidecars completed");
 +    log.info({ taskId, runSecurityAudit }, "Review and security sidecars completed");
  
-     const parsedReview = parseStructuredSidecarOutput(
+-    const parsedReview = parseStructuredSidecarOutput(
++    let parsedReview = parseStructuredSidecarOutput(
        reviewResult,
        "code_review",
        reviewPreviousFindingState,
@@ -121,17 +130,75 @@
 -      "security_audit",
 -      securityPreviousFindingState,
 -    );
-+    const parsedSecurity = runSecurityAudit
++    let parsedSecurity = runSecurityAudit
 +      ? parseStructuredSidecarOutput(
 +          securityResult,
 +          "security_audit",
 +          securityPreviousFindingState,
 +        )
 +      : { blockingFindings: [], advisories: [], previousFindings: [] };
++
++    if (task.autoMode) {
++      if (parsedReview && !parsedSecurity && securityPreviousFindingState.length === 0) {
++        try {
++          const salvaged = await evaluateReviewCommentsForAutoMode({
++            taskId,
++            projectRoot,
++            reviewComments: `## Security Audit\n\n${securityResult}`,
++            strategy,
++            iteration: reviewIteration,
++            previousFindings: [],
++          });
++          if (salvaged.status === "success" || salvaged.status === "request_changes") {
++            parsedSecurity = {
++              blockingFindings: salvaged.blockingFindings.map((finding) => ({
++                id: createAutoReviewFindingId("security_audit", finding.text),
++                source: "security_audit" as const,
++                text: finding.text,
++              })),
++              advisories: [],
++              previousFindings: [],
++            };
++          }
++        } catch (salvageErr) {
++          log.warn(
++            { taskId, err: (salvageErr as Error).message },
++            "Security sidecar fallback salvage failed; falling back to legacy combined review format",
++          );
++        }
++      } else if (!parsedReview && parsedSecurity && reviewPreviousFindingState.length === 0) {
++        try {
++          const salvaged = await evaluateReviewCommentsForAutoMode({
++            taskId,
++            projectRoot,
++            reviewComments: `## Code Review\n\n${reviewResult}`,
++            strategy,
++            iteration: reviewIteration,
++            previousFindings: [],
++          });
++          if (salvaged.status === "success" || salvaged.status === "request_changes") {
++            parsedReview = {
++              blockingFindings: salvaged.blockingFindings.map((finding) => ({
++                id: createAutoReviewFindingId("code_review", finding.text),
++                source: "code_review" as const,
++                text: finding.text,
++              })),
++              advisories: [],
++              previousFindings: [],
++            };
++          }
++        } catch (salvageErr) {
++          log.warn(
++            { taskId, err: (salvageErr as Error).message },
++            "Code review sidecar fallback salvage failed; falling back to legacy combined review format",
++          );
++        }
++      }
++    }
  
      const combinedReview =
        parsedReview && parsedSecurity
-@@ -281,7 +315,9 @@
+@@ -281,7 +375,9 @@ ${reviewOutputContract}`;
              rawCodeReview: reviewResult,
              rawSecurityAudit: securityResult,
            })
@@ -142,7 +209,7 @@
  
      if (!parsedReview || !parsedSecurity) {
        log.warn(
-@@ -302,9 +338,13 @@
+@@ -302,9 +398,13 @@ ${reviewOutputContract}`;
      logActivity(
        taskId,
        "Agent",

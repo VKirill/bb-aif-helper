@@ -14,6 +14,7 @@ import { threadRuntime } from './fixtures.ts';
 import { findTaskById, handoffTaskExecution, setTaskFields, transitionTaskStatus } from '../lib/handoff-core/data/index.ts';
 import type { TaskStatus } from '../lib/handoff-core/shared/types.ts';
 import { executeSubagentQuery } from '../lib/handoff-core/agent/subagentQuery.ts';
+import { getActiveStageAbortController } from '../lib/handoff-core/agent/stageAbort.ts';
 import { getBbRuntimeAdapterDeps } from '../lib/handoff-core/seam/runtime-bootstrap.ts';
 import { hwaHandlers } from '../lib/handoff-core/seam/host-handlers.ts';
 import { resetHandoffEnv } from '../lib/handoff-core/seam/env-source.ts';
@@ -30,6 +31,9 @@ function forceTaskState(
   const { status, executionOwner, ...fields } = patch;
   const current = findTaskById(taskId);
   if (!current) throw new Error(`Task ${taskId} not found`);
+  if (status && status !== current.status) {
+    getActiveStageAbortController(taskId)?.abort(new Error('force_task_state'));
+  }
   if (Object.keys(fields).length > 0 || status) {
     setTaskFields(taskId, { ...fields, ...(status ? { stageAttemptId: null } : {}) });
   }

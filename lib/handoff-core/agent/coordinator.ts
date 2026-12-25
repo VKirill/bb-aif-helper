@@ -27,6 +27,7 @@ import {
   hasActiveBranchBoundTasksForProject,
   hasBlockingAutoQueueCommitForProject,
   claimBacklogTaskForAdvance,
+  persistTaskPlanForTask,
   persistTaskRuntimeLimitSnapshot,
   resolveEffectiveRuntimeProfile,
   setTaskFields,
@@ -67,6 +68,9 @@ import { classifyStageError, StageManualBlockError } from "./stageErrorHandler.j
 import { setActiveStageAbortController } from "./stageAbort.js";
 import { setCoordinatorId } from "./subagentQuery.js";
 import { ensureAutoQueueTaskCommit } from "./autoQueueCommit.js";
+import { readFileSync as readHostFile } from "../seam/host-fs.js";
+import { resolve as resolveHostPath } from "../seam/host-path.js";
+import { resolveGitOverride } from "../seam/settings-overlay.js";
 import { publishGitHubTask, synchronizeGitHubProjects } from "./githubWorkflow.js";
 import {
   getRandomBackoffMinutes,
@@ -291,10 +295,11 @@ async function runStageWithTimeout(
         log.warn({ taskId, err }, "Could not capture the running task worktree");
       }
     }
+    const stageTimeoutMs = Math.max(getEnv().AGENT_STAGE_RUN_TIMEOUT_MS, 50);
     await withTimeout(
       stagePromise,
-      STAGE_RUN_TIMEOUT_MS,
-      `Stage ${stageLabel} timed out after ${STAGE_RUN_TIMEOUT_MS}ms`,
+      stageTimeoutMs,
+      `Stage ${stageLabel} timed out after ${stageTimeoutMs}ms`,
     );
   } catch (err) {
     if (!abort.signal.aborted) {
@@ -320,6 +325,51 @@ async function runStageWithTimeout(
 const MAX_CONSECUTIVE_STAGE_REVERTS = 2;
 const consecutiveStageReverts = new Map<string, number>();
 
+function countCompletedChecklistItems(planText: string | null | undefined): number {
+  if (!planText) return 0;
+  let count = 0;
+  for (const rawLine of planText.split("\n")) {
+    if (/^\s*[-*]\s+\[[xX]\]\s+/.test(rawLine)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+async function readTaskPlanFromHostIfPresent(
+  executionRoot: string,
+  planPath: string | null | undefined,
+): Promise<string | null> {
+  if (!planPath || !planPath.trim()) return null;
+  try {
+    const absPath = resolveHostPath(executionRoot, planPath.trim());
+    return await readHostFile(absPath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+async function readHeadCommitShaIfGitRepo(
+  executionRoot: string,
+): Promise<{ isRepo: boolean; headSha: string | null }> {
+  try {
+    const isRepo = await isGitRepo(executionRoot);
+    if (!isRepo) return { isRepo: false, headSha: null };
+    const headSha = await getHeadCommitSha(executionRoot);
+    return { isRepo: true, headSha };
+  } catch {
+    return { isRepo: false, headSha: null };
+  }
+}
+
+function isStageTimeoutErrorForProgressCheck(err: unknown): boolean {
+  if (err instanceof RuntimeExecutionError && err.category === "timeout") {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /timed out/i.test(msg);
+}
+
 /** Update task status with optional field overrides and broadcast. */
 function updateTaskStatus(
   taskId: string,
@@ -337,9 +387,15 @@ function updateTaskStatus(
   void notifyTaskBroadcast(taskId, broadcastType, { ...info, toStatus: status });
 }
 
-async function ensureCommitBeforeTerminalStatus(task: TaskRow, projectRoot: string): Promise<void> {
-  if (!AUTO_QUEUE_COMMIT_GATE_ENABLED) {
-    return;
+async function hasUiAutoCommitEnabled(taskId: string, projectRoot: string): Promise<boolean> {
+  const gitOverride = await resolveGitOverride({ taskId, projectRoot });
+  return Boolean(gitOverride && gitOverride.enabled && gitOverride.commitMode !== "none");
+}
+
+async function ensureCommitBeforeTerminalStatus(task: TaskRow, projectRoot: string): Promise<boolean> {
+  const uiAutoCommit = await hasUiAutoCommitEnabled(task.id, projectRoot);
+  if (!AUTO_QUEUE_COMMIT_GATE_ENABLED && !uiAutoCommit) {
+    return false;
   }
   try {
     assertTaskAttemptCurrent(task.id);
@@ -348,6 +404,7 @@ async function ensureCommitBeforeTerminalStatus(task: TaskRow, projectRoot: stri
   } finally {
     flushActivityQueue(task.id);
   }
+  return true;
 }
 
 async function resolveAutoQueueCommitPreparation(
@@ -633,8 +690,11 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
     "Status transition (start)",
   );
 
+  const executionRoot = task.worktreePath ?? project.rootPath;
+  let preStageHeadSha: string | null = null;
+  let preStageCheckedItems = 0;
+
   try {
-    const executionRoot = task.worktreePath ?? project.rootPath;
     const executionBoundaryTask = findTaskById(task.id);
     if (!executionBoundaryTask || executionBoundaryTask.executionOwner !== "ai") {
       log.warn(
@@ -647,6 +707,28 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       );
       return false;
     }
+    const preGitState = await readHeadCommitShaIfGitRepo(executionRoot);
+    preStageHeadSha = preGitState.headSha;
+    const preDiskPlan = await readTaskPlanFromHostIfPresent(
+      executionRoot,
+      executionBoundaryTask.planPath,
+    );
+    preStageCheckedItems = Math.max(
+      countCompletedChecklistItems(executionBoundaryTask.plan),
+      countCompletedChecklistItems(preDiskPlan),
+    );
+    if (
+      (stage.label === "planner" || stage.label === "plan-checker" || stage.label === "implementer" || stage.label === "verifier") &&
+      executionBoundaryTask.autoQueueCommitBaseSha == null &&
+      (await hasUiAutoCommitEnabled(task.id, project.rootPath)) &&
+      preGitState.isRepo
+    ) {
+      const initialSha = preStageHeadSha ?? (await getHeadCommitSha(executionRoot));
+      if (initialSha) {
+        setTaskFields(task.id, { autoQueueCommitBaseSha: initialSha });
+      }
+    }
+    assertTaskAttemptCurrent(task.id);
     await runStageWithTimeout(stage.runner, task.id, executionRoot, stage.label);
     assertTaskAttemptCurrent(task.id);
     const currentTaskAfterRun = findTaskById(task.id);
@@ -676,13 +758,14 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       clearTaskActiveRuntimeSelection(task.id);
       clearTaskRuntimeLimitSnapshot(task.id);
       const doneStatus = shouldRunSkillsModeVerify(task) ? "verify" : "done";
+      const ranCommitGate =
+        doneStatus === "done"
+          ? await ensureCommitBeforeTerminalStatus(task, project.rootPath)
+          : false;
       const clearStalePendingCommit =
-        doneStatus === "done" && !AUTO_QUEUE_COMMIT_GATE_ENABLED
+        doneStatus === "done" && !AUTO_QUEUE_COMMIT_GATE_ENABLED && !ranCommitGate
           ? { autoQueueCommitStatus: null }
           : {};
-      if (doneStatus === "done") {
-        await ensureCommitBeforeTerminalStatus(task, project.rootPath);
-      }
       updateTaskStatus(
         task.id,
         doneStatus,
@@ -810,7 +893,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       }
 
       if (outcome?.status === "accepted") {
-        await ensureCommitBeforeTerminalStatus(task, project.rootPath);
+        const ranCommitGate = await ensureCommitBeforeTerminalStatus(task, project.rootPath);
         clearTaskActiveRuntimeSelection(task.id);
         clearTaskRuntimeLimitSnapshot(task.id);
         updateTaskStatus(
@@ -818,7 +901,9 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
           "done",
           {
             ...CLEAN_STATE_RESET,
-            ...(!AUTO_QUEUE_COMMIT_GATE_ENABLED ? { autoQueueCommitStatus: null } : {}),
+            ...(!AUTO_QUEUE_COMMIT_GATE_ENABLED && !ranCommitGate
+              ? { autoQueueCommitStatus: null }
+              : {}),
           },
           {
             title: taskTitle,
@@ -834,9 +919,10 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
     }
 
     const successStatus = getStageSuccessStatus(task, stage);
-    if (successStatus === "done" || successStatus === "verified") {
-      await ensureCommitBeforeTerminalStatus(task, project.rootPath);
-    }
+    const ranCommitGate =
+      successStatus === "done" || successStatus === "verified"
+        ? await ensureCommitBeforeTerminalStatus(task, project.rootPath)
+        : false;
     consecutiveStageReverts.delete(`${task.id}:${stage.inProgress}`);
     clearTaskActiveRuntimeSelection(task.id);
     clearTaskRuntimeLimitSnapshot(task.id);
@@ -848,7 +934,7 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       successStatus,
       {
         ...CLEAN_STATE_RESET,
-        ...(successStatus === "done" && !AUTO_QUEUE_COMMIT_GATE_ENABLED
+        ...(successStatus === "done" && !AUTO_QUEUE_COMMIT_GATE_ENABLED && !ranCommitGate
           ? { autoQueueCommitStatus: null }
           : {}),
         reviewIterationCount: preserveAutoReview ? (task.reviewIterationCount ?? 0) : 0,
@@ -941,6 +1027,54 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
       case "revert": {
         clearTaskRuntimeLimitSnapshot(task.id);
         const revertKey = `${task.id}:${stage.inProgress}`;
+        let madeProgressBeforeTimeout = false;
+        if (isStageTimeoutErrorForProgressCheck(err)) {
+          const postGitState = await readHeadCommitShaIfGitRepo(executionRoot);
+          const postHeadSha = postGitState.headSha;
+          const postDiskPlan = await readTaskPlanFromHostIfPresent(
+            executionRoot,
+            currentTaskForErr.planPath,
+          );
+          const postDiskChecked = countCompletedChecklistItems(postDiskPlan);
+          const postDbChecked = countCompletedChecklistItems(currentTaskForErr.plan);
+          const postCheckedItems = Math.max(postDbChecked, postDiskChecked);
+          if (postDiskPlan && postDiskChecked > postDbChecked) {
+            try {
+              await persistTaskPlanForTask({
+                taskId: task.id,
+                planText: postDiskPlan,
+                projectRoot: executionRoot,
+                isFix: currentTaskForErr.isFix,
+                planPath: currentTaskForErr.planPath,
+                updatedAt: new Date().toISOString(),
+              });
+            } catch {
+              // Best-effort sync of newly completed checkboxes before timeout retry
+            }
+          }
+          madeProgressBeforeTimeout =
+            (postHeadSha !== null && postHeadSha !== preStageHeadSha) ||
+            postCheckedItems > preStageCheckedItems;
+        }
+        if (madeProgressBeforeTimeout) {
+          consecutiveStageReverts.delete(revertKey);
+          log.info(
+            {
+              taskId: task.id,
+              stage: stage.label,
+              preStageHeadSha,
+              preStageCheckedItems,
+            },
+            "Stage timed out after measurable progress; resetting revert counter and continuing",
+          );
+          updateTaskStatus(
+            task.id,
+            stage.inProgress,
+            {},
+            { title: taskTitle, fromStatus: stage.inProgress },
+          );
+          break;
+        }
         const revertCount = (consecutiveStageReverts.get(revertKey) ?? 0) + 1;
         consecutiveStageReverts.set(revertKey, revertCount);
         if (revertCount >= MAX_CONSECUTIVE_STAGE_REVERTS) {
@@ -1347,14 +1481,16 @@ const MAX_CONCURRENT_POLL_CYCLES = 8;
  * an active cycle coalesced into one follow-up cycle.
  */
 export function isOverlappingPollCyclesEnabled(): boolean {
-  return env.AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED;
+  return getEnv().AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED;
 }
 
 function canStartOverlappingPollCycle(): boolean {
+  const liveEnv = getEnv();
+  const maxCycles = Math.max(MAX_CONCURRENT_POLL_CYCLES, liveEnv.COORDINATOR_MAX_CONCURRENT_TASKS);
   return (
-    isOverlappingPollCyclesEnabled() &&
-    activePollCycles < MAX_CONCURRENT_POLL_CYCLES &&
-    stageSemaphore.totalActive() < env.COORDINATOR_MAX_CONCURRENT_TASKS
+    liveEnv.AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED &&
+    activePollCycles < maxCycles &&
+    stageSemaphore.totalActive() < liveEnv.COORDINATOR_MAX_CONCURRENT_TASKS
   );
 }
 
@@ -1381,8 +1517,9 @@ async function runPollCycle(
   await synchronizeGitHubProjects();
   await processAutoQueueAdvance();
 
-  const maxProjectLanes = env.COORDINATOR_MAX_CONCURRENT_PROJECTS;
-  const globalMaxTasks = env.COORDINATOR_MAX_CONCURRENT_TASKS;
+  const liveEnv = getEnv();
+  const maxProjectLanes = liveEnv.COORDINATOR_MAX_CONCURRENT_PROJECTS;
+  const globalMaxTasks = liveEnv.COORDINATOR_MAX_CONCURRENT_TASKS;
 
   // Track tasks that failed in this cycle — prevent re-picking in downstream stages
   const failedInCycle = new Set<string>();
@@ -1406,7 +1543,7 @@ async function runPollCycle(
         parallel: configuredParallel && !requiresSerialExecution,
         max:
           configuredParallel && !requiresSerialExecution
-            ? env.COORDINATOR_MAX_CONCURRENT_TASKS_PER_PROJECT
+            ? liveEnv.COORDINATOR_MAX_CONCURRENT_TASKS_PER_PROJECT
             : 1,
       };
       if (configuredParallel && requiresSerialExecution) {

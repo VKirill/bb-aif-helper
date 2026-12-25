@@ -14,6 +14,7 @@ import { executeSubagentQuery } from "./subagentQuery.js";
 import { StageManualBlockError } from "./stageErrorHandler.js";
 import { notifyTaskBroadcast } from "./notifier.js";
 import { resolveGitOverride } from "../seam/settings-overlay.js";
+import { verifyCommitPushed } from "../seam/host-git.js";
 
 const log = logger("auto-queue-commit");
 const PROJECT_SCOPE_APPEND =
@@ -51,11 +52,16 @@ function recordCommitOutcome(
   );
 }
 
-function blockForCommitFailure(taskId: string, reason: string, err?: unknown): never {
+function blockForCommitFailure(
+  taskId: string,
+  reason: string,
+  err?: unknown,
+  options?: { preserveCommitSha?: string | null },
+): never {
   const failedAt = new Date().toISOString();
   setTaskFields(taskId, {
     autoQueueCommitStatus: "failed",
-    commitSha: null,
+    commitSha: options?.preserveCommitSha ?? null,
     autoQueueCommitError: reason,
     autoQueueCommitCompletedAt: null,
     updatedAt: failedAt,
@@ -180,6 +186,7 @@ export async function ensureAutoQueueTaskCommit(input: {
     void notifyTaskBroadcast(task.id, "task:updated", {});
   }
 
+  const shouldPush = gitOverride?.commitMode === "commit_and_push";
   const dirtyBefore = await describeDirtyWorkingTree(executionRoot);
   throwIfAborted();
   log.info(
@@ -190,17 +197,31 @@ export async function ensureAutoQueueTaskCommit(input: {
       baseSha,
       currentSha,
       dirty: Boolean(dirtyBefore),
+      shouldPush,
     },
     "Evaluating auto-queue commit gate",
   );
 
-  if (!dirtyBefore) {
+  const hasCommittedWorkOnCleanTree =
+    !dirtyBefore &&
+    Boolean(currentSha && ((baseSha && currentSha !== baseSha) || task.commitSha === currentSha));
+
+  if (!dirtyBefore && !(shouldPush && hasCommittedWorkOnCleanTree)) {
     return reconcileCleanTree({
       taskId: task.id,
       projectRoot: executionRoot,
       baseSha,
       currentSha,
     });
+  }
+
+  if (hasCommittedWorkOnCleanTree && shouldPush && currentSha) {
+    const prePushCheck = await verifyCommitPushed(executionRoot, currentSha, task.branchName);
+    throwIfAborted();
+    if (prePushCheck.pushed) {
+      recordCommitOutcome(task.id, { status: "committed", commitSha: currentSha });
+      return { status: "committed", commitSha: currentSha };
+    }
   }
 
   setTaskFields(task.id, {
@@ -210,8 +231,14 @@ export async function ensureAutoQueueTaskCommit(input: {
   });
   void notifyTaskBroadcast(task.id, "task:updated", {});
 
-  const shouldPush = gitOverride?.commitMode === "commit_and_push";
-  const prompt = buildCommitPrompt(shouldPush);
+  const pushOnlyCleanTree = hasCommittedWorkOnCleanTree && shouldPush;
+  const prompt = pushOnlyCleanTree
+    ? [
+        "All task changes are already committed on the current branch and the working tree is clean.",
+        "1. Run `git status` to confirm the working tree is clean.",
+        "2. Run `git push` on the current branch. Do not force-push, do not amend, do not create empty commits, and never skip git hooks (no --no-verify).",
+      ].join("\n")
+    : buildCommitPrompt(shouldPush);
   const workflowSpec = createRuntimeWorkflowSpec({
     workflowKind: "commit",
     prompt,
@@ -276,12 +303,47 @@ export async function ensureAutoQueueTaskCommit(input: {
   const afterSha = await getHeadCommitSha(executionRoot);
   const dirtyAfter = await describeDirtyWorkingTree(executionRoot);
   throwIfAborted();
+  if (pushOnlyCleanTree) {
+    const preservedSha = !dirtyAfter && afterSha && afterSha === currentSha ? afterSha : null;
+    if (!runtimeError && preservedSha) {
+      const pushCheck = await verifyCommitPushed(executionRoot, preservedSha, task.branchName);
+      throwIfAborted();
+      if (pushCheck.pushed) {
+        recordCommitOutcome(task.id, { status: "committed", commitSha: preservedSha });
+        return { status: "committed", commitSha: preservedSha };
+      }
+      const unverifiedReason = pushCheck.reason
+        ? `Auto-queue git push could not be verified on remote (${pushCheck.reason}). Local commit ${preservedSha.slice(0, 12)} was preserved for retry.`
+        : `Auto-queue git push could not be verified on remote. Local commit ${preservedSha.slice(0, 12)} was preserved for retry.`;
+      return blockForCommitFailure(task.id, unverifiedReason, undefined, {
+        preserveCommitSha: preservedSha,
+      });
+    }
+    const pushReason = runtimeError
+      ? "Auto-queue git push failed after task commits were created. Inspect agent logs and retry."
+      : "Auto-queue git push altered the working tree or HEAD unexpectedly. Inspect git status and retry.";
+    return blockForCommitFailure(task.id, pushReason, runtimeError, {
+      preserveCommitSha: preservedSha,
+    });
+  }
   const commitVerified =
     Boolean(afterSha) &&
     !dirtyAfter &&
     (await isVerifiedSingleCommit(executionRoot, currentSha, afterSha));
 
   if (commitVerified && afterSha) {
+    if (shouldPush) {
+      const pushCheck = await verifyCommitPushed(executionRoot, afterSha, task.branchName);
+      throwIfAborted();
+      if (!pushCheck.pushed) {
+        const pushReason = pushCheck.reason
+          ? `Auto-queue commit ${afterSha.slice(0, 12)} succeeded locally, but git push could not be verified (${pushCheck.reason}). Retry to push without re-committing.`
+          : `Auto-queue commit ${afterSha.slice(0, 12)} succeeded locally, but git push could not be verified. Retry to push without re-committing.`;
+        return blockForCommitFailure(task.id, pushReason, runtimeError, {
+          preserveCommitSha: afterSha,
+        });
+      }
+    }
     recordCommitOutcome(task.id, { status: "committed", commitSha: afterSha });
     return { status: "committed", commitSha: afterSha };
   }
