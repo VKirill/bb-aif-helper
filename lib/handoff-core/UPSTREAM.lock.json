@@ -128,7 +128,7 @@
     },
     "agent/subagents/verifier.ts": {
       "sourcePath": "packages/agent/src/subagents/verifier.ts",
-      "class": "A",
+      "class": "N",
       "upstreamSha256": "00838f2c25275901aa4f496536971a703dd7ad840d4c878d0282e12e5df251bd",
       "patch": "agent-subagents-verifier.patch"
     },
