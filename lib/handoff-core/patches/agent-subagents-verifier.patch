@@ -1,14 +1,47 @@
 --- a/packages/agent/src/subagents/verifier.ts
 +++ b/lib/handoff-core/agent/subagents/verifier.ts
-@@ -5,6 +5,7 @@
+@@ -1,12 +1,38 @@
+-import { findProjectById, findTaskById, setTaskFields } from "@aif/data";
+-import { createRuntimeWorkflowSpec } from "@aif/runtime";
++import { findProjectById, findTaskById, setTaskFields, SupersededTaskAttemptError } from "@aif/data";
++import { createRuntimeWorkflowSpec, RuntimeExecutionError } from "@aif/runtime";
+ import { getEnv, logger } from "@aif/shared";
+ import { assertCurrentBranch, getCurrentBranch, restorePersistedBranch } from "../gitBranch.js";
  import { logActivity } from "../hooks.js";
++import { getActiveStageAbortController } from "../stageAbort.js";
  import { StageManualBlockError } from "../stageErrorHandler.js";
  import { executeSubagentQuery } from "../subagentQuery.js";
 +import { resolveVerifyMaxFixAttemptsOverride } from "../../seam/settings-overlay.js";
  
  const log = logger("verifier");
++
++function isOwnerStopCancellation(taskId: string, err: unknown): boolean {
++  if (err instanceof SupersededTaskAttemptError) return true;
++  if (err instanceof RuntimeExecutionError && err.adapterCode === "bb_stopped") return true;
++  if (
++    err instanceof Error &&
++    err.cause instanceof RuntimeExecutionError &&
++    err.cause.adapterCode === "bb_stopped"
++  ) {
++    return true;
++  }
++  const stageAbort = getActiveStageAbortController(taskId);
++  if (stageAbort?.signal.aborted) {
++    const reason = stageAbort.signal.reason;
++    if (reason instanceof RuntimeExecutionError && reason.category === "timeout") {
++      return false;
++    }
++    const reasonText = reason instanceof Error ? reason.message : String(reason ?? "");
++    if (!/inactivity_timeout|stage_timeout|first_activity_timeout|timed out/i.test(reasonText)) {
++      return true;
++    }
++  }
++  return false;
++}
  
-@@ -80,7 +81,7 @@
+ interface VerifyGateResult {
+   status?: "pass" | "warn" | "fail";
+@@ -80,7 +106,7 @@
    const remediationEnabled = getEnv().AIF_AGENT_VERIFY_REMEDIATION_ENABLED;
  
    if (task.branchName && !task.isFix) {
@@ -17,7 +50,7 @@
        projectRoot,
        taskId,
        persistedBranchName: task.branchName,
-@@ -91,12 +92,13 @@
+@@ -91,12 +117,13 @@
      task.branchName && !task.isFix
        ? task.branchName
        : remediationEnabled
@@ -33,7 +66,19 @@
    const verifySlashCommand = "/aif-verify";
    const verificationScope = `IMPORTANT: Your working directory is ${projectRoot}
  All file reads, searches, and verification commands must stay within this directory. Do NOT navigate to parent directories or other projects.`;
-@@ -152,12 +154,12 @@
+@@ -145,19 +172,23 @@
+         fallbackSlashCommand: verifySlashCommand,
+       }));
+     } catch (err) {
++      if (isOwnerStopCancellation(taskId, err)) throw err;
+       if (fixAttempts === 0) throw err;
+-      log.error({ taskId, fixAttempts, err }, "Verification failed after remediation");
++      log.warn(
++        { taskId, fixAttempts, err },
++        "Verification interrupted or failed after remediation; manual inspection required",
++      );
+       throw new StageManualBlockError(
+         "Verification failed after remediation. The working tree may contain changes; inspect it before retrying.",
        );
      }
      if (!remediationEnabled && expectedBranch) {
@@ -48,7 +93,7 @@
      }
  
      const gate = extractVerifyGateResult(resultText, remediationEnabled);
-@@ -242,7 +244,7 @@
+@@ -242,12 +273,13 @@
        });
        saveReport(taskId, `Verify remediation ${fixAttempts + 1}`, fixResult.resultText);
        if (expectedBranch) {
@@ -56,4 +101,12 @@
 +        await assertCurrentBranch(projectRoot, expectedBranch);
        }
      } catch (err) {
-       log.error(
+-      log.error(
++      if (isOwnerStopCancellation(taskId, err)) throw err;
++      log.warn(
+         { taskId, fixAttempt: fixAttempts + 1, err },
+-        "Verify remediation failed; manual inspection required",
++        "Verify remediation interrupted or failed; manual inspection required",
+       );
+       throw new StageManualBlockError(
+         "Verify remediation failed. The working tree may contain partial changes; inspect it before retrying. Automatic retry is disabled.",

@@ -93,8 +93,9 @@
     },
     "agent/subagentQuery.ts": {
       "sourcePath": "packages/agent/src/subagentQuery.ts",
-      "class": "V",
-      "upstreamSha256": "71c80add546e9f3e45d3dde89ab806bac771ca2905fdc11dcca9a96e8272b3f8"
+      "class": "N",
+      "upstreamSha256": "71c80add546e9f3e45d3dde89ab806bac771ca2905fdc11dcca9a96e8272b3f8",
+      "patch": "agent-subagentQuery.patch"
     },
     "agent/subagents/implementer.ts": {
       "sourcePath": "packages/agent/src/subagents/implementer.ts",
@@ -295,8 +296,9 @@
     },
     "runtime/types.ts": {
       "sourcePath": "packages/runtime/src/types.ts",
-      "class": "V",
-      "upstreamSha256": "e962df968fb1863627932f2491b55caebe2b8015cdbec318e97577e370021f15"
+      "class": "N",
+      "upstreamSha256": "e962df968fb1863627932f2491b55caebe2b8015cdbec318e97577e370021f15",
+      "patch": "runtime-types.patch"
     },
     "runtime/usageSink.ts": {
       "sourcePath": "packages/runtime/src/usageSink.ts",

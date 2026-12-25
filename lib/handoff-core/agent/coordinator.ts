@@ -42,7 +42,6 @@ import {
   getEnv,
   CLEAN_STATE_RESET,
   getHeadCommitSha,
-  withTimeout,
   type TaskStatus,
 } from "@aif/shared";
 import { runPlanner } from "./subagents/planner.js";
@@ -64,9 +63,10 @@ import {
   type TaskNotificationInfo,
 } from "./notifier.js";
 import { handleAutoReviewGate } from "./autoReviewHandler.js";
-import { classifyStageError, StageManualBlockError } from "./stageErrorHandler.js";
+import { classifyStageError } from "./stageErrorHandler.js";
+import { findRuntimeExecutionError } from "./errorClassifier.js";
 import { setActiveStageAbortController } from "./stageAbort.js";
-import { setCoordinatorId } from "./subagentQuery.js";
+import { setCoordinatorId, startHeartbeat } from "./subagentQuery.js";
 import { ensureAutoQueueTaskCommit } from "./autoQueueCommit.js";
 import { readFileSync as readHostFile } from "../seam/host-fs.js";
 import { resolve as resolveHostPath } from "../seam/host-path.js";
@@ -82,8 +82,10 @@ const log = logger("coordinator");
 const env = getEnv();
 const ATTEMPT_RECOVERY_ENABLED = isTaskAttemptRecoveryEnabled();
 const AUTO_QUEUE_COMMIT_GATE_ENABLED = env.AIF_AGENT_AUTO_QUEUE_COMMIT_GATE_ENABLED;
-const STAGE_RUN_TIMEOUT_MS = Math.max(env.AGENT_STAGE_RUN_TIMEOUT_MS, 60_000);
-const CLAIM_LOCK_DURATION_MS = STAGE_RUN_TIMEOUT_MS + 5 * 60 * 1000; // stage timeout + 5 min buffer
+function getClaimLockDurationMs(): number {
+  const liveEnv = getEnv();
+  return Math.max(liveEnv.AGENT_INACTIVITY_TIMEOUT_MS, 15 * 60 * 1000) + 5 * 60 * 1000;
+}
 export const COORDINATOR_ID = crypto.randomUUID();
 
 let _runtimeRegistry: RuntimeRegistry | null = null;
@@ -279,12 +281,14 @@ async function runStageWithTimeout(
 ): Promise<void> {
   const abort = new AbortController();
   setActiveStageAbortController(taskId, abort);
-  let runnerSettled = false;
+  const stageHeartbeat = startHeartbeat(taskId);
+  log.debug(
+    { taskId, stage: stageLabel, lockDurationMs: getClaimLockDurationMs() },
+    "Starting stage with activity-based inactivity timeout and stage lock heartbeat",
+  );
 
   try {
-    const stagePromise = Promise.resolve(runner(taskId, projectRoot)).finally(() => {
-      runnerSettled = true;
-    });
+    const stagePromise = Promise.resolve(runner(taskId, projectRoot));
     const runningTask = runningTasks.get(taskId);
     if (runningTask && !runningTask.worktreePath) {
       // Full planning provisions its worktree synchronously before its first AI await.
@@ -295,29 +299,14 @@ async function runStageWithTimeout(
         log.warn({ taskId, err }, "Could not capture the running task worktree");
       }
     }
-    const stageTimeoutMs = Math.max(getEnv().AGENT_STAGE_RUN_TIMEOUT_MS, 50);
-    await withTimeout(
-      stagePromise,
-      stageTimeoutMs,
-      `Stage ${stageLabel} timed out after ${stageTimeoutMs}ms`,
-    );
+    await stagePromise;
   } catch (err) {
     if (!abort.signal.aborted) {
-      abort.abort(new Error("stage_timeout"));
-      log.warn({ taskId, stage: stageLabel }, "Aborted subagent process after stage timeout");
-    }
-    // Verify may be applying a fix when the outer stage timeout interrupts it.
-    if (
-      getEnv().AIF_AGENT_VERIFY_REMEDIATION_ENABLED &&
-      stageLabel === "verifier" &&
-      !runnerSettled
-    ) {
-      throw new StageManualBlockError(
-        "Verify stage timed out. The working tree may contain partial remediation changes; inspect it before retrying. Automatic retry is disabled.",
-      );
+      abort.abort(err instanceof Error ? err : new Error(String(err)));
     }
     throw err;
   } finally {
+    clearInterval(stageHeartbeat);
     setActiveStageAbortController(taskId, null);
   }
 }
@@ -363,11 +352,11 @@ async function readHeadCommitShaIfGitRepo(
 }
 
 function isStageTimeoutErrorForProgressCheck(err: unknown): boolean {
-  if (err instanceof RuntimeExecutionError && err.category === "timeout") {
+  if (findRuntimeExecutionError(err)?.category === "timeout") {
     return true;
   }
   const msg = err instanceof Error ? err.message : String(err);
-  return /timed out/i.test(msg);
+  return /inactivity_timeout|timed out/i.test(msg);
 }
 
 /** Update task status with optional field overrides and broadcast. */
@@ -1006,6 +995,28 @@ async function processOneTask(task: TaskRow, stage: StatusTransition): Promise<b
         break;
 
       case "blocked_external":
+        if (isStageTimeoutErrorForProgressCheck(err)) {
+          const postDiskPlan = await readTaskPlanFromHostIfPresent(
+            executionRoot,
+            currentTaskForErr.planPath,
+          );
+          const postDiskChecked = countCompletedChecklistItems(postDiskPlan);
+          const postDbChecked = countCompletedChecklistItems(currentTaskForErr.plan);
+          if (postDiskPlan && postDiskChecked > postDbChecked) {
+            try {
+              await persistTaskPlanForTask({
+                taskId: task.id,
+                planText: postDiskPlan,
+                projectRoot: executionRoot,
+                isFix: currentTaskForErr.isFix,
+                planPath: currentTaskForErr.planPath,
+                updatedAt: new Date().toISOString(),
+              });
+            } catch {
+              // Best-effort sync of newly completed checkboxes before timeout pause
+            }
+          }
+        }
         if (recovery.limitSnapshot) {
           persistTaskRuntimeLimitSnapshot(task.id, recovery.limitSnapshot);
         } else {
@@ -1710,7 +1721,7 @@ async function runPollCycle(
               expectedStatus: task.status,
               expectedAutoMode: task.status === "plan_ready" ? task.autoMode : undefined,
               coordinatorId: COORDINATOR_ID,
-              lockDurationMs: CLAIM_LOCK_DURATION_MS,
+              lockDurationMs: getClaimLockDurationMs(),
             });
             claimOutcomeUncertain = false;
             if (!claimedTask) {

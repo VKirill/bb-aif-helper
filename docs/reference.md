@@ -59,7 +59,7 @@ bb plugin config aif-chat unset upstreamRef
 
 - **Режим работы** — выбор режима по умолчанию (`Выкл` / `AI Factory` / `Handoff`) для текущего проекта или раздела; для переопределённого раздела доступна кнопка **Как в проекте**.
 - **Исполнители** — общие модели проекта для ролей **Код** (с переключателем параллельности `Выкл / 2 / 3 / 4`), **Проверка** и **Ревью**, используемые как в AI Factory, так и в цикле Handoff. При активном Handoff дополнительно отображается **Планировщик**. **Разведчики** (`Разведчик 1–3`) и **По умолчанию** (`Заданы` / `Не заданы`) вынесены в сворачиваемые строки. Во время активного Handoff Run изменение ролей в «Исполнителях» применяется к Handoff сразу, а запись в `.ai-factory.json` откладывается до завершения/остановки Run (`pending_delegation_sync`).
-- **Цикл Handoff** — раскрыт при активном режиме Handoff и сворачивается в строку **Параметры цикла** в ручном режиме; содержит выбор уровня настроек (`Общие` / `Проект` / `Текущий Run`), уровень плана (`Lite / Full`), управление (`Авто / По шагам`) и секции **Explore**, **Improve**, **Исправления** (`L1 → L2`), **Проверки** (пост-верификация `/aif-verify`, круги Review и аудит безопасности), **Git**. Секция **Git** по умолчанию наследует блок `git:` из `.ai-factory/config.yaml` (`Из проекта`) и переключается на локальные значения через `Свои`; права редактирования на паузе и во время Run управляются сервером (`permissions`).
+- **Цикл Handoff** — раскрыт при активном режиме Handoff и сворачивается в строку **Параметры цикла** в ручном режиме; содержит выбор уровня настроек (`Общие` / `Проект` / `Текущий Run`), уровень плана (`Lite / Full`), управление (`Авто / По шагам`), `inactivityTimeoutMinutes` (`5–120` min, default `20` min; internal `handoff-core` defaults `AGENT_INACTIVITY_TIMEOUT_MS` = `20` min and `AGENT_COMMAND_SILENCE_TIMEOUT_MS` = `60` min via `configureHandoffEnv`, not host `process.env`) и секции **Explore**, **Improve**, **Исправления** (`L1 → L2`), **Проверки** (пост-верификация `/aif-verify`, круги Review и аудит безопасности), **Git**. Секция **Git** по умолчанию наследует блок `git:` из `.ai-factory/config.yaml` (`Из проекта`) и переключается на локальные значения через `Свои`; права редактирования на паузе и во время Run управляются сервером (`permissions`).
 - **Дополнительно** — сворачиваемые строки **Оценка кнопок**, **Подготовка проекта** и **Инструменты и версии** (кнопки шапки «Подготовить» и «Версии и обновления» автоматически раскрывают соответствующую строку).
 
 ## Предложения из последнего ответа
@@ -175,6 +175,14 @@ bb plugin run aif-chat handoff-locks --release <taskId> [--expect-parent <thread
 ```
 
 Если родительский чат был отправлен в архив или удалён, плагин останавливает его задачу автоматически; если дочерние агенты ещё завершаются, папка освободится сразу после их остановки.
+
+### Handoff Stage Stopped by Inactivity Timeout (`bb_inactivity_timeout`)
+
+When a child thread emits no owned events for longer than `inactivityTimeoutMinutes` (default `20` min) — or an active silent command/tool stays silent past `AGENT_COMMAND_SILENCE_TIMEOUT_MS` (default `60` min) — Handoff pauses the run with `adapterCode: "bb_inactivity_timeout"` and surfaces the redacted `hungCommand` label when a silent command hit the ceiling.
+
+- **UI recovery:** Use the pause card actions to retry the step, switch the model for the failed role, or stop Handoff. If the interruption occurred during `/aif-fix` or post-remediation `/aif-verify` (`verify_remediation_failed`), inspect the Git working tree before retrying.
+- **How to configure the threshold:** Adjust **`inactivityTimeoutMinutes`** (`5–120` min) in **Settings -> Handoff Cycle** (`Global`, `Project`, or `Current Run`). `AGENT_INACTIVITY_TIMEOUT_MS` and `AGENT_COMMAND_SILENCE_TIMEOUT_MS` are internal `handoff-core` defaults configured programmatically via `configureHandoffEnv(...)` (`lib/handoff-core/seam/env-source.ts`); `handoffEnvSource()` does **not** read host `process.env`.
+- **Where to look in logs:** Filter Handoff logs by `[handoff:runtime]` (`warn`: `inactivity_timeout` trigger with `silentMs`, `thresholdMs`, and `hungCommand`; `debug`: active-command deferral) and `[handoff:engine]` (`warn`: silent orphan stop after server restart; `debug`: barrier renewal or deferred check while event history is unavailable/truncated).
 
 ### Windows alias и GitHub
 
