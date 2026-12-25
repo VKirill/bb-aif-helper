@@ -1,3 +1,4 @@
+import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
@@ -60,11 +61,20 @@ export function isSyntheticEnvironmentId(environmentId: string | null | undefine
 const NON_NATIVE_QUESTION_HINT =
   "Когда задаёшь пользователю вопросы с вариантами выбора, вызывай MCP-тул `bb-bridge:AskUserQuestion` (если доступен), вместо встроенного `ask_question` или нумерованного текстового списка.";
 
-const BRIEF_INSTRUCTIONS =
-  "Заверши интервью итоговым блоком Markdown handoff-brief с JSON. Поля: slug (английское имя темы через дефис), goal, constraints[], outOfScope[], criteria[], decisions[{seq,quote,decision}], references[{seq,quote}], facts[], proposals[], unknowns[], research (путь RESEARCH.md или null), reconciliation (boolean). В criteria перечисли наблюдаемое поведение продукта, которое предстоит подтвердить на Verify. Для ссылок возьми seq и точную цитату из журнала исходного треда BB. Пока решений недостаточно, задай вопрос без блока handoff-brief.";
+const EXPLORE_TOPIC_PREFIX =
+  "с дословным сообщением владельца как темой. Перед текстом темы поставь слово «Тема:», чтобы первые слова запроса всегда оставались частью темы. ";
 
-const INTERVIEW_INSTRUCTIONS_PREFIX =
-  "с дословным сообщением владельца как темой. Перед текстом темы поставь слово «Тема:», чтобы первые слова запроса всегда оставались частью темы. Веди интервью в этом треде. Ответы продолжают начатое интервью. ";
+const EXPLORE_SKILL_READ_FALLBACK =
+  "Если навык недоступен для прямого вызова инструментом Skill (например, из-за disable-model-invocation: true), прочитай его напрямую из первого существующего файла `.claude/skills/aif-explore/SKILL.md`, `.agents/skills/aif-explore/SKILL.md` или `.codex/skills/aif-explore/SKILL.md` (вместе с `.ai-factory/config.yaml`, `.ai-factory/skill-context/global-skill-context.md` и `.ai-factory/skill-context/aif-explore/SKILL.md`, если они есть); если файла навыка нет, исследуй проект напрямую в режиме только чтения без изменения кода и файлов. ";
+
+const BRIEF_SCHEMA_INSTRUCTIONS =
+  "Оформи итог строго одним fenced-блоком кода с языковой меткой ```handoff-brief (именно открывающий ```handoff-brief, а не заголовок ## handoff-brief с ```json) и валидным JSON внутри. Поля: slug (английское имя темы через дефис), goal, constraints[], outOfScope[], criteria[], decisions[{seq,quote,decision}], references[{seq,quote}], facts[], proposals[], unknowns[], research (путь RESEARCH.md или null), reconciliation (boolean). В criteria перечисли наблюдаемое поведение продукта, которое предстоит подтвердить на Verify (минимум 1 пункт). Для ссылок возьми seq (>0) и точную цитату из журнала текущего треда BB (или оставь [], если точный seq недоступен). Координатор Handoff автоматически перехватит блок ```handoff-brief в этом же треде и запустит планирование — не предлагай владельцу создавать новый тред или копировать описание вручную.";
+
+const GRILLING_INTERVIEW_INSTRUCTIONS =
+  "Веди интервью в этом треде. Ответы продолжают начатое интервью. Пока решений недостаточно, задай вопрос без блока handoff-brief. Когда ключевые решения собраны, заверши интервью итоговым блоком ```handoff-brief. ";
+
+const SILENT_EXPLORE_INSTRUCTIONS =
+  "Режим «Прожарка (Grilling)» выключен: НЕ веди опрос и НЕ задавай вопросов владельцу (ни текстом, ни через AskUserQuestion). Самостоятельно изучи код и контекст проекта в режиме только чтения, запиши проверенные факты в facts[], рекомендуемые технические решения в proposals[], а открытые неопределённости — в unknowns[], и в конце этого же хода сразу выведи итоговый блок ```handoff-brief. ";
 
 type ThreadQueuedMessage = Awaited<
   ReturnType<PluginBbSdk["threads"]["queuedMessages"]["list"]>
@@ -241,6 +251,12 @@ export interface ThreadBridgeDeps {
     excludeTaskId?: string,
   ) => boolean;
   confirmExtraTaskWorkStopped?: (taskId: string) => Promise<boolean>;
+  describeCheckoutBusyMessage?: (
+    hostId: string,
+    rootPath: string,
+    excludeTaskId?: string,
+    context?: "launch" | "resume",
+  ) => string | null;
   now?: () => number;
 }
 
@@ -1105,6 +1121,7 @@ export interface LaunchFromPlanInput {
 export interface HandoffThreadBridge {
   enable(input: EnableHandoffInput): Promise<HandoffThreadBridgeView>;
   launchFromPlan(input: LaunchFromPlanInput): Promise<HandoffThreadBridgeView>;
+  advanceSeriesPlan(input: LaunchFromPlanInput): Promise<HandoffThreadBridgeView>;
   startDraft(input: StartDraftInput): Promise<HandoffDraftRecord>;
   cancelDraft(input: DraftLocatorInput): Promise<{ cancelled: boolean }>;
   getDraft(input: DraftLocatorInput): HandoffDraftRecord | null;
@@ -1127,6 +1144,22 @@ export interface HandoffThreadBridge {
   ): boolean;
   resolveTaskThreadContext(taskId: string): TaskThreadContext | null;
   getParentThreadId(taskId: string): string | null;
+  findExactBridgeByParentThreadId(parentThreadId: string): {
+    parentThreadId: string;
+    state: string;
+    activeIntakeId: string | null;
+    taskId: string | null;
+    hostId: string | null;
+    rootPath: string | null;
+    activation: string | null;
+  } | null;
+  findExactActiveTaskOwner(taskId: string): {
+    parentThreadId: string;
+    intakeId: string;
+    bridgeState: string;
+    intakeState: string;
+    activation: string | null;
+  } | null;
   findResumableTask(threadId: string): { id: string; status: TaskStatus; title: string } | null;
   listActiveParentThreadIds(): string[];
   getBridgeGeneration(threadId: string): number;
@@ -1629,9 +1662,15 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
           resumeRootPath &&
           deps.hasActiveCheckoutRun?.(resumeHostId, resumeRootPath, resumable.task.id)
         ) {
-          throw new Error(
-            "На этой рабочей папке уже запущен другой активный цикл Handoff. Дождитесь его завершения или остановите перед возобновлением.",
-          );
+          const resumeBusyMsg =
+            deps.describeCheckoutBusyMessage?.(
+              resumeHostId,
+              resumeRootPath,
+              resumable.task.id,
+              "resume",
+            ) ??
+            "На этой рабочей папке уже запущен другой активный цикл Handoff. Дождитесь его завершения или остановите перед возобновлением.";
+          throw new Error(resumeBusyMsg);
         }
         const keepPaused = !["done", "blocked_external"].includes(resumable.task.status);
         setTaskFields(resumable.task.id, {
@@ -2170,7 +2209,50 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
       }
     }
 
-    if (allCallsSettled && grillingSettled && extraWorkSettled) {
+    // Any live runner or unsettled commit call (including pending or uncertain) must keep
+    // the bridge in `stopping`; only a proven stale flag with zero live work is cleared.
+    let commitSettled = true;
+    if (intake?.taskId) {
+      const commitTask = findTaskById(intake.taskId);
+      if (commitTask) {
+        const commitStatus = commitTask.autoQueueCommitStatus;
+        if (commitStatus === "pending" || commitStatus === "running") {
+          const hasLiveCommitAbort = getActiveStageAbortController(commitTask.id) !== null;
+          let hasActiveCommitCall = false;
+          try {
+            hasActiveCommitCall = listActiveCallsForTask(sqlite, commitTask.id).some(
+              (c) => c.workflowKind === "commit",
+            );
+          } catch {
+            hasActiveCommitCall = true;
+          }
+          if (hasLiveCommitAbort || hasActiveCommitCall) {
+            commitSettled = false;
+          }
+        }
+        if (
+          commitSettled &&
+          (commitStatus === "pending" || commitStatus === "running") &&
+          allCallsSettled &&
+          grillingSettled &&
+          extraWorkSettled
+        ) {
+          const nowIso = new Date(nowFn()).toISOString();
+          setTaskFields(commitTask.id, {
+            autoQueueCommitStatus: null,
+            autoQueueCommitError: null,
+            updatedAt: nowIso,
+          });
+          writeHandoffLog("info", LOG_PREFIX, "Cleared stale commit status during Handoff stop", {
+            threadId,
+            taskId: commitTask.id,
+            previousCommitStatus: commitStatus,
+          });
+        }
+      }
+    }
+
+    if (allCallsSettled && grillingSettled && extraWorkSettled && commitSettled) {
       const nowIso = new Date(nowFn()).toISOString();
       if (intake) {
         sqlite
@@ -2241,7 +2323,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         for (const call of activeCalls) {
           updateRuntimeCall(sqlite, call.callId, {
             stopRequested: true,
-            state: call.state === "prepared" ? "prepared" : "stop_pending",
+            state: call.state === "prepared" || call.state === "uncertain" ? call.state : "stop_pending",
             now: nowIso,
           });
         }
@@ -2316,6 +2398,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     verifyOnly?: boolean;
     branchName?: string | null;
     brief?: HandoffBrief;
+    replaceTaskId?: string | null;
     seq: number;
   }): Promise<void> => {
     const isBridgeStoppedOrSuperseded = (): boolean => {
@@ -2336,8 +2419,16 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
           input.row.root_path &&
           deps.hasActiveCheckoutRun?.(input.row.host_id, input.row.root_path, excludeTaskId),
       );
-    const markCheckoutBusy = (): null => {
+    const markCheckoutBusy = (excludeTaskId?: string): null => {
       const busyMsg =
+        (input.row.host_id && input.row.root_path
+          ? deps.describeCheckoutBusyMessage?.(
+              input.row.host_id,
+              input.row.root_path,
+              excludeTaskId,
+              "launch",
+            )
+          : null) ??
         "На этой рабочей папке уже запущен активный цикл Handoff. Дождитесь завершения или остановите текущий запуск.";
       updateBridgeState(input.row.parent_thread_id, {
         state: "error",
@@ -2363,7 +2454,8 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
         return null;
       }
       const latestRow = getBridgeStateRow(sqlite, input.row.parent_thread_id);
-      if (latestRow && getActiveIntake(latestRow)?.taskId) {
+      const currentActiveTaskId = latestRow ? (getActiveIntake(latestRow)?.taskId ?? null) : null;
+      if (currentActiveTaskId && currentActiveTaskId !== (input.replaceTaskId ?? null)) {
         return null;
       }
       if (isCheckoutBusy()) {
@@ -2451,107 +2543,114 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     }
     if (isCheckoutBusy(created.id)) {
       deleteTask(created.id);
-      return markCheckoutBusy();
+      return markCheckoutBusy(created.id);
     }
 
     const initialBranchName = !input.isFix
       ? ((input.route === "adopt" ? input.branchName : null) || latestSettings?.initialBranchName || null)
       : null;
-    if (input.route === "adopt" && input.planPath) {
-      setTaskFields(created.id, {
-        planPath: input.planPath,
-        ...(input.planContent !== undefined ? { plan: input.planContent } : {}),
-        ...(initialBranchName ? { branchName: initialBranchName } : {}),
-      });
-    } else if (initialBranchName) {
-      setTaskFields(created.id, { branchName: initialBranchName });
-    }
 
-    const freshTask = findTaskById(created.id)!;
     const event = input.route === "adopt" ? "accept_existing_plan" : "start_ai";
-    const resolution = resolveTaskAction(
-      {
-        status: freshTask.status,
-        autoMode: freshTask.autoMode,
-        executionOwner: freshTask.executionOwner,
-        assignees: freshTask.assignees,
-        blockedFromStatus: freshTask.blockedFromStatus,
-        skipReview: freshTask.skipReview,
-        runPostVerify: freshTask.runPostVerify,
-      },
-      event,
-      { participantsModeEnabled: false, actor },
-    );
-    if (!resolution.ok) {
-      throw new Error(`Переход задачи "${event}" отклонён: ${resolution.error}`);
-    }
-
-    const transition = applyTaskAction({
-      taskId: created.id,
-      event,
-      expectedStatus: "backlog",
-      participantsModeEnabled: false,
-      actor,
-    });
-    if (!transition.ok) {
-      throw new Error(`Не удалось применить переход "${event}": ${transition.message}`);
-    }
-
-    if (input.route === "adopt" && input.verifyOnly) {
-      // Completed plans launched with "Проверить в Handoff" jump straight to `verify`
-      // regardless of checkbox format, autoMode, or useSubagents.
-      setTaskFields(created.id, {
-        implementationLog:
-          "Skipped implementation: launched existing completed plan directly for Handoff verification & review.",
-      });
-      const toVerify = transitionTaskStatus({
-        taskId: created.id,
-        expectedStatus: "plan_ready",
-        status: "verify",
-        actor,
-        action: "task.verify_only_launch",
-      });
-      if (!toVerify.ok) {
-        throw new Error(`Не удалось перевести задачу на верификацию: ${toVerify.message}`);
+    let freshTask: ReturnType<typeof findTaskById>;
+    try {
+      if (input.route === "adopt" && input.planPath) {
+        setTaskFields(created.id, {
+          planPath: input.planPath,
+          ...(input.planContent !== undefined ? { plan: input.planContent } : {}),
+          ...(initialBranchName ? { branchName: initialBranchName } : {}),
+        });
+      } else if (initialBranchName) {
+        setTaskFields(created.id, { branchName: initialBranchName });
       }
-    }
 
-    const nowIso = new Date(nowFn()).toISOString();
-    const candidateBase = latestSettings?.effectiveBaseBranch?.trim() || null;
-    let effectiveBaseBranch: string | null = null;
-    if (candidateBase) {
-      if (candidateBase !== initialBranchName) {
-        effectiveBaseBranch = candidateBase;
-      } else {
-        // Inherit prior effective_base_branch within the same (parent_thread_id, activation)
-        // when adopting a subsequent plan part on the feature branch.
-        const prevIntake = sqlite
-          .prepare(
-            "SELECT effective_base_branch FROM aifh_thread_intake WHERE parent_thread_id = ? AND activation = ? AND effective_base_branch IS NOT NULL AND TRIM(effective_base_branch) <> '' ORDER BY updated_at DESC LIMIT 1",
-          )
-          .get(input.row.parent_thread_id, input.row.activation) as
-          | { effective_base_branch: string }
-          | undefined;
-        const inheritedBase = prevIntake?.effective_base_branch?.trim() || null;
-        if (inheritedBase && inheritedBase !== initialBranchName) {
-          effectiveBaseBranch = inheritedBase;
+      freshTask = findTaskById(created.id)!;
+      const resolution = resolveTaskAction(
+        {
+          status: freshTask.status,
+          autoMode: freshTask.autoMode,
+          executionOwner: freshTask.executionOwner,
+          assignees: freshTask.assignees,
+          blockedFromStatus: freshTask.blockedFromStatus,
+          skipReview: freshTask.skipReview,
+          runPostVerify: freshTask.runPostVerify,
+        },
+        event,
+        { participantsModeEnabled: false, actor },
+      );
+      if (!resolution.ok) {
+        throw new Error(`Переход задачи "${event}" отклонён: ${resolution.error}`);
+      }
+
+      const transition = applyTaskAction({
+        taskId: created.id,
+        event,
+        expectedStatus: "backlog",
+        participantsModeEnabled: false,
+        actor,
+      });
+      if (!transition.ok) {
+        throw new Error(`Не удалось применить переход "${event}": ${transition.message}`);
+      }
+
+      if (input.route === "adopt" && input.verifyOnly) {
+        // Completed plans launched with "Проверить в Handoff" jump straight to `verify`
+        // regardless of checkbox format, autoMode, or useSubagents.
+        setTaskFields(created.id, {
+          implementationLog:
+            "Skipped implementation: launched existing completed plan directly for Handoff verification & review.",
+        });
+        const toVerify = transitionTaskStatus({
+          taskId: created.id,
+          expectedStatus: "plan_ready",
+          status: "verify",
+          actor,
+          action: "task.verify_only_launch",
+        });
+        if (!toVerify.ok) {
+          throw new Error(`Не удалось перевести задачу на верификацию: ${toVerify.message}`);
         }
       }
+
+      const nowIso = new Date(nowFn()).toISOString();
+      const candidateBase = latestSettings?.effectiveBaseBranch?.trim() || null;
+      let effectiveBaseBranch: string | null = null;
+      if (candidateBase) {
+        if (candidateBase !== initialBranchName) {
+          effectiveBaseBranch = candidateBase;
+        } else {
+          // Inherit prior effective_base_branch within the same (parent_thread_id, activation)
+          // when adopting a subsequent plan part on the feature branch.
+          const prevIntake = sqlite
+            .prepare(
+              "SELECT effective_base_branch FROM aifh_thread_intake WHERE parent_thread_id = ? AND activation = ? AND effective_base_branch IS NOT NULL AND TRIM(effective_base_branch) <> '' ORDER BY updated_at DESC LIMIT 1",
+            )
+            .get(input.row.parent_thread_id, input.row.activation) as
+            | { effective_base_branch: string }
+            | undefined;
+          const inheritedBase = prevIntake?.effective_base_branch?.trim() || null;
+          if (inheritedBase && inheritedBase !== initialBranchName) {
+            effectiveBaseBranch = inheritedBase;
+          }
+        }
+      }
+      upsertThreadIntake(sqlite, {
+        id: input.intakeId,
+        parentThreadId: input.row.parent_thread_id,
+        activation: input.row.activation,
+        rootRequestId: input.rootRequestId,
+        taskId: created.id,
+        route: input.route,
+        state: "task_created",
+        cursorSeq: input.seq,
+        briefJson: input.brief ? JSON.stringify(input.brief) : null,
+        errorText: null,
+        effectiveBaseBranch,
+        now: nowIso,
+      });
+    } catch (err) {
+      deleteTask(created.id);
+      throw err;
     }
-    upsertThreadIntake(sqlite, {
-      id: input.intakeId,
-      parentThreadId: input.row.parent_thread_id,
-      activation: input.row.activation,
-      rootRequestId: input.rootRequestId,
-      taskId: created.id,
-      route: input.route,
-      state: "task_created",
-      cursorSeq: input.seq,
-      briefJson: input.brief ? JSON.stringify(input.brief) : null,
-      errorText: null,
-      effectiveBaseBranch,
-      now: nowIso,
-    });
 
     updateBridgeState(input.row.parent_thread_id, {
       state: "active",
@@ -2705,6 +2804,57 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
 
     return view(input.threadId);
   };
+
+  const runOutsideTaskAttempt = AsyncResource.bind(<T>(fn: () => T): T => fn());
+
+  const advanceSeriesPlan = async (input: LaunchFromPlanInput): Promise<HandoffThreadBridgeView> =>
+    runOutsideTaskAttempt(async () => {
+    const existing = getBridgeStateRow(sqlite, input.threadId);
+    if (
+      !existing ||
+      existing.stop_requested === 1 ||
+      existing.state === "stopped" ||
+      existing.state === "stopping" ||
+      existing.state === "off"
+    ) {
+      return view(input.threadId);
+    }
+
+    const activeIntake = getActiveIntake(existing);
+    if (activeIntake?.taskId) {
+      const currentTask = findTaskById(activeIntake.taskId);
+      if (currentTask && currentTask.status !== "done" && currentTask.status !== "verified") {
+        return view(input.threadId);
+      }
+    }
+
+    const seq = Math.max(existing.cursor_seq, input.seq ?? 1) + 1;
+    const cleanTitle = input.planTitle.trim() || input.planPath;
+    const baseDescription = input.verifyOnly
+      ? `Verify and review completed plan: ${input.planPath}`
+      : `Implement existing plan: ${input.planPath}`;
+    const originNote = input.originContext?.trim();
+    const description = originNote ? `${baseDescription}\n\n${originNote}` : baseDescription;
+
+    await createAndTransitionTask({
+      row: existing,
+      intakeId: `intake_${randomUUID()}`,
+      rootRequestId: input.rootRequestId ?? `plan_series_${randomUUID()}`,
+      route: "adopt",
+      title: cleanTitle,
+      description,
+      attachments: [],
+      planPath: input.planPath,
+      planContent: input.planContent,
+      isFix: input.isFix ?? false,
+      verifyOnly: input.verifyOnly ?? false,
+      branchName: input.branchName ?? null,
+      replaceTaskId: activeIntake?.taskId ?? null,
+      seq,
+    });
+
+    return view(input.threadId);
+  });
 
   const ensureIntake = async (threadId: string): Promise<HandoffThreadBridgeView> => {
     let row = getBridgeStateRow(sqlite, threadId);
@@ -3250,7 +3400,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
             deps.invalidateThread?.(threadId);
             continue;
           }
-          if (grillingContainsQuestion(msgText)) {
+          if (row.grilling === 1 && grillingContainsQuestion(msgText)) {
             turnHasQuestion = true;
             updateBridgeState(threadId, {
               cursorSeq: ev.seq,
@@ -3468,16 +3618,26 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
 
     if (inPreTaskExplore) {
       const providerId = providerCapabilities?.providerId ?? row.provider_id;
-      const prefix = providerId === "codex" ? "$" : "/";
+      const prefix = providerId === "codex" || providerId === "codex-app" ? "$" : "/";
       const grill = row.grilling === 1;
       const command = grill ? `${prefix}aif-explore --grilling` : `${prefix}aif-explore`;
       const embeddedGrilling =
-        grill && providerCapabilities?.nativeGrilling === false
+        grill && providerCapabilities?.nativeGrilling !== true
           ? `\n\nПрименяй это дополнение перед базовыми инструкциями aif-explore:\n${grillingText}`
           : "";
+      const modeInstructions = grill
+        ? GRILLING_INTERVIEW_INSTRUCTIONS
+        : SILENT_EXPLORE_INSTRUCTIONS;
 
-      const base = `Вызови ${command} ${INTERVIEW_INSTRUCTIONS_PREFIX}${BRIEF_INSTRUCTIONS}${embeddedGrilling}`;
-      if (providerCapabilities?.supportsNativeUserQuestion === false) {
+      writeHandoffLog("debug", LOG_PREFIX, "[FIX] Built pre-task explore instructions", {
+        threadId,
+        providerId: providerId ?? "unknown",
+        grilling: grill,
+        hasEmbeddedGrilling: embeddedGrilling.length > 0,
+      });
+
+      const base = `Вызови ${command} ${EXPLORE_TOPIC_PREFIX}${EXPLORE_SKILL_READ_FALLBACK}${modeInstructions}${BRIEF_SCHEMA_INSTRUCTIONS}${embeddedGrilling}`;
+      if (grill && providerCapabilities?.supportsNativeUserQuestion === false) {
         return `${base}\n${NON_NATIVE_QUESTION_HINT}`;
       }
       return base;
@@ -3651,6 +3811,79 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     return resolveTaskThreadContext(taskId)?.parentThreadId ?? null;
   };
 
+  // Exact-ownership reads: never fall back to newest-parent-in-project.
+  const findExactBridgeByParentThreadId = (
+    parentThreadId: string,
+  ): {
+    parentThreadId: string;
+    state: string;
+    activeIntakeId: string | null;
+    taskId: string | null;
+    hostId: string | null;
+    rootPath: string | null;
+    activation: string | null;
+  } | null => {
+    const bridgeRow = getBridgeStateRow(sqlite, parentThreadId);
+    if (!bridgeRow) return null;
+    const intake = getActiveIntake(bridgeRow);
+    return {
+      parentThreadId: bridgeRow.parent_thread_id,
+      state: bridgeRow.state,
+      activeIntakeId: bridgeRow.active_intake_id,
+      taskId: intake?.taskId ?? null,
+      hostId: bridgeRow.host_id,
+      rootPath: bridgeRow.root_path,
+      activation: bridgeRow.activation,
+    };
+  };
+
+  // Returns the bridge that actively points at this task's intake, or null
+  // when no bridge owns the task (never guesses another thread in the project).
+  const findExactActiveTaskOwner = (
+    taskId: string,
+  ): {
+    parentThreadId: string;
+    intakeId: string;
+    bridgeState: string;
+    intakeState: string;
+    activation: string | null;
+  } | null => {
+    let ownerRow: {
+      parent_thread_id: string;
+      bridge_state: string;
+      intake_id: string;
+      intake_state: string;
+      activation: string | null;
+    } | undefined;
+    try {
+      ownerRow = sqlite
+        .prepare(
+          `
+          SELECT s.parent_thread_id AS parent_thread_id,
+                 s.state AS bridge_state,
+                 i.id AS intake_id,
+                 i.state AS intake_state,
+                 i.activation AS activation
+          FROM aifh_thread_intake i
+          JOIN aifh_thread_bridge_state s ON s.active_intake_id = i.id
+          WHERE i.task_id = ?
+          ORDER BY i.updated_at DESC LIMIT 1
+          `,
+        )
+        .get(taskId) as typeof ownerRow;
+    } catch {
+      return null;
+    }
+    if (!ownerRow) return null;
+    return {
+      parentThreadId: ownerRow.parent_thread_id,
+      intakeId: ownerRow.intake_id,
+      bridgeState: ownerRow.bridge_state,
+      intakeState: ownerRow.intake_state,
+      activation: ownerRow.activation,
+    };
+  };
+
   const listActiveParentThreadIds = (): string[] => {
     const rows = sqlite
       .prepare(
@@ -3667,6 +3900,7 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
   return {
     enable,
     launchFromPlan,
+    advanceSeriesPlan,
     startDraft,
     cancelDraft,
     getDraft,
@@ -3681,6 +3915,8 @@ export function createHandoffThreadBridge(deps: ThreadBridgeDeps): HandoffThread
     syncEnvironmentId,
     resolveTaskThreadContext,
     getParentThreadId,
+    findExactBridgeByParentThreadId,
+    findExactActiveTaskOwner,
     findResumableTask,
     listActiveParentThreadIds,
     getBridgeGeneration,

@@ -7,6 +7,14 @@ import { preparationCommands } from './project-preparation.ts';
 /** Task progress guides navigation without declaring an active agent invocation. */
 export const EVOLVE_PATCH_THRESHOLD = 5;
 
+/** Actions that cannot run in a fresh thread (need current thread context). */
+export const NEW_THREAD_INELIGIBLE_ACTIONS: ReadonlySet<string> = new Set(['basic-plan']);
+
+/** Pure eligibility check: an action can launch in a new thread when available and not ineligible. */
+export function canLaunchActionInNewThread(action: Pick<Action, 'id' | 'available'>): boolean {
+  return action.available && !NEW_THREAD_INELIGIBLE_ACTIONS.has(action.id);
+}
+
 export const planExecutionStarted = (s: Snapshot) => !!s.target && (
   s.target.tasks.some(t => t.done) || ['implement', 'verify', 'fix', 'done'].includes(s.phase)
 );

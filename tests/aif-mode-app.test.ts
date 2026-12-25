@@ -1164,3 +1164,385 @@ test('NewThreadSetupCard stays hidden when workflowMode handoff is not armed', a
     assert.equal(slot.queryByRole('button', { name: 'Инициализировать и спланировать' }), null);
   } finally { slot.lifecycle.unmount(); }
 });
+
+test('NewAifStarterCard renders only in manual new-thread AIF mode and excludes thread, Off, Handoff draft, and NewThreadSetupCard', async () => {
+  const banner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
+  const mkRpc = (on: boolean, configured: boolean | null) => ({
+    aifMode: () => ({ projectId: 'proj_starter_vis', on, configured }),
+    workflowMode: () => workflowView(on ? 'aif' : 'off', 'proj_starter_vis'),
+    handoffDraft: () => null,
+    cancelHandoffDraft: () => ({ ok: true }),
+  });
+
+  // 1) Visible on new-thread with configured: true and configured: null
+  for (const configured of [true, null] as const) {
+    const slot = renderSlot(banner, {}, {
+      pluginId: 'aif-chat',
+      composer: { scope: { kind: 'new-thread', projectId: 'proj_starter_vis' } },
+      rpc: mkRpc(true, configured),
+    });
+    try {
+      const region = await slot.findByRole('region', { name: 'Старт AI Factory' });
+      within(region).getByText('AI Factory · Старт');
+      within(region).getByRole('button', { name: 'Обычный чат' });
+      within(region).getByRole('button', { name: 'Explore' });
+      within(region).getByRole('button', { name: 'План' });
+      assert.equal(within(region).queryByLabelText('Прожарка (Grilling)'), null);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  }
+
+  // 2) Hidden on existing thread scope
+  const threadSlot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: threadScope('thr_existing') },
+    rpc: { ...mkRpc(true, true), handoffMode: () => handoffModeView('off'), handoffStatus: () => null },
+  });
+  try {
+    await act(async () => {});
+    assert.equal(threadSlot.queryByRole('region', { name: 'Старт AI Factory' }), null);
+  } finally {
+    threadSlot.lifecycle.unmount();
+  }
+
+  // 3) Hidden when mode is Off
+  const offSlot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'new-thread', projectId: 'proj_starter_vis' } },
+    rpc: mkRpc(false, true),
+  });
+  try {
+    await act(async () => {});
+    assert.equal(offSlot.queryByRole('region', { name: 'Старт AI Factory' }), null);
+  } finally {
+    offSlot.lifecycle.unmount();
+  }
+
+  // 4) Hidden when configured === false (NewThreadSetupCard takes precedence)
+  const setupSlot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'new-thread', projectId: 'proj_starter_vis' } },
+    rpc: mkRpc(true, false),
+  });
+  try {
+    await setupSlot.findByRole('region', { name: 'Установка AI Factory' });
+    assert.equal(setupSlot.queryByRole('region', { name: 'Старт AI Factory' }), null);
+  } finally {
+    setupSlot.lifecycle.unmount();
+  }
+
+  // 5) Hidden when Handoff draft is active (NewHandoffCard takes precedence)
+  const draftId = '33333333-3333-4333-8333-333333333333';
+  const handoffSlot = renderSlot(banner, {}, {
+    pluginId: 'aif-chat',
+    composer: {
+      scope: { kind: 'new-thread', projectId: 'proj_starter_vis' },
+      text: '@Handoff задача',
+      mentions: [{ from: 0, to: 8, kind: 'plugin', pluginId: 'aif-chat', provider: 'handoff', id: `draft/${draftId}`, label: 'Handoff' }],
+    },
+    rpc: {
+      ...mkRpc(true, true),
+      handoffDraft: () => ({
+        id: draftId,
+        projectId: 'proj_starter_vis',
+        research: { explore: true, grilling: false, exploreModel: null },
+        offered: true,
+        previous: null,
+        selected: { providerId: 'codex', model: 'm', reasoningLevel: 'high', serviceTier: null },
+      }),
+      handoffSettings: () => handoffSettingsView(),
+    },
+  });
+  try {
+    await handoffSlot.findByRole('region', { name: 'Run Handoff' });
+    assert.equal(handoffSlot.queryByRole('region', { name: 'Старт AI Factory' }), null);
+  } finally {
+    handoffSlot.lifecycle.unmount();
+  }
+});
+
+test('NewAifStarterCard arms starter mode via setAifStarter RPC while keeping composer draft 100% pill-free, cleans legacy starter pills, yields to explicit commands, resets on submit, and disarms on scope/mode/unmount transitions', async () => {
+  const { createElement } = await import('react');
+  const { useComposer } = await import('@get-bb/plugin-sdk/app');
+  const banner = app.composerCustomizations.find(c => c.id === 'aif-mode')!.banners![0];
+  const pillStripper = app.composerCustomizations.find(c => c.id === 'aif-mode-pill')!.banners![0];
+
+  let liveComposer!: ReturnType<typeof useComposer>;
+  function CombinedHarness() {
+    liveComposer = useComposer();
+    return createElement(
+      'div',
+      null,
+      createElement(modeAction.component, {}),
+      createElement(banner.component, {}),
+      createElement(pillStripper.component, {}),
+    );
+  }
+
+  let aifOn = true;
+  let wfMode: 'off' | 'aif' | 'handoff' = 'aif';
+  let currentDraft: any = null;
+  const starterCalls: Array<{ projectId?: string; mode: string; grilling: boolean }> = [];
+  const starterMentions = (draft: { mentions: readonly any[] }) =>
+    draft.mentions.filter(m => m.kind === 'plugin' && m.provider === 'aif-mode' && String(m.id).startsWith('start/'));
+
+  // 1) Draft stays completely free of @Explore / @План pills across Explore -> Grilling -> Plan -> Chat; foreign mentions never shift; explicit command shows override hint; successful submit resets to Chat; legacy starter pills get stripped cleanly.
+  const foreignThread = { kind: 'thread' as const, threadId: 'thr_prev', label: 'prev', from: 9, to: 14 };
+  const slot = renderSlot({ component: CombinedHarness }, {}, {
+    pluginId: 'aif-chat',
+    experimental_rpcContract: rpcContract,
+    composer: {
+      scope: { kind: 'new-thread', projectId: 'proj_starter_1' },
+      selection: { providerId: 'claude-code', model: 'claude-opus-5-5' },
+      text: '@Explore в',
+      mentions: [{ kind: 'plugin', pluginId: 'aif-chat', provider: 'aif-mode', id: 'start/explore:slash', label: 'Explore', from: 0, to: 8 }],
+    },
+    rpc: {
+      aifMode: ({ projectId }: any) => ({ projectId: projectId ?? 'proj_starter_1', on: aifOn, configured: true }),
+      setAifMode: ({ projectId, on }: any) => {
+        aifOn = Boolean(on);
+        wfMode = aifOn ? 'aif' : 'off';
+        return { projectId: projectId ?? 'proj_starter_1', on: aifOn, configured: true };
+      },
+      setAifStarter: (input: any) => {
+        starterCalls.push({ projectId: input.projectId, mode: input.mode, grilling: Boolean(input.grilling) });
+        return { mode: input.mode, grilling: input.mode === 'explore' ? Boolean(input.grilling) : false };
+      },
+      workflowMode: ({ projectId }: any) => workflowView(wfMode, projectId ?? 'proj_starter_1'),
+      setWorkflowMode: ({ projectId, mode }: any) => {
+        wfMode = mode ?? 'off';
+        aifOn = wfMode === 'aif';
+        return workflowView(wfMode, projectId ?? 'proj_starter_1');
+      },
+      handoffDraft: () => currentDraft,
+      prepareHandoffDraft: ({ projectId }: any) => {
+        currentDraft = {
+          id: '44444444-4444-4444-8444-444444444444',
+          projectId: projectId ?? 'proj_starter_1',
+          research: { explore: true, grilling: false, exploreModel: null },
+          offered: true,
+          previous: null,
+          selected: { providerId: 'claude-code', model: 'claude-opus-5-5', reasoningLevel: null, serviceTier: null },
+        };
+        return currentDraft;
+      },
+      cancelHandoffDraft: () => {
+        currentDraft = null;
+        return { ok: true };
+      },
+      handoffSettings: () => handoffSettingsView(),
+    },
+  });
+  try {
+    const region = await slot.findByRole('region', { name: 'Старт AI Factory' });
+    // Leftover legacy @Explore pill from a persisted draft is automatically cleaned up on mount!
+    await waitFor(() => assert.equal(slot.inspection.composer.draft.text, 'в'));
+    assert.equal(starterMentions(slot.inspection.composer.draft).length, 0);
+
+    fireEvent.click(within(region).getByRole('button', { name: 'Explore' }));
+    await waitFor(() =>
+      assert.deepEqual(starterCalls[starterCalls.length - 1], { projectId: 'proj_starter_1', mode: 'explore', grilling: false }),
+    );
+    assert.equal(slot.inspection.composer.draft.text, 'в', 'draft text stays 100% pill-free when Explore is selected');
+    assert.equal(starterMentions(slot.inspection.composer.draft).length, 0);
+
+    // Grilling checkbox & info toggle appear only in Explore
+    const grillingCheckbox = within(region).getByLabelText('Прожарка (Grilling)') as HTMLInputElement;
+    assert.equal(grillingCheckbox.checked, false);
+    const helpBtn = within(region).getByRole('button', { name: 'Что такое Grilling?' });
+    fireEvent.click(helpBtn);
+    within(region).getByText(/короткое интервью по спорным решениям/);
+
+    // Seed text + foreign mention -> NO @Explore pill inserted; foreign mention stays untouched at 9..14
+    await act(async () => {
+      liveComposer.replace({ text: 'ускорить @prev', mentions: [foreignThread] });
+    });
+    assert.equal(slot.inspection.composer.draft.text, 'ускорить @prev');
+    assert.equal(starterMentions(slot.inspection.composer.draft).length, 0);
+    const untouchedForeign = slot.inspection.composer.draft.mentions.find((m: any) => m.kind === 'thread')!;
+    assert.equal(untouchedForeign.from, 9);
+    assert.equal(untouchedForeign.to, 14);
+
+    // Enable Grilling -> sends setAifStarter(explore, grilling: true) without touching draft
+    fireEvent.click(grillingCheckbox);
+    await waitFor(() =>
+      assert.deepEqual(starterCalls[starterCalls.length - 1], { projectId: 'proj_starter_1', mode: 'explore', grilling: true }),
+    );
+    assert.equal(slot.inspection.composer.draft.text, 'ускорить @prev');
+    assert.equal(starterMentions(slot.inspection.composer.draft).length, 0);
+
+    // Switch to Plan -> Grilling checkbox hides and setAifStarter(plan, grilling: false) is sent without touching draft
+    fireEvent.click(within(region).getByRole('button', { name: 'План' }));
+    assert.equal(within(region).queryByLabelText('Прожарка (Grilling)'), null);
+    await waitFor(() =>
+      assert.deepEqual(starterCalls[starterCalls.length - 1], { projectId: 'proj_starter_1', mode: 'plan', grilling: false }),
+    );
+    assert.equal(slot.inspection.composer.draft.text, 'ускорить @prev');
+
+    // Switch back to Chat -> disarms starter via setAifStarter(chat, grilling: false)
+    fireEvent.click(within(region).getByRole('button', { name: 'Обычный чат' }));
+    await waitFor(() =>
+      assert.deepEqual(starterCalls[starterCalls.length - 1], { projectId: 'proj_starter_1', mode: 'chat', grilling: false }),
+    );
+    assert.equal(slot.inspection.composer.draft.text, 'ускорить @prev');
+
+    // Explicit typed /aif-explore shows priority hint while Plan is armed
+    fireEvent.click(within(region).getByRole('button', { name: 'План' }));
+    await waitFor(() =>
+      assert.deepEqual(starterCalls[starterCalls.length - 1], { projectId: 'proj_starter_1', mode: 'plan', grilling: false }),
+    );
+    await slot.behavior.setComposerText('/aif-explore проверить логи');
+    assert.equal(starterMentions(slot.inspection.composer.draft).length, 0);
+    within(region).getByText(/Явная команда в поле ввода имеет приоритет/);
+
+    // Plain text again -> successful submit resets card to Обычный чат without racing a redundant disarm call
+    await slot.behavior.setComposerText('собрать план кэширования');
+    const callsBeforeSubmit = starterCalls.length;
+    await act(async () => {
+      await liveComposer.submit();
+    });
+    await waitFor(() =>
+      assert.equal(within(region).getByRole('button', { name: 'Обычный чат' }).getAttribute('aria-pressed'), 'true'),
+    );
+    assert.equal(starterCalls.length, callsBeforeSubmit, 'server message.dispatch consumes armed starter without client disarm race');
+
+    // Switching mode aif -> handoff -> off -> aif hides starter card, disarms server starter, and resets state to Обычный чат
+    await slot.behavior.setComposerText('новая задача');
+    fireEvent.click(within(region).getByRole('button', { name: 'Explore' }));
+    await waitFor(() =>
+      assert.deepEqual(starterCalls[starterCalls.length - 1], { projectId: 'proj_starter_1', mode: 'explore', grilling: false }),
+    );
+    assert.equal(slot.inspection.composer.draft.text, 'новая задача');
+    const modeBtn = await slot.findByRole('button', { name: 'Режим работы AI Factory' });
+    fireEvent.click(modeBtn); // aif -> handoff
+    await slot.findByRole('region', { name: 'Run Handoff' });
+    assert.equal(slot.queryByRole('region', { name: 'Старт AI Factory' }), null);
+    await waitFor(() =>
+      assert.deepEqual(starterCalls[starterCalls.length - 1], { projectId: 'proj_starter_1', mode: 'chat', grilling: false }),
+    );
+
+    fireEvent.click(modeBtn); // handoff -> off
+    await waitFor(() => assert.equal(modeBtn.getAttribute('data-mode'), 'off'));
+    assert.equal(slot.queryByRole('region', { name: 'Старт AI Factory' }), null);
+
+    fireEvent.click(modeBtn); // off -> aif
+    const reopened = await slot.findByRole('region', { name: 'Старт AI Factory' });
+    assert.equal(within(reopened).getByRole('button', { name: 'Обычный чат' }).getAttribute('aria-pressed'), 'true');
+
+    // Switching project scope disarms previous project and resets starter state to Обычный чат
+    fireEvent.click(within(reopened).getByRole('button', { name: 'Explore' }));
+    await waitFor(() =>
+      assert.deepEqual(starterCalls[starterCalls.length - 1], { projectId: 'proj_starter_1', mode: 'explore', grilling: false }),
+    );
+    await slot.behavior.setComposerScope({ kind: 'new-thread', projectId: 'proj_starter_2' });
+    const nextProjRegion = await slot.findByRole('region', { name: 'Старт AI Factory' });
+    await waitFor(() =>
+      assert.equal(within(nextProjRegion).getByRole('button', { name: 'Обычный чат' }).getAttribute('aria-pressed'), 'true'),
+    );
+    await waitFor(() =>
+      assert.deepEqual(starterCalls[starterCalls.length - 1], { projectId: 'proj_starter_1', mode: 'chat', grilling: false }),
+    );
+  } finally {
+    slot.lifecycle.unmount();
+  }
+
+  // 2) Codex provider ($ prefix in hint), failed send preserving selection, and unmount without submit disarming cleanly
+  const codexCalls: Array<{ projectId?: string; mode: string; grilling: boolean }> = [];
+  const codexSlot = renderSlot({ component: CombinedHarness }, {}, {
+    pluginId: 'aif-chat',
+    experimental_rpcContract: rpcContract,
+    composer: {
+      scope: { kind: 'new-thread', projectId: 'proj_codex_att' },
+      attachmentCount: 1,
+      selection: { providerId: 'codex', model: 'gpt-6.3-astra' },
+      submittingBlockedReason: 'Network offline',
+    },
+    rpc: {
+      aifMode: () => ({ projectId: 'proj_codex_att', on: true, configured: true }),
+      setAifStarter: (input: any) => {
+        codexCalls.push({ projectId: input.projectId, mode: input.mode, grilling: Boolean(input.grilling) });
+        return { mode: input.mode, grilling: input.mode === 'explore' ? Boolean(input.grilling) : false };
+      },
+      workflowMode: () => workflowView('aif', 'proj_codex_att'),
+      handoffDraft: () => null,
+      cancelHandoffDraft: () => ({ ok: true }),
+    },
+  });
+  try {
+    const region = await codexSlot.findByRole('region', { name: 'Старт AI Factory' });
+    fireEvent.click(within(region).getByRole('button', { name: 'Explore' }));
+    await waitFor(() =>
+      assert.deepEqual(codexCalls[codexCalls.length - 1], { projectId: 'proj_codex_att', mode: 'explore', grilling: false }),
+    );
+    assert.equal(codexSlot.inspection.composer.draft.text, '');
+    within(region).getByText(/\$aif-explore с разведчиками/);
+
+    fireEvent.click(within(region).getByLabelText('Прожарка (Grilling)'));
+    await waitFor(() =>
+      assert.deepEqual(codexCalls[codexCalls.length - 1], { projectId: 'proj_codex_att', mode: 'explore', grilling: true }),
+    );
+
+    // Failed submit must preserve Explore + Grilling selection without disarming
+    await assert.rejects(async () => {
+      await act(async () => {
+        await liveComposer.submit();
+      });
+    }, /Network offline/);
+    assert.equal(within(region).getByRole('button', { name: 'Explore' }).getAttribute('aria-pressed'), 'true');
+    assert.equal((within(region).getByLabelText('Прожарка (Grilling)') as HTMLInputElement).checked, true);
+  } finally {
+    codexSlot.lifecycle.unmount();
+  }
+  await waitFor(() =>
+    assert.deepEqual(codexCalls[codexCalls.length - 1], { projectId: 'proj_codex_att', mode: 'chat', grilling: false }),
+  );
+});
+
+test('new-thread Handoff toggle survives composer re-renders while prepareHandoffDraft is in flight', async () => {
+  const draftId = '22222222-2222-4222-8222-222222222222';
+  const projectId = 'proj_rerender_inflight';
+  const selection = { providerId: 'acp-antigravity', model: 'gemini-4-neon', reasoningLevel: 'high', environment: { type: 'reuse' as const, environmentId: 'env_rerender' } };
+  const selected = { providerId: 'acp-antigravity', model: 'gemini-4-neon', reasoningLevel: 'high', serviceTier: null };
+  let wfMode: 'off' | 'aif' | 'handoff' = 'aif';
+  let resolveDraft!: (v: unknown) => void;
+  let draftInFlight = false;
+
+  const slot = renderSlot(modeAction, {}, {
+    pluginId: 'aif-chat',
+    composer: { scope: { kind: 'new-thread', projectId }, selection },
+    rpc: {
+      aifMode: () => modeView(wfMode === 'aif'),
+      workflowMode: () => workflowView(wfMode, projectId),
+      handoffDraft: () => null,
+      prepareHandoffDraft: () => {
+        draftInFlight = true;
+        return new Promise(resolve => { resolveDraft = resolve; });
+      },
+      setWorkflowMode: (input: any) => { wfMode = input.mode ?? 'off'; return workflowView(wfMode, projectId); },
+    },
+  });
+  try {
+    const button = await slot.findByRole('button', { name: 'Режим работы AI Factory' }) as HTMLButtonElement;
+    await waitFor(() => assert.equal(button.getAttribute('data-mode'), 'aif'));
+    fireEvent.click(button);
+    await waitFor(() => assert.equal(draftInFlight, true));
+
+    // Simulate BB returning a fresh composer object while prepareHandoffDraft is still in flight
+    // (e.g. from setInputLock(true) or draft/selection state update).
+    await slot.behavior.setComposerText('draft');
+
+    await act(async () => {
+      resolveDraft({
+        id: draftId,
+        projectId,
+        research: { explore: true, grilling: true, exploreModel: null },
+        offered: false,
+        previous: selected,
+        selected,
+      });
+    });
+
+    await waitFor(() => assert.equal(button.getAttribute('data-mode'), 'handoff'));
+  } finally { slot.lifecycle.unmount(); }
+});

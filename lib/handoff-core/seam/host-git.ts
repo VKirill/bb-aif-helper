@@ -6,7 +6,7 @@ import type {
   RestorePersistedBranchInput,
 } from "../shared/gitIsolation.js";
 import { callHost } from "./host-client.js";
-import type { HwaGitStatus } from "./host-contract.js";
+import type { HwaGitStatus, HwaVerifyCommitPushedResult } from "./host-contract.js";
 import { resolveGitOverride, toHostGitOverride } from "./settings-overlay.js";
 
 export {
@@ -20,7 +20,7 @@ export {
   type EnsureTaskWorktreeResult,
   type RestorePersistedBranchInput,
 } from "../shared/gitIsolation.js";
-export type { DirtyFileEntry, HwaGitStatus } from "./host-contract.js";
+export type { DirtyFileEntry, HwaGitStatus, HwaVerifyCommitPushedResult } from "./host-contract.js";
 
 export function isGitRepo(projectRoot: string): Promise<boolean> {
   return callHost("hwaIsGitRepo", projectRoot, { projectRoot });
@@ -167,5 +167,17 @@ export function getChangedFilesBetween(
     projectRoot,
     baseSha,
     headSha,
+  });
+}
+
+export function verifyCommitPushed(
+  projectRoot: string,
+  expectedSha: string,
+  branchName?: string | null,
+): Promise<HwaVerifyCommitPushedResult> {
+  return callHost("hwaVerifyCommitPushed", projectRoot, {
+    projectRoot,
+    expectedSha,
+    ...(branchName ? { branchName } : {}),
   });
 }

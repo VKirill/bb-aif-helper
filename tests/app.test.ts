@@ -2285,7 +2285,7 @@ test('UnifiedDefaultsSection renders workflow mode, parallel badge, Handoff cycl
     slot.getByText(/AI Factory \(config\.yaml\)/);
     slot.getByText(/Язык: UI ru · артефакты ru · термины: оригинал/);
     slot.getByText(/Проверка: строгая/);
-    slot.getByText(/Без авто-push: да/);
+    slot.getByText(/Отправка в GitHub: выкл/);
     assert.equal((slot.getByRole('button', { name: 'Взять из этого проекта' }) as HTMLButtonElement).disabled, true);
     assert.equal((slot.getByRole('button', { name: 'Применить к этому проекту' }) as HTMLButtonElement).disabled, true);
     assert.equal((slot.getByRole('button', { name: 'Очистить' }) as HTMLButtonElement).disabled, false);

@@ -1,10 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
@@ -35,16 +38,52 @@ import {
 import { getProjectConfig } from "../shared/projectConfig.js";
 import { getCanonicalPlanPath } from "../shared/planFile.js";
 import { writeHandoffLog } from "./log-sink.js";
+import { createCommitReceiptStripper } from "../../../src/plans/markdown-fences.js";
 import type {
   DirtyFileEntry,
   HwaError,
   HwaHostContract,
   HwaMethodName,
   HwaResult,
+  HwaVerifyCommitPushedResult,
 } from "./host-contract.js";
 
 const GIT_STATUS_TIMEOUT_MS = 30_000;
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_PLAN_RAW_FILE_BYTES = 64 * 1024 * 1024;
+
+function readMarkdownPlanWithoutReceiptsSync(realTarget: string, rawSize: number): string {
+  if (rawSize > MAX_PLAN_RAW_FILE_BYTES) {
+    throw new Error(`File exceeds 2 MiB limit (${rawSize} bytes).`);
+  }
+  const fd = openSync(realTarget, "r");
+  const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+  const decoder = new TextDecoder("utf-8");
+  const stripper = createCommitReceiptStripper(MAX_TEXT_FILE_BYTES);
+  try {
+    let bytesRead = 0;
+    while ((bytesRead = readSync(fd, chunkBuf, 0, chunkBuf.length, null)) > 0) {
+      const slice = bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead);
+      if (!stripper.push(decoder.decode(slice, { stream: true }))) {
+        throw new Error(`File exceeds 2 MiB limit (${rawSize} bytes).`);
+      }
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const tail = decoder.decode();
+  if (tail && !stripper.push(tail)) {
+    throw new Error(`File exceeds 2 MiB limit (${rawSize} bytes).`);
+  }
+  const res = stripper.finish();
+  if (res.unterminatedReceipt) {
+    throw new Error("Malformed plan: unterminated aif:commit-receipt block.");
+  }
+  if (res.exceeded) {
+    throw new Error(`File exceeds 2 MiB limit (${rawSize} bytes).`);
+  }
+  return res.text;
+}
 
 /**
  * Disable interactive Git credential/terminal prompts for the duration of a synchronous host call.
@@ -150,6 +189,185 @@ function safeGetCurrentBranch(projectRoot: string): string | null {
   } catch {
     return null;
   }
+}
+
+function readGitConfigValue(projectRoot: string, key: string): string | null {
+  try {
+    const out = execFileSync("git", ["config", "--get", key], {
+      cwd: projectRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: GIT_STATUS_TIMEOUT_MS,
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+function verifyCommitPushedOnHost(
+  projectRoot: string,
+  expectedSha: string,
+  branchName?: string | null,
+): HwaVerifyCommitPushedResult {
+  assertAbsoluteProjectRoot(projectRoot);
+  if (!/^[0-9a-f]{7,64}$/i.test(expectedSha)) {
+    return {
+      pushed: false,
+      remote: null,
+      remoteBranch: null,
+      remoteSha: null,
+      reason: "Invalid commit SHA for push verification.",
+    };
+  }
+  if (!isGitRepo(projectRoot)) {
+    return {
+      pushed: false,
+      remote: null,
+      remoteBranch: null,
+      remoteSha: null,
+      reason: "Target directory is not a git repository.",
+    };
+  }
+  const localBranch = (branchName?.trim() || safeGetCurrentBranch(projectRoot) || "").trim();
+  if (!localBranch) {
+    return {
+      pushed: false,
+      remote: null,
+      remoteBranch: null,
+      remoteSha: null,
+      reason: "Detached HEAD: cannot determine target remote branch for push verification.",
+    };
+  }
+
+  const pushRemote =
+    readGitConfigValue(projectRoot, `branch.${localBranch}.pushRemote`) ||
+    readGitConfigValue(projectRoot, "remote.pushDefault");
+  const branchRemote = readGitConfigValue(projectRoot, `branch.${localBranch}.remote`);
+  const branchMerge = readGitConfigValue(projectRoot, `branch.${localBranch}.merge`);
+
+  let remote = pushRemote || branchRemote;
+  if (!remote) {
+    try {
+      const remotes = execFileSync("git", ["remote"], {
+        cwd: projectRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: GIT_STATUS_TIMEOUT_MS,
+      })
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (remotes.includes("origin")) {
+        remote = "origin";
+      }
+    } catch {
+      remote = null;
+    }
+  }
+  if (!remote) {
+    return {
+      pushed: false,
+      remote: null,
+      remoteBranch: null,
+      remoteSha: null,
+      reason: `No configured git push remote for branch "${localBranch}".`,
+    };
+  }
+
+  const sameNameRef = `refs/heads/${localBranch}`;
+  const candidateRefs: string[] = [sameNameRef];
+  if (!pushRemote && branchRemote && branchMerge) {
+    const upstreamRef = branchMerge.startsWith("refs/heads/")
+      ? branchMerge
+      : `refs/heads/${branchMerge.replace(/^refs\/remotes\/[^/]+\//, "")}`;
+    if (upstreamRef && upstreamRef !== sameNameRef) {
+      candidateRefs.push(upstreamRef);
+    }
+  }
+
+  let lsRemoteOut = "";
+  try {
+    lsRemoteOut = execFileSync("git", ["ls-remote", "--heads", "--", remote, ...candidateRefs], {
+      cwd: projectRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: GIT_STATUS_TIMEOUT_MS,
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      pushed: false,
+      remote,
+      remoteBranch: sameNameRef,
+      remoteSha: null,
+      reason: `Failed to query remote "${remote}" for "${sameNameRef}": ${detail.slice(0, 200)}`,
+    };
+  }
+
+  const remoteShasByRef = new Map<string, string>();
+  for (const line of lsRemoteOut.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const [sha, ref] = trimmed.split(/\s+/);
+    if (sha && ref && candidateRefs.includes(ref) && !remoteShasByRef.has(ref)) {
+      remoteShasByRef.set(ref, sha);
+    }
+  }
+
+  for (const candidateRef of candidateRefs) {
+    const remoteSha = remoteShasByRef.get(candidateRef);
+    if (!remoteSha) continue;
+    if (remoteSha === expectedSha) {
+      return {
+        pushed: true,
+        remote,
+        remoteBranch: candidateRef,
+        remoteSha,
+        reason: null,
+      };
+    }
+    if (!/^[0-9a-f]{40,64}$/i.test(remoteSha)) continue;
+    try {
+      execFileSync("git", ["merge-base", "--is-ancestor", expectedSha, remoteSha], {
+        cwd: projectRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: GIT_STATUS_TIMEOUT_MS,
+      });
+      return {
+        pushed: true,
+        remote,
+        remoteBranch: candidateRef,
+        remoteSha,
+        reason: null,
+      };
+    } catch {
+      // Check any remaining candidate refs before failing.
+    }
+  }
+
+  const primarySha = remoteShasByRef.get(sameNameRef) ?? null;
+  if (primarySha) {
+    return {
+      pushed: false,
+      remote,
+      remoteBranch: sameNameRef,
+      remoteSha: primarySha,
+      reason: `Remote "${remote}" ${sameNameRef} is at ${primarySha.slice(0, 12)}, expected ${expectedSha.slice(0, 12)}.`,
+    };
+  }
+  const checkedRef = candidateRefs[1] ?? sameNameRef;
+  const fallbackSha = remoteShasByRef.get(checkedRef) ?? null;
+  return {
+    pushed: false,
+    remote,
+    remoteBranch: sameNameRef,
+    remoteSha: fallbackSha,
+    reason: fallbackSha
+      ? `Remote branch "${sameNameRef}" was not found on remote "${remote}" (upstream "${checkedRef}" is at ${fallbackSha.slice(0, 12)}, expected ${expectedSha.slice(0, 12)}).`
+      : `Remote branch "${sameNameRef}" was not found on remote "${remote}".`,
+  };
 }
 
 function isStrictlyInsideRoot(realRoot: string, realTarget: string): boolean {
@@ -505,6 +723,9 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
       const st = statSync(realTarget);
       if (!st.isFile()) return null;
       if (st.size > MAX_TEXT_FILE_BYTES) {
+        if (realTarget.toLowerCase().endsWith(".md")) {
+          return readMarkdownPlanWithoutReceiptsSync(realTarget, st.size);
+        }
         throw new Error(`File exceeds 2 MiB limit (${st.size} bytes).`);
       }
       return readFileSync(realTarget, "utf8");
@@ -547,4 +768,9 @@ export const hwaHandlers: ExperimentalHostRpcHandlers<HwaHostContract> = {
       );
       return stdout.split("\0").filter(Boolean);
     }),
+
+  hwaVerifyCommitPushed: (input) =>
+    runGuarded("hwaVerifyCommitPushed", () =>
+      verifyCommitPushedOnHost(input.projectRoot, input.expectedSha, input.branchName),
+    ),
 };

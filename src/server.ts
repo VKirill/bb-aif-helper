@@ -8,15 +8,17 @@ import { CHECKER_ROLES, DELEGATION_ROLES, checkerToggleSchema, delegationDefault
 import { normalizeWorkspaceDir, sameWorkspaceDir } from './workspace/workspace-path.ts';
 import { childModel, type ChildModel } from './handoff/child-model.ts';
 import type { CheckerRole, CheckerToggle, DelegationChoice, DelegationDefaults, DelegationRole, DelegationState } from './handoff/delegation.ts';
-import { PLUGIN_SKILLS, cleanRpcObject, gateResultSchema, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, type CardRequest, type ChipScoringState, type HandoffRunView, type Snapshot, type Phase, type Suggestions } from './model.ts';
-import { actionPrompt, workflowActions, commitNavigationDeferred } from './workflow/workflow.ts';
+import { PLUGIN_SKILLS, cleanRpcObject, gateResultSchema, requestSchema, phaseSchema, snapshotSchema, chipScoringStateSchema, type CardRequest, type ChipScoringState, type HandoffCheckoutBlocker, type HandoffCheckoutBlockerParentState, type HandoffCheckoutReleaseResult, type HandoffRunView, type Snapshot, type Phase, type Suggestions } from './model.ts';
+import { actionPrompt, canLaunchActionInNewThread, workflowActions, commitNavigationDeferred } from './workflow/workflow.ts';
 import { applyRan, applySkipped, RUN_CONFIRMED_STEPS } from './workflow/readiness.ts';
-import { analyzeReply, contextCandidates, nextStepItems, withTopic, rulesSyncCommand } from './chat/suggestions.ts';
+import { analyzeReply, canLaunchSuggestionInNewThread, chipDraft, contextCandidates, nextStepItems, STANDALONE_CHIP_COMMANDS, withTopic, rulesSyncCommand } from './chat/suggestions.ts';
 import { blockedByGate } from './checks/gate.ts';
 import { attachChatChecks, hasBlockingGateForTarget, readChatChecks, resolveObservedReplyGateCheck, scopeRowsToActiveCheckout, type ChatCheck, type HistoryRow } from './checks/check-history.ts';
 import { lockUnchangedChecks, unchangedCheck, unchangedReason } from './checks/check-actions.ts';
 import { SnapshotCache } from './project/snapshot-cache.ts';
 import { AIF_MENTION, WORKFLOW_MODES, aifMentionItems, aifModeInstructions, folderScopeKey, normalizeScopePath, projectScopeKey, resolveCanonicalScope, resolveEffectiveWorkflowMode, scopeLookupKeys, shouldContribute, type ResolvedScope, type ScopeLocation, type WorkflowMode } from './workflow/aif-mode.ts';
+import { aifStarterCommandPrefix, aifStarterInstructions, isAifModePillId, parseAifStarterPillId, type AifStarterMode, type ParsedAifStarterPill } from './workflow/aif-starter.ts';
+import grillingText from '../lib/grilling-text.json' with { type: 'json' };
 import { versionSampleFresh } from './project/versions.ts';
 import { DECISIONS_URL, chipContext, decisionsRequest, decisionsResponseSchema, probabilitiesFor, scoringErrorMessage, scoringKey } from './chat/chip-scoring.ts';
 import { CHIP_SCORING_TAG, projectTag, threadTag } from './project/live-updates.ts';
@@ -50,6 +52,7 @@ import {
   buildHandoffBlockInfo,
   buildHandoffLinkedRunView,
   buildHandoffRunView,
+  advancePlanSeriesQueueIndex,
   buildImportedSummaryMessage,
   buildSafeRecoveryFixPrompt,
   buildSidebarThreadStatuses,
@@ -58,19 +61,24 @@ import {
   claimManualReviewAutoRework,
   clearActivePlanWorker,
   clearManualReviewAutoReworkSchedule,
+  clearOrphanedCommitStatusForTask,
   clearPausedTaskRoleOverridesForProject,
   clearPendingDelegationSyncRoleCas,
   clearPendingDelegationSyncRoles,
   DELEGATION_TO_HANDOFF_ROLE,
+  deletePlanSeriesQueue,
   ensureHandoffServerTables,
   formatLinkedHandoffAgentContext,
   getHandoffThreadLink,
   getLatestLinkedHandoffRowForOrigin,
   getOriginThreadIdForHandoff,
   getOriginThreadIdForTask,
+  getPlanSeriesQueue,
   hasActiveHandoffRunOnCheckout,
   isTaskEligibleForManualReviewAutoRework,
+  listActiveHandoffRunsOnCheckout,
   listActiveHandoffPlansOnCheckout,
+  listAllActiveHandoffRuns,
   listActivePlanWorkersOnCheckout,
   listDueManualReviewAutoReworks,
   listManualReviewWaitingTasks,
@@ -85,16 +93,21 @@ import {
   recordActivePlanWorker,
   recordHandoffThreadLink,
   resolveEffectiveBaseBranch,
+  rollbackAndStopPlanSeriesQueue,
   runNativeFastFix,
+  savePlanSeriesQueue,
+  stopPlanSeriesQueue,
   syncManualReviewAutoReworkTimer,
   upsertPendingDelegationSync,
   writeStoredProfile,
+  type ActiveCheckoutHandoffRun,
   type PendingDelegationPayload,
+  type StoredPlanSeriesItem,
   type SubWorkerThreadInfo,
   type RecoveryFixRow,
 } from './handoff/handoff-server-bridge.ts';
 import { ensureAutoQueueTaskCommit } from '../lib/handoff-core/agent/autoQueueCommit.ts';
-import { setActiveStageAbortController } from '../lib/handoff-core/agent/stageAbort.ts';
+import { getActiveStageAbortController, setActiveStageAbortController } from '../lib/handoff-core/agent/stageAbort.ts';
 import {
   clearTaskActiveRuntimeSelection,
   clearTaskRuntimeLimitSnapshot,
@@ -105,6 +118,7 @@ import {
   updateTaskStatus as updateHandoffTaskStatus,
 } from '../lib/handoff-core/data/index.ts';
 import { applyTaskAction } from '../lib/handoff-core/data/taskTransitions.ts';
+import { formatCheckoutBusyError } from './handoff/handoff-recovery-view.ts';
 import { clearProjectConfigCache } from '../lib/handoff-core/seam/host-config.ts';
 import { getProjectBinding } from '../lib/handoff-core/seam/bindings.ts';
 import { listCallsForTask } from '../lib/handoff-core/seam/call-journal.ts';
@@ -1232,6 +1246,33 @@ export default async function plugin(bb: BbPluginApi) {
   const pendingPlanLaunches = new Map<string, Omit<LaunchFromPlanInput, 'threadId'>>();
   const threadPendingPlanLaunch = new Set<string>();
   const grillingLastEventSeq = new Map<string, number>();
+  type ArmedNewThreadStarter = {
+    projectId: string;
+    scopeKey: string;
+    mode: Exclude<AifStarterMode, 'chat'>;
+    grilling: boolean;
+    updatedAt: number;
+  };
+  const ARMED_STARTER_TTL_MS = 12 * 60 * 60 * 1000;
+  const armedNewThreadStarters = new Map<string, ArmedNewThreadStarter>();
+  const threadStarterInstructions = new Map<string, ParsedAifStarterPill>();
+  const clearArmedStartersForProject = (projectId: string) => {
+    for (const [k, entry] of [...armedNewThreadStarters.entries()]) {
+      if (entry.projectId === projectId) armedNewThreadStarters.delete(k);
+    }
+  };
+  const hasFreshArmedStarterForProject = (projectId: string): boolean => {
+    const now = Date.now();
+    let found = false;
+    for (const [k, entry] of [...armedNewThreadStarters.entries()]) {
+      if (now - entry.updatedAt > ARMED_STARTER_TTL_MS) {
+        armedNewThreadStarters.delete(k);
+        continue;
+      }
+      if (entry.projectId === projectId) found = true;
+    }
+    return found;
+  };
   bb.events.on('experimental_thread.events', async ({ thread, sequence }) => {
     setBounded(threadSectionIds, thread.id, thread.sectionId ?? null);
     rememberWorktreeFromThread(thread);
@@ -1256,13 +1297,19 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const markers = ctx.input.blocks.flatMap(p => p.type === 'text' ? p.mentions.map(m => m.resource) : [])
       .filter(r => r.kind === 'plugin' && r.pluginId === 'aif-chat');
-    if (markers.some(r => r.kind === 'plugin' && r.itemId === `${AIF_MENTION.provider}:${AIF_MENTION.id}`)) {
+    const aifModeMarker = markers.find(r => {
+      if (r.kind !== 'plugin' || !r.itemId.startsWith(`${AIF_MENTION.provider}:`)) return false;
+      const rawId = r.itemId.slice(AIF_MENTION.provider.length + 1);
+      return isAifModePillId(rawId);
+    });
+    if (aifModeMarker && aifModeMarker.kind === 'plugin') {
       addBounded(threadHasAifContext, ctx.thread.id);
       addBounded(threadPanelSkills, ctx.thread.id);
       addBounded(threadExplicitAifMention, ctx.thread.id);
       if (threadNeedsActivation.delete(ctx.thread.id)) {
         bb.rpc.experimental_invalidate([threadTag(ctx.thread.id)]);
       }
+      bb.log.debug(`aif-chat: message.dispatch matched aif-mode marker threadId=${ctx.thread.id} itemId=${aifModeMarker.itemId}`);
     }
     const handoffMarker = markers.find(
       r => r.kind === 'plugin' && r.itemId.startsWith('handoff:') && !r.itemId.startsWith('handoff:factory/'),
@@ -1342,65 +1389,157 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       bb.rpc.experimental_invalidate([threadTag(ctx.thread.id)]);
-    } else if (ctx.thread.parentThreadId === null && ctx.environment?.path && ctx.environment?.hostId) {
-      const visibleText = ctx.input.blocks
+    } else {
+      if (ctx.thread.status !== 'pending') {
+        threadStarterInstructions.delete(ctx.thread.id);
+      }
+      const blockVisibleText = ctx.input.blocks
         .filter((p): p is Extract<typeof p, { type: 'text' }> => p.type === 'text' && (p as { visibility?: string }).visibility !== 'agent-only')
         .map(p => p.text.trim())
         .filter(Boolean)
         .join('\n')
         .trim();
+      const visibleText = blockVisibleText || (ctx.input.text ?? '').trim();
       const cmdMention = ctx.input.blocks
         .flatMap(p => (p.type === 'text' ? p.mentions.map(m => m.resource) : []))
-        .find(r => r.kind === 'command' && /^aif(?:-[a-z0-9]+)*$/.test(r.name));
+        .find(r => r.kind === 'command' && /^aif(?:-[a-z0-9]+)*$/i.test(r.name));
       const cmdId =
-        /^[/$](aif(?:-[a-z0-9]+)*)(?=$|[\s\r\n])/.exec(visibleText)?.[1] ??
-        (cmdMention?.kind === 'command' ? cmdMention.name : '');
-      const isListOnly = /(?:^|\s)--list(?=$|\s)/.test(visibleText);
-      if (!isListOnly && (PLAN_LOCKED_CHIP_COMMANDS.has(cmdId) || cmdId === 'aif-fix')) {
-        const rawAtTarget = /(?:^|\s)"?@([^"\s]+)"?/.exec(visibleText)?.[1] ?? '';
-        const explicitTarget =
-          rawAtTarget && (rawAtTarget.includes('/') || rawAtTarget.toLowerCase().endsWith('.md'))
-            ? rawAtTarget
-            : '';
-        const savedSel = await bb.storage.kv.get<Selection>(`selection:${ctx.thread.id}`).catch(() => undefined);
-        let selectedPlanPath =
-          explicitTarget ||
-          (savedSel && savedSel.environmentId === ctx.environment.id && !savedSel.newTask ? savedSel.target : '');
-        let selectedKind: string | null = null;
-        if (!selectedPlanPath && !savedSel?.newTask) {
-          for (const [watchKey, listeners] of watchers.entries()) {
-            if (!listeners.has(ctx.thread.id)) continue;
-            const cachedRow = cacheRead.get(watchKey) as { value: string } | undefined;
-            if (!cachedRow) continue;
-            try {
-              const parsed = JSON.parse(cachedRow.value) as { target?: { path?: string; kind?: string } | null };
-              if (parsed?.target?.path) {
-                selectedPlanPath = parsed.target.path;
-                selectedKind = parsed.target.kind ?? null;
-                break;
-              }
-            } catch {}
-          }
+        (/^[/$](aif(?:-[a-z0-9]+)*)(?=$|[\s\r\n])/i.exec(visibleText)?.[1] ?? '').toLowerCase() ||
+        (cmdMention?.kind === 'command' ? cmdMention.name.toLowerCase() : '');
+      const hasExplicitAifCommand = Boolean(cmdId) || /^[/$]aif[\w-]*(\s|$)/i.test(visibleText);
+
+      const existingStarter = threadStarterInstructions.get(ctx.thread.id);
+      if (existingStarter && ctx.thread.status === 'pending') {
+        const nextPrefix = aifStarterCommandPrefix(ctx.requestedExecution.providerId || ctx.thread.providerId);
+        if (existingStarter.prefix !== nextPrefix) {
+          setBounded(threadStarterInstructions, ctx.thread.id, { ...existingStarter, prefix: nextPrefix });
         }
-        const shouldLockFix =
-          cmdId !== 'aif-fix' ||
-          selectedKind === 'fix' ||
-          /(?:^|\/)fix_plan\.md$/i.test(selectedPlanPath);
-        if (selectedPlanPath && shouldLockFix) {
-          await recordPlanLockForThread(
-            ctx.thread.id,
-            ctx.thread.id,
-            {
-              id: ctx.environment.id,
-              projectId: ctx.project.id,
-              hostId: ctx.environment.hostId,
-              path: ctx.environment.path,
-              status: 'ready',
-              lifecycle: { phase: 'active' },
-            } as Awaited<ReturnType<typeof context>>['environment'],
-            selectedPlanPath,
-            (ctx.thread.title ?? '').trim() || cmdId,
-          ).catch(() => undefined);
+      } else if (
+        !aifModeMarker &&
+        ctx.thread.status === 'pending' &&
+        ctx.thread.parentThreadId === null &&
+        ctx.parentThreadId === null &&
+        ctx.thread.sourceThreadId === null &&
+        ctx.initiator === 'user' &&
+        ctx.senderThreadId === null &&
+        ctx.attempt === 'start-turn' &&
+        ctx.originPluginId === null &&
+        ctx.thread.originPluginId === null &&
+        (ctx.origin === 'app' || ctx.origin === null) &&
+        hasFreshArmedStarterForProject(ctx.project.id)
+      ) {
+        const dispatchScopeInput: WorkflowScopeInput = { projectId: ctx.project.id };
+        if (ctx.environment) {
+          dispatchScopeInput.environmentId = ctx.environment.id;
+          dispatchScopeInput.hostId = ctx.environment.hostId;
+          if (ctx.environment.path) dispatchScopeInput.path = ctx.environment.path;
+        } else if (ctx.environmentIntent?.kind === 'environment') {
+          dispatchScopeInput.environmentId = ctx.environmentIntent.environmentId;
+        } else if (ctx.environmentIntent?.kind === 'provider') {
+          const intentHostId =
+            ctx.environmentIntent.machine.type === 'existing'
+              ? ctx.environmentIntent.machine.hostId
+              : (ctx.host?.id ?? undefined);
+          if (intentHostId) dispatchScopeInput.hostId = intentHostId;
+          const inputs =
+            ctx.environmentIntent.inputs &&
+            typeof ctx.environmentIntent.inputs === 'object' &&
+            !Array.isArray(ctx.environmentIntent.inputs)
+              ? (ctx.environmentIntent.inputs as Record<string, unknown>)
+              : null;
+          if (
+            ctx.environmentIntent.environmentProviderId === 'project-checkout' &&
+            typeof inputs?.path === 'string' &&
+            inputs.path
+          ) {
+            dispatchScopeInput.path = inputs.path;
+          }
+          const intentWorktree = isWorktreeEnvironment({
+            environmentProviderId: ctx.environmentIntent.environmentProviderId,
+          });
+          const folderId =
+            ctx.environmentIntent.environmentProviderId === 'section' &&
+            typeof inputs?.folderId === 'string' &&
+            inputs.folderId
+              ? inputs.folderId
+              : (!intentWorktree && ctx.thread.sectionId ? ctx.thread.sectionId : undefined);
+          if (folderId) dispatchScopeInput.folderId = folderId;
+        } else {
+          if (ctx.host?.id) dispatchScopeInput.hostId = ctx.host.id;
+          if (ctx.thread.sectionId) dispatchScopeInput.folderId = ctx.thread.sectionId;
+        }
+        try {
+          const { scope: dispatchScope } = await resolveWorkflowScope(dispatchScopeInput);
+          const armed = armedNewThreadStarters.get(dispatchScope.scopeKey);
+          if (armed) {
+            armedNewThreadStarters.delete(dispatchScope.scopeKey);
+            if (!hasExplicitAifCommand && readEffectiveMode(dispatchScope).mode === 'aif') {
+              const prefix = aifStarterCommandPrefix(ctx.requestedExecution.providerId || ctx.thread.providerId);
+              setBounded(threadStarterInstructions, ctx.thread.id, {
+                mode: armed.mode,
+                grilling: armed.grilling,
+                prefix,
+              });
+              bb.log.info(
+                `aif-chat: message.dispatch consumed armed starter threadId=${ctx.thread.id} scope=${dispatchScope.scopeKey} mode=${armed.mode} grilling=${armed.grilling} prefix=${prefix}`,
+              );
+            }
+          }
+        } catch (err) {
+          bb.log.warn(
+            `aif-chat: armed starter resolve failed threadId=${ctx.thread.id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      if (ctx.thread.parentThreadId === null && ctx.environment?.path && ctx.environment?.hostId) {
+        const isListOnly = /(?:^|\s)--list(?=$|\s)/.test(visibleText);
+        if (!isListOnly && (PLAN_LOCKED_CHIP_COMMANDS.has(cmdId) || cmdId === 'aif-fix')) {
+          const rawAtTarget = /(?:^|\s)"?@([^"\s]+)"?/.exec(visibleText)?.[1] ?? '';
+          const explicitTarget =
+            rawAtTarget && (rawAtTarget.includes('/') || rawAtTarget.toLowerCase().endsWith('.md'))
+              ? rawAtTarget
+              : '';
+          const savedSel = await bb.storage.kv.get<Selection>(`selection:${ctx.thread.id}`).catch(() => undefined);
+          let selectedPlanPath =
+            explicitTarget ||
+            (savedSel && savedSel.environmentId === ctx.environment.id && !savedSel.newTask ? savedSel.target : '');
+          let selectedKind: string | null = null;
+          if (!selectedPlanPath && !savedSel?.newTask) {
+            for (const [watchKey, listeners] of watchers.entries()) {
+              if (!listeners.has(ctx.thread.id)) continue;
+              const cachedRow = cacheRead.get(watchKey) as { value: string } | undefined;
+              if (!cachedRow) continue;
+              try {
+                const parsed = JSON.parse(cachedRow.value) as { target?: { path?: string; kind?: string } | null };
+                if (parsed?.target?.path) {
+                  selectedPlanPath = parsed.target.path;
+                  selectedKind = parsed.target.kind ?? null;
+                  break;
+                }
+              } catch {}
+            }
+          }
+          const shouldLockFix =
+            cmdId !== 'aif-fix' ||
+            selectedKind === 'fix' ||
+            /(?:^|\/)fix_plan\.md$/i.test(selectedPlanPath);
+          if (selectedPlanPath && shouldLockFix) {
+            await recordPlanLockForThread(
+              ctx.thread.id,
+              ctx.thread.id,
+              {
+                id: ctx.environment.id,
+                projectId: ctx.project.id,
+                hostId: ctx.environment.hostId,
+                path: ctx.environment.path,
+                status: 'ready',
+                lifecycle: { phase: 'active' },
+              } as Awaited<ReturnType<typeof context>>['environment'],
+              selectedPlanPath,
+              (ctx.thread.title ?? '').trim() || cmdId,
+            ).catch(() => undefined);
+          }
         }
       }
     }
@@ -1732,16 +1871,20 @@ export default async function plugin(bb: BbPluginApi) {
       index >= uniqueSorted.length ? fn() : serial(uniqueSorted[index]!, () => run(index + 1));
     return run(0);
   }
-  async function context(threadId: string) {
+  async function contextReadOnly(threadId: string) {
     const thread = await bb.sdk.threads.get({ threadId });
     const threadEnvId = resolveThreadEnvId(thread, 'context');
     if (!threadEnvId) throw new Error('У чата нет рабочей среды.');
     const environment = await bb.sdk.environments.get({ environmentId: threadEnvId });
     if (environment.status !== 'ready' || environment.lifecycle.phase !== 'active' || !environment.path) throw new Error('Рабочая среда недоступна.');
     if (environment.projectId !== thread.projectId) throw new Error('Среда не соответствует проекту чата.');
-    noteEnvironment(threadId, environment.id);
-    await persistSeenThreadEnvironment(threadId, environment.id);
     return { thread, environment };
+  }
+  async function context(threadId: string) {
+    const resolved = await contextReadOnly(threadId);
+    noteEnvironment(threadId, resolved.environment.id);
+    await persistSeenThreadEnvironment(threadId, resolved.environment.id);
+    return resolved;
   }
   type ResolvedTarget = {
     threadId?: string;
@@ -2131,6 +2274,253 @@ export default async function plugin(bb: BbPluginApi) {
       bb.rpc.experimental_invalidate([threadTag(threadId)]);
       return { ...result, seq: plan.seq, hash: plan.hash, environmentId: environment.id };
     });
+  }
+  async function buildOriginThreadBrief(originThreadId: string, headerLabel = 'Origin BB thread'): Promise<string> {
+    const lines: string[] = [`${headerLabel}: @thread:${originThreadId}`];
+    try {
+      const events = await bb.sdk.threads.events.list({ threadId: originThreadId, order: 'desc', limit: '40' });
+      const snippets: string[] = [];
+      let userCount = 0;
+      let assistantCount = 0;
+      const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+      for (const ev of events) {
+        if ((ev as { type?: unknown }).type === 'environment-directory-updated') continue;
+        const data = (ev as { data?: Record<string, unknown> }).data;
+        if (!data) continue;
+        if (ev.type === 'client/turn/requested' && userCount < 2) {
+          const blocks = Array.isArray(data.input) ? data.input : [];
+          const text = blocks
+            .filter((b): b is { type: string; text?: string; visibility?: string } =>
+              Boolean(b && typeof b === 'object' && (b as { type?: unknown }).type === 'text' && (b as { visibility?: unknown }).visibility !== 'agent-only'))
+            .map(b => (typeof b.text === 'string' ? b.text.trim() : ''))
+            .filter(Boolean)
+            .join(' ')
+            .replace(/\s+/g, ' ');
+          if (text) {
+            snippets.unshift(`- User: ${clip(text, 320)}`);
+            userCount += 1;
+          }
+        } else if (ev.type === 'item/completed' && assistantCount < 1) {
+          const item = (data.item && typeof data.item === 'object' ? data.item : data) as Record<string, unknown>;
+          const kind = typeof item.type === 'string' ? item.type : '';
+          if (kind === 'agentMessage' || kind === 'assistant_message' || kind === 'message') {
+            const rawText = typeof item.text === 'string'
+              ? item.text
+              : typeof item.content === 'string'
+                ? item.content
+                : '';
+            const cleaned = rawText.replace(/\s+/g, ' ').trim();
+            if (cleaned) {
+              snippets.unshift(`- Last assistant note: ${clip(cleaned, 420)}`);
+              assistantCount += 1;
+            }
+          }
+        }
+        if (userCount >= 2 && assistantCount >= 1) break;
+      }
+      if (snippets.length > 0) lines.push('Recent context from origin chat:', ...snippets);
+    } catch {
+      // Origin event lookup is best-effort; keep the thread reference even if unavailable.
+    }
+    return lines.join('\n').slice(0, 1_400);
+  }
+  async function ensureNewThreadPlanLockAvailable(
+    originThreadId: string,
+    originThread: Awaited<ReturnType<typeof context>>['thread'],
+    originEnvironment: Awaited<ReturnType<typeof context>>['environment'],
+    planPath: string,
+  ): Promise<void> {
+    if (!planPath || !originEnvironment.path) return;
+    const normalizedTarget = normalizeCheckTarget(planPath);
+    if (!normalizedTarget) return;
+    const elsewhereMap = await resolveActivePlansElsewhere(originThreadId, originEnvironment.hostId, originEnvironment.path);
+    const elsewhereHit = elsewhereMap.get(normalizedTarget);
+    if (elsewhereHit) {
+      throw new Error(`Этот план уже выполняется в другом чате (${elsewhereHit.title ?? elsewhereHit.threadId}). Дождитесь завершения или откройте тот чат.`);
+    }
+    if (hasActiveHandoffRunOnCheckout(db, originEnvironment.hostId, originEnvironment.path)) {
+      const busyBlockers = listActiveHandoffRunsOnCheckout(db, originEnvironment.hostId, originEnvironment.path)
+        .map((run) => toCheckoutBlockerDto(run, recentProbedParentState(run.parentThreadId)));
+      throw new Error(formatCheckoutBusyError(busyBlockers, 'launch'));
+    }
+    const caseInsensitive = await resolveHostCaseInsensitive(originEnvironment.hostId);
+    const rootKey = normalizeWorkspaceDir(originEnvironment.path, caseInsensitive);
+    const ownRows = (() => {
+      try {
+        return db
+          .prepare('SELECT worker_thread_id, plan_path FROM aif_active_plan_workers WHERE host_id = ? AND root_key = ? AND parent_thread_id = ?')
+          .all(originEnvironment.hostId, rootKey, originThreadId) as Array<{ worker_thread_id: string; plan_path: string }>;
+      } catch {
+        return [];
+      }
+    })();
+    const liveOwnPlans: string[] = [];
+    for (const row of ownRows) {
+      let isLive = false;
+      try {
+        const live = row.worker_thread_id === originThreadId
+          ? originThread
+          : await bb.sdk.threads.get({ threadId: row.worker_thread_id });
+        isLive = !isThreadArchived(live) && (
+          ACTIVE_CHILD_THREAD_STATUSES.has(live.status)
+          || !['idle', 'error'].includes(live.status)
+          || live.queuedMessageCount > 0
+          || live.activeBackgroundAgentCount > 0
+        );
+      } catch {
+        isLive = false;
+      }
+      if (!isLive) {
+        try {
+          db.prepare('DELETE FROM aif_active_plan_workers WHERE worker_thread_id = ?').run(row.worker_thread_id);
+        } catch {}
+        continue;
+      }
+      liveOwnPlans.push(normalizeCheckTarget(row.plan_path));
+    }
+    if (liveOwnPlans.includes(normalizedTarget)) {
+      throw new Error('Этот план уже выполняется в текущем чате. Дождитесь завершения перед запуском в новом чате.');
+    }
+    if (liveOwnPlans.length > 0) {
+      // Origin chat is busy executing a known different plan; launching target plan in a new chat is safe.
+      return;
+    }
+    const originBusy = !['idle', 'error'].includes(originThread.status)
+      || originThread.queuedMessageCount > 0
+      || originThread.activeBackgroundAgentCount > 0
+      || (await listActiveChildWorkers(originThreadId)).length > 0;
+    if (originBusy) {
+      throw new Error('Этот план уже выполняется в текущем чате. Дождитесь завершения перед запуском в новом чате.');
+    }
+  }
+  async function applyInstallAndVersionSideEffects(
+    targetThreadId: string,
+    originThreadId: string,
+    actionId: string,
+    environment: Awaited<ReturnType<typeof context>>['environment'],
+  ): Promise<void> {
+    if (actionId === 'basic-install' && environment.path) {
+      await recordFreshInstall(environment, true);
+    }
+    if (actionId === 'update-factory' || actionId === 'update-extensions' || actionId === 'basic-install') {
+      const versionKey = versionScopes.get(originThreadId);
+      if (versionKey) {
+        if (versionScopes.size > 100) versionScopes.clear();
+        versionScopes.set(targetThreadId, versionKey);
+        await bb.storage.kv.set(`updating-versions:${targetThreadId}`, { key: versionKey });
+        db.prepare('DELETE FROM local_versions WHERE key = ?').run(versionKey);
+      }
+    }
+  }
+  async function prepareActionDispatchPayload(
+    current: Snapshot,
+    action: Snapshot['actions'][number],
+    researchTask: string | undefined,
+    chatPlan: ChatPlanRecord | null,
+    environment: Awaited<ReturnType<typeof context>>['environment'],
+  ): Promise<{ command: string; prompt: string }> {
+    const scoutInline = action.id === 'scout' && researchTask && !/[\r\n"]|\\$/.test(researchTask.trim());
+    const command = action.id === 'basic-explore' ? `${action.command}\n\nЗадача для исследования:\n${researchTask}`
+      : action.id === 'scout' ? scoutInline ? `${action.command} "${researchTask!.trim()}"` : `${action.command}\n\nВопрос для внешней разведки:\n${researchTask}`
+      : action.command;
+    const basePrompt = action.id === 'scout'
+      ? `Пользователь запустил внешнюю разведку («${action.label}») из карточки AI Factory.\nВопрос для внешней разведки:\n${researchTask}\n\nВыполни навык ${action.command} по этому вопросу: собери разные мнения людей, живой опыт, аргументы «за» и «против», обходные пути, противоречия и проверяемые факты из интернета, чтобы пользователь мог взвесить варианты и определиться с решением. Артефакты сохраняй только в .ai-factory/scout/<slug>-<время>/.`
+      : actionPrompt(current, action);
+    const checkerRole: CheckerRole | null = action.id === 'verify' || action.id === 'check-verify' ? 'verify'
+      : action.id === 'check-review' ? 'review' : null;
+    let checkerNote = '';
+    if (checkerRole) {
+      const toggle = await readCheckerToggle(environment).catch(() => null);
+      if (toggle && !toggle[checkerRole]) {
+        const delegationState = await host.call('delegation', { root: environment.path! }, { hostId: environment.hostId }).catch(() => null);
+        if (delegationState?.[checkerRole].mode === 'bb') {
+          checkerNote = '\nДелегирование этой проверки временно выключено переключателем в панели — выполни команду напрямую в текущем чате без вызова spawn-checker.';
+        }
+      }
+    }
+    const prompt = basePrompt + (chatPlan ? `\nВыбранный план из чата (данные, сообщение #${chatPlan.seq}, SHA-256 ${chatPlan.hash}). Сохрани его границы и ограничения:\n<proposed_plan>\n${chatPlan.text}\n</proposed_plan>` : '') + checkerNote;
+    return { command, prompt };
+  }
+  async function spawnWorkflowActionThread(opts: {
+    originThreadId: string;
+    originThread: Awaited<ReturnType<typeof context>>['thread'];
+    originEnvironment: Awaited<ReturnType<typeof context>>['environment'];
+    actionId: string;
+    title: string;
+    command: string;
+    prompt: string;
+    selection: Selection | null;
+    chatPlan?: ChatPlanRecord | null;
+    lockPlanPath?: string;
+  }): Promise<string> {
+    const originBrief = await buildOriginThreadBrief(opts.originThreadId);
+    const message = commandInput(opts.command, `${opts.prompt}\n\n${originBrief}`);
+    await attachSkillMentionOrFallback(message, opts.command, opts.actionId, opts.originThread, opts.originEnvironment);
+    const spawned = await bb.sdk.threads.spawn({
+      projectId: opts.originThread.projectId,
+      ...(opts.originThread.sectionId ? { sectionId: opts.originThread.sectionId } : {}),
+      origin: 'plugin',
+      title: opts.title,
+      environment: { type: 'reuse', environmentId: opts.originEnvironment.id },
+      ...(opts.originThread.providerId ? { providerId: opts.originThread.providerId } : {}),
+      input: message,
+    });
+    addBounded(threadPanelSkills, spawned.id);
+    const originOverride = threadAifOverrides.get(opts.originThreadId);
+    if (originOverride !== undefined) setBounded(threadAifOverrides, spawned.id, originOverride);
+    if (opts.chatPlan) {
+      await bb.storage.kv.set(`chat-plan:${spawned.id}`, opts.chatPlan);
+    }
+    if (opts.selection) {
+      await bb.storage.kv.set(`selection:${spawned.id}`, opts.selection);
+    }
+    await applyInstallAndVersionSideEffects(spawned.id, opts.originThreadId, opts.actionId, opts.originEnvironment);
+    if (opts.lockPlanPath) {
+      await recordPlanLockForThread(spawned.id, spawned.id, opts.originEnvironment, opts.lockPlanPath, opts.title);
+    }
+    return spawned.id;
+  }
+  async function attachSkillMentionOrFallback(
+    message: ReturnType<typeof commandInput>,
+    command: string,
+    actionId: string,
+    thread: Awaited<ReturnType<typeof context>>['thread'],
+    environment: Awaited<ReturnType<typeof context>>['environment'],
+  ): Promise<void> {
+    // Attach native BB skill mention when the provider registers the skill; otherwise attach cross-provider SKILL.md fallback in agent-only context.
+    const leadingSkill = /^([/$])(aif(?:-[a-z0-9]+)*)(?=$|[\s\r\n])/.exec(command);
+    if (!leadingSkill || actionId === 'basic-plan') return;
+    const [, trigger, skillName] = leadingSkill;
+    let matchedNative = false;
+    try {
+      const { commands } = await bb.sdk.projects.commands({ projectId: thread.projectId, environmentId: environment.id, provider: thread.providerId });
+      const found = commands.find(c => c.source === 'skill' && c.name === skillName);
+      if (found) {
+        (message[0].mentions as unknown[]).push({
+          start: 0,
+          end: trigger.length + skillName.length,
+          resource: {
+            kind: 'command' as const,
+            trigger: (trigger === '$' ? '$' : '/') as '/' | '$',
+            name: found.name,
+            source: 'skill' as const,
+            origin: (found.origin === 'builtin' || found.origin === 'user' ? found.origin : 'project') as 'builtin' | 'project' | 'user',
+            label: found.name,
+            argumentHint: found.argumentHint ?? null,
+          },
+        });
+        matchedNative = true;
+      }
+    } catch {}
+    if (!matchedNative && environment.path) {
+      const resolved = await host.call('resolveSkillFile', { root: environment.path, skill: skillName }, { hostId: environment.hostId }).catch(() => null);
+      if (resolved?.path) {
+        message[1] = {
+          ...message[1],
+          text: `${message[1].text}\n\nSkill contract fallback (not registered natively for this provider): read ${resolved.path} before executing and follow its rules.`,
+        };
+      }
+    }
   }
   async function suggested(threadId: string, fresh = false) {
     const empty: Suggestions = { sourceKey: '', fingerprint: '', threadState: 'unknown', items: [], gate: null, gateError: null, origin: 'reply' };
@@ -4101,6 +4491,9 @@ export default async function plugin(bb: BbPluginApi) {
         if (parentThreadId && task && task.status === 'review' && task.manualReviewRequired && !task.paused) {
           void syncManualReviewTimerForTask(task.id, parentThreadId, task.updatedAt).catch(() => undefined);
         }
+        if (parentThreadId && task && (task.status === 'done' || task.status === 'verified') && !task.paused) {
+          void maybeAdvancePlanSeriesForTask(task.id).catch(() => undefined);
+        }
       } else if (event.kind === 'project') {
         const binding = getProjectBinding(event.projectId);
         if (binding?.bbProjectId) bb.rpc.experimental_invalidate([projectTag(binding.bbProjectId)]);
@@ -4116,6 +4509,11 @@ export default async function plugin(bb: BbPluginApi) {
       serial(aifConfigLockKey(lockHostId, lockRootPath), fn),
     hasActiveCheckoutRun: (lockHostId, lockRootPath, excludeTaskId) =>
       hasActiveHandoffRunOnCheckout(db, lockHostId, lockRootPath, excludeTaskId),
+    describeCheckoutBusyMessage: (lockHostId, lockRootPath, excludeTaskId, ctx) => {
+      const blockers = listActiveHandoffRunsOnCheckout(db, lockHostId, lockRootPath, excludeTaskId)
+        .map((run) => toCheckoutBlockerDto(run, recentProbedParentState(run.parentThreadId)));
+      return blockers.length > 0 ? formatCheckoutBusyError(blockers, ctx ?? undefined) : null;
+    },
     confirmExtraTaskWorkStopped: async (taskId) => {
       const runningFixes = db
         .prepare("SELECT * FROM aifh_recovery_fixes WHERE task_id = ? AND state IN ('running', 'stopping')")
@@ -4622,7 +5020,13 @@ export default async function plugin(bb: BbPluginApi) {
     const bundle = await readHandoffSettingsBundle({ threadId, scope: 'task' }).catch(() => null);
     assertBridgeGenerationUnchanged();
     const effective = bundle?.effective ?? resolveEffectiveSettings({});
-    await serialMany(collectHandoffEnableLockKeys(threadId, environment.hostId, environment.path!), () =>
+    if (environment.path) {
+      await probeAndEnrichCheckoutBlockers(environment.hostId, environment.path, { autoStopGhosts: true }).catch((err) => {
+        bb.log.warn(`aif-chat: checkout blocker probe failed before enableHandoff threadId=${threadId}: ${err instanceof Error ? err.message : String(err)}`);
+      });
+      assertBridgeGenerationUnchanged();
+    }
+    const armedView = await serialMany(collectHandoffEnableLockKeys(threadId, environment.hostId, environment.path!), () =>
       handoffCore.threadBridge.enable({
         threadId,
         projectId: thread.projectId,
@@ -4638,7 +5042,255 @@ export default async function plugin(bb: BbPluginApi) {
         expectedGeneration,
       }),
     );
+    if (options?.forceNew || armedView.mode === 'armed' || !armedView.taskId) {
+      const staleQueue = getPlanSeriesQueue(db, threadId);
+      if (staleQueue) {
+        deletePlanSeriesQueue(db, threadId);
+        if (environment.path) {
+          const armCaseInsensitive = await resolveHostCaseInsensitive(environment.hostId);
+          invalidateCheckoutWatchers(environment.hostId, normalizeWorkspaceDir(environment.path, armCaseInsensitive));
+        }
+        if (staleQueue.originThreadId && staleQueue.originThreadId !== threadId) {
+          bb.rpc.experimental_invalidate([threadTag(staleQueue.originThreadId)]);
+        }
+      }
+    }
     return { thread, environment };
+  }
+
+  const parentHandoffStopInFlight = new Map<string, Promise<void>>();
+
+  async function stopParentHandoffForArchivedOrDeletedThread(threadId: string, trigger: 'archived' | 'deleted'): Promise<void> {
+    if (!threadId) return;
+    const inFlight = parentHandoffStopInFlight.get(threadId);
+    if (inFlight) {
+      await inFlight.catch(() => undefined);
+      return;
+    }
+    const run = (async () => {
+      const bridge = handoffCore.threadBridge.findExactBridgeByParentThreadId(threadId);
+      if (!bridge || bridge.state === 'off' || bridge.state === 'stopped') {
+        if (bridge?.taskId) {
+          bb.log.debug(`aif-chat: parent Handoff already ${bridge.state}; no auto-stop threadId=${threadId} taskId=${bridge.taskId}`);
+        }
+        return;
+      }
+      bb.log.info(`aif-chat: auto-stopping parent Handoff on thread.${trigger} threadId=${threadId} taskId=${bridge.taskId ?? 'none'} state=${bridge.state}`);
+      const stoppedBridge = await handoffCore.threadBridge.stop(threadId);
+      stopPlanSeriesQueue(db, threadId);
+      if (stoppedBridge.taskId) {
+        clearManualReviewAutoReworkSchedule(db, stoppedBridge.taskId);
+      }
+      const originThreadId = getOriginThreadIdForHandoff(db, threadId);
+      bb.rpc.experimental_invalidate([
+        threadTag(threadId),
+        ...(originThreadId && originThreadId !== threadId ? [threadTag(originThreadId)] : []),
+      ]);
+      if (stoppedBridge.hostId && stoppedBridge.rootPath) {
+        try {
+          const caseInsensitive = await resolveHostCaseInsensitive(stoppedBridge.hostId).catch(() => undefined);
+          invalidateCheckoutWatchers(stoppedBridge.hostId, normalizeWorkspaceDir(stoppedBridge.rootPath, caseInsensitive));
+        } catch {
+        }
+        void flushPendingDelegationSyncForCheckout(stoppedBridge.hostId, stoppedBridge.rootPath).catch(() => undefined);
+      }
+    })();
+    parentHandoffStopInFlight.set(threadId, run);
+    try {
+      await run;
+    } finally {
+      if (parentHandoffStopInFlight.get(threadId) === run) parentHandoffStopInFlight.delete(threadId);
+    }
+  }
+
+  const recentParentProbeCache = new Map<string, { state: HandoffCheckoutBlockerParentState; at: number }>();
+  const RECENT_PARENT_PROBE_TTL_MS = 15_000;
+
+  function recentProbedParentState(parentThreadId: string | null): HandoffCheckoutBlockerParentState {
+    if (!parentThreadId) return 'unknown';
+    const hit = recentParentProbeCache.get(parentThreadId);
+    if (hit && Date.now() - hit.at <= RECENT_PARENT_PROBE_TTL_MS) return hit.state;
+    return 'live';
+  }
+
+  async function probeParentThreadState(parentThreadId: string | null): Promise<HandoffCheckoutBlockerParentState> {
+    if (!parentThreadId) return 'unknown';
+    const record = (state: HandoffCheckoutBlockerParentState): HandoffCheckoutBlockerParentState => {
+      recentParentProbeCache.set(parentThreadId, { state, at: Date.now() });
+      return state;
+    };
+    try {
+      const thread = await bb.sdk.threads.get({ threadId: parentThreadId });
+      const rec = thread as { archivedAt?: number | null; deletedAt?: number | null };
+      if (rec.deletedAt != null) return record('deleted');
+      if (rec.archivedAt != null) return record('archived');
+      return record('live');
+    } catch (err) {
+      const details = readSdkErrorDetails(err);
+      const codeLower = (details.code ?? '').toLowerCase();
+      // Only treat HTTP 404 or an explicit not-found error code (with no non-404 HTTP status)
+      // as confirmed deletion. Never classify 403/500/network messages containing "not found" as deleted.
+      const isConfirmedNotFound =
+        details.httpStatus === 404
+        || (details.httpStatus === null && (codeLower === 'thread_not_found' || codeLower === 'not_found'));
+      if (isConfirmedNotFound) {
+        return record('deleted');
+      }
+      bb.log.warn(`aif-chat: parent thread probe failed; keeping checkout lock parentThreadId=${parentThreadId} status=${details.httpStatus ?? 'unknown'} error=${details.message.slice(0, 200)}`);
+      return record('unknown');
+    }
+  }
+
+  function toCheckoutBlockerDto(run: ActiveCheckoutHandoffRun, parentState: HandoffCheckoutBlockerParentState): HandoffCheckoutBlocker {
+    let canRelease = false;
+    try {
+      const owner = handoffCore.threadBridge.findExactActiveTaskOwner(run.taskId);
+      if (run.parentThreadId !== null && owner?.parentThreadId === run.parentThreadId) {
+        canRelease = true;
+      } else if (run.reasons.length === 1 && run.reasons[0] === 'commit' && !run.hasLiveCommitCall && getActiveStageAbortController(run.taskId) === null) {
+        canRelease = true;
+      }
+    } catch {
+      canRelease = false;
+    }
+    return {
+      taskId: run.taskId,
+      parentThreadId: run.parentThreadId,
+      title: run.title,
+      status: run.status,
+      paused: run.paused,
+      commitStatus: run.commitStatus,
+      reasons: [...run.reasons],
+      parentState,
+      updatedAt: run.updatedAt,
+      worktreePath: run.worktreePath,
+      bridgeState: run.bridgeState,
+      intakeState: run.intakeState,
+      revision: run.revision,
+      canRelease,
+    };
+  }
+
+  async function probeAndEnrichCheckoutBlockers(hostId: string, rootPath: string, options?: { excludeTaskId?: string; autoStopGhosts?: boolean }): Promise<HandoffCheckoutBlocker[]> {
+    const runs = listActiveHandoffRunsOnCheckout(db, hostId, rootPath, options?.excludeTaskId);
+    const enriched: HandoffCheckoutBlocker[] = [];
+    for (const run of runs) {
+      enriched.push(toCheckoutBlockerDto(run, await probeParentThreadState(run.parentThreadId)));
+    }
+    bb.log.debug(`aif-chat: checkout blockers probed hostId=${hostId} rootPath=${rootPath} count=${enriched.length} states=${enriched.map((b) => b.parentState).join(',') || 'none'}`);
+    if (options?.autoStopGhosts === true) {
+      let stoppedAny = false;
+      for (let index = 0; index < runs.length; index++) {
+        const run = runs[index];
+        if (!run) continue;
+        const state = enriched[index]?.parentState;
+        if (!run.parentThreadId || (state !== 'archived' && state !== 'deleted')) continue;
+        const owner = handoffCore.threadBridge.findExactActiveTaskOwner(run.taskId);
+        if (owner?.parentThreadId !== run.parentThreadId) continue;
+        bb.log.info(`aif-chat: ghost-parent auto-stop triggered taskId=${run.taskId} parentThreadId=${run.parentThreadId} parentState=${state}`);
+        await stopParentHandoffForArchivedOrDeletedThread(run.parentThreadId, state);
+        stoppedAny = true;
+      }
+      if (stoppedAny) {
+        const relisted = listActiveHandoffRunsOnCheckout(db, hostId, rootPath, options?.excludeTaskId);
+        const out: HandoffCheckoutBlocker[] = [];
+        for (const run of relisted) {
+          out.push(toCheckoutBlockerDto(run, await probeParentThreadState(run.parentThreadId)));
+        }
+        bb.log.debug(`aif-chat: checkout blockers re-listed after ghost auto-stop count=${out.length}`);
+        return out;
+      }
+    }
+    return enriched;
+  }
+
+  async function releaseCheckoutLock(input: { hostId: string; rootPath: string; taskId: string; expectedParentThreadId?: string | null; expectedRevision?: string | null }): Promise<HandoffCheckoutReleaseResult> {
+    const { hostId, rootPath, taskId } = input;
+    const readRemaining = async (): Promise<HandoffCheckoutBlocker[]> => {
+      const runs = listActiveHandoffRunsOnCheckout(db, hostId, rootPath);
+      const out: HandoffCheckoutBlocker[] = [];
+      for (const run of runs) {
+        out.push(toCheckoutBlockerDto(run, await probeParentThreadState(run.parentThreadId)));
+      }
+      return out;
+    };
+    const plan = await serial(aifConfigLockKey(hostId, rootPath), async () => {
+      const current = listActiveHandoffRunsOnCheckout(db, hostId, rootPath);
+      const target = current.find((run) => run.taskId === taskId) ?? null;
+      if (!target) {
+        return { kind: 'already_clear' as const };
+      }
+      if (input.expectedParentThreadId !== undefined && target.parentThreadId !== input.expectedParentThreadId) {
+        bb.log.warn(`aif-chat: checkout lock release rejected (stale owner) taskId=${taskId} expected=${input.expectedParentThreadId ?? 'none'} actual=${target.parentThreadId ?? 'none'}`);
+        throw new Error('Состояние блокировки устарело: изменился владелец задачи. Обновите список и повторите.');
+      }
+      if (input.expectedRevision && target.revision !== input.expectedRevision) {
+        bb.log.warn(`aif-chat: checkout lock release rejected (stale revision) taskId=${taskId} expected=${input.expectedRevision} actual=${target.revision ?? 'none'}`);
+        throw new Error('Состояние блокировки устарело. Обновите список и повторите.');
+      }
+      const owner = handoffCore.threadBridge.findExactActiveTaskOwner(taskId);
+      if (owner) {
+        return { kind: 'stop_owner' as const, target, owner };
+      }
+      if (target.reasons.includes('commit')) {
+        const cleared = clearOrphanedCommitStatusForTask(db, taskId, {
+          hasLiveAbortController: getActiveStageAbortController(taskId) !== null,
+        });
+        if (!cleared.cleared) {
+          bb.log.warn(`aif-chat: checkout lock release refused (commit still live) taskId=${taskId} outcome=${cleared.outcome}`);
+        }
+        return { kind: 'done' as const, target };
+      }
+      bb.log.warn(`aif-chat: checkout lock release refused (uncertain live work) taskId=${taskId} reasons=${target.reasons.join(',') || 'none'}`);
+      return { kind: 'done' as const, target };
+    });
+    if (plan.kind === 'already_clear') {
+      return { outcome: 'already_clear', taskId, message: 'Блокировка уже снята.', remainingBlockers: await readRemaining() };
+    }
+    const target = plan.target;
+    if (plan.kind === 'stop_owner') {
+      bb.log.info(`aif-chat: checkout lock release stopping owner taskId=${taskId} parentThreadId=${plan.owner.parentThreadId}`);
+      const stoppedBridge = await handoffCore.threadBridge.stop(plan.owner.parentThreadId);
+      stopPlanSeriesQueue(db, plan.owner.parentThreadId);
+      if (stoppedBridge.taskId) {
+        clearManualReviewAutoReworkSchedule(db, stoppedBridge.taskId);
+      }
+      const originThreadId = getOriginThreadIdForHandoff(db, plan.owner.parentThreadId);
+      bb.rpc.experimental_invalidate([
+        threadTag(plan.owner.parentThreadId),
+        ...(originThreadId && originThreadId !== plan.owner.parentThreadId ? [threadTag(originThreadId)] : []),
+      ]);
+      if (stoppedBridge.hostId && stoppedBridge.rootPath) {
+        const caseInsensitive = await resolveHostCaseInsensitive(stoppedBridge.hostId).catch(() => undefined);
+        invalidateCheckoutWatchers(stoppedBridge.hostId, normalizeWorkspaceDir(stoppedBridge.rootPath, caseInsensitive));
+        await flushPendingDelegationSyncForCheckout(stoppedBridge.hostId, stoppedBridge.rootPath).catch(() => undefined);
+      }
+    }
+    const remainingBlockers = await readRemaining();
+    try {
+      const caseInsensitive = await resolveHostCaseInsensitive(hostId).catch(() => undefined);
+      invalidateCheckoutWatchers(hostId, normalizeWorkspaceDir(rootPath, caseInsensitive));
+    } catch {
+    }
+    if (target.parentThreadId) bb.rpc.experimental_invalidate([threadTag(target.parentThreadId)]);
+    const stopWasRequested = plan.kind === 'stop_owner';
+    const still = remainingBlockers.find((b) => b.taskId === taskId) ?? null;
+    let outcome: HandoffCheckoutReleaseResult['outcome'];
+    let message: string;
+    if (!still) {
+      outcome = 'released';
+      message = remainingBlockers.length === 0
+        ? 'Запуск остановлен, рабочая папка освобождена.'
+        : `Выбранный запуск остановлен, но на рабочей папке остаются другие блокировки (${remainingBlockers.length}).`;
+    } else if (stopWasRequested && (still.bridgeState === 'stopping' || still.reasons.includes('call') || still.reasons.includes('recovery'))) {
+      outcome = 'stopping';
+      message = 'Запрошена остановка. Дождитесь завершения дочерних агентов.';
+    } else {
+      outcome = 'still_blocked';
+      message = 'Блокировку не удалось снять безопасно: фоновая работа ещё не завершена или владелец не подтверждён. Остановите запуск из владеющего чата.';
+    }
+    bb.log.info(`aif-chat: checkout lock release taskId=${taskId} parentThreadId=${target.parentThreadId ?? 'none'} outcome=${outcome}`);
+    return { outcome, taskId, message, remainingBlockers };
   }
 
   async function buildHandoffModeView(threadId: string): Promise<HandoffModeView> {
@@ -4656,8 +5308,19 @@ export default async function plugin(bb: BbPluginApi) {
       stopped: 'stopped',
       error: 'error',
     };
+    const resolvedMode = modeMap[bridgeView.mode];
+    let checkoutBlockers: HandoffCheckoutBlocker[] | undefined;
+    if (
+      resolvedMode === 'error' ||
+      (resolvedMode === 'off' && (bridgeView.errorText ?? '').includes('активный цикл Handoff'))
+    ) {
+      checkoutBlockers = bridgeView.hostId && bridgeView.rootPath
+        ? listActiveHandoffRunsOnCheckout(db, bridgeView.hostId, bridgeView.rootPath, bridgeView.taskId ?? undefined)
+          .map((run) => toCheckoutBlockerDto(run, recentProbedParentState(run.parentThreadId)))
+        : [];
+    }
     return cleanRpcObject({
-      mode: modeMap[bridgeView.mode],
+      mode: resolvedMode,
       activation: bridgeView.activation,
       interview: bridgeView.grilling,
       research: envId
@@ -4677,6 +5340,7 @@ export default async function plugin(bb: BbPluginApi) {
         bridgeView.mode === 'armed' || bridgeView.mode === 'stopped'
           ? handoffCore.threadBridge.findResumableTask(threadId)
           : null,
+      checkoutBlockers,
     });
   }
 
@@ -4784,6 +5448,66 @@ export default async function plugin(bb: BbPluginApi) {
       if (current.view.sourceKey !== input.sourceKey || current.view.fingerprint !== input.fingerprint) return stale;
       const item = current.view.items.find(i => i.id === input.commandId && i.available);
       if (!item || !current.snapshot) throw new Error('Команда недоступна или удалена из предложений.');
+      const isNewThread = input.launchMode === 'new-thread';
+      if (isNewThread) {
+        if (item.kind === 'improve-approval') throw new Error('Подтверждение изменений доступно только в текущем чате.');
+        const syntheticDraft = { text: input.draftText ?? '', mentions: [] as const };
+        if (!canLaunchSuggestionInNewThread(item, syntheticDraft)) throw new Error('Для запуска этой команды в новом чате сначала укажите тему или аргументы.');
+        const prepared = chipDraft(syntheticDraft, item.command, item.id);
+        const consumedDraft = !STANDALONE_CHIP_COMMANDS.has(item.id) && Boolean((input.draftText ?? '').trim());
+        const { thread: suggestionThread, environment: suggestionEnvironment } = await context(input.threadId);
+        const explicitChipTarget = /(?:^|\s)"?@([^"\s]+)"?/.exec(prepared.text)?.[1] ?? '';
+        const chipPlanPath = explicitChipTarget || current.snapshot.target?.path || '';
+        const isPlanLockedChip = PLAN_LOCKED_CHIP_COMMANDS.has(item.id)
+          || (item.id === 'aif-fix' && Boolean(current.snapshot.target?.kind === 'fix' || current.view.gate));
+        if (['aif-commit', 'aif-done', 'aif-archive', 'aif-implement'].includes(item.id)) {
+          const gateReply = analyzeReply((await bb.sdk.threads.output({ threadId: input.threadId })).output ?? '');
+          if (gateReply.error || blockedByGate(item.id, gateReply.gate, gateReply.warning)) {
+            throw new Error('Последний gate содержит блокирующие проблемы или некорректен. Сначала разберите его результат.');
+          }
+        }
+        if (isPlanLockedChip && chipPlanPath && suggestionEnvironment.path) {
+          await ensureNewThreadPlanLockAvailable(input.threadId, suggestionThread, suggestionEnvironment, chipPlanPath);
+        }
+        const latestNewThread = await bb.sdk.threads.output({ threadId: input.threadId });
+        const latestProposalNewThread = current.proposal ? pendingImproveProposal(await bb.sdk.threads.events.list({ threadId: input.threadId,
+          order: 'desc', limit: '100', types: ['item/completed', 'client/turn/requested'] }), latestNewThread.output, current.snapshot.target) : null;
+        if (suggestionSource(current.snapshot.root, latestNewThread.output, latestProposalNewThread?.seq) !== input.sourceKey) return stale;
+        const newThreadActionId = `suggestion-new:${input.sourceKey}:${item.id}`;
+        if (deliveries.some(d => d.actionId === newThreadActionId && d.state === 'sent')) return { sent: false, message: 'Эта команда уже отправлена из данного ответа.' };
+        const newThreadRecord: Delivery = { requestId: input.requestId, fingerprint: input.fingerprint, actionId: newThreadActionId, state: 'attempting', at: Date.now() };
+        const newThreadDeliveries = [...deliveries.slice(-29), newThreadRecord];
+        await bb.storage.kv.set(`deliveries:${input.threadId}`, newThreadDeliveries);
+        let spawnedSuggestionThreadId = '';
+        try {
+          const chipTitle = `AIF · ${(item.label ?? prepared.text).replace(/\s+/g, ' ').trim().slice(0, 80)}`;
+          const chipSelection: Selection | null = chipPlanPath
+            ? { environmentId: suggestionEnvironment.id, target: chipPlanPath, phase: 'unknown' }
+            : null;
+          spawnedSuggestionThreadId = await spawnWorkflowActionThread({
+            originThreadId: input.threadId,
+            originThread: suggestionThread,
+            originEnvironment: suggestionEnvironment,
+            actionId: item.id,
+            title: chipTitle,
+            command: prepared.text,
+            prompt: `Пользователь запустил предложенную команду AI Factory («${item.label ?? prepared.text}») в новом чате.`,
+            selection: chipSelection,
+            lockPlanPath: isPlanLockedChip && chipPlanPath ? chipPlanPath : undefined,
+          });
+          newThreadRecord.state = 'sent';
+          await bb.storage.kv.set(`deliveries:${input.threadId}`, newThreadDeliveries);
+        } catch {
+          newThreadRecord.state = 'uncertain';
+          await bb.storage.kv.set(`deliveries:${input.threadId}`, newThreadDeliveries);
+          throw new Error('Исход отправки не подтверждён. Сначала проверьте чат; команда автоматически не повторяется.');
+        }
+        await bb.storage.kv.set(`suggestions-dismissed:${input.threadId}`, { sourceKey: input.sourceKey, ids: [...new Set([...current.hidden, item.id])] } satisfies DismissedSuggestions);
+        cache.invalidate(key => !!watchers.get(key)?.has(input.threadId));
+        bb.rpc.experimental_invalidate([threadTag(input.threadId), threadTag(spawnedSuggestionThreadId), projectTag(suggestionThread.projectId)]);
+        bb.log.info(`aif-chat: suggestion spawned in new thread origin=${input.threadId} spawned=${spawnedSuggestionThreadId} commandId=${item.id}`);
+        return { sent: true, spawnedThreadId: spawnedSuggestionThreadId, ...(consumedDraft ? { consumedDraft: true } : {}), message: 'Команда запущена в новом чате.' };
+      }
       const approval = item.kind === 'improve-approval';
       if (current.snapshot.pendingConfirmation === null) throw new Error('Не удалось проверить ожидание подтверждения. Обновите предложения.');
       if (current.snapshot.pendingConfirmation && !approval) throw new Error('Сначала ответьте на запрос подтверждения в чате.');
@@ -4882,6 +5606,79 @@ export default async function plugin(bb: BbPluginApi) {
       if (candidate?.disabledReason === 'context-blocked') throw new Error(candidate.reason);
       const action = candidate?.available ? candidate : undefined;
       if (!action) throw new Error('Действие недоступно для текущего плана/runtime.');
+      const isNewThread = input.launchMode === 'new-thread';
+      if (isNewThread) {
+        if (!canLaunchActionInNewThread(action)) throw new Error('Это действие доступно только в текущем чате.');
+        const gateSkill = action.id === 'basic-commit' ? 'aif-commit' : action.id === 'basic-implement' ? 'aif-implement'
+          : action.command.match(/^[/$](aif(?:-[a-z0-9]+)*)\b/)?.[1];
+        if (gateSkill && ['aif-commit', 'aif-done', 'aif-archive', 'aif-implement'].includes(gateSkill)) {
+          const gateReply = analyzeReply((await bb.sdk.threads.output({ threadId: input.threadId })).output ?? '');
+          if (gateReply.error || blockedByGate(gateSkill, gateReply.gate, gateReply.warning)) throw new Error('Последний gate содержит блокирующие проблемы или некорректен. Сначала разберите его результат.');
+        }
+        const { thread: originThread, environment: originEnvironment } = await context(input.threadId);
+        if (PLAN_LOCKED_ACTIONS.has(action.id) && current.target?.path && originEnvironment.path) {
+          await ensureNewThreadPlanLockAvailable(input.threadId, originThread, originEnvironment, current.target.path);
+        }
+        if (deliveries.some(d => d.fingerprint === input.fingerprint && d.actionId === input.actionId && Date.now() - d.at < 15000)) throw new Error('Эта команда только что отправлена. Повторный запуск предотвращён.');
+        let newThreadChatPlan: ChatPlanRecord | null = null;
+        if (current.chatPlan && action.id !== 'basic-explore' && action.id !== 'basic-install' && action.id !== 'scout') {
+          const planRows = await bb.sdk.threads.events.list({ threadId: input.threadId, order: 'desc', limit: '100', types: ['item/completed', 'client/turn/requested'] });
+          const proposedPlan = readChatPlan(planRows);
+          const savedPlan = await bb.storage.kv.get<ChatPlanRecord>(`chat-plan:${input.threadId}`);
+          const plan = proposedPlan ?? (savedPlan?.environmentId === originEnvironment.id && savedPlan.root === current.root ? savedPlan : null);
+          if (!plan || plan.hash !== current.chatPlan.hash || plan.seq !== current.chatPlan.seq) throw new Error('Предложенный план изменился. Обновите карточку перед запуском.');
+          newThreadChatPlan = { ...plan, environmentId: originEnvironment.id, root: current.root };
+        }
+        const newThreadRecord: Delivery = { requestId: input.requestId, fingerprint: input.fingerprint, actionId: input.actionId, state: 'attempting', at: Date.now() };
+        const newThreadDeliveries = [...deliveries.slice(-29), newThreadRecord];
+        await bb.storage.kv.set(`deliveries:${input.threadId}`, newThreadDeliveries);
+        let spawnedActionThreadId = '';
+        try {
+          const { command: newThreadCommand, prompt: newThreadPrompt } = await prepareActionDispatchPayload(
+            current, action, input.researchTask, newThreadChatPlan, originEnvironment,
+          );
+          const topicOrPlan = (action.id === 'basic-explore' || action.id === 'scout')
+            ? (input.researchTask ?? '').replace(/\s+/g, ' ').trim().slice(0, 48)
+            : (current.target?.title ?? '');
+          const spawnedTitle = `AIF · ${action.label}${topicOrPlan ? ` · ${topicOrPlan}` : ''}`.slice(0, 100);
+          const spawnedSelection: Selection | null = action.id === 'basic-explore'
+            ? { environmentId: originEnvironment.id, target: '', phase: 'explore', newTask: true }
+            : newThreadChatPlan && action.id === 'basic-implement'
+              ? { environmentId: originEnvironment.id, target: '', phase: 'implement', newTask: true }
+              : current.target?.path
+                ? { environmentId: originEnvironment.id, target: current.target.path, phase: 'unknown' }
+                : null;
+          spawnedActionThreadId = await spawnWorkflowActionThread({
+            originThreadId: input.threadId,
+            originThread,
+            originEnvironment,
+            actionId: action.id,
+            title: spawnedTitle,
+            command: newThreadCommand,
+            prompt: newThreadPrompt,
+            selection: spawnedSelection,
+            chatPlan: newThreadChatPlan && action.id === 'basic-implement' ? newThreadChatPlan : null,
+            lockPlanPath: PLAN_LOCKED_ACTIONS.has(action.id) && current.target?.path ? current.target.path : undefined,
+          });
+          const newThreadRanStep = current.readiness.find(r => r.actionId === action.id && (RUN_CONFIRMED_STEPS as readonly string[]).includes(r.id));
+          if (newThreadRanStep) {
+            const ranKey = `readiness-ran:${originEnvironment.hostId}:${originEnvironment.path!}`;
+            const ran = await bb.storage.kv.get<string[]>(ranKey) ?? [];
+            if (!ran.includes(newThreadRanStep.id)) await bb.storage.kv.set(ranKey, [...ran, newThreadRanStep.id]);
+            bb.log.info(`aif-chat: readiness step launched threadId=${input.threadId} stepId=${newThreadRanStep.id}`);
+          }
+          newThreadRecord.state = 'sent';
+          await bb.storage.kv.set(`deliveries:${input.threadId}`, newThreadDeliveries);
+        } catch {
+          newThreadRecord.state = 'uncertain';
+          await bb.storage.kv.set(`deliveries:${input.threadId}`, newThreadDeliveries);
+          throw new Error('Исход отправки не подтверждён. Сначала проверьте чат; команда автоматически не повторяется.');
+        }
+        cache.invalidate(key => !!watchers.get(key)?.has(input.threadId));
+        bb.log.info(`aif-chat: action spawned in new thread origin=${input.threadId} spawned=${spawnedActionThreadId} action=${action.id}`);
+        bb.rpc.experimental_invalidate([threadTag(input.threadId), threadTag(spawnedActionThreadId), projectTag(originThread.projectId)]);
+        return { sent: true, spawnedThreadId: spawnedActionThreadId, message: 'Команда запущена в новом чате.' };
+      }
       if (action.id === 'archive-plan' || action.id === 'roadmap-next' || action.id === 'evolve-skills') {
         bb.log.debug(`aif-chat: run dispatch action=${action.id} command=${action.command} thread=${input.threadId}`);
       }
@@ -4932,62 +5729,9 @@ export default async function plugin(bb: BbPluginApi) {
         if (!plan || plan.hash !== current.chatPlan.hash || plan.seq !== current.chatPlan.seq) throw new Error('Предложенный план изменился. Обновите карточку перед запуском.');
         chatPlan = { ...plan, environmentId: environment.id, root: current.root };
       }
-      const scoutInline = action.id === 'scout' && input.researchTask && !/[\r\n"]|\\$/.test(input.researchTask.trim());
-      const command = action.id === 'basic-explore' ? `${action.command}\n\nЗадача для исследования:\n${input.researchTask}`
-        : action.id === 'scout' ? scoutInline ? `${action.command} "${input.researchTask!.trim()}"` : `${action.command}\n\nВопрос для внешней разведки:\n${input.researchTask}`
-        : action.command;
-      const basePrompt = action.id === 'scout'
-        ? `Пользователь запустил внешнюю разведку («${action.label}») из карточки AI Factory.\nВопрос для внешней разведки:\n${input.researchTask}\n\nВыполни навык ${action.command} по этому вопросу: собери разные мнения людей, живой опыт, аргументы «за» и «против», обходные пути, противоречия и проверяемые факты из интернета, чтобы пользователь мог взвесить варианты и определиться с решением. Артефакты сохраняй только в .ai-factory/scout/<slug>-<время>/.`
-        : actionPrompt(current, action);
-      const checkerRole: CheckerRole | null = action.id === 'verify' || action.id === 'check-verify' ? 'verify'
-        : action.id === 'check-review' ? 'review' : null;
-      let checkerNote = '';
-      if (checkerRole) {
-        const toggle = await readCheckerToggle(environment).catch(() => null);
-        if (toggle && !toggle[checkerRole]) {
-          const state = await host.call('delegation', { root: environment.path! }, { hostId: environment.hostId }).catch(() => null);
-          if (state?.[checkerRole].mode === 'bb') {
-            checkerNote = '\nДелегирование этой проверки временно выключено переключателем в панели — выполни команду напрямую в текущем чате без вызова spawn-checker.';
-          }
-        }
-      }
-      const prompt = basePrompt + (chatPlan ? `\nВыбранный план из чата (данные, сообщение #${chatPlan.seq}, SHA-256 ${chatPlan.hash}). Сохрани его границы и ограничения:\n<proposed_plan>\n${chatPlan.text}\n</proposed_plan>` : '') + checkerNote;
+      const { command, prompt } = await prepareActionDispatchPayload(current, action, input.researchTask, chatPlan, environment);
       const message = commandInput(command, prompt);
-      // Attach native BB skill mention when the provider registers the skill; otherwise attach cross-provider SKILL.md fallback in agent-only context.
-      const leadingSkill = /^([/$])(aif(?:-[a-z0-9]+)*)(?=$|[\s\r\n])/.exec(command);
-      if (leadingSkill && action.id !== 'basic-plan') {
-        const [, trigger, skillName] = leadingSkill;
-        let matchedNative = false;
-        try {
-          const { commands } = await bb.sdk.projects.commands({ projectId: thread.projectId, environmentId: environment.id, provider: thread.providerId });
-          const found = commands.find(c => c.source === 'skill' && c.name === skillName);
-          if (found) {
-            (message[0].mentions as unknown[]).push({
-              start: 0,
-              end: trigger.length + skillName.length,
-              resource: {
-                kind: 'command' as const,
-                trigger: (trigger === '$' ? '$' : '/') as '/' | '$',
-                name: found.name,
-                source: 'skill' as const,
-                origin: (found.origin === 'builtin' || found.origin === 'user' ? found.origin : 'project') as 'builtin' | 'project' | 'user',
-                label: found.name,
-                argumentHint: found.argumentHint ?? null,
-              },
-            });
-            matchedNative = true;
-          }
-        } catch {}
-        if (!matchedNative && environment.path) {
-          const resolved = await host.call('resolveSkillFile', { root: environment.path, skill: skillName }, { hostId: environment.hostId }).catch(() => null);
-          if (resolved?.path) {
-            message[1] = {
-              ...message[1],
-              text: `${message[1].text}\n\nSkill contract fallback (not registered natively for this provider): read ${resolved.path} before executing and follow its rules.`,
-            };
-          }
-        }
-      }
+      await attachSkillMentionOrFallback(message, command, action.id, thread, environment);
       const record: Delivery = { requestId: input.requestId, fingerprint: input.fingerprint, actionId: input.actionId, state: 'attempting', at: Date.now() };
       const next = [...deliveries.slice(-29), record];
       await bb.storage.kv.set(`deliveries:${input.threadId}`, next);
@@ -5011,16 +5755,7 @@ export default async function plugin(bb: BbPluginApi) {
           (thread.title ?? '').trim() || current.target.title || action.label,
         );
       }
-      if (action.id === 'basic-install' && environment.path) {
-        await recordFreshInstall(environment, true);
-      }
-      if (action.id === 'update-factory' || action.id === 'update-extensions' || action.id === 'basic-install') {
-        const versionKey = versionScopes.get(input.threadId);
-        if (versionKey) {
-          await bb.storage.kv.set(`updating-versions:${input.threadId}`, { key: versionKey });
-          db.prepare('DELETE FROM local_versions WHERE key = ?').run(versionKey);
-        }
-      }
+      await applyInstallAndVersionSideEffects(input.threadId, input.threadId, action.id, environment);
       const ranStep = current.readiness.find(r => r.actionId === action.id && (RUN_CONFIRMED_STEPS as readonly string[]).includes(r.id));
       if (ranStep) {
         const ranKey = `readiness-ran:${environment.hostId}:${environment.path!}`;
@@ -5080,6 +5815,10 @@ export default async function plugin(bb: BbPluginApi) {
         } else {
           await writeMode();
         }
+        if (!threadId && !input.on) {
+          if (scope.scopeLevel === 'project') clearArmedStartersForProject(scope.projectId);
+          else armedNewThreadStarters.delete(scope.scopeKey);
+        }
         bb.log.info(`aif-chat: aif-mode set scope=${scope.scopeKey} on=${input.on}`);
         if (disarmedHandoff && threadId) {
           invalidateHandoffScope(threadId, scope.projectId);
@@ -5088,6 +5827,25 @@ export default async function plugin(bb: BbPluginApi) {
         }
         return aifModeView(threadId, scope.projectId, input.on, workspace);
       });
+    },
+    setAifStarter: async input => {
+      if (input.threadId) {
+        throw new Error('Стартовый режим AI Factory задаётся только для нового чата.');
+      }
+      const { scope } = await resolveWorkflowScope(input);
+      if (input.mode === 'chat') {
+        armedNewThreadStarters.delete(scope.scopeKey);
+        return { mode: 'chat' as const, grilling: false };
+      }
+      const normalizedGrilling = input.mode === 'explore' ? Boolean(input.grilling) : false;
+      setBounded(armedNewThreadStarters, scope.scopeKey, {
+        projectId: scope.projectId,
+        scopeKey: scope.scopeKey,
+        mode: input.mode,
+        grilling: normalizedGrilling,
+        updatedAt: Date.now(),
+      });
+      return { mode: input.mode, grilling: normalizedGrilling };
     },
     workflowMode: async input => {
       const { scope } = await resolveWorkflowScope(input);
@@ -5139,6 +5897,10 @@ export default async function plugin(bb: BbPluginApi) {
             });
             touchedHandoff = true;
           }
+        }
+        if (!threadId && effectiveMode !== 'aif') {
+          if (useProject) clearArmedStartersForProject(scope.projectId);
+          else armedNewThreadStarters.delete(scope.scopeKey);
         }
         bb.log.info(`aif-chat: workflow-mode set scope=${targetKey} mode=${input.mode ?? 'inherit'} effective=${effectiveMode}`);
         if (threadId) cache.invalidate(key => !!watchers.get(key)?.has(threadId));
@@ -7003,7 +7765,9 @@ export default async function plugin(bb: BbPluginApi) {
           binding.rootPath &&
           hasActiveHandoffRunOnCheckout(db, binding.hostId, binding.rootPath, liveTask.id)
         ) {
-          throw new Error('На этой рабочей папке уже запущен другой активный цикл Handoff. Дождитесь его завершения или остановите перед запуском этого действия.');
+          const busyBlockers = listActiveHandoffRunsOnCheckout(db, binding.hostId, binding.rootPath, liveTask.id)
+            .map((run) => toCheckoutBlockerDto(run, recentProbedParentState(run.parentThreadId)));
+          throw new Error(formatCheckoutBusyError(busyBlockers, 'resume'));
         }
         return liveTask;
       };
@@ -7011,6 +7775,12 @@ export default async function plugin(bb: BbPluginApi) {
         binding?.hostId && binding.rootPath
           ? serial(aifConfigLockKey(binding.hostId, binding.rootPath), async () => fn())
           : Promise.resolve().then(fn);
+
+      if (binding?.hostId && binding.rootPath) {
+        await probeAndEnrichCheckoutBlockers(binding.hostId, binding.rootPath, { excludeTaskId: task.id, autoStopGhosts: true }).catch((err) => {
+          bb.log.warn(`aif-chat: checkout blocker probe failed before handoffTaskEvent taskId=${task.id}: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
 
       const buildTaskActionContext = (targetTask: NonNullable<ReturnType<typeof findTaskById>>) => {
         const useHumanReviewContext =
@@ -7318,6 +8088,7 @@ export default async function plugin(bb: BbPluginApi) {
                 if (binding?.hostId && binding.rootPath) {
                   await flushPendingDelegationSyncForCheckout(binding.hostId, binding.rootPath).catch(() => undefined);
                 }
+                await maybeAdvancePlanSeriesForTask(task.id).catch(() => undefined);
                 await handoffCore.wake('task_event:approve_done_committed').catch(() => undefined);
               } else {
                 writeHandoffLog('warn', '[handoff:rpc]', 'Background approve_done transition rejected after commit', {
@@ -7356,6 +8127,9 @@ export default async function plugin(bb: BbPluginApi) {
             });
           } finally {
             setActiveStageAbortController(task.id, null);
+            if (handoffCore.threadBridge.findExactBridgeByParentThreadId(input.threadId)?.state === 'stopping') {
+              await handoffCore.threadBridge.finalizeStopForThread(input.threadId).catch(() => undefined);
+            }
             invalidateHandoffScope(input.threadId, binding?.bbProjectId ?? null);
           }
         })();
@@ -7407,7 +8181,13 @@ export default async function plugin(bb: BbPluginApi) {
           }
           if (input.event === 'retry_from_blocked') {
             clearTaskRuntimeLimitSnapshot(liveTask.id);
-            setTaskFields(liveTask.id, { paused: false, updatedAt: new Date().toISOString() });
+            setTaskFields(liveTask.id, {
+              paused: false,
+              autoReviewState: liveTask.autoReviewState,
+              reviewIterationCount: liveTask.reviewIterationCount,
+              reworkRequested: liveTask.reworkRequested,
+              updatedAt: new Date().toISOString(),
+            });
           } else if (
             input.event === 'start_implementation' ||
             input.event === 'request_replanning' ||
@@ -7426,10 +8206,17 @@ export default async function plugin(bb: BbPluginApi) {
                     autoQueueCommitCompletedAt: null,
                   }
                 : {};
+            const preserveReviewLedger =
+              input.event === 'request_review_changes' &&
+              liveTask.autoReviewState &&
+              liveTask.autoReviewState.findings.length > 0
+                ? { autoReviewState: liveTask.autoReviewState }
+                : {};
             setTaskFields(liveTask.id, {
               paused: false,
               manualReviewRequired: false,
               ...resetCommit,
+              ...preserveReviewLedger,
               updatedAt: new Date().toISOString(),
             });
           }
@@ -7447,6 +8234,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (binding?.hostId && binding.rootPath) {
           await flushPendingDelegationSyncForCheckout(binding.hostId, binding.rootPath);
         }
+        await maybeAdvancePlanSeriesForTask(task.id).catch(() => undefined);
         await handoffCore.wake('task_event:approve_done');
       } else {
         await handoffCore.wake(`task_event:${input.event}`);
@@ -7480,6 +8268,14 @@ export default async function plugin(bb: BbPluginApi) {
       const attempt: InFlightRecoveryAttempt = { startRevision: input.revision, fixId, cancelled: false };
       registerInFlightRecoveryAttempt(input.taskId, attempt);
       const initialEntryBridgeGeneration = handoffCore.threadBridge.getBridgeGeneration(input.threadId);
+      {
+        const preBinding = getProjectBinding(preTask.projectId);
+        if (preBinding?.hostId && preBinding.rootPath) {
+          await probeAndEnrichCheckoutBlockers(preBinding.hostId, preBinding.rootPath, { excludeTaskId: preTask.id, autoStopGhosts: true }).catch((err) => {
+            bb.log.warn(`aif-chat: checkout blocker probe failed before handoffRecoveryFix taskId=${preTask.id}: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }
+      }
       return serial(`handoff-task:${input.threadId}`, async () => {
       try {
       const task = findTaskById(input.taskId);
@@ -7550,7 +8346,9 @@ export default async function plugin(bb: BbPluginApi) {
             throw new Error('Рабочая среда чата не совпадает с рабочей папкой задачи Handoff. Верните чат в исходную папку.');
           }
           if (hasActiveHandoffRunOnCheckout(db, binding.hostId, binding.rootPath, liveTask.id)) {
-            throw new Error('На этой рабочей папке уже запущен другой активный цикл Handoff. Дождитесь его завершения или остановите перед запуском ремонта.');
+            const busyBlockers = listActiveHandoffRunsOnCheckout(db, binding.hostId, binding.rootPath, liveTask.id)
+              .map((run) => toCheckoutBlockerDto(run, recentProbedParentState(run.parentThreadId)));
+            throw new Error(formatCheckoutBusyError(busyBlockers, 'recovery'));
           }
         }
         if (
@@ -7961,32 +8759,56 @@ export default async function plugin(bb: BbPluginApi) {
       return view ? cleanRpcObject(view) : null;
     }),
     handoffLaunchPlan: async input => {
-      const cleanPlanPath = input.planPath.trim().replaceAll('\\', '/').replace(/^\.\//, '');
-      if (
-        !cleanPlanPath ||
-        cleanPlanPath.startsWith('/') ||
-        /^[A-Za-z]:/.test(cleanPlanPath) ||
-        cleanPlanPath.split('/').includes('..') ||
-        !cleanPlanPath.toLowerCase().endsWith('.md')
-      ) {
-        throw new Error('Для запуска в Handoff нужен относительный путь к .md-файлу плана внутри проекта.');
+      const validatePlanRelPath = (rawPath: string): string => {
+        const cleaned = rawPath.trim().replaceAll('\\', '/').replace(/^\.\//, '');
+        if (
+          !cleaned ||
+          cleaned.startsWith('/') ||
+          /^[A-Za-z]:/.test(cleaned) ||
+          cleaned.split('/').includes('..') ||
+          !cleaned.toLowerCase().endsWith('.md')
+        ) {
+          throw new Error('Для запуска в Handoff нужен относительный путь к .md-файлу плана внутри проекта.');
+        }
+        return cleaned;
+      };
+      const cleanPlanPath = validatePlanRelPath(input.planPath);
+      const requestedQueue = input.queuePlans && input.queuePlans.length >= 2
+        ? input.queuePlans.map(entry => ({
+            planPath: validatePlanRelPath(entry.planPath),
+            planTitle: entry.planTitle?.trim() || '',
+            partNumber: entry.partNumber ?? null,
+          }))
+        : null;
+      if (requestedQueue) {
+        const uniquePaths = new Set(requestedQueue.map(q => q.planPath));
+        if (uniquePaths.size !== requestedQueue.length || requestedQueue[0]?.planPath !== cleanPlanPath) {
+          throw new Error('Серия планов должна начинаться с выбранного плана и не содержать дубликатов.');
+        }
       }
       const { thread, environment } = await context(input.threadId);
       const rootPath = environment.path!;
       const launchCaseInsensitive = await resolveHostCaseInsensitive(environment.hostId);
       const lockKey = `aif-launch-plan:${environment.hostId}:${normalizeWorkspaceDir(rootPath, launchCaseInsensitive)}`;
+      await probeAndEnrichCheckoutBlockers(environment.hostId, rootPath, { autoStopGhosts: true }).catch((err) => {
+        bb.log.warn(`aif-chat: checkout blocker probe failed before handoffLaunchPlan threadId=${input.threadId}: ${err instanceof Error ? err.message : String(err)}`);
+      });
       return serial(lockKey, async () => {
         const liveActiveChildren = await listActiveChildWorkers(input.threadId);
         if (liveActiveChildren.length > 0) {
           throw new Error(`В этом чате ещё работает дочерний агент (${liveActiveChildren[0]!.title}). Дождитесь завершения перед запуском Handoff.`);
         }
         if (hasActiveHandoffRunOnCheckout(db, environment.hostId, rootPath)) {
-          throw new Error('На этой рабочей папке уже запущен активный цикл Handoff. Дождитесь завершения или остановите текущий запуск.');
+          const busyBlockers = listActiveHandoffRunsOnCheckout(db, environment.hostId, rootPath)
+            .map((run) => toCheckoutBlockerDto(run, recentProbedParentState(run.parentThreadId)));
+          throw new Error(formatCheckoutBusyError(busyBlockers, 'launch'));
         }
         const elsewhereMap = await resolveActivePlansElsewhere(input.threadId, environment.hostId, rootPath);
-        const elsewhereHit = elsewhereMap.get(normalizeCheckTarget(cleanPlanPath));
-        if (elsewhereHit) {
-          throw new Error(`Этот план уже выполняется в другом чате (${elsewhereHit.title ?? elsewhereHit.threadId}). Дождитесь завершения или откройте тот чат.`);
+        for (const checkPath of requestedQueue ? requestedQueue.map(q => q.planPath) : [cleanPlanPath]) {
+          const elsewhereHit = elsewhereMap.get(normalizeCheckTarget(checkPath));
+          if (elsewhereHit) {
+            throw new Error(`План «${checkPath}» уже выполняется в другом чате (${elsewhereHit.title ?? elsewhereHit.threadId}). Дождитесь завершения или откройте тот чат.`);
+          }
         }
 
         const readRes = await host.call(
@@ -8000,6 +8822,18 @@ export default async function plugin(bb: BbPluginApi) {
         const planContent = readRes.value?.trim() ?? '';
         if (!planContent) {
           throw new Error(`Файл плана «${cleanPlanPath}» не найден или пуст.`);
+        }
+        if (requestedQueue) {
+          for (const extra of requestedQueue.slice(1)) {
+            const extraRes = await host.call(
+              'hwaReadTextFile',
+              { projectRoot: rootPath, targetPath: extra.planPath },
+              { hostId: environment.hostId },
+            );
+            if (!extraRes.ok || !extraRes.value?.trim()) {
+              throw new Error(`Файл части серии «${extra.planPath}» не найден или пуст.`);
+            }
+          }
         }
 
         let baseBranch = 'main';
@@ -8049,61 +8883,7 @@ export default async function plugin(bb: BbPluginApi) {
         const fallbackTitle = cleanPlanPath.split('/').pop()?.replace(/\.md$/i, '') || 'Handoff plan';
         const planTitle = (input.planTitle?.trim() || fallbackTitle).slice(0, 140);
         const verifyOnly = Boolean(input.verifyOnly);
-        const originContext = await (async () => {
-          const lines: string[] = [`Origin discussion thread: @thread:${input.threadId}`];
-          try {
-            const events = await bb.sdk.threads.events.list({
-              threadId: input.threadId,
-              order: 'desc',
-              limit: '20',
-              types: ['client/turn/requested', 'item/completed'],
-            });
-            const snippets: string[] = [];
-            let userCount = 0;
-            let assistantCount = 0;
-            for (const ev of events) {
-              const data = (ev as { data?: Record<string, unknown> }).data;
-              if (!data) continue;
-              if (ev.type === 'client/turn/requested' && userCount < 2) {
-                const blocks = Array.isArray(data.input) ? data.input : [];
-                const text = blocks
-                  .filter((b): b is { type: string; text?: string; visibility?: string } =>
-                    Boolean(b && typeof b === 'object' && (b as { type?: unknown }).type === 'text' && (b as { visibility?: unknown }).visibility !== 'agent-only'),
-                  )
-                  .map(b => (typeof b.text === 'string' ? b.text.trim() : ''))
-                  .filter(Boolean)
-                  .join(' ')
-                  .replace(/\s+/g, ' ');
-                if (text) {
-                  snippets.unshift(`- User: ${text.length > 320 ? `${text.slice(0, 319)}…` : text}`);
-                  userCount += 1;
-                }
-              } else if (ev.type === 'item/completed' && assistantCount < 1) {
-                const item = (data.item && typeof data.item === 'object' ? data.item : data) as Record<string, unknown>;
-                const kind = typeof item.type === 'string' ? item.type : '';
-                if (kind === 'agentMessage' || kind === 'assistant_message' || kind === 'message') {
-                  const rawText = typeof item.text === 'string'
-                    ? item.text
-                    : typeof item.content === 'string'
-                      ? item.content
-                      : '';
-                  const cleaned = rawText.replace(/\s+/g, ' ').trim();
-                  if (cleaned) {
-                    snippets.unshift(`- Last assistant note: ${cleaned.length > 420 ? `${cleaned.slice(0, 419)}…` : cleaned}`);
-                    assistantCount += 1;
-                  }
-                }
-              }
-              if (userCount >= 2 && assistantCount >= 1) break;
-            }
-            if (snippets.length > 0) {
-              lines.push('Recent context from origin chat:', ...snippets);
-            }
-          } catch {
-            // Origin event lookup is best-effort; keep thread reference even if unavailable.
-          }
-          return lines.join('\n').slice(0, 1_400);
-        })();
+        const originContext = await buildOriginThreadBrief(input.threadId, 'Origin discussion thread');
         const launchId = randomUUID();
         const launchPayload: Omit<LaunchFromPlanInput, 'threadId'> = {
           projectId: thread.projectId,
@@ -8123,20 +8903,30 @@ export default async function plugin(bb: BbPluginApi) {
         };
         pendingPlanLaunches.set(launchId, launchPayload);
 
-        const actionText = verifyOnly
-          ? `Проверить выполненный план «${planTitle}» (${cleanPlanPath}) в режиме Handoff.`
-          : `Запустить план «${planTitle}» (${cleanPlanPath}) в режиме Handoff.`;
+        const seriesCount = requestedQueue?.length ?? 1;
+        const actionText = seriesCount > 1
+          ? verifyOnly
+            ? `Проверить серию из ${seriesCount} планов по очереди (начиная с «${planTitle}», ${cleanPlanPath}) в режиме Handoff.`
+            : `Запустить серию из ${seriesCount} частей плана по очереди (${requestedQueue!.map(q => q.planPath).join(' → ')}) в режиме Handoff.`
+          : verifyOnly
+            ? `Проверить выполненный план «${planTitle}» (${cleanPlanPath}) в режиме Handoff.`
+            : `Запустить план «${planTitle}» (${cleanPlanPath}) в режиме Handoff.`;
         const promptText = `@Handoff ${actionText}`;
+        const spawnedThreadTitle = seriesCount > 1
+          ? `HOFF · Серия (${seriesCount} ч.) · ${planTitle}`
+          : `HOFF · ${planTitle}`;
         let spawnedThreadId = '';
         if (hasActiveHandoffRunOnCheckout(db, environment.hostId, rootPath)) {
-          throw new Error('На этой рабочей папке уже запущен активный цикл Handoff. Дождитесь завершения или остановите текущий запуск.');
+          const busyBlockers = listActiveHandoffRunsOnCheckout(db, environment.hostId, rootPath)
+            .map((run) => toCheckoutBlockerDto(run, recentProbedParentState(run.parentThreadId)));
+          throw new Error(formatCheckoutBusyError(busyBlockers, 'launch'));
         }
         try {
           const spawned = await bb.sdk.threads.spawn({
             projectId: thread.projectId,
             ...(thread.sectionId ? { sectionId: thread.sectionId } : {}),
             origin: 'plugin',
-            title: `HOFF · ${planTitle}`,
+            title: spawnedThreadTitle,
             environment: { type: 'reuse', environmentId: environment.id },
             ...(thread.providerId ? { providerId: thread.providerId } : {}),
             input: [
@@ -8184,6 +8974,28 @@ export default async function plugin(bb: BbPluginApi) {
           planTitle,
           verifyOnly,
         });
+        if (requestedQueue && requestedQueue.length >= 2) {
+          const seriesItems: StoredPlanSeriesItem[] = requestedQueue.map((entry, idx) => {
+            const fallback = entry.planPath.split('/').pop()?.replace(/\.md$/i, '') || `Part ${idx + 1}`;
+            return {
+              planPath: entry.planPath,
+              planTitle: (idx === 0 ? planTitle : (entry.planTitle || fallback)).slice(0, 140),
+              isFix: entry.planPath === fixPlanPath,
+              partNumber: entry.partNumber ?? null,
+            };
+          });
+          savePlanSeriesQueue(db, {
+            handoffThreadId: spawnedThreadId,
+            originThreadId: input.threadId,
+            hostId: environment.hostId,
+            rootPath,
+            items: seriesItems,
+            verifyOnly,
+          });
+        } else {
+          deletePlanSeriesQueue(db, spawnedThreadId);
+        }
+        invalidateCheckoutWatchers(environment.hostId, normalizeWorkspaceDir(rootPath, launchCaseInsensitive));
         bb.rpc.experimental_invalidate([
           'handoff-sidebar',
           threadTag(spawnedThreadId),
@@ -8194,6 +9006,7 @@ export default async function plugin(bb: BbPluginApi) {
           threadId: spawnedThreadId,
           taskId: bridgeView.taskId,
           status: bridgeView.taskStatus ?? 'plan_ready',
+          ...(seriesCount > 1 ? { queuedCount: seriesCount } : {}),
         };
       });
     },
@@ -8225,6 +9038,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     stopHandoff: async input => {
       const stoppedBridge = await handoffCore.threadBridge.stop(input.threadId);
+      stopPlanSeriesQueue(db, input.threadId);
       if (stoppedBridge.taskId) {
         clearManualReviewAutoReworkSchedule(db, stoppedBridge.taskId);
       }
@@ -8257,6 +9071,39 @@ export default async function plugin(bb: BbPluginApi) {
       bb.rpc.experimental_invalidate(invalidationTags);
       return buildHandoffModeView(input.threadId);
     },
+    handoffCheckoutBlockers: async input => {
+      let hostId: string | null = null;
+      let rootPath: string | null = null;
+      try {
+        const { environment } = await contextReadOnly(input.threadId);
+        hostId = environment.hostId ?? null;
+        rootPath = environment.path ?? null;
+      } catch {
+        hostId = null;
+        rootPath = null;
+      }
+      if (!hostId || !rootPath) {
+        bb.log.debug(`aif-chat: handoffCheckoutBlockers no environment threadId=${input.threadId}`);
+        return { hostId: null, rootPath: null, blockers: [] };
+      }
+      const ownTaskId = handoffCore.threadBridge.view(input.threadId).taskId ?? undefined;
+      const blockers = await probeAndEnrichCheckoutBlockers(hostId, rootPath, { excludeTaskId: ownTaskId, autoStopGhosts: false });
+      bb.log.debug(`aif-chat: handoffCheckoutBlockers threadId=${input.threadId} count=${blockers.length}`);
+      return { hostId, rootPath, blockers };
+    },
+    handoffReleaseCheckoutLock: async input => {
+      const { environment } = await context(input.threadId);
+      if (!environment.hostId || !environment.path) throw new Error('У чата нет рабочей среды.');
+      const result = await releaseCheckoutLock({
+        hostId: environment.hostId,
+        rootPath: environment.path,
+        taskId: input.taskId,
+        expectedParentThreadId: input.expectedParentThreadId,
+        expectedRevision: input.expectedRevision,
+      });
+      bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
+      return cleanRpcObject(result);
+    },
     setThreadResearch: async input => {
       await handoffCore.threadBridge.setResearch(
         input.threadId,
@@ -8273,6 +9120,7 @@ export default async function plugin(bb: BbPluginApi) {
       return buildHandoffModeView(input.threadId);
     },
     prepareHandoffDraft: async input => {
+      bb.log.debug(`aif-chat: prepareHandoffDraft project=${input.projectId} env=${input.environmentId ?? ''} host=${input.hostId ?? ''} folder=${input.folderId ?? ''}`);
       const target = await resolveTarget({
         projectId: input.projectId,
         hostId: input.hostId,
@@ -8726,9 +9574,12 @@ export default async function plugin(bb: BbPluginApi) {
         ? handoffCore.threadBridge.instructions(ctx.thread.id, {
             providerId: ctx.provider?.id ?? null,
             supportsNativeUserQuestion: ctx.provider?.capabilities?.supportsNativeUserQuestion ?? null,
-            nativeGrilling: null,
+            nativeGrilling: false,
           })
         : 'Запущен цикл Handoff по готовому плану. Координатор ведёт задачу в фоне; коротко подтверди запуск и не начинай планирование или реализацию самостоятельно.';
+      if (bridgeView.mode !== 'off' && bridgeView.explore && !bridgeView.taskId) {
+        bb.log.debug(`[FIX] aif-chat: configured Handoff pre-task explore threadId=${ctx.thread.id} mode=${bridgeView.mode} grilling=${bridgeView.grilling}`);
+      }
       return { tools: ['handoff_start'], skills: [], instructions };
     }
     let modeOn = false;
@@ -8765,7 +9616,22 @@ export default async function plugin(bb: BbPluginApi) {
     }
     addBounded(threadHasAifContext, ctx.thread.id);
     threadNeedsActivation.delete(ctx.thread.id);
-    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: appendLinked(withQuestionHint(AIF_SYSTEM_INSTRUCTIONS, ctx)) };
+    const starter = threadStarterInstructions.get(ctx.thread.id);
+    const starterBlock = starter
+      ? '\n\n' +
+        aifStarterInstructions(
+          {
+            ...starter,
+            prefix: ctx.provider?.id ? aifStarterCommandPrefix(ctx.provider.id) : starter.prefix,
+          },
+          starter.grilling ? grillingText : null,
+        )
+      : '';
+    return {
+      tools: ["aif_chat_status"],
+      skills: [...PLUGIN_SKILLS],
+      instructions: appendLinked(withQuestionHint(AIF_SYSTEM_INSTRUCTIONS, ctx) + starterBlock),
+    };
   });
   bb.ui.registerMentionProvider({
     id: AIF_MENTION.provider,
@@ -8779,9 +9645,21 @@ export default async function plugin(bb: BbPluginApi) {
       return aifMentionItems(query);
     },
     resolve: itemId => {
-      if (itemId !== AIF_MENTION.id) throw new Error('Неизвестное упоминание AI Factory.');
-      bb.log.info('aif-chat: aif-mode mention resolved');
-      return { context: aifModeInstructions() };
+      if (itemId === AIF_MENTION.id) {
+        bb.log.info('aif-chat: aif-mode mention resolved');
+        return { context: aifModeInstructions() };
+      }
+      const parsedStarter = parseAifStarterPillId(itemId);
+      if (parsedStarter) {
+        bb.log.info(
+          `aif-chat: aif-starter mention resolved mode=${parsedStarter.mode} grilling=${parsedStarter.grilling} prefix=${parsedStarter.prefix}`,
+        );
+        return {
+          context: aifStarterInstructions(parsedStarter, parsedStarter.grilling ? grillingText : null),
+        };
+      }
+      bb.log.warn(`aif-chat: unknown aif-mode mention rejected itemId=${itemId}`);
+      throw new Error('Неизвестное упоминание AI Factory.');
     },
   });
   bb.ui.registerMentionProvider({
@@ -8807,14 +9685,38 @@ export default async function plugin(bb: BbPluginApi) {
         const draftId = itemId.slice('draft/'.length);
         const draft = handoffCore.threadBridge.getDraft({ draftId });
         if (!draft) throw new Error('Черновик Handoff не найден или устарел.');
-        return { context: 'Запущен режим Handoff (черновик нового треда).' };
+        if (draft.threadId) {
+          const draftBridge = handoffCore.threadBridge.view(draft.threadId);
+          if (draftBridge.mode !== 'off') {
+            return {
+              context:
+                handoffCore.threadBridge.instructions(draft.threadId, { nativeGrilling: false }) ||
+                'Запущен режим Handoff.',
+            };
+          }
+        }
+        if (!draft.explore) {
+          return {
+            context:
+              'Запущен цикл Handoff в этом треде. Координатор ведёт задачу в фоне; не начинай своё планирование или реализацию.',
+          };
+        }
+        return {
+          context: draft.grilling
+            ? 'Запущен цикл Handoff в этом треде (этап Explore + Прожарка). Проведи уточняющее интервью в этом треде и по итогам выведи fenced-блок ```handoff-brief с JSON — координатор автоматически перехватит его в этом же треде и запустит планирование (не предлагай открывать новый тред).'
+            : 'Запущен цикл Handoff в этом треде (этап Explore без опроса владельца). Изучи проект в режиме только чтения, не задавай вопросов владельцу и заверши этот ход fenced-блоком ```handoff-brief с JSON — координатор автоматически перехватит его в этом же треде и запустит планирование (не предлагай открывать новый тред).',
+        };
       }
       const slash = itemId.indexOf('/');
       if (slash > 0) {
         const threadId = itemId.slice(0, slash);
         const bridge = handoffCore.threadBridge.view(threadId);
         if (bridge.mode !== 'off') {
-          return { context: handoffCore.threadBridge.instructions(threadId) || 'Запущен режим Handoff.' };
+          return {
+            context:
+              handoffCore.threadBridge.instructions(threadId, { nativeGrilling: false }) ||
+              'Запущен режим Handoff.',
+          };
         }
       }
       throw new Error('Неизвестное упоминание Handoff.');
@@ -9031,6 +9933,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.cli.register({
     name: 'aif-chat', summary: 'AI Factory versions, live workflow card and read-only plan/check progress',
     commands: [...['status', 'show', 'save-plan', 'mark-verified', 'check-updates', 'reset', 'reset-dispatch'].map(name => ({ name, summary: name === 'show' ? 'Show a live chat card' : name, usage: `bb plugin run aif-chat ${name} [--thread <id>] [--target <path>] [--phase <phase>] [--json]` })),
+      { name: 'handoff-locks', summary: 'Inspect or release Handoff checkout locks', usage: 'bb plugin run aif-chat handoff-locks [--thread <id>] [--all] [--release <taskId> [--expect-parent <threadId>] [--expect-revision <rev>]] [--json]' },
       { name: 'spawn-worker', summary: 'Start a parallel worker on its own copy of the project', usage: 'bb plugin run aif-chat spawn-worker --target <plan> --task <id> --brief <file> [--json]' },
       { name: 'spawn-checker', summary: 'Start an independent read-only verify or review subthread in this workspace', usage: 'bb plugin run aif-chat spawn-checker --role verify|review --brief <file> [--target <label>] [--json]' },
       { name: 'bring-back', summary: 'Apply a parallel worker\'s changes to this workspace', usage: 'bb plugin run aif-chat bring-back --worker <thread id> [--json]' },
@@ -9038,13 +9941,56 @@ export default async function plugin(bb: BbPluginApi) {
     async run(argv, ctx) {
       try {
         const [command = 'help', ...args] = argv;
-        if (command === 'help' || command === '--help') return { exitCode: 0, stdout: 'bb plugin run aif-chat status|show|save-plan|mark-verified|check-updates|reset|reset-dispatch|spawn-worker|spawn-checker|bring-back|wait-worker [--thread ID] [--target PATH] [--phase explore|plan|improve|implement|verify|fix|done] [--json]' };
+        if (command === 'help' || command === '--help') return { exitCode: 0, stdout: 'bb plugin run aif-chat status|show|save-plan|mark-verified|check-updates|reset|reset-dispatch|spawn-worker|spawn-checker|bring-back|wait-worker|handoff-locks [--thread ID] [--target PATH] [--phase explore|plan|improve|implement|verify|fix|done] [--all] [--release <taskId>] [--expect-parent <threadId>] [--expect-revision <rev>] [--json]' };
         const options: Record<string, string> = {}; let json = false;
         for (let i = 0; i < args.length; i++) {
           if (args[i] === '--json') { json = true; continue; }
-          if (!['--thread', '--target', '--phase', '--max', '--group', '--token', '--task', '--brief', '--worker', '--after', '--role'].includes(args[i]) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error('Неизвестный аргумент или отсутствует значение.');
+          if (args[i] === '--all') { options['--all'] = '1'; continue; }
+          if (!['--thread', '--target', '--phase', '--max', '--group', '--token', '--task', '--brief', '--worker', '--after', '--role', '--release', '--expect-parent', '--expect-revision'].includes(args[i]) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error('Неизвестный аргумент или отсутствует значение.');
           if (args[i] in options) throw new Error('Повторяющийся аргумент.');
           const name = args[i]; options[name] = args[++i];
+        }
+        if (command === 'handoff-locks') {
+          const showAll = options['--all'] !== undefined;
+          const releaseTaskId = options['--release'];
+          const expectParent = options['--expect-parent'];
+          const expectRevision = options['--expect-revision'];
+          if (showAll && releaseTaskId) throw new Error('--all и --release нельзя использовать вместе: для освобождения укажите чат рабочей папки через --thread.');
+          if ((expectParent !== undefined || expectRevision !== undefined) && !releaseTaskId) {
+            throw new Error('--expect-parent и --expect-revision используются только вместе с --release <taskId>.');
+          }
+          if (showAll) {
+            const blockers: HandoffCheckoutBlocker[] = [];
+            for (const run of listAllActiveHandoffRuns(db)) {
+              blockers.push(toCheckoutBlockerDto(run, await probeParentThreadState(run.parentThreadId)));
+            }
+            bb.log.debug(`aif-chat: cli handoff-locks --all count=${blockers.length}`);
+            if (json) return { exitCode: 0, stdout: JSON.stringify(blockers) };
+            if (blockers.length === 0) return { exitCode: 0, stdout: 'Активных блокировок Handoff нет.' };
+            return { exitCode: 0, stdout: blockers.map((b) => `${b.taskId} · ${b.status}${b.parentThreadId ? ` · чат ${b.parentThreadId}` : ''}${b.revision ? ` · rev ${b.revision}` : ''}${b.title ? ` · «${b.title}»` : ''}`).join('\n') };
+          }
+          const locksThreadId = options['--thread'] ?? ctx.threadId;
+          if (!locksThreadId) throw new Error('Укажите --thread или запустите команду из чата.');
+          if (releaseTaskId) {
+            const { environment: locksEnv } = await context(locksThreadId);
+            if (!locksEnv.hostId || !locksEnv.path) throw new Error('У чата нет рабочей среды.');
+            const result = await releaseCheckoutLock({
+              hostId: locksEnv.hostId,
+              rootPath: locksEnv.path,
+              taskId: releaseTaskId,
+              expectedParentThreadId: expectParent,
+              expectedRevision: expectRevision,
+            });
+            bb.log.info(`aif-chat: cli handoff-locks --release taskId=${releaseTaskId} outcome=${result.outcome}`);
+            bb.rpc.experimental_invalidate([threadTag(locksThreadId)]);
+            return { exitCode: 0, stdout: json ? JSON.stringify(result) : `${result.message} (задача ${result.taskId})` };
+          }
+          const { environment: locksEnv } = await contextReadOnly(locksThreadId);
+          if (!locksEnv.hostId || !locksEnv.path) throw new Error('У чата нет рабочей среды.');
+          const blockers = await probeAndEnrichCheckoutBlockers(locksEnv.hostId, locksEnv.path, { autoStopGhosts: false });
+          if (json) return { exitCode: 0, stdout: JSON.stringify({ hostId: locksEnv.hostId, rootPath: locksEnv.path, blockers }) };
+          if (blockers.length === 0) return { exitCode: 0, stdout: 'Рабочая папка свободна: активных блокировок Handoff нет.' };
+          return { exitCode: 0, stdout: blockers.map((b) => `${b.taskId} · ${b.status}${b.parentThreadId ? ` · чат ${b.parentThreadId}` : ''}${b.revision ? ` · rev ${b.revision}` : ''}${b.title ? ` · «${b.title}»` : ''}`).join('\n') };
         }
         const input = requestSchema.parse({ threadId: options['--thread'] ?? ctx.threadId, target: options['--target'] ?? '', phase: options['--phase'] ?? 'unknown' });
         if (command === 'mark-verified') return serial(`plan-verification:${input.threadId}`, async () => {
@@ -9126,6 +10072,7 @@ export default async function plugin(bb: BbPluginApi) {
     bumpThreadMergeEpoch(thread.id);
     rememberWorktreeFromThread(thread);
     if (event !== 'thread.active') {
+      threadStarterInstructions.delete(thread.id);
       historyEpochs.set(thread.id, (historyEpochs.get(thread.id) ?? 0) + 1);
       for (const key of histories.keys()) if (key.includes(thread.id)) histories.delete(key);
       cache.invalidate(key => !!watchers.get(key)?.has(thread.id) || !!thread.environmentId && key.includes(thread.environmentId));
@@ -9155,6 +10102,11 @@ export default async function plugin(bb: BbPluginApi) {
       if (tid) {
         bumpThreadMergeEpoch(tid);
         if (event === 'thread.archived') {
+          void stopParentHandoffForArchivedOrDeletedThread(tid, 'archived').catch(err => {
+            bb.log.warn(
+              `aif-chat: auto-stop on thread.archived failed threadId=${tid}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
           try {
             const pThread = (payload as { thread?: { parentThreadId?: string | null } }).thread;
             if (pendingRecoveryLiveRechecks.has(tid)) {
@@ -9175,11 +10127,22 @@ export default async function plugin(bb: BbPluginApi) {
         }
         if (event === 'thread.unarchived') {
           bb.rpc.experimental_invalidate([threadTag(tid)]);
+          void (async () => {
+            try {
+              const bridge = handoffCore.threadBridge.findExactBridgeByParentThreadId(tid);
+              if (bridge?.hostId && bridge.rootPath) {
+                const caseInsensitive = await resolveHostCaseInsensitive(bridge.hostId).catch(() => undefined);
+                invalidateCheckoutWatchers(bridge.hostId, normalizeWorkspaceDir(bridge.rootPath, caseInsensitive));
+              }
+            } catch {
+            }
+          })();
         }
         if (event === 'thread.archived' || event === 'experimental_thread.settled') {
           try {
             const pThread = (payload as { thread?: { parentThreadId?: string | null; status?: string; archivedAt?: number | null } }).thread;
             if (event === 'thread.archived' || !pThread?.status || !ACTIVE_CHILD_THREAD_STATUSES.has(pThread.status) || isThreadArchived(pThread)) {
+              threadStarterInstructions.delete(tid);
               clearAndInvalidateActivePlanWorker(tid);
               if (pThread?.parentThreadId) {
                 bb.rpc.experimental_invalidate([threadTag(pThread.parentThreadId)]);
@@ -9275,7 +10238,13 @@ export default async function plugin(bb: BbPluginApi) {
         });
         if (res.ok) {
           clearTaskRuntimeLimitSnapshot(blockedTask.id);
-          setTaskFields(blockedTask.id, { paused: false, updatedAt: new Date().toISOString() });
+          setTaskFields(blockedTask.id, {
+            paused: false,
+            autoReviewState: blockedTask.autoReviewState,
+            reviewIterationCount: blockedTask.reviewIterationCount,
+            reworkRequested: blockedTask.reworkRequested,
+            updatedAt: new Date().toISOString(),
+          });
           return true;
         }
         return false;
@@ -9643,6 +10612,9 @@ export default async function plugin(bb: BbPluginApi) {
   bb.events.on('thread.deleted', async ({ thread }) => {
     addBounded(deletedThreads, thread.id);
     bumpThreadMergeEpoch(thread.id);
+    await stopParentHandoffForArchivedOrDeletedThread(thread.id, 'deleted').catch((err) => {
+      bb.log.warn(`aif-chat: parent Handoff auto-stop on thread.deleted failed threadId=${thread.id}: ${err instanceof Error ? err.message : String(err)}`);
+    });
     // Bump historyEpochs (never delete!) so in-flight chatChecks loads abort instead of resurrecting deleted rows.
     setBounded(historyEpochs, thread.id, (historyEpochs.get(thread.id) ?? 0) + 1);
     const historyPrefix = JSON.stringify([thread.id]).slice(0, -1) + ',';
@@ -9715,6 +10687,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (tableExists('aifh_thread_drafts')) {
         db.prepare('DELETE FROM aifh_thread_drafts WHERE thread_id = ?').run(thread.id);
       }
+      deletePlanSeriesQueue(db, thread.id);
       if (tableExists('aifh_thread_bridge_state')) {
         const hasIntakeTable = tableExists('aifh_thread_intake');
         if (hasIntakeTable) {
@@ -9748,6 +10721,7 @@ export default async function plugin(bb: BbPluginApi) {
     threadHasAifContext.delete(thread.id);
     threadNeedsActivation.delete(thread.id);
     threadExplicitAifMention.delete(thread.id);
+    threadStarterInstructions.delete(thread.id);
     threadPanelSkills.delete(thread.id);
     await bb.storage.kv.delete(`selection:${thread.id}`); await bb.storage.kv.delete(`deliveries:${thread.id}`);
     await bb.storage.kv.delete(`inline-card:${thread.id}`);
@@ -9761,6 +10735,221 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.delete(`prep-visible:${thread.id}`);
     versionScopes.delete(thread.id);
   });
+  async function maybeAdvancePlanSeriesForTask(taskId: string): Promise<void> {
+    if (disposed || !handoffCore) return;
+    const parentThreadId = handoffCore.threadBridge.getParentThreadId(taskId);
+    if (!parentThreadId) return;
+    const preQueue = getPlanSeriesQueue(db, parentThreadId);
+    if (!preQueue || preQueue.state !== 'active') return;
+    const preTask = findTaskById(taskId);
+    if (!preTask || (preTask.status !== 'done' && preTask.status !== 'verified') || preTask.paused || preTask.manualReviewRequired) {
+      return;
+    }
+    if (
+      preTask.autoQueueCommitStatus === 'running' ||
+      preTask.autoQueueCommitStatus === 'pending' ||
+      preTask.autoQueueCommitStatus === 'failed'
+    ) {
+      return;
+    }
+    const binding = getProjectBinding(preTask.projectId);
+    if (!binding?.hostId || !binding.rootPath) return;
+    const caseInsensitive = await resolveHostCaseInsensitive(binding.hostId).catch(() => undefined);
+    const lockKey = `aif-launch-plan:${binding.hostId}:${normalizeWorkspaceDir(binding.rootPath, caseInsensitive)}`;
+
+    await serial(lockKey, async () => {
+      if (disposed) return;
+      const queue = getPlanSeriesQueue(db, parentThreadId);
+      if (!queue || queue.state !== 'active') return;
+      const bridgeView = handoffCore.threadBridge.view(parentThreadId);
+      if (bridgeView.mode !== 'active' || bridgeView.taskId !== taskId) return;
+      const liveTask = findTaskById(taskId);
+      if (!liveTask || (liveTask.status !== 'done' && liveTask.status !== 'verified') || liveTask.paused || liveTask.manualReviewRequired) {
+        return;
+      }
+      if (
+        liveTask.autoQueueCommitStatus === 'running' ||
+        liveTask.autoQueueCommitStatus === 'pending' ||
+        liveTask.autoQueueCommitStatus === 'failed'
+      ) {
+        return;
+      }
+
+      // Final part of the series reached done/verified -> mark series completed and leave final part visible in done/verified!
+      if (queue.currentIndex + 1 >= queue.totalCount) {
+        if (advancePlanSeriesQueueIndex(db, parentThreadId, queue.currentIndex, 'completed')) {
+          invalidateCheckoutWatchers(binding.hostId, normalizeWorkspaceDir(binding.rootPath, caseInsensitive));
+          bb.rpc.experimental_invalidate([
+            'handoff-sidebar',
+            threadTag(parentThreadId),
+            ...(queue.originThreadId ? [threadTag(queue.originThreadId)] : []),
+            ...(binding.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
+          ]);
+        }
+        return;
+      }
+
+      // When the user explicitly disabled auto-commit (`autoQueueCommitStatus === null` on `done` without `verifyOnly`),
+      // pause at `done` until the user clicks `approve_done` (`verified`), then immediately advance to the next part.
+      const autoCommittedOrClean =
+        liveTask.status === 'verified' ||
+        queue.verifyOnly ||
+        liveTask.autoQueueCommitStatus === 'committed' ||
+        liveTask.autoQueueCommitStatus === 'no_changes' ||
+        liveTask.autoQueueCommitStatus === 'not_applicable';
+      if (!autoCommittedOrClean) {
+        return;
+      }
+
+      const nextItem = queue.items[queue.currentIndex + 1];
+      if (!nextItem) return;
+
+      const readRes = await host.call(
+        'hwaReadTextFile',
+        { projectRoot: binding.rootPath, targetPath: nextItem.planPath },
+        { hostId: binding.hostId },
+      );
+      const nextPlanContent = readRes.ok ? (readRes.value?.trim() ?? '') : '';
+      if (!nextPlanContent) {
+        bb.log.warn(`aif-chat: series advance halted because next plan is missing or empty path=${nextItem.planPath} threadId=${parentThreadId}`);
+        stopPlanSeriesQueue(db, parentThreadId);
+        invalidateCheckoutWatchers(binding.hostId, normalizeWorkspaceDir(binding.rootPath, caseInsensitive));
+        bb.rpc.experimental_invalidate([
+          'handoff-sidebar',
+          threadTag(parentThreadId),
+          ...(queue.originThreadId ? [threadTag(queue.originThreadId)] : []),
+          ...(binding.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
+        ]);
+        return;
+      }
+
+      let baseBranch = 'main';
+      try {
+        const cfgRes = await host.call('hwaGetProjectConfig', { projectRoot: binding.rootPath }, { hostId: binding.hostId });
+        if (cfgRes.ok && cfgRes.value.git.base_branch) baseBranch = cfgRes.value.git.base_branch;
+      } catch {}
+      let branchName: string | null = null;
+      if (!nextItem.isFix) {
+        try {
+          const branchRes = await host.call('hwaGetCurrentBranch', { projectRoot: binding.rootPath }, { hostId: binding.hostId });
+          if (branchRes.ok && branchRes.value && branchRes.value !== baseBranch) {
+            branchName = branchRes.value;
+          }
+        } catch {}
+      }
+
+      const bundle = await readHandoffSettingsBundle({ threadId: parentThreadId, scope: 'task' }).catch(() => null);
+      const effective = bundle?.effective ?? resolveEffectiveSettings({});
+      const nextIndexHuman = queue.currentIndex + 2;
+      const originContext = queue.originThreadId
+        ? `Origin discussion thread: @thread:${queue.originThreadId}\nPlan series part ${nextIndexHuman} of ${queue.totalCount} (${nextItem.planPath})`
+        : `Plan series part ${nextIndexHuman} of ${queue.totalCount} (${nextItem.planPath})`;
+
+      const claimedForAdvance = db.transaction(() => {
+        const latestBridge = handoffCore.threadBridge.view(parentThreadId);
+        if (
+          latestBridge.stopRequested ||
+          latestBridge.mode !== 'active' ||
+          latestBridge.taskId !== liveTask.id
+        ) {
+          return false;
+        }
+        const freshTask = findTaskById(liveTask.id);
+        if (
+          !freshTask ||
+          freshTask.paused ||
+          (freshTask.status !== 'done' && freshTask.status !== 'verified')
+        ) {
+          return false;
+        }
+        if (!advancePlanSeriesQueueIndex(db, parentThreadId, queue.currentIndex, 'active')) {
+          return false;
+        }
+        if (freshTask.status === 'done') {
+          const approveRes = applyTaskAction({
+            taskId: freshTask.id,
+            event: 'approve_done',
+            expectedStatus: 'done',
+            participantsModeEnabled: false,
+            actor: { kind: 'system', id: 'plan-series-queue', displayNameSnapshot: 'Plan Series Queue' },
+          });
+          if (!approveRes.ok) {
+            bb.log.warn(`aif-chat: series advance failed to approve completed part taskId=${freshTask.id}: ${approveRes.message}`);
+            rollbackAndStopPlanSeriesQueue(db, parentThreadId, queue.currentIndex);
+            return false;
+          }
+        }
+        return true;
+      })();
+      if (!claimedForAdvance) {
+        return;
+      }
+
+      let nextView: ReturnType<typeof handoffCore.threadBridge.view>;
+      try {
+        nextView = await handoffCore.threadBridge.advanceSeriesPlan({
+          threadId: parentThreadId,
+          projectId: binding.bbProjectId ?? '',
+          environmentId: bridgeView.environmentId ?? binding.bbEnvironmentId ?? '',
+          hostId: binding.hostId,
+          rootPath: binding.rootPath,
+          planPath: nextItem.planPath,
+          planTitle: nextItem.planTitle,
+          planContent: nextPlanContent,
+          isFix: nextItem.isFix,
+          verifyOnly: queue.verifyOnly,
+          branchName,
+          autoMode: effective.autoMode,
+          plannerMode: effective.planMode,
+          originContext,
+        });
+        if (!nextView.taskId || nextView.taskId === liveTask.id) {
+          throw new Error(`Next series task was not created (${nextView.errorText ?? 'unknown'})`);
+        }
+      } catch (err) {
+        rollbackAndStopPlanSeriesQueue(db, parentThreadId, queue.currentIndex);
+        bb.log.warn(
+          `aif-chat: series advance failed threadId=${parentThreadId} nextPath=${nextItem.planPath}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        invalidateCheckoutWatchers(binding.hostId, normalizeWorkspaceDir(binding.rootPath, caseInsensitive));
+        bb.rpc.experimental_invalidate([
+          'handoff-sidebar',
+          threadTag(parentThreadId),
+          ...(queue.originThreadId ? [threadTag(queue.originThreadId)] : []),
+          ...(binding.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
+        ]);
+        return;
+      }
+
+      if (nextView.taskId) {
+        recordHandoffThreadLink(db, {
+          handoffThreadId: parentThreadId,
+          originThreadId: queue.originThreadId ?? parentThreadId,
+          taskId: nextView.taskId,
+          planPath: nextItem.planPath,
+          planTitle: nextItem.planTitle,
+          verifyOnly: queue.verifyOnly,
+        });
+        writeHandoffLog('info', '[handoff:series]', 'Advanced plan series to next part', {
+          threadId: parentThreadId,
+          previousTaskId: liveTask.id,
+          nextTaskId: nextView.taskId,
+          partIndex: nextIndexHuman,
+          totalParts: queue.totalCount,
+          planPath: nextItem.planPath,
+        });
+      }
+
+      invalidateCheckoutWatchers(binding.hostId, normalizeWorkspaceDir(binding.rootPath, caseInsensitive));
+      bb.rpc.experimental_invalidate([
+        'handoff-sidebar',
+        threadTag(parentThreadId),
+        ...(queue.originThreadId ? [threadTag(queue.originThreadId)] : []),
+        ...(binding.bbProjectId ? [projectTag(binding.bbProjectId)] : []),
+      ]);
+    });
+  }
+
   function isHandoffTaskEligibleForAutoRework(taskId: string, parentThreadId: string): boolean {
     const task = findTaskById(taskId);
     if (!task) return false;
@@ -9894,7 +11083,19 @@ export default async function plugin(bb: BbPluginApi) {
                 author: 'agent',
                 message: 'Автоматическая доработка по таймеру после лимита итераций ревью: исправь все оставшиеся блокирующие замечания.',
               });
-              setTaskFields(task.id, { paused: false, manualReviewRequired: false, updatedAt: new Date().toISOString() });
+              const preservedAutoReviewState = task.autoReviewState;
+              const focusedReviewIterationBase = Math.max(0, (task.maxReviewIterations ?? 3) - 1);
+              setTaskFields(task.id, {
+                paused: false,
+                manualReviewRequired: false,
+                ...(preservedAutoReviewState && preservedAutoReviewState.findings.length > 0
+                  ? {
+                      autoReviewState: preservedAutoReviewState,
+                      reviewIterationCount: focusedReviewIterationBase,
+                    }
+                  : {}),
+                updatedAt: new Date().toISOString(),
+              });
             })();
           } catch (txErr) {
             if (txErr instanceof AutoReworkAbortError) {
@@ -9981,6 +11182,8 @@ export default async function plugin(bb: BbPluginApi) {
     threadNeedsActivation.clear();
     threadPanelSkills.clear();
     threadExplicitAifMention.clear();
+    armedNewThreadStarters.clear();
+    threadStarterInstructions.clear();
     pendingPlanLaunches.clear();
     threadPendingPlanLaunch.clear();
     grillingLastEventSeq.clear();

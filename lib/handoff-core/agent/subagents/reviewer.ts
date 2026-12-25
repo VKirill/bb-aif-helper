@@ -10,9 +10,11 @@ import {
 import { executeSubagentQuery, startHeartbeat } from "../subagentQuery.js";
 import {
   buildStructuredReviewComments,
+  createAutoReviewFindingId,
   formatPreviousFindingsForPrompt,
   parseStructuredSidecarOutput,
 } from "../reviewContract.js";
+import { evaluateReviewCommentsForAutoMode } from "../reviewGate.js";
 
 const log = logger("reviewer");
 
@@ -292,18 +294,76 @@ ${reviewOutputContract}`;
 
     log.info({ taskId, runSecurityAudit }, "Review and security sidecars completed");
 
-    const parsedReview = parseStructuredSidecarOutput(
+    let parsedReview = parseStructuredSidecarOutput(
       reviewResult,
       "code_review",
       reviewPreviousFindingState,
     );
-    const parsedSecurity = runSecurityAudit
+    let parsedSecurity = runSecurityAudit
       ? parseStructuredSidecarOutput(
           securityResult,
           "security_audit",
           securityPreviousFindingState,
         )
       : { blockingFindings: [], advisories: [], previousFindings: [] };
+
+    if (task.autoMode) {
+      if (parsedReview && !parsedSecurity && securityPreviousFindingState.length === 0) {
+        try {
+          const salvaged = await evaluateReviewCommentsForAutoMode({
+            taskId,
+            projectRoot,
+            reviewComments: `## Security Audit\n\n${securityResult}`,
+            strategy,
+            iteration: reviewIteration,
+            previousFindings: [],
+          });
+          if (salvaged.status === "success" || salvaged.status === "request_changes") {
+            parsedSecurity = {
+              blockingFindings: salvaged.blockingFindings.map((finding) => ({
+                id: createAutoReviewFindingId("security_audit", finding.text),
+                source: "security_audit" as const,
+                text: finding.text,
+              })),
+              advisories: [],
+              previousFindings: [],
+            };
+          }
+        } catch (salvageErr) {
+          log.warn(
+            { taskId, err: (salvageErr as Error).message },
+            "Security sidecar fallback salvage failed; falling back to legacy combined review format",
+          );
+        }
+      } else if (!parsedReview && parsedSecurity && reviewPreviousFindingState.length === 0) {
+        try {
+          const salvaged = await evaluateReviewCommentsForAutoMode({
+            taskId,
+            projectRoot,
+            reviewComments: `## Code Review\n\n${reviewResult}`,
+            strategy,
+            iteration: reviewIteration,
+            previousFindings: [],
+          });
+          if (salvaged.status === "success" || salvaged.status === "request_changes") {
+            parsedReview = {
+              blockingFindings: salvaged.blockingFindings.map((finding) => ({
+                id: createAutoReviewFindingId("code_review", finding.text),
+                source: "code_review" as const,
+                text: finding.text,
+              })),
+              advisories: [],
+              previousFindings: [],
+            };
+          }
+        } catch (salvageErr) {
+          log.warn(
+            { taskId, err: (salvageErr as Error).message },
+            "Code review sidecar fallback salvage failed; falling back to legacy combined review format",
+          );
+        }
+      }
+    }
 
     const combinedReview =
       parsedReview && parsedSecurity

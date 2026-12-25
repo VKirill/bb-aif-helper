@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -11,10 +12,11 @@ import { BUILD_FILES, DOCKER_FILES, readinessSteps, type ReadinessFacts } from '
 import { BASIC_PLAN_ROOTS, usesBasicWorkflow, isCompletedPlan } from '../workflow/basic-workflow.ts';
 import { planVerification } from '../plans/plan-verification.ts';
 import { planSettings, supportsAif222 } from './aif222.ts';
-import { markdownOutsideFences } from '../plans/markdown-fences.ts';
+import { createCommitReceiptStripper, markdownOutsideFences } from '../plans/markdown-fences.ts';
 
 const exec = promisify(execFile);
 const MAX_FILE = 1024 * 1024;
+const MAX_PLAN_RAW_FILE = 64 * 1024 * 1024;
 const MAX_FILES = 200;
 const hash = (v: string | Buffer) => createHash('sha256').update(v).digest('hex');
 const obj = (v: unknown): Record<string, any> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, any> : {};
@@ -116,6 +118,57 @@ export class Reader {
       const text = await fs.readFile(filename, 'utf8');
       this.seen.set(rel, hash(text));
       return text;
+    } catch (e: any) { if (e.code === 'ENOENT') { this.seen.set(rel, 'missing'); return null; } throw e; }
+  }
+  /**
+   * Read a markdown plan file, stream-stripping `aif:commit-receipt` blocks when raw size exceeds 1 MiB
+   * (AI Factory embeds lossless base64 file manifests inside commit receipts, which can be multi-megabyte).
+   * Non-receipt plan text is still capped at 1 MiB and raw file size is capped at 64 MiB.
+   */
+  async readPlan(rel: string): Promise<string | null> {
+    if (this.seen.size >= MAX_FILES && !this.seen.has(rel)) throw new Error('Превышен лимит чтения metadata.');
+    const filename = await this.resolve(rel);
+    try {
+      const stat = await fs.stat(filename);
+      if (!stat.isFile()) throw new Error(`Артефакт не является файлом или больше 1 MiB: ${rel}`);
+      if (stat.size <= MAX_FILE) {
+        const text = await fs.readFile(filename, 'utf8');
+        this.seen.set(rel, hash(text));
+        return text;
+      }
+      if (!rel.toLowerCase().endsWith('.md') || stat.size > MAX_PLAN_RAW_FILE) {
+        throw new Error(`Артефакт не является файлом или больше 1 MiB: ${rel}`);
+      }
+      const rawHash = createHash('sha256');
+      const decoder = new TextDecoder('utf-8');
+      const stripper = createCommitReceiptStripper(MAX_FILE);
+      const stream = createReadStream(filename, { highWaterMark: 64 * 1024 });
+      try {
+        for await (const rawChunk of stream) {
+          const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+          rawHash.update(buf);
+          const ok = stripper.push(decoder.decode(buf, { stream: true }));
+          if (!ok) {
+            stream.destroy();
+            throw new Error(`Артефакт не является файлом или больше 1 MiB: ${rel}`);
+          }
+        }
+      } finally {
+        stream.destroy();
+      }
+      const tailDecoded = decoder.decode();
+      if (tailDecoded && !stripper.push(tailDecoded)) {
+        throw new Error(`Артефакт не является файлом или больше 1 MiB: ${rel}`);
+      }
+      const stripped = stripper.finish();
+      if (stripped.unterminatedReceipt) {
+        throw new Error(`Незакрытый блок aif:commit-receipt в файле плана: ${rel}`);
+      }
+      if (stripped.exceeded) {
+        throw new Error(`Артефакт не является файлом или больше 1 MiB: ${rel}`);
+      }
+      this.seen.set(rel, rawHash.digest('hex'));
+      return stripped.text;
     } catch (e: any) { if (e.code === 'ENOENT') { this.seen.set(rel, 'missing'); return null; } throw e; }
   }
   async json(rel: string): Promise<Record<string, any> | null> {
@@ -368,7 +421,7 @@ async function loadSnapshotVersions(s: Snapshot, input: HostInput, signal?: Abor
   if (input.checkUpdates) s.upstream = await upstream(input.upstreamRepo, input.upstreamRef, signal);
 }
 
-async function loadProjectConfig(s: Snapshot, read: Reader) {
+async function loadProjectConfig(s: Snapshot, read: Reader, markInvalid: (reason: string) => void) {
   let meta: Record<string, any> = {};
   let config: Record<string, any> = {};
   try {
@@ -378,7 +431,7 @@ async function loadProjectConfig(s: Snapshot, read: Reader) {
     s.configured = Object.keys(meta).length > 0;
     s.versions.installed = str(meta.version);
     if (!s.configured) s.diagnostics.push('В рабочей папке нет проектной установки .ai-factory.json.');
-  } catch { s.profile = 'invalid'; s.diagnostics.push('Не удалось разобрать конфигурацию проекта. Действия отключены.'); }
+  } catch { markInvalid('Не удалось разобрать конфигурацию проекта. Действия отключены.'); }
   return { meta, config };
 }
 
@@ -496,15 +549,15 @@ function configDirectory(value: unknown, fallback: string): string {
   return (str(value) ?? fallback).replaceAll('\\', '/').replace(/\/+$/, '');
 }
 
-function planLayout(s: Snapshot, config: Record<string, any>, hub: boolean) {
+function planLayout(s: Snapshot, config: Record<string, any>, hub: boolean, markInvalid: (reason: string) => void) {
   if (s.profile !== 'invalid') s.profile = hub ? 'aifhub-classic' : s.configured ? 'upstream' : 'none';
   const aifhub = obj(config.aifhub);
   const tools = obj(aifhub.tools);
   if ('tools' in aifhub && (!aifhub.tools || typeof aifhub.tools !== 'object' || Array.isArray(aifhub.tools))) {
-    s.profile = 'invalid'; s.diagnostics.push('aifhub.tools должен быть mapping с boolean-переключателями.');
+    markInvalid('aifhub.tools должен быть mapping с boolean-переключателями.');
   }
   for (const name of ['openspec', 'hlv', 'lekalo']) if (name in tools && typeof tools[name] !== 'boolean') {
-    s.profile = 'invalid'; s.diagnostics.push(`aifhub.tools.${name} должен быть boolean.`);
+    markInvalid(`aifhub.tools.${name} должен быть boolean.`);
   }
   const native = hub && (Object.keys(tools).length ? tools.openspec === true : aifhub.artifactProtocol === 'openspec-native');
   if (native && s.profile !== 'invalid') s.profile = 'aifhub-openspec';
@@ -782,12 +835,14 @@ async function loadSelectedPlan(s: Snapshot, read: Reader, readPlan: ReadPlan, l
   }
 }
 
-async function collectPlans(s: Snapshot, read: Reader, layout: PlanLayout, target: HostInput['target'], branch: string | null) {
+async function collectPlans(s: Snapshot, read: Reader, layout: PlanLayout, target: HostInput['target'], branch: string | null, markInvalid: (reason: string) => void) {
   try {
     const documents = new Map<string, string | null>();
     const readPlan = async (rel: string) => {
       if (documents.has(rel)) return documents.get(rel) ?? null;
-      const text = await read.read(rel); documents.set(rel, text); return text;
+      const text = rel.toLowerCase().endsWith('.md') ? await read.readPlan(rel) : await read.read(rel);
+      documents.set(rel, text);
+      return text;
     };
     await collectPlanCandidates(s, read, readPlan, layout);
     const matching = target ? s.candidates.filter(v => v.path === target || v.title === target
@@ -810,7 +865,7 @@ async function collectPlans(s: Snapshot, read: Reader, layout: PlanLayout, targe
       await loadSelectedPlan(s, read, readPlan, layout, selected);
     } else if (active.length > 1) s.diagnostics.push('Несколько планов/change: выберите цель, автоматического выбора по времени нет.');
     else if (!active.length && s.candidates.length) s.diagnostics.push('Все планы завершены. Включите «Показать завершённые», чтобы открыть их.');
-  } catch (e: any) { s.profile = 'invalid'; s.diagnostics.push(String(e.message).slice(0, 300)); }
+  } catch (e: any) { markInvalid(String(e.message).slice(0, 300)); }
 }
 
 async function collectProjectChecks(s: Snapshot, read: Reader) {
@@ -911,20 +966,26 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     upstream: { version: null, sha: null, ref: null, checkedAt: null, error: null },
     extensions: [], skills: [], candidates: [], target: null, checks: [], actions: [], readiness: [], diagnostics: [],
   };
+  const invalidReasons: string[] = [];
+  const markInvalid = (reason: string) => {
+    s.profile = 'invalid';
+    invalidReasons.push(reason);
+  };
   await loadSnapshotVersions(s, input, signal);
-  const { meta, config } = await loadProjectConfig(s, read);
+  const { meta, config } = await loadProjectConfig(s, read, markInvalid);
   applyFixDefaults(s, config);
   const agent = await loadProjectSkills(s, read, input, meta);
   const hub = await loadExtensions(s, read, meta, agent);
-  const layout = planLayout(s, config, hub);
+  const layout = planLayout(s, config, hub, markInvalid);
   const readinessFacts = await collectPreparation(s, read, config, layout.paths);
   const gitState = await readGitState(s, root, config, signal);
-  await collectPlans(s, read, layout, input.target, gitState.branch);
+  await collectPlans(s, read, layout, input.target, gitState.branch, markInvalid);
   await collectProjectChecks(s, read);
   if (s.extensions.some(e => e.name === 'aifhub-extension' && e.state !== 'present')) {
-    s.profile = 'invalid'; s.diagnostics.push('Установка AIFHub противоречива; восстановите metadata перед выбором workflow.');
+    markInvalid('Установка AIFHub противоречива; восстановите metadata перед выбором workflow.');
   }
   if (s.versions.globalCli && s.versions.installed && s.versions.globalCli !== s.versions.installed) s.diagnostics.push('Версии глобального CLI и установки проекта различаются. Для обновления нажмите «Обновить AI Factory».');
+  if (invalidReasons.length) s.diagnostics.unshift(...invalidReasons);
   await fingerprintSnapshot(s, read, gitState, signal);
   if (!agent && s.skills.length) s.fingerprint = hash(JSON.stringify([s.fingerprint, s.skills]));
   await collectMaintenance(s, read, layout.paths);
