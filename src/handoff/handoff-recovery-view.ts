@@ -249,6 +249,18 @@ export function localizeHandoffBlockedReason(
   if (trimmed.startsWith('Request blocked by provider content policy')) {
     return 'Ответ заблокирован фильтром безопасности провайдера. Скорректируйте формулировку или смените модель.';
   }
+  if (
+    trimmed.startsWith('BB child thread was silent for') ||
+    trimmed.startsWith('Orphaned BB child thread')
+  ) {
+    if (block.hungCommand) {
+      return `Поток модели не присылал событий во время выполнения команды «${block.hungCommand}» и был остановлен по лимиту тишины. Проверьте команду и повторите шаг.`;
+    }
+    return 'Поток модели перестал присылать события и был остановлен по таймауту тишины. Повторите шаг или смените модель.';
+  }
+  if (trimmed.startsWith('BB child thread had no activity for')) {
+    return 'Поток модели не присылал событий дольше допустимого порога тишины и был остановлен. Повторите шаг или смените модель.';
+  }
   if (trimmed.startsWith('Runtime request timed out')) {
     return 'Время ожидания ответа от модели истекло. Повторите шаг или выберите другую модель.';
   }

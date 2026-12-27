@@ -1,5 +1,11 @@
 import type { AifProjectGit } from "../shared/projectConfig.js";
 import type { AutoReviewStrategy } from "../shared/types.js";
+import { logger } from "../shared/logger.js";
+
+const log = logger("settings-overlay");
+
+export const MIN_STAGE_INACTIVITY_TIMEOUT_MS = 50;
+export const MAX_STAGE_INACTIVITY_TIMEOUT_MS = 120 * 60 * 1000;
 
 export type HandoffCommitMode = "none" | "commit" | "commit_and_push";
 
@@ -21,6 +27,7 @@ export interface HandoffGitOverride {
 
 export interface HandoffRuntimeSettingsResolver {
   resolveVerifyMaxFixAttempts?: (taskId: string) => Promise<number | null> | number | null;
+  resolveStageInactivityTimeoutMs?: (taskId: string) => Promise<number | null> | number | null;
   resolveReviewSettings?: (
     taskId: string,
   ) => Promise<HandoffReviewSettingsOverride | null> | HandoffReviewSettingsOverride | null;
@@ -47,6 +54,32 @@ export async function resolveVerifyMaxFixAttemptsOverride(
     return null;
   }
   return Math.min(10, value);
+}
+
+export async function resolveStageInactivityTimeoutMsOverride(
+  taskId: string,
+): Promise<number | null> {
+  if (!activeResolver?.resolveStageInactivityTimeoutMs) return null;
+  const value = await activeResolver.resolveStageInactivityTimeoutMs(taskId);
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    log.warn(
+      { taskId, rawValue: value, effectiveMs: null },
+      "Invalid stage inactivity timeout override; falling back to default",
+    );
+    return null;
+  }
+  const effectiveMs = Math.min(
+    MAX_STAGE_INACTIVITY_TIMEOUT_MS,
+    Math.max(MIN_STAGE_INACTIVITY_TIMEOUT_MS, Math.round(value)),
+  );
+  if (effectiveMs !== value) {
+    log.warn(
+      { taskId, rawValue: value, effectiveMs },
+      "Clamped stage inactivity timeout override to supported bounds",
+    );
+  }
+  return effectiveMs;
 }
 
 export async function resolveReviewSettingsOverride(

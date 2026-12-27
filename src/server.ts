@@ -2993,7 +2993,7 @@ export default async function plugin(bb: BbPluginApi) {
     'planMode', 'autoMode', 'explore', 'grilling', 'runPlanImprove', 'runPostVerify',
     'skipReview', 'reviewStrategy', 'runSecurityAudit', 'maxReviewIterations',
     'verifyMaxFixAttempts', 'fixEscalateAfter', 'autoReworkDelayMinutes', 'autoReworkMaxRounds',
-    'useSubagents', 'planTests', 'planDocs', 'git', 'useBbBranch', 'baseBranch', 'branchPrefix',
+    'inactivityTimeoutMinutes', 'useSubagents', 'planTests', 'planDocs', 'git', 'useBbBranch', 'baseBranch', 'branchPrefix',
     'createBranches', 'commitMode',
   ] as const;
 
@@ -4606,6 +4606,20 @@ export default async function plugin(bb: BbPluginApi) {
     resolveVerifyMaxFixAttempts: async (taskId) => {
       const effective = await resolveRuntimeTaskEffectiveSettings(taskId);
       return effective.verifyMaxFixAttempts;
+    },
+    resolveStageInactivityTimeoutMs: async (taskId) => {
+      if (!taskId || taskId === 'standalone') return null;
+      const task = findTaskById(taskId);
+      const taskCtx = handoffCore?.threadBridge.resolveTaskThreadContext(taskId) ?? null;
+      if (!task && !taskCtx) return null;
+      const effective = await resolveRuntimeTaskEffectiveSettings(taskId);
+      const timeoutMs = effective.inactivityTimeoutMinutes * 60 * 1000;
+      writeHandoffLog('debug', '[handoff:settings]', 'Resolved stage inactivity timeout', {
+        taskId,
+        inactivityTimeoutMinutes: effective.inactivityTimeoutMinutes,
+        timeoutMs,
+      });
+      return timeoutMs;
     },
     resolveReviewSettings: async (taskId) => {
       const effective = await resolveRuntimeTaskEffectiveSettings(taskId);

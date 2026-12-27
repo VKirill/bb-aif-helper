@@ -232,7 +232,6 @@ test("UPSTREAM.lock.json class V files match upstreamSha256 byte-for-byte", () =
 
   const requiredClassV = [
     "runtime/languagePolicy.ts",
-    "agent/subagentQuery.ts",
     "shared/stateMachine.ts",
     "agent/errorClassifier.ts",
     "agent/stageErrorHandler.ts",
@@ -242,6 +241,27 @@ test("UPSTREAM.lock.json class V files match upstreamSha256 byte-for-byte", () =
     assert.ok(entry, `UPSTREAM.lock.json must contain ${rel}`);
     assert.equal(entry.class, "V", `${rel} must remain class V`);
   }
+
+  assert.equal(
+    lock.files["agent/subagentQuery.ts"]?.class,
+    "N",
+    "agent/subagentQuery.ts must be class N",
+  );
+  assert.equal(
+    lock.files["agent/subagentQuery.ts"]?.patch,
+    "agent-subagentQuery.patch",
+    "agent/subagentQuery.ts must reference agent-subagentQuery.patch",
+  );
+  assert.equal(
+    lock.files["runtime/types.ts"]?.class,
+    "N",
+    "runtime/types.ts must be class N",
+  );
+  assert.equal(
+    lock.files["runtime/types.ts"]?.patch,
+    "runtime-types.patch",
+    "runtime/types.ts must reference runtime-types.patch",
+  );
 
   let verifiedV = 0;
   for (const [rel, entry] of Object.entries(lock.files)) {
@@ -498,6 +518,12 @@ test("handoffEnvSource pins BB invariants and cannot be overridden", () => {
     assert.equal(source.AIF_GITHUB_ENABLED, "false");
     assert.equal(source.PARTICIPANTS_MODE_ENABLED, "false");
     assert.equal(source.AGENT_QUERY_AUDIT_ENABLED, "false");
+    assert.equal(source.AGENT_INACTIVITY_TIMEOUT_MS, String(20 * 60 * 1000));
+    assert.equal(source.AGENT_COMMAND_SILENCE_TIMEOUT_MS, String(60 * 60 * 1000));
+
+    const defaultParsed = getEnv();
+    assert.equal(defaultParsed.AGENT_INACTIVITY_TIMEOUT_MS, 20 * 60 * 1000);
+    assert.equal(defaultParsed.AGENT_COMMAND_SILENCE_TIMEOUT_MS, 60 * 60 * 1000);
 
     configureHandoffEnv({
       AIF_AGENT_ATTEMPT_RECOVERY_ENABLED: "false",
@@ -505,6 +531,8 @@ test("handoffEnvSource pins BB invariants and cannot be overridden", () => {
       PARTICIPANTS_MODE_ENABLED: "true",
       AGENT_QUERY_AUDIT_ENABLED: "true",
       POLL_INTERVAL_MS: "15000",
+      AGENT_INACTIVITY_TIMEOUT_MS: 900_000,
+      AGENT_COMMAND_SILENCE_TIMEOUT_MS: 1_800_000,
     });
 
     const afterOverride = handoffEnvSource();
@@ -513,6 +541,8 @@ test("handoffEnvSource pins BB invariants and cannot be overridden", () => {
     assert.equal(afterOverride.PARTICIPANTS_MODE_ENABLED, "false");
     assert.equal(afterOverride.AGENT_QUERY_AUDIT_ENABLED, "false");
     assert.equal(afterOverride.POLL_INTERVAL_MS, "15000");
+    assert.equal(afterOverride.AGENT_INACTIVITY_TIMEOUT_MS, "900000");
+    assert.equal(afterOverride.AGENT_COMMAND_SILENCE_TIMEOUT_MS, "1800000");
 
     const parsed = getEnv();
     assert.equal(parsed.AIF_AGENT_ATTEMPT_RECOVERY_ENABLED, true);
@@ -521,6 +551,8 @@ test("handoffEnvSource pins BB invariants and cannot be overridden", () => {
     assert.equal(parsed.PARTICIPANTS_MODE_ENABLED, false);
     assert.equal(parsed.AGENT_QUERY_AUDIT_ENABLED, false);
     assert.equal(parsed.POLL_INTERVAL_MS, 15000);
+    assert.equal(parsed.AGENT_INACTIVITY_TIMEOUT_MS, 900_000);
+    assert.equal(parsed.AGENT_COMMAND_SILENCE_TIMEOUT_MS, 1_800_000);
   } finally {
     resetHandoffEnv();
   }

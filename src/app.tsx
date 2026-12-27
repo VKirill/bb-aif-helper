@@ -2779,7 +2779,7 @@ const HANDOFF_CYCLE_KEYS = [
   'runPlanImprove', 'runPostVerify', 'skipReview',
   'reviewStrategy', 'runSecurityAudit',
   'maxReviewIterations', 'verifyMaxFixAttempts', 'fixEscalateAfter',
-  'autoReworkDelayMinutes', 'autoReworkMaxRounds',
+  'autoReworkDelayMinutes', 'autoReworkMaxRounds', 'inactivityTimeoutMinutes',
   'useSubagents', 'planTests', 'planDocs',
   ...GIT_SETTING_KEYS,
 ] as const satisfies readonly (keyof HandoffSettings)[];
@@ -2794,6 +2794,11 @@ const HANDOFF_SETTING_GUIDES: Record<string, SettingGuideContent> = {
     summary: 'В режиме «Авто» Handoff сам ведёт задачу от плана через код, проверки и ревью до «Готово». В режиме «По шагам» останавливается после плана и ждёт вашего подтверждения.',
     whenToEnable: '«Авто» — для понятных задач, которые можно оставить работать в фоне; «По шагам» — когда хочется проверить план до правок кода.',
     whenToSkip: '«По шагам» замедляет работу на типовых и хорошо описанных задачах.',
+  },
+  inactivityTimeoutMinutes: {
+    summary: 'Handoff не прерывает активно работающую модель (даже если этап идёт дольше 60 мин) и останавливает этап только при полной тишине — если за указанное число минут не пришло ни одного события треда. Длинные молчаливые команды вроде npm test или сборки защищены до потолка команды. По умолчанию — 20 мин.',
+    whenToEnable: '20 мин — оптимальный стандарт; увеличьте до 30–60 мин для тяжёлых сборок или медленных провайдеров, уменьшите до 5–15 мин для быстрого обнаружения зависаний.',
+    whenToSkip: 'Не ставьте меньше 10 мин на проектах с долгими тестами или сборками, чтобы не получать ложные остановки.',
   },
   explore: {
     summary: 'Перед планированием агент в текущем чате читает проект, собирает контекст и фиксирует ограничения задачи.',
@@ -3238,7 +3243,7 @@ function HandoffSettingsForm({
   );
 
   const stepperRow = (
-    key: 'maxReviewIterations' | 'verifyMaxFixAttempts' | 'fixEscalateAfter' | 'autoReworkMaxRounds',
+    key: 'maxReviewIterations' | 'verifyMaxFixAttempts' | 'fixEscalateAfter' | 'autoReworkMaxRounds' | 'inactivityTimeoutMinutes',
     label: string,
     min = 1,
     max = 50,
@@ -3322,6 +3327,8 @@ function HandoffSettingsForm({
             disabled={cycleDisabled}
           />
         </SettingGuideRow>
+
+        {stepperRow('inactivityTimeoutMinutes', 'Таймаут тишины (мин)', 5, 120)}
 
         <DisclosureRow
           title="Explore"
@@ -4317,6 +4324,7 @@ function summarizeHandoffCycleDefaults(profile: HandoffProfile): string[] {
   const items: string[] = [];
   if (profile.planMode !== undefined) items.push(`Уровень: ${profile.planMode === 'fast' ? 'Lite' : 'Full'}`);
   if (profile.autoMode !== undefined) items.push(`Управление: ${profile.autoMode ? 'Авто' : 'По шагам'}`);
+  if (profile.inactivityTimeoutMinutes !== undefined) items.push(`Таймаут тишины: ${profile.inactivityTimeoutMinutes} мин`);
   if (profile.explore !== undefined) items.push(`Исследование: ${profile.explore ? 'вкл' : 'выкл'}`);
   if (profile.grilling !== undefined) items.push(`Уточнения: ${profile.grilling ? 'вкл' : 'выкл'}`);
   if (profile.runPlanImprove !== undefined) items.push(`Улучшение плана: ${profile.runPlanImprove ? 'вкл' : 'выкл'}`);

@@ -9,6 +9,7 @@ import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { stopOk, threadRuntime } from "./fixtures.ts";
 import type { PluginBbSdk } from "@get-bb/plugin-sdk";
 import {
+  claimCoordinatorTaskIfEligible,
   createProject,
   createTask,
   createTaskComment,
@@ -17,8 +18,12 @@ import {
   listTaskComments,
   setTaskFields,
   updateTaskStatus,
+  withTaskAttempt,
 } from "../lib/handoff-core/data/index.ts";
-import { pollAndProcess } from "../lib/handoff-core/agent/coordinator.ts";
+import { COORDINATOR_ID, pollAndProcess } from "../lib/handoff-core/agent/coordinator.ts";
+import { setActiveStageAbortController } from "../lib/handoff-core/agent/stageAbort.ts";
+import { startHeartbeat } from "../lib/handoff-core/agent/subagentQuery.ts";
+import { RuntimeExecutionError } from "../lib/handoff-core/runtime/index.ts";
 import { ensureAutoQueueTaskCommit } from "../lib/handoff-core/agent/autoQueueCommit.ts";
 import { computePermittedActionsForTask } from "../src/handoff/handoff-server-bridge.ts";
 import { handleAutoReviewGate } from "../lib/handoff-core/agent/autoReviewHandler.ts";
@@ -179,7 +184,11 @@ function createTempGitRepo(rootDir: string): string {
 function setupStageEnv(
   t: test.TestContext,
   replies: MockReply[],
-  opts?: { gitRepo?: boolean },
+  opts?: {
+    gitRepo?: boolean;
+    now?: () => number;
+    onHwaCall?: (method: string, input: unknown) => unknown | Promise<unknown>;
+  },
 ) {
   const sqlite = new Database(":memory:");
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aifh-stages-"));
@@ -212,6 +221,10 @@ function setupStageEnv(
 
   setHandoffHostClient({
     call: async (method, input) => {
+      if (opts?.onHwaCall) {
+        const override = await opts.onHwaCall(method, input);
+        if (override !== undefined) return override as never;
+      }
       const handler = hwaHandlers[method] as (arg: typeof input) => unknown;
       return handler(input) as never;
     },
@@ -251,12 +264,13 @@ function setupStageEnv(
     const existing = childEvents.get(threadId) ?? [];
     const baseSeq = existing.length;
     const turnId = `turn_${threadId}_${baseSeq + 1}`;
+    const eventTime = (offset: number) => (opts?.now ? opts.now() : 10000 + baseSeq + offset);
     const newEvents: ThreadEventRow[] = [
       {
         id: `ev_${threadId}_${baseSeq + 1}`,
         threadId,
         seq: baseSeq + 1,
-        createdAt: 10000 + baseSeq + 1,
+        createdAt: eventTime(1),
         scope: { kind: "thread" },
         type: "client/turn/requested",
         data: {
@@ -283,7 +297,7 @@ function setupStageEnv(
         id: `ev_${threadId}_${baseSeq + 2}`,
         threadId,
         seq: baseSeq + 2,
-        createdAt: 10000 + baseSeq + 2,
+        createdAt: eventTime(2),
         scope: { kind: "turn", turnId },
         type: "turn/input/accepted",
         data: { clientRequestId: requestId, providerThreadId: "prov_stages_1" },
@@ -294,7 +308,7 @@ function setupStageEnv(
               id: `ev_${threadId}_${baseSeq + 3}`,
               threadId,
               seq: baseSeq + 3,
-              createdAt: 10000 + baseSeq + 3,
+              createdAt: eventTime(3),
               scope: { kind: "turn", turnId },
               type: "item/completed",
               data: {
@@ -306,7 +320,7 @@ function setupStageEnv(
               id: `ev_${threadId}_${baseSeq + 4}`,
               threadId,
               seq: baseSeq + 4,
-              createdAt: 10000 + baseSeq + 4,
+              createdAt: eventTime(4),
               scope: { kind: "turn", turnId },
               type: "turn/completed",
               data: { status: "completed", providerThreadId: "prov_stages_1" },
@@ -413,6 +427,7 @@ function setupStageEnv(
     sdk,
     sqlite,
     pollIntervalMs: 5,
+    ...(opts?.now ? { now: opts.now } : {}),
     resolveTaskThreadContext: () => ({
       projectId: "bb_proj_stages",
       parentThreadId: "thr_parent_stages",
@@ -2392,14 +2407,27 @@ test("overlapping poll cycles run independent sections/projects concurrently wit
   assert.equal(findTaskById(taskA.id)?.status, "done");
 });
 
-test("stage_timeout resets revert counter when checklist items advance, while 2 zero-progress timeouts still block", async (t) => {
+test("inactivity_timeout syncs checklist before pausing, and revert counter resets on progress while 2 zero-progress reverts block", async (t) => {
   let repoRoot = "";
+  let throwRevertTimeoutOnAssertBranch = false;
   const { project } = setupStageEnv(
     t,
     [
-      // Hour 1: completes Task 1 on disk, then hits stage timeout
+      // Part 1: inactivity_timeout while hanging after checking off Step 1 on disk
       {
         type: "hang",
+        onTurn: () => {
+          fs.writeFileSync(
+            path.join(repoRoot, ".ai-factory", "INACTIVITY.md"),
+            "# Inactivity Plan\n- [x] Step 1\n- [ ] Step 2\n",
+            "utf8",
+          );
+        },
+      },
+      // Part 2: 3 consecutive revert-classified stage timeouts WITH checklist progress -> counter resets each time
+      {
+        type: "ok",
+        text: "Completed Step 1",
         onTurn: () => {
           fs.writeFileSync(
             path.join(repoRoot, ".ai-factory", "PLAN.md"),
@@ -2408,9 +2436,9 @@ test("stage_timeout resets revert counter when checklist items advance, while 2 
           );
         },
       },
-      // Hour 2: completes Task 2 on disk, then hits stage timeout (would previously trigger MAX_CONSECUTIVE_STAGE_REVERTS=2!)
       {
-        type: "hang",
+        type: "ok",
+        text: "Completed Step 2",
         onTurn: () => {
           fs.writeFileSync(
             path.join(repoRoot, ".ai-factory", "PLAN.md"),
@@ -2419,9 +2447,9 @@ test("stage_timeout resets revert counter when checklist items advance, while 2 
           );
         },
       },
-      // Hour 3: completes Task 3 on disk, then hits stage timeout (3rd consecutive timeout with progress!)
       {
-        type: "hang",
+        type: "ok",
+        text: "Completed Step 3",
         onTurn: () => {
           fs.writeFileSync(
             path.join(repoRoot, ".ai-factory", "PLAN.md"),
@@ -2430,22 +2458,77 @@ test("stage_timeout resets revert counter when checklist items advance, while 2 
           );
         },
       },
-      // Hour 4: sees all 3 steps [x] (or finishes final verification) -> done!
+      // 4th poll completes cleanly -> done!
       {
         type: "ok",
         text: "All 3 steps complete",
       },
-      // Stuck Task: Hour 1 with ZERO progress
-      { type: "hang" },
-      // Stuck Task: Hour 2 with ZERO progress -> escalates to blocked_external!
-      { type: "hang" },
+      // Part 3: Stuck task with ZERO progress across 2 revert-classified stage timeouts -> blocked_external
+      { type: "ok", text: "No progress 1" },
+      { type: "ok", text: "No progress 2" },
     ],
-    { gitRepo: true },
+    {
+      gitRepo: true,
+      onHwaCall: (method) => {
+        if (method === "hwaAssertCurrentBranch" && throwRevertTimeoutOnAssertBranch) {
+          return {
+            ok: false,
+            error: {
+              type: "error",
+              name: "Error",
+              message: "Legacy stage timed out",
+            },
+          };
+        }
+        return undefined;
+      },
+    },
   );
   repoRoot = project.rootPath;
-  configureHandoffEnv({ AGENT_STAGE_RUN_TIMEOUT_MS: 80 });
+  configureHandoffEnv({ AGENT_INACTIVITY_TIMEOUT_MS: 80 });
 
   fs.mkdirSync(path.join(repoRoot, ".ai-factory"), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoRoot, ".ai-factory", "INACTIVITY.md"),
+    "# Inactivity Plan\n- [ ] Step 1\n- [ ] Step 2\n",
+    "utf8",
+  );
+
+  // 1. inactivity_timeout syncs newly checked PLAN.md checkboxes before pausing (blocked_external)
+  const inactivityTask = (await createTask({
+    projectId: project.id,
+    title: "Inactivity checklist sync",
+    description: "Checks Step 1 then hangs past AGENT_INACTIVITY_TIMEOUT_MS",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: false,
+    skipReview: true,
+  }))!;
+  handoffTaskExecution({
+    taskId: inactivityTask.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: inactivityTask.ownershipRevision,
+    expectedExecutionOwner: inactivityTask.executionOwner,
+    expectedStatus: inactivityTask.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(inactivityTask.id, "implementing", {
+    plannerMode: "fast",
+    planPath: ".ai-factory/INACTIVITY.md",
+    plan: "# Inactivity Plan\n- [ ] Step 1\n- [ ] Step 2\n",
+  });
+
+  await pollAndProcess();
+  const pausedAfterInactivity = findTaskById(inactivityTask.id);
+  assert.equal(pausedAfterInactivity?.status, "blocked_external");
+  assert.match(
+    pausedAfterInactivity?.plan ?? "",
+    /- \[x\] Step 1/,
+    "inactivity_timeout must sync newly completed PLAN.md checkboxes before pausing",
+  );
+
+  // 2. Revert counter resets when checklist items advance across 3 consecutive timeouts
   fs.writeFileSync(
     path.join(repoRoot, ".ai-factory", "PLAN.md"),
     "# Long Plan\n- [ ] Step 1\n- [ ] Step 2\n- [ ] Step 3\n",
@@ -2455,7 +2538,7 @@ test("stage_timeout resets revert counter when checklist items advance, while 2 
   const progressingTask = (await createTask({
     projectId: project.id,
     title: "Multi-hour progressing migration",
-    description: "Makes real checklist progress each hour",
+    description: "Makes real checklist progress each round",
     autoMode: true,
     useSubagents: false,
     runPostVerify: false,
@@ -2472,11 +2555,12 @@ test("stage_timeout resets revert counter when checklist items advance, while 2 
   });
   updateTaskStatus(progressingTask.id, "implementing", {
     plannerMode: "fast",
+    branchName: "main",
     planPath: ".ai-factory/PLAN.md",
     plan: "# Long Plan\n- [ ] Step 1\n- [ ] Step 2\n- [ ] Step 3\n",
   });
 
-  // 3 consecutive timeouts WITH progress must keep status === "implementing" and sync task.plan!
+  throwRevertTimeoutOnAssertBranch = true;
   await pollAndProcess();
   assert.equal(findTaskById(progressingTask.id)?.status, "implementing");
   assert.match(findTaskById(progressingTask.id)?.plan ?? "", /- \[x\] Step 1/);
@@ -2498,10 +2582,11 @@ test("stage_timeout resets revert counter when checklist items advance, while 2 
   assert.match(findTaskById(progressingTask.id)?.plan ?? "", /- \[x\] Step 3/);
 
   // 4th poll completes cleanly -> done!
+  throwRevertTimeoutOnAssertBranch = false;
   await pollAndProcess();
   assert.equal(findTaskById(progressingTask.id)?.status, "done");
 
-  // Contrast: a genuinely stuck task with ZERO progress across 2 timeouts MUST escalate to blocked_external
+  // 3. Contrast: a genuinely stuck task with ZERO progress across 2 reverts MUST escalate to blocked_external
   fs.writeFileSync(
     path.join(repoRoot, ".ai-factory", "STUCK.md"),
     "# Stuck Plan\n- [ ] Unfinished\n",
@@ -2527,10 +2612,12 @@ test("stage_timeout resets revert counter when checklist items advance, while 2 
   });
   updateTaskStatus(stuckTask.id, "implementing", {
     plannerMode: "fast",
+    branchName: "main",
     planPath: ".ai-factory/STUCK.md",
     plan: "# Stuck Plan\n- [ ] Unfinished\n",
   });
 
+  throwRevertTimeoutOnAssertBranch = true;
   await pollAndProcess();
   assert.equal(findTaskById(stuckTask.id)?.status, "implementing");
   await pollAndProcess();
@@ -2539,4 +2626,333 @@ test("stage_timeout resets revert counter when checklist items advance, while 2 
     "blocked_external",
     "2 consecutive timeouts with zero progress must still escalate to blocked_external",
   );
+});
+
+test("multi-round Verify -> Fix -> Verify exceeding 60 virtual minutes succeeds with fresh inactivity clocks and still blocks past verifyMaxFixAttempts", async (t) => {
+  const MIN = 60 * 1000;
+  let nowMs = Date.parse("2026-12-25T00:00:00.000Z");
+  const startMs = nowMs;
+
+  const { project, spawnedCalls } = setupStageEnv(
+    t,
+    [
+      // Task 1: Verify #1 (18m) -> Fix #1 (18m) -> Verify #2 (18m) -> Fix #2 (18m) -> Verify #3 (15m) = 87m total
+      {
+        type: "ok",
+        text: BLOCKING_VERIFY,
+        onTurn: () => {
+          nowMs += 18 * MIN;
+        },
+      },
+      {
+        type: "ok",
+        text: "Fix round 1 complete",
+        onTurn: () => {
+          nowMs += 18 * MIN;
+        },
+      },
+      {
+        type: "ok",
+        text: BLOCKING_VERIFY,
+        onTurn: () => {
+          nowMs += 18 * MIN;
+        },
+      },
+      {
+        type: "ok",
+        text: "Fix round 2 complete",
+        onTurn: () => {
+          nowMs += 18 * MIN;
+        },
+      },
+      {
+        type: "ok",
+        text: PASSING_VERIFY,
+        onTurn: () => {
+          nowMs += 15 * MIN;
+        },
+      },
+      // Task 2: exceeds verifyMaxFixAttempts=1 -> StageManualBlockError -> blocked_external
+      { type: "ok", text: BLOCKING_VERIFY },
+      { type: "ok", text: "Fix attempt 1" },
+      { type: "ok", text: BLOCKING_VERIFY },
+    ],
+    { now: () => nowMs },
+  );
+
+  t.after(() => setHandoffRuntimeSettingsResolver(null));
+  configureHandoffEnv({
+    AGENT_INACTIVITY_TIMEOUT_MS: 20 * MIN,
+    AGENT_VERIFY_MAX_FIX_ATTEMPTS: 2,
+  });
+
+  const longVerifyTask = (await createTask({
+    projectId: project.id,
+    title: "87-minute verify remediation loop",
+    description: "Exceeds 60m cumulative runtime with <20m per sub-attempt",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: true,
+    skipReview: true,
+  }))!;
+  handoffTaskExecution({
+    taskId: longVerifyTask.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: longVerifyTask.ownershipRevision,
+    expectedExecutionOwner: longVerifyTask.executionOwner,
+    expectedStatus: longVerifyTask.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(longVerifyTask.id, "verify", {
+    plannerMode: "fast",
+  });
+
+  await pollAndProcess();
+  assert.equal(nowMs - startMs, 87 * MIN, "total virtual duration must be 87 minutes (>60m)");
+  assert.equal(
+    findTaskById(longVerifyTask.id)?.status,
+    "done",
+    "87-minute Verify -> Fix -> Verify loop must complete without any 60m outer cutoff",
+  );
+  assert.equal(spawnedCalls.length, 5);
+  assert.ok(spawnedCalls[0]!.promptText.startsWith("/aif-verify"));
+  assert.ok(spawnedCalls[1]!.promptText.startsWith("/aif-fix"));
+  assert.ok(spawnedCalls[2]!.promptText.startsWith("/aif-verify"));
+  assert.ok(spawnedCalls[3]!.promptText.startsWith("/aif-fix"));
+  assert.ok(spawnedCalls[4]!.promptText.startsWith("/aif-verify"));
+
+  // Exceeding verifyMaxFixAttempts still blocks cleanly via StageManualBlockError
+  setHandoffRuntimeSettingsResolver({
+    resolveVerifyMaxFixAttempts: () => 1,
+  });
+  const limitTask = (await createTask({
+    projectId: project.id,
+    title: "Exceeds verifyMaxFixAttempts",
+    description: "Should block after 1 fix attempt",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: true,
+    skipReview: false,
+  }))!;
+  handoffTaskExecution({
+    taskId: limitTask.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: limitTask.ownershipRevision,
+    expectedExecutionOwner: limitTask.executionOwner,
+    expectedStatus: limitTask.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(limitTask.id, "verify", {
+    plannerMode: "fast",
+  });
+
+  await pollAndProcess();
+  const blockedLimitTask = findTaskById(limitTask.id);
+  assert.equal(blockedLimitTask?.status, "blocked_external");
+  assert.equal(blockedLimitTask?.retryAfter, null);
+  assert.match(blockedLimitTask?.blockedReason ?? "", /Remediation limit \(1\) reached/);
+});
+
+test("partial-remediation guard distinguishes inactivity_timeout in aif-fix/Verify#2 from Verify#1 and owner_stop", async (t) => {
+  let ownerStopController: AbortController | null = null;
+  const { project, projectRoot } = setupStageEnv(t, [
+    // Case 1: inactivity_timeout interrupts aif-fix -> StageManualBlockError ("Verify remediation failed")
+    { type: "ok", text: BLOCKING_VERIFY },
+    { type: "hang" },
+    // Case 2: inactivity_timeout interrupts Verify #2 (fixAttempts > 0) -> StageManualBlockError ("Verification failed after remediation")
+    { type: "ok", text: BLOCKING_VERIFY },
+    { type: "ok", text: "Applied partial fix" },
+    { type: "hang" },
+    // Case 3: inactivity_timeout interrupts Verify #1 (fixAttempts === 0, read-only) -> typed timeout (NOT StageManualBlockError)
+    { type: "hang" },
+    // Case 4: manual owner_stop (bb_stopped) aborts aif-fix -> NOT misclassified as StageManualBlockError
+    { type: "ok", text: BLOCKING_VERIFY },
+    {
+      type: "hang",
+      onTurn: () => {
+        setTimeout(() => {
+          ownerStopController?.abort(new Error("owner_stop"));
+        }, 10);
+      },
+    },
+  ]);
+
+  configureHandoffEnv({ AGENT_INACTIVITY_TIMEOUT_MS: 80 });
+
+  // Case 1: inactivity_timeout in aif-fix -> StageManualBlockError -> blocked_external with retryAfter=null
+  const fixTimeoutTask = (await createTask({
+    projectId: project.id,
+    title: "Fix inactivity timeout",
+    description: "D",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: true,
+  }))!;
+  handoffTaskExecution({
+    taskId: fixTimeoutTask.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: fixTimeoutTask.ownershipRevision,
+    expectedExecutionOwner: fixTimeoutTask.executionOwner,
+    expectedStatus: fixTimeoutTask.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(fixTimeoutTask.id, "verify", { plannerMode: "fast" });
+
+  await pollAndProcess();
+  const afterFixTimeout = findTaskById(fixTimeoutTask.id);
+  assert.equal(afterFixTimeout?.status, "blocked_external");
+  assert.equal(afterFixTimeout?.retryAfter, null);
+  assert.match(afterFixTimeout?.blockedReason ?? "", /Verify remediation failed/);
+
+  // Case 2: inactivity_timeout in Verify #2 (fixAttempts > 0) -> StageManualBlockError -> blocked_external with retryAfter=null
+  const verify2TimeoutTask = (await createTask({
+    projectId: project.id,
+    title: "Verify #2 inactivity timeout",
+    description: "D",
+    autoMode: true,
+    useSubagents: false,
+    runPostVerify: true,
+  }))!;
+  handoffTaskExecution({
+    taskId: verify2TimeoutTask.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: verify2TimeoutTask.ownershipRevision,
+    expectedExecutionOwner: verify2TimeoutTask.executionOwner,
+    expectedStatus: verify2TimeoutTask.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(verify2TimeoutTask.id, "verify", { plannerMode: "fast" });
+
+  await pollAndProcess();
+  const afterVerify2Timeout = findTaskById(verify2TimeoutTask.id);
+  assert.equal(afterVerify2Timeout?.status, "blocked_external");
+  assert.equal(afterVerify2Timeout?.retryAfter, null);
+  assert.match(afterVerify2Timeout?.blockedReason ?? "", /Verification failed after remediation/);
+
+  // Case 3: inactivity_timeout in Verify #1 (fixAttempts === 0) -> typed timeout, NOT StageManualBlockError
+  const verify1TimeoutTask = (await createTask({
+    projectId: project.id,
+    title: "Verify #1 inactivity timeout",
+    description: "D",
+    useSubagents: false,
+  }))!;
+  const verify1Err = await runVerifier(verify1TimeoutTask.id, projectRoot).catch((e: unknown) => e);
+  assert.equal(
+    verify1Err instanceof StageManualBlockError,
+    false,
+    "Verify #1 timeout before any fix ran must NOT raise StageManualBlockError",
+  );
+  assert.ok(verify1Err instanceof RuntimeExecutionError);
+  assert.equal(verify1Err.category, "timeout");
+  assert.equal(verify1Err.adapterCode, "bb_inactivity_timeout");
+  assert.doesNotMatch(verify1Err.message, /Verify remediation failed|Verification failed after remediation/);
+
+  // Case 4: manual owner_stop (bb_stopped) aborts aif-fix -> NOT misclassified as StageManualBlockError
+  configureHandoffEnv({ AGENT_INACTIVITY_TIMEOUT_MS: 60_000 });
+  const ownerStopTask = (await createTask({
+    projectId: project.id,
+    title: "Owner stop during aif-fix",
+    description: "D",
+    useSubagents: false,
+  }))!;
+  ownerStopController = new AbortController();
+  setActiveStageAbortController(ownerStopTask.id, ownerStopController);
+  try {
+    const stopErr = await runVerifier(ownerStopTask.id, projectRoot).catch((e: unknown) => e);
+    assert.equal(
+      stopErr instanceof StageManualBlockError,
+      false,
+      "Manual owner_stop during aif-fix must NOT be misclassified as Verify remediation failed",
+    );
+    assert.ok(stopErr instanceof RuntimeExecutionError);
+    assert.equal(stopErr.adapterCode, "bb_stopped");
+  } finally {
+    setActiveStageAbortController(ownerStopTask.id, null);
+    ownerStopController = null;
+  }
+});
+
+test("stage heartbeat keeps tasks.lockedUntil and tasks.lastHeartbeatAt fresh across multi-hour execution", async (t) => {
+  const MIN = 60 * 1000;
+  const { project } = setupStageEnv(t, []);
+  const task = (await createTask({
+    projectId: project.id,
+    title: "Multi-hour heartbeat renewal",
+    description: "Verifies lockedUntil and lastHeartbeatAt stay fresh",
+    autoMode: true,
+    useSubagents: false,
+  }))!;
+  handoffTaskExecution({
+    taskId: task.id,
+    executionOwner: "ai",
+    expectedOwnershipRevision: task.ownershipRevision,
+    expectedExecutionOwner: task.executionOwner,
+    expectedStatus: task.status,
+    actor: { kind: "system", id: "test", displayNameSnapshot: "Test" },
+    reason: "test",
+  });
+  updateTaskStatus(task.id, "implementing", { plannerMode: "fast" });
+
+  const t0 = Date.parse("2026-12-25T00:00:00.000Z");
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: t0 });
+  t.after(() => t.mock.timers.reset());
+
+  configureHandoffEnv({ AGENT_INACTIVITY_TIMEOUT_MS: 20 * MIN });
+  const claimed = claimCoordinatorTaskIfEligible({
+    taskId: task.id,
+    expectedProjectId: project.id,
+    expectedStatus: "implementing",
+    coordinatorId: COORDINATOR_ID,
+    lockDurationMs: 25 * MIN,
+  });
+  assert.ok(claimed && claimed.stageAttemptId, "task must be claimed by coordinator");
+
+  const initialRow = findTaskById(task.id)!;
+  const initialLockedUntilMs = Date.parse(initialRow.lockedUntil!);
+  assert.equal(initialLockedUntilMs, t0 + 25 * MIN);
+
+  const heartbeat = withTaskAttempt(
+    {
+      taskId: task.id,
+      attemptId: claimed.stageAttemptId,
+      coordinatorId: COORDINATOR_ID,
+      ownershipRevision: claimed.ownershipRevision,
+    },
+    () => startHeartbeat(task.id),
+  );
+  try {
+    // Advance 40 minutes (past the initial 25m lock!) and trigger a heartbeat tick
+    t.mock.timers.setTime(t0 + 40 * MIN);
+    t.mock.timers.tick(30_000);
+
+    const at40m = findTaskById(task.id)!;
+    const now40m = Date.now();
+    assert.equal(Date.parse(at40m.lastHeartbeatAt!), now40m);
+    assert.equal(
+      Date.parse(at40m.lockedUntil!),
+      now40m + 25 * MIN,
+      "lockedUntil must renew to now + max(inactivityTimeoutMs, 15m) + 5m",
+    );
+    assert.ok(Date.parse(at40m.lockedUntil!) > initialLockedUntilMs);
+
+    // Raise AGENT_INACTIVITY_TIMEOUT_MS to 45m and advance to T+95m -> lock renews to now + 50m
+    configureHandoffEnv({ AGENT_INACTIVITY_TIMEOUT_MS: 45 * MIN });
+    t.mock.timers.setTime(t0 + 95 * MIN);
+    t.mock.timers.tick(30_000);
+
+    const at95m = findTaskById(task.id)!;
+    const now95m = Date.now();
+    assert.equal(Date.parse(at95m.lastHeartbeatAt!), now95m);
+    assert.equal(
+      Date.parse(at95m.lockedUntil!),
+      now95m + 50 * MIN,
+      "lockedUntil must track live AGENT_INACTIVITY_TIMEOUT_MS + 5m across multi-hour execution",
+    );
+  } finally {
+    clearInterval(heartbeat);
+  }
 });

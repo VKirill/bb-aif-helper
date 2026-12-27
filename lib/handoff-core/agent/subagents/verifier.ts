@@ -1,13 +1,38 @@
-import { findProjectById, findTaskById, setTaskFields } from "@aif/data";
-import { createRuntimeWorkflowSpec } from "@aif/runtime";
+import { findProjectById, findTaskById, setTaskFields, SupersededTaskAttemptError } from "@aif/data";
+import { createRuntimeWorkflowSpec, RuntimeExecutionError } from "@aif/runtime";
 import { getEnv, logger } from "@aif/shared";
 import { assertCurrentBranch, getCurrentBranch, restorePersistedBranch } from "../gitBranch.js";
 import { logActivity } from "../hooks.js";
+import { getActiveStageAbortController } from "../stageAbort.js";
 import { StageManualBlockError } from "../stageErrorHandler.js";
 import { executeSubagentQuery } from "../subagentQuery.js";
 import { resolveVerifyMaxFixAttemptsOverride } from "../../seam/settings-overlay.js";
 
 const log = logger("verifier");
+
+function isOwnerStopCancellation(taskId: string, err: unknown): boolean {
+  if (err instanceof SupersededTaskAttemptError) return true;
+  if (err instanceof RuntimeExecutionError && err.adapterCode === "bb_stopped") return true;
+  if (
+    err instanceof Error &&
+    err.cause instanceof RuntimeExecutionError &&
+    err.cause.adapterCode === "bb_stopped"
+  ) {
+    return true;
+  }
+  const stageAbort = getActiveStageAbortController(taskId);
+  if (stageAbort?.signal.aborted) {
+    const reason = stageAbort.signal.reason;
+    if (reason instanceof RuntimeExecutionError && reason.category === "timeout") {
+      return false;
+    }
+    const reasonText = reason instanceof Error ? reason.message : String(reason ?? "");
+    if (!/inactivity_timeout|stage_timeout|first_activity_timeout|timed out/i.test(reasonText)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export interface VerifyGateResult {
   status?: "pass" | "warn" | "fail";
@@ -207,8 +232,12 @@ Task description: ${task.description}`;
         fallbackSlashCommand: verifySlashCommand,
       }));
     } catch (err) {
+      if (isOwnerStopCancellation(taskId, err)) throw err;
       if (fixAttempts === 0) throw err;
-      log.error({ taskId, fixAttempts, err }, "Verification failed after remediation");
+      log.warn(
+        { taskId, fixAttempts, err },
+        "Verification interrupted or failed after remediation; manual inspection required",
+      );
       throw new StageManualBlockError(
         "Verification failed after remediation. The working tree may contain changes; inspect it before retrying.",
       );
@@ -313,9 +342,10 @@ ${JSON.stringify({ blockers: gate.blockers ?? [] })}`;
         await assertCurrentBranch(projectRoot, expectedBranch);
       }
     } catch (err) {
-      log.error(
+      if (isOwnerStopCancellation(taskId, err)) throw err;
+      log.warn(
         { taskId, fixAttempt: fixAttempts + 1, err },
-        "Verify remediation failed; manual inspection required",
+        "Verify remediation interrupted or failed; manual inspection required",
       );
       throw new StageManualBlockError(
         "Verify remediation failed. The working tree may contain partial changes; inspect it before retrying. Automatic retry is disabled.",

@@ -109,6 +109,8 @@ const envSchema = z.object({
   AGENT_STAGE_STALE_TIMEOUT_MS: z.coerce.number().default(90 * 60 * 1000),
   AGENT_STAGE_STALE_MAX_RETRY: z.coerce.number().default(3),
   AGENT_STAGE_RUN_TIMEOUT_MS: z.coerce.number().default(60 * 60 * 1000),
+  AGENT_INACTIVITY_TIMEOUT_MS: z.coerce.number().min(50).default(20 * 60 * 1000),
+  AGENT_COMMAND_SILENCE_TIMEOUT_MS: z.coerce.number().min(50).default(60 * 60 * 1000),
   AGENT_QUERY_START_TIMEOUT_MS: z.coerce.number().default(60 * 1000),
   AGENT_QUERY_START_RETRY_DELAY_MS: z.coerce.number().default(1000),
   AGENT_FIRST_ACTIVITY_TIMEOUT_MS: z.coerce.number().default(60 * 1000),

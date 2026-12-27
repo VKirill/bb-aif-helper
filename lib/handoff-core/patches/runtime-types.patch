@@ -1,0 +1,13 @@
+--- a/packages/runtime/src/types.ts
++++ b/lib/handoff-core/runtime/types.ts
+@@ -228,6 +228,10 @@
+   onSubagentStart?: RuntimeSubagentStartCallback;
+   /** Hard timeout for the entire run/subprocess (ms). Distinct from `timeoutMs` which is the start-of-stream timeout. */
+   runTimeoutMs?: number;
++  /** Event-driven inactivity timeout per attempt (ms): aborts when no runtime activity is observed within this window. */
++  inactivityTimeoutMs?: number;
++  /** Safety ceiling for silent long-running commands (ms) while an active tool/command execution is in flight. */
++  commandSilenceTimeoutMs?: number;
+   /** Whether to bypass runtime permission checks (requires trust token in hooks). */
+   bypassPermissions?: boolean;
+   /** JSON Schema for structured output — adapter passes it to the provider if supported. */
