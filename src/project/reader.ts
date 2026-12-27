@@ -11,6 +11,7 @@ import { workflowActions } from '../workflow/workflow.ts';
 import { BUILD_FILES, DOCKER_FILES, readinessSteps, type ReadinessFacts } from '../workflow/readiness.ts';
 import { BASIC_PLAN_ROOTS, usesBasicWorkflow, isCompletedPlan } from '../workflow/basic-workflow.ts';
 import { planVerification } from '../plans/plan-verification.ts';
+import { scanGateFences } from '../checks/gate.ts';
 import { planSettings, supportsAif222 } from './aif222.ts';
 import { createCommitReceiptStripper, markdownOutsideFences } from '../plans/markdown-fences.ts';
 
@@ -43,11 +44,9 @@ export function taskList(text: string): NonNullable<Snapshot['target']>['tasks']
   let commitNext = false;
   // Frontmatter, comments, code samples and deeply-indented examples are not progress.
   const lines = text.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '').split(/\r?\n/);
-  const section = lines.findIndex(v => /^#{1,6}\s+(?:Tasks|Task List|Implementation Tasks|Задачи|План выполнения)\s*$/i.test(v));
-  const sectionLevel = section >= 0 ? lines[section].match(/^#+/)![0].length : 0;
+  let sectionLevel = 0;
   let listActive = false;
-  for (let line = section >= 0 ? section + 1 : 0; line < lines.length; line++) {
-    const original = lines[line];
+  for (const original of lines) {
     const marker = !comment ? original.match(/^ {0,3}(`{3,}|~{3,})/) : null;
     if (marker) {
       if (!fence) fence = marker[1];
@@ -69,7 +68,14 @@ export function taskList(text: string): NonNullable<Snapshot['target']>['tasks']
         raw += rest.slice(0, start); rest = rest.slice(start + 4); comment = true;
       }
     }
-    if (sectionLevel && new RegExp(`^#{1,${sectionLevel}}\\s`).test(raw)) break;
+    const heading = raw.match(/^ {0,3}(#{1,6})\s+(.*)$/);
+    if (heading && sectionLevel && heading[1].length <= sectionLevel) break;
+    if (heading && !sectionLevel && /^(?:Tasks|Task List|Implementation Tasks|Задачи|План выполнения)$/i.test(heading[2].trimEnd())) {
+      // Earlier checkboxes are a fallback only for plans without a task section.
+      sectionLevel = heading[1].length;
+      tasks.length = 0; index = 0; listActive = false;
+      continue;
+    }
     // `[~]` (in progress) and `[!]` (failed) are implement-coordinator's marks: still open tasks.
     const m = raw.match(/^( *)[-*+] \[([ xX~!])\]\s+(.+)$/);
     if (m) {
@@ -85,10 +91,11 @@ export function taskList(text: string): NonNullable<Snapshot['target']>['tasks']
   return tasks;
 }
 export function lastGate(text: string, gate: string): { status: string; blocking: boolean } | null {
-  const blocks = [...text.matchAll(/^```aif-gate-result[^\S\r\n]*\r?\n([\s\S]*?)^```[^\S\r\n]*$/gm)];
-  if (!blocks.length) return null;
+  if (text.length > MAX_FILE) return null;
+  const { last } = scanGateFences(text);
+  if (!last?.closed) return null;
   try {
-    const value = JSON.parse(blocks.at(-1)![1]);
+    const value = JSON.parse(last.body.join('\n'));
     if (value.schema_version !== 1 || value.gate !== gate || !['pass', 'warn', 'fail'].includes(value.status) || typeof value.blocking !== 'boolean' || !Array.isArray(value.blockers) || !Array.isArray(value.affected_files)) return null;
     if (value.status === 'pass' && (value.blocking || value.blockers.length)) return null;
     if (value.status === 'fail' && !value.blocking) return null;
@@ -629,7 +636,7 @@ async function collectPreparation(s: Snapshot, read: Reader, config: Record<stri
 async function readGitState(s: Snapshot, root: string, config: Record<string, any>, signal?: AbortSignal) {
   const branch = await git(root, ['branch', '--show-current'], signal);
   const head = await git(root, ['rev-parse', 'HEAD'], signal);
-  const dirtyDiff = await git(root, ['diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', '--', '.'], signal);
+  const dirtyDiff = await git(root, ['diff', '--no-relative', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', '--', ':/'], signal, false);
   const status = await git(root, ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=all'], signal);
   s.worktree.hasUncommitted = status === null ? null : status.length > 0;
   s.worktree.hasTrackedUncommitted = status === null
@@ -659,34 +666,57 @@ async function readGitState(s: Snapshot, root: string, config: Record<string, an
   return { branch, head, dirtyDiff, status };
 }
 
-async function collectPlanCandidates(s: Snapshot, read: Reader, readPlan: ReadPlan, layout: PlanLayout) {
+const MAX_PLAN_CANDIDATES = 80;
+
+async function collectPlanCandidates(s: Snapshot, read: Reader, readPlan: ReadPlan, layout: PlanLayout, target: string) {
   const { paths, planRoot, openRoot, native, hub } = layout;
+  const entries: Snapshot['candidates'] = [];
   if (native) {
     for (const item of await read.list(`${safeRelative(openRoot)}/changes`)) {
       if (!item.directory || item.name === 'archive') continue;
-      const rel = `${openRoot}/changes/${item.name}/tasks.md`;
-      if (await readPlan(rel)) s.candidates.push({ path: rel, title: item.name, kind: 'openspec' });
+      entries.push({ path: `${openRoot}/changes/${item.name}/tasks.md`, title: item.name, kind: 'openspec' });
     }
   } else if (usesBasicWorkflow(s)) {
     for (const basicRoot of BASIC_PLAN_ROOTS) for (const item of await read.list(basicRoot)) {
       if (item.directory || !item.name.endsWith('.md')) continue;
-      const rel = `${basicRoot}/${item.name}`;
-      if (await readPlan(rel)) s.candidates.push({ path: rel, title: item.name.slice(0, -3), kind: 'basic' });
+      entries.push({ path: `${basicRoot}/${item.name}`, title: item.name.slice(0, -3), kind: 'basic' });
     }
   } else {
     for (const rel of [str(paths.plan) ?? '.ai-factory/PLAN.md', str(paths.fix_plan) ?? '.ai-factory/FIX_PLAN.md']) {
-      if (await readPlan(rel)) s.candidates.push({ path: rel, title: path.posix.basename(rel), kind: rel === (str(paths.fix_plan) ?? '.ai-factory/FIX_PLAN.md') ? 'fix' : 'fast' });
+      if (await readPlan(rel)) entries.push({ path: rel, title: path.posix.basename(rel), kind: rel === (str(paths.fix_plan) ?? '.ai-factory/FIX_PLAN.md') ? 'fix' : 'fast' });
     }
-    for (const item of await read.list(planRoot)) {
+    const items = await read.list(planRoot);
+    const large = items.length + entries.length > MAX_PLAN_CANDIDATES;
+    for (const item of items) {
       const rel = `${planRoot}/${item.name}`;
-      if (!item.directory && item.name.endsWith('.md')) s.candidates.push({ path: rel, title: item.name.replace(/\.md$/, ''), kind: hub ? 'classic' : 'full' });
-      if (item.directory) {
-        const entry = await readPlan(`${rel}/index.md`);
-        if (entry && /^<!-- aif:plan-mode:ultra -->\s*$/m.test(entry)) s.candidates.push({ path: `${rel}/index.md`, title: item.name, kind: 'ultra' });
+      if (!item.directory && item.name.endsWith('.md')) entries.push({ path: rel, title: item.name.replace(/\.md$/, ''), kind: hub ? 'classic' : 'full' });
+      // Classic status directories without an index do not count toward the plan limit.
+      if (item.directory && (!large || await read.artifact(`${rel}/index.md`) !== false)) {
+        entries.push({ path: `${rel}/index.md`, title: item.name, kind: 'ultra' });
       }
     }
   }
-  if (s.candidates.length > 80) throw new Error('Более 80 планов: укажите конкретный путь.');
+
+  // Scope large listings before reading progress. Match only discovered paths,
+  // keeping the companion with the same slug for classic/ultra collision checks.
+  let candidates = entries;
+  if (entries.length > MAX_PLAN_CANDIDATES && target) {
+    const rel = safeRelative(target.replace(/^@/, ''));
+    const exact = entries.find(v => v.path === rel || v.path === `${rel}/index.md` || v.path === `${rel}/tasks.md`);
+    if (exact) {
+      candidates = entries.filter(v => v === exact || (v.title === exact.title && (v.kind === 'ultra' || exact.kind === 'ultra')));
+      s.diagnostics.push('Большой каталог планов. Загружен только выбранный путь и проверены совпадения имён.');
+    }
+  }
+  for (const candidate of candidates) {
+    if (candidate.kind === 'ultra') {
+      const entry = await readPlan(candidate.path);
+      if (!entry || !/^<!-- aif:plan-mode:ultra -->\s*$/m.test(entry)) continue;
+    }
+    if ((candidate.kind === 'basic' || candidate.kind === 'openspec') && !await readPlan(candidate.path)) continue;
+    if (s.candidates.length >= MAX_PLAN_CANDIDATES) throw new Error(`Более ${MAX_PLAN_CANDIDATES} планов. Укажите точный путь к плану.`);
+    s.candidates.push(candidate);
+  }
   for (const candidate of s.candidates) {
     const document = await readPlan(candidate.path);
     if (document === null) continue;
@@ -844,7 +874,7 @@ async function collectPlans(s: Snapshot, read: Reader, layout: PlanLayout, targe
       documents.set(rel, text);
       return text;
     };
-    await collectPlanCandidates(s, read, readPlan, layout);
+    await collectPlanCandidates(s, read, readPlan, layout, target);
     const matching = target ? s.candidates.filter(v => v.path === target || v.title === target
       || v.kind === 'basic' && path.posix.basename(v.path, '.md') === target) : [];
     if (matching.length > 1) throw new Error('Несколько планов с таким названием: укажите точный путь.');
@@ -890,8 +920,8 @@ async function fingerprintSnapshot(s: Snapshot, read: Reader, gitState: Awaited<
   try {
     if (!head || dirtyDiff === null || status === null || s.profile === 'invalid') throw new Error('Unknown Git inputs');
     const [others, index] = await Promise.all([
-      git(root, ['ls-files', '--others', '--exclude-standard', '-z', '--', '.'], signal, false),
-      git(root, ['ls-files', '--stage', '-z', '--', '.'], signal, false),
+      git(root, ['ls-files', '--others', '--exclude-standard', '-z', '--', ':/'], signal, false),
+      git(root, ['ls-files', '--stage', '-z', '--', ':/'], signal, false),
     ]);
     if (others === null || index === null || /(?:^|\x00)160000 /.test(index)) throw new Error('Unknown inputs or submodules');
     const untracked = others.split('\0').filter(Boolean).sort();
@@ -899,6 +929,8 @@ async function fingerprintSnapshot(s: Snapshot, read: Reader, gitState: Awaited<
     const extra = new Reader(root);
     let bytes = 0;
     for (const filename of untracked) {
+      // Repo-wide Git paths can include ../ from a subproject. Refuse to read
+      // outside the project and leave freshness unknown in that case.
       const absolute = await extra.resolve(filename);
       const stat = await fs.stat(absolute);
       bytes += stat.size;

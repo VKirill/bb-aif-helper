@@ -75,6 +75,18 @@ test('an error and a stop are reported as such, not as a slow worker', async () 
   assert.equal((await waitWorker(interrupted.threads, 'thr_w', 0, interrupted.opts)).state, 'failed');
 });
 
+test('an idle worker reports a failed completion until a retry succeeds', async () => {
+  const w = worker('idle', [{ type: 'turn/started' }, { type: 'turn/completed', data: { status: 'failed' } }], 'partial');
+  w.state.queue = ['failed_exhausted'];
+  assert.equal((await waitWorker(w.threads, 'thr_w', 0, w.opts)).state, 'failed');
+  w.state.queue.push('scheduled');
+  assert.equal((await waitWorker(w.threads, 'thr_w', 2, w.opts)).state, 'working');
+  w.state.queue.pop();
+  w.add('turn/started');
+  w.add('turn/completed', { status: 'completed' });
+  assert.equal((await waitWorker(w.threads, 'thr_w', 2, w.opts)).state, 'idle');
+});
+
 test('a worker still busy when the budget runs out is reported working, without a report', async () => {
   const w = worker('active', [{ type: 'turn/started' }], 'partial');
   const r = await waitWorker(w.threads, 'thr_w', 0, w.opts);

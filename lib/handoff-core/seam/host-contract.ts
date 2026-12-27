@@ -18,7 +18,6 @@ export const hwaGitOverrideSchema = z
     strict_base_update: z.boolean().optional(),
   })
   .strict();
-export type HwaGitOverride = z.infer<typeof hwaGitOverrideSchema>;
 
 export const dirtyFileEntrySchema = z.object({
   path: z.string(),
@@ -42,7 +41,6 @@ export const branchIsolationKindSchema = z.enum([
   "worktree_create_failed",
   "worktree_path_collision",
 ]);
-export type BranchIsolationKind = z.infer<typeof branchIsolationKindSchema>;
 
 export const hwaErrorSchema = z.discriminatedUnion("type", [
   z.object({
@@ -81,7 +79,6 @@ export const hwaEnsureFeatureBranchResultSchema = z.object({
   branchName: z.string().nullable(),
   reason: z.string().nullable(),
 });
-export type HwaEnsureFeatureBranchResult = z.infer<typeof hwaEnsureFeatureBranchResultSchema>;
 
 export const hwaEnsureTaskWorktreeResultSchema = z.object({
   action: z.enum(["skipped", "created", "reused"]),
@@ -89,7 +86,6 @@ export const hwaEnsureTaskWorktreeResultSchema = z.object({
   worktreePath: z.string().nullable(),
   reason: z.string().nullable(),
 });
-export type HwaEnsureTaskWorktreeResult = z.infer<typeof hwaEnsureTaskWorktreeResultSchema>;
 
 export const hwaProjectConfigSchema = z.object({
   paths: z.object({

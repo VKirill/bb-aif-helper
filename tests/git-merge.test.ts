@@ -44,6 +44,22 @@ function makeRepoWithOrigin(t: test.TestContext): { repoDir: string; originDir: 
   return { repoDir, originDir, baseTmp };
 }
 
+test('already merged branch reports a skipped push when the tracking ref is missing', async t => {
+  const { repoDir, originDir } = makeRepoWithOrigin(t);
+  git(repoDir, ['branch', 'feature/demo']);
+  git(repoDir, ['update-ref', '-d', 'refs/remotes/origin/main']);
+  git(originDir, ['update-ref', '-d', 'refs/heads/main']);
+  const input = { root: repoDir, sourceBranch: 'feature/demo', baseBranch: 'main' };
+  const local = await mergeBranchToBase({ ...input, push: false });
+  assert.equal(local.alreadyUpToDate, true);
+  assert.equal(local.pushError, null);
+  const result = await mergeBranchToBase({ ...input, push: true });
+  assert.equal(result.alreadyUpToDate, true);
+  assert.equal(result.pushed, false);
+  assert.match(result.pushError ?? '', /origin\/main.*git fetch origin/);
+  assert.equal(git(originDir, ['for-each-ref', 'refs/heads/main']), '');
+});
+
 test('mergeBranchToBase merges feature branch into main and pushes to origin, tolerating untracked files', async t => {
   const { repoDir, originDir } = makeRepoWithOrigin(t);
   git(repoDir, ['checkout', '-b', 'feature/demo']);

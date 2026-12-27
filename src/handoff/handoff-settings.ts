@@ -9,8 +9,6 @@ import {
 
 export const HANDOFF_ROLE_KEYS = handoffRoleKeySchema.options;
 export type { HandoffRoleKey };
-export type ModelRole = HandoffRoleKey;
-export const modelRoles = HANDOFF_ROLE_KEYS;
 
 export const roleNames: Record<HandoffRoleKey, string> = {
   exploreModel: 'Исследователь (Explore)',
@@ -92,11 +90,9 @@ export const settingsSchema = z.object({
   commitMode: z.enum(['none', 'commit', 'commit_and_push']),
 }).strict();
 export type HandoffSettings = z.infer<typeof settingsSchema>;
-export type Settings = HandoffSettings;
 
 export const profileSchema = settingsSchema.partial();
 export type HandoffProfile = z.infer<typeof profileSchema>;
-export type Profile = HandoffProfile;
 
 export const scopeSchema = z.enum(['global', 'project', 'task']);
 export type Scope = z.infer<typeof scopeSchema>;

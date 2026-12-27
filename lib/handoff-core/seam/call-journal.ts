@@ -1294,8 +1294,6 @@ export interface CallReducerState {
   lastEnvSwitchTargetPath: string | null;
 }
 
-export type CallEventReducerState = CallReducerState;
-
 export interface CreateInitialCallReducerStateInput {
   marker: string;
   minSeq?: number;

@@ -8,7 +8,7 @@ import { rpcContract } from '../src/contract.ts';
 import { DEFAULT_HANDOFF_SETTINGS, DEFAULT_PROJECT_GIT } from '../src/handoff/handoff-settings.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
-for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle', 'CustomEvent', 'Event', 'NodeFilter', 'HTMLInputElement']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
+for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'EventTarget', 'getComputedStyle', 'CustomEvent', 'Event', 'NodeFilter', 'HTMLInputElement']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 registerHooks({ load(url, context, next) { return url.endsWith('.css') ? { format: 'module', source: '', shortCircuit: true } : next(url, context); } });
 const { loadPluginApp, renderSlot } = await import('@get-bb/plugin-sdk/testing/app');

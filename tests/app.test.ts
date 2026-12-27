@@ -531,10 +531,10 @@ test('a stale plan reference is released and research/planning buttons remain us
     status: (input: any) => { requests.push(input); return input.target ? { ...base, selectionReset: true } : base; },
   } });
   try {
-    await slot.findByRole('button', { name: 'Составить план' });
-    const research = slot.getByRole('button', { name: 'Исследовать задачу' }) as HTMLButtonElement;
-    assert.equal(research.disabled, false);
     await waitFor(() => assert(requests.some(input => input.target === '' && input.newTask === true)));
+    await slot.findByRole('button', { name: 'Составить план' });
+    const research = await slot.findByRole('button', { name: 'Исследовать задачу' }) as HTMLButtonElement;
+    assert.equal(research.disabled, false);
     fireEvent.click(research); await slot.findByRole('textbox', { name: 'Что исследовать?' });
   } finally { slot.lifecycle.unmount(); }
 });

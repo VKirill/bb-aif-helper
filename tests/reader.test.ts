@@ -75,6 +75,40 @@ test('an absent basic plan resets navigation without hiding exploration or nativ
   } finally { await f.cleanup(); }
 });
 
+test('more than 80 plans require an exact discovered path and still reject classic/ultra collisions', async t => {
+  const f = await fixture();
+  t.after(() => f.cleanup());
+  const target = '.ai-factory/plans/demo-80.md';
+  await Promise.all(Array.from({ length: 81 }, (_, i) => f.write(`.ai-factory/plans/demo-${i}.md`, '# Demo\n- [ ] Work')));
+  const missing = await collectSnapshot(input(f.root));
+  assert.equal(missing.profile, 'invalid');
+  assert.match(missing.diagnostics.join('\n'), /Более 80 планов/);
+  const result = await collectSnapshot(input(f.root, '@' + target));
+  assert.equal(result.target?.path, target);
+  assert.deepEqual(result.candidates.map(c => c.path), [target]);
+  assert.equal(result.candidates[0].progress?.total, 1);
+  await f.write('other.md', '# Not a plan');
+  assert.equal((await collectSnapshot(input(f.root, 'other.md'))).profile, 'invalid');
+  assert.equal((await collectSnapshot(input(f.root, '../other.md'))).profile, 'invalid');
+  await f.write('.ai-factory/plans/demo-80/index.md', '<!-- aif:plan-mode:ultra -->\n# Demo');
+  const collision = await collectSnapshot(input(f.root, target));
+  assert.equal(collision.profile, 'invalid');
+  assert.match(collision.diagnostics.join('\n'), /Collision classic\/ultra/);
+});
+
+test('large basic and OpenSpec directories support selecting a plan without reading all other documents', async t => {
+  for (const native of [false, true]) {
+    const f = await fixture(native, native);
+    t.after(() => f.cleanup());
+    if (!native) await fs.unlink(path.join(f.root, '.ai-factory.json'));
+    const file = (i: number) => native ? `openspec/changes/demo-${i}/tasks.md` : `.bb/aif-helper/plans/demo-${i}.md`;
+    for (let i = 0; i <= 200; i++) await f.write(file(i), '# Demo\n- [ ] Work');
+    const result = await collectSnapshot(input(f.root, native ? path.posix.dirname(file(200)) : file(200)));
+    assert.equal(result.target?.path, file(200));
+    assert.equal(result.target?.kind, native ? 'openspec' : 'basic');
+  }
+});
+
 test('archived OpenSpec selections release scope without invalidating the project or selecting another change', async () => {
   const f = await fixture(true, true); try {
     const archived = 'openspec/changes/archive/2026-11-14-demo/tasks.md';
@@ -221,6 +255,36 @@ test('cached CLI/source versions are reused while project and extension metadata
   } finally { await f.cleanup(); }
 });
 
+test('a project subdirectory tracks edits and index changes across the repo without reading outside untracked files', async t => {
+  const f = await fixture();
+  t.after(() => f.cleanup());
+  const git = (...args: string[]) => promisify(execFile)('git', ['-C', f.root, ...args], { windowsHide: true });
+  await f.write('app/index.ts', 'app');
+  await f.write('shared.ts', 'one');
+  await git('init', '--quiet');
+  await git('config', 'diff.relative', 'true');
+  await git('add', '.');
+  await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '-m', 'fixture');
+  const read = () => collectSnapshot(input(path.join(f.root, 'app')));
+  await f.write('shared.ts', 'two');
+  const first = await read();
+  assert.ok(first.inputsFingerprint);
+  assert.equal(first.worktree.hasTrackedUncommitted, true);
+  await f.write('shared.ts', 'three');
+  const second = await read();
+  assert.ok(second.inputsFingerprint);
+  assert.notEqual(first.inputsFingerprint, second.inputsFingerprint);
+  await git('add', 'shared.ts');
+  await f.write('shared.ts', 'working copy');
+  const staged = await read();
+  await f.write('shared.ts', 'next index');
+  await git('add', 'shared.ts');
+  await f.write('shared.ts', 'working copy');
+  assert.notEqual(staged.inputsFingerprint, (await read()).inputsFingerprint);
+  await f.write('outside.txt', 'outside the app');
+  assert.equal((await read()).inputsFingerprint, null);
+});
+
 test('check input fingerprint ignores phase, detects tracked and untracked byte changes, and fails open on limits', async () => {
   const f = await fixture();
   const exec = promisify(execFile);
@@ -272,11 +336,40 @@ test('code samples, comments and frontmatter do not manufacture tasks', () => {
   const tasks = taskList('---\n- [x] fake\n---\n# Tasks\n- [x] 1 Real\n```md\n- [x] fake\n```\n<!--\n- [x] fake\n-->\n- [ ] 2 Pending');
   assert.equal(tasks.length, 2); assert.equal(tasks[0].done, true); assert.equal(tasks[1].done, false);
 });
+test('task headings in code and comments cannot verify an unfinished plan', async t => {
+  const f = await fixture();
+  t.after(() => f.cleanup());
+  await fs.unlink(path.join(f.root, '.ai-factory.json'));
+  const target = '.bb/aif-helper/plans/demo.md';
+  const text = ['# Plan', '- [x] Intro', '```md', '## Tasks', '- [x] Demo', '```',
+    '<!--', '## Задачи', '- [x] Comment', '-->', '## Tasks', '- [ ] Real task', '## Notes', '- [x] Note'].join('\n');
+  await f.write(target, text);
+  const result = await collectSnapshot(input(f.root, target));
+  assert.deepEqual(result.target?.tasks, [{ id: 'task-1', title: 'Real task', done: false }]);
+  await assert.rejects(markPlanVerified({ root: f.root, target, expectedHash: planVerification(text).contentHash }), /невыполненные/);
+  assert.equal(await fs.readFile(path.join(f.root, target), 'utf8'), text);
+  assert.deepEqual(taskList('<!--\n## Задачи\n- [x] Hidden\n-->\n- [ ] Work').map(task => task.title), ['Work']);
+});
+
+test('a nested PASS example in a QA report cannot override the last real failure', async t => {
+  const f = await fixture();
+  t.after(() => f.cleanup());
+  const target = '.ai-factory/plans/demo.md';
+  const gate = { schema_version: 1, gate: 'verify', status: 'pass', blocking: false, blockers: [], affected_files: [] };
+  const fail = { ...gate, status: 'fail', blocking: true, blockers: ['Fix required'] };
+  await f.write(target, '# Demo\n- [x] Done\n');
+  await f.write('.ai-factory/qa/demo/verify.md', ['```aif-gate-result', JSON.stringify(fail), '```',
+    '````md', '```aif-gate-result', JSON.stringify(gate), '```', '````'].join('\n'));
+  const result = await collectSnapshot(input(f.root, target));
+  assert.equal(result.checks.find(c => c.id === 'verify')?.state, 'fail');
+});
+
 test('malformed or contradictory final gate cannot create a PASS', () => {
   const gate = { schema_version: 1, gate: 'verify', status: 'pass', blocking: false, blockers: [], affected_files: [] };
   const block = (v: object) => '```aif-gate-result\n' + JSON.stringify(v) + '\n```';
   assert.equal(lastGate(block(gate), 'verify')?.status, 'pass');
   assert.equal(lastGate(block(gate) + '\n```aif-gate-result\ninvalid\n```', 'verify'), null);
+  assert.equal(lastGate(block(gate) + '\n```aif-gate-result\n{"status":"fail"', 'verify'), null);
   assert.equal(lastGate(block({ ...gate, blocking: true }), 'verify'), null);
   assert.equal(lastGate(block(gate), 'rules'), null);
 });

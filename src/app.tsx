@@ -944,7 +944,7 @@ function HandoffSeriesMenu({
   const menuRef = useRef<HTMLDivElement>(null);
   const rect = anchorRef?.current?.getBoundingClientRect() ?? triggerRef.current?.getBoundingClientRect();
   const MENU_WIDTH = 284;
-  const MENU_HEIGHT = 132;
+  const MENU_HEIGHT = series.runnableParts.length > 8 ? 216 : 132;
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
   const spaceAbove = rect ? rect.top : 0;
@@ -985,9 +985,11 @@ function HandoffSeriesMenu({
 
   if (typeof document === 'undefined') return null;
   const partsLabel = series.runnableParts.map(p => p.partNumber).join(' → ');
-  const seriesTitle = verifyOnly
-    ? `Проверить серию по очереди (${series.runnableParts.length} ч.)`
-    : `Всю серию по очереди (${series.runnableParts.length} ч.)`;
+  const seriesTitle = series.deferredParts.length
+    ? `${verifyOnly ? 'Проверить' : 'Запустить'} первые ${series.runnableParts.length} ч.`
+    : verifyOnly
+      ? `Проверить серию по очереди (${series.runnableParts.length} ч.)`
+      : `Всю серию по очереди (${series.runnableParts.length} ч.)`;
   const renderItems = (compact: boolean) => {
     const itemClass = cn(
       'flex w-full items-start gap-2.5 rounded-md text-left text-foreground hover:bg-state-hover disabled:cursor-default disabled:opacity-50',
@@ -1009,6 +1011,9 @@ function HandoffSeriesMenu({
           <span className="flex min-w-0 flex-col gap-0.5">
             <span className={titleClass}>{seriesTitle}</span>
             <span className={descClass}>Части {partsLabel} автоматически друг за другом</span>
+            {series.deferredParts.length > 0 && (
+              <span className={descClass}>Останется {series.deferredParts.length} ч. Следующий запуск с части № {series.deferredParts[0].partNumber}.</span>
+            )}
           </span>
         </button>
         <button
@@ -1053,8 +1058,8 @@ function HandoffSeriesMenu({
       className="z-50 overflow-y-auto rounded-lg border border-border bg-card p-1 text-sm shadow-lg"
       style={
         openAbove
-          ? { position: 'fixed', bottom, left, width: MENU_WIDTH, zIndex: 50 }
-          : { position: 'fixed', top, left, width: MENU_WIDTH, zIndex: 50 }
+          ? { position: 'fixed', bottom, left, width: MENU_WIDTH, maxHeight: vh - bottom - 8, zIndex: 50 }
+          : { position: 'fixed', top, left, width: MENU_WIDTH, maxHeight: vh - top - 8, zIndex: 50 }
       }
     >
       {renderItems(false)}
@@ -1491,9 +1496,11 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
                 : 'агент свободен'
     : '';
   const handoffLaunchLabel = planSeries
-    ? allPlanTasksDone
-      ? `Проверить серию (${planSeries.runnableParts.length} ч.) в Handoff`
-      : `Запустить серию (${planSeries.runnableParts.length} ч.) в Handoff`
+    ? planSeries.deferredParts.length
+      ? `${allPlanTasksDone ? 'Проверить' : 'Запустить'} ${planSeries.runnableParts.length} из ${planSeries.runnableParts.length + planSeries.deferredParts.length} ч. в Handoff`
+      : allPlanTasksDone
+        ? `Проверить серию (${planSeries.runnableParts.length} ч.) в Handoff`
+        : `Запустить серию (${planSeries.runnableParts.length} ч.) в Handoff`
     : allPlanTasksDone
       ? 'Проверить в Handoff'
       : 'Запустить в Handoff';
@@ -1502,9 +1509,8 @@ function WorkflowCard({ threadId, initialTarget = '', phase = 'unknown', openFil
   const handoffLaunchHint = [
     planSeries
       ? [
-          allPlanTasksDone
-            ? `Проверить по очереди ${planSeries.runnableParts.length} части плана в одной сессии Handoff:`
-            : `Выполнить по очереди ${planSeries.runnableParts.length} части плана в одной сессии Handoff:`,
+          ...(planSeries.deferredParts.length ? [`Лимит на запуск — ${planSeries.runnableParts.length} ч. Следующий запуск с части № ${planSeries.deferredParts[0].partNumber}.`] : []),
+          allPlanTasksDone ? 'Проверить по очереди в одной сессии Handoff' : 'Выполнить по очереди в одной сессии Handoff',
           ...planSeries.runnableParts.map((part, idx) => `${idx + 1}. Ч. ${part.partNumber}: ${part.path}`),
         ].join('\n')
       : allPlanTasksDone

@@ -548,12 +548,13 @@ async function createSettingsHarness(opts: HarnessOptions) {
   };
 }
 
-async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
+async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 6000, describe = () => 'condition not met'): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await predicate()) return;
     await new Promise((r) => setTimeout(r, 15));
   }
+  assert.ok(await predicate(), `Timed out after ${timeoutMs} ms: ${describe()}`);
 }
 
 async function startTaskInBridge(h: Awaited<ReturnType<typeof createSettingsHarness>>, text = 'Implement demo feature') {
@@ -592,7 +593,7 @@ async function startTaskInBridge(h: Awaited<ReturnType<typeof createSettingsHarn
       (st === 'plan_ready' && !view?.autoMode) ||
       (st === 'review' && Boolean(view?.manualReview?.required))
     );
-  });
+  }, 6000, () => `task ${view?.id} is still in ${view?.status}`);
   return view;
 }
 
@@ -1499,9 +1500,11 @@ test('sidebarThreadStatuses returns exact Handoff/linked badges and nulls with z
       let view = await h.rpc('handoffStatus', { threadId: targetThreadId });
       await waitUntil(async () => {
         view = await h.rpc('handoffStatus', { threadId: targetThreadId });
-        const st = view?.status;
-        return st === 'blocked_external' || st === 'done' || st === 'backlog' || st === 'plan_ready' || st === 'review';
-      });
+        // These threads share a checkout. A queued planner can stay in planning
+        // until a later poll. We only need a persisted, unlocked row to seed the badge.
+        const task = view?.id && findTaskById(view.id);
+        return Boolean(task && !task.lockedBy && !getActiveStageAbortController(task.id));
+      }, 6000, () => `${targetThreadId} task ${view?.id} is still in ${view?.status}`);
       return view;
     };
 

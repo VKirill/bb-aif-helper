@@ -13,7 +13,6 @@ export const toolHelp: Record<string, string> = {
   'archive-plans': '/aif-archive переносит выполненные планы в архив и при желании убирает закрытые этапы из ROADMAP.md, чтобы в списке задач остались только актуальные.',
 };
 
-export const supplementaryChecks = new Set(['rules', 'security', 'review', 'qa-plan', 'qa', 'quality', 'ci', 'mode', 'worktree', 'completion-hook', 'coupling']);
 export const checkHelp: Readonly<Record<string, string>> = {
   verify: 'Сверяет реализацию с выбранным планом и выполняет применимые проверки проекта.',
   rules: 'Проверяет изменения на соответствие правилам проекта и затронутых областей.',

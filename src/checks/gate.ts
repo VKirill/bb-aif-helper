@@ -19,8 +19,8 @@ export function normalizeGateBlocker(blocker: unknown, index: number): unknown {
   return { id: `blocker-${index + 1}`, severity: 'error', summary: trimmed };
 }
 
-/** Parse the last real, terminal gate fence. Quoted/nested examples are not results. */
-export function parseReplyGate(text: string): { gate: GateResult | null; error: string | null; warning: string | null; prose: string } {
+/** Share fence boundaries between QA files and replies, including an unfinished last result. */
+export function scanGateFences(text: string) {
   const lines = text.slice(0, 1024 * 1024).split(/\r?\n/);
   const prose: string[] = [];
   let fence: { char: string; size: number; gate: boolean } | null = null;
@@ -45,6 +45,12 @@ export function parseReplyGate(text: string): { gate: GateResult | null; error: 
       else prose.push(line);
     } else prose.push(line);
   }
+  return { lines, prose, last };
+}
+
+/** Parse the last real, terminal gate fence. Quoted/nested examples are not results. */
+export function parseReplyGate(text: string): { gate: GateResult | null; error: string | null; warning: string | null; prose: string } {
+  const { lines, prose, last } = scanGateFences(text);
   const result = (gate: GateResult | null, error: string | null, warning: string | null = null) => ({ gate, error, warning,
     prose: (last ? prose.slice(0, last.proseEnd) : prose).join('\n') });
   if (!last) return result(null, null);

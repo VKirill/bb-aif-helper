@@ -78,9 +78,10 @@ export async function waitWorker(threads: Threads, threadId: string, after: numb
     // Any other interruption (provider-turn-idle, a host restart) is a failed run the coordinator retries.
     // An exhausted row is a failure only before any turn finished: an old one must not spoil a later successful turn.
     if (lastStop || thread.status === 'error' || (exhausted(q) && !end)) return 'failed';
-    // A turn the provider cancelled without BB's manual stop is a failed run, retried like any other.
-    if (end && (end.data as { status?: string } | undefined)?.status === 'interrupted') return 'failed';
-    return n(start) > seq && n(start) > n(end) ? 'working' : 'idle';
+    if (n(start) > seq && n(start) > n(end)) return 'working';
+    // BB may already be idle after a failed or provider-cancelled turn.
+    const completion = (end?.data as { status?: string } | undefined)?.status;
+    return completion === 'interrupted' || completion === 'failed' ? 'failed' : 'idle';
   };
   const before = await read();
   let state = judge(before);

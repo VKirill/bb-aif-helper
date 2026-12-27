@@ -32,7 +32,7 @@ import { snapshot, threadScope } from './fixtures.ts';
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
 for (const key of [
   'window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node',
-  'MutationObserver', 'getComputedStyle', 'CustomEvent', 'Event', 'NodeFilter', 'HTMLInputElement',
+  'MutationObserver', 'EventTarget', 'getComputedStyle', 'CustomEvent', 'Event', 'NodeFilter', 'HTMLInputElement',
 ]) {
   Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
 }
@@ -542,14 +542,14 @@ test('C4-01: all single-line commentPlaceholder strings fit <= 28 chars and Inpu
   }
 });
 
-test('C4-02: WorkflowCard allows Handoff launch when idle with pendingConfirmation while blocking in-chat execution, and blocks Handoff launch while threadExecuting', async () => {
+test('C4-02: WorkflowCard blocks launch while awaiting input or executing and allows Handoff once idle', async () => {
   const handoffLaunchCalls: any[] = [];
-  let currentThreadState = 'idle';
+  let currentThreadState = 'awaiting_input';
   const makeWaitingSnapshot = () => {
     const s = snapshot({
       threadState: currentThreadState,
-      pendingConfirmation: true,
-      pendingQuestions: 1,
+      pendingConfirmation: currentThreadState === 'awaiting_input',
+      pendingQuestions: currentThreadState === 'awaiting_input' ? 1 : 0,
       maintenance: { unprocessedPatches: 6, totalPatches: 8, openRoadmapMilestones: 0 },
     });
     s.skills = [...s.skills, 'aif-evolve'];
@@ -574,10 +574,12 @@ test('C4-02: WorkflowCard allows Handoff launch when idle with pendingConfirmati
     assert.equal(evolveMain.getAttribute('data-aif-evolve-banner'), 'true');
     assert.equal(evolveMain.disabled, true);
 
-    // Handoff launch button is enabled when idle with pendingConfirmation
-    const handoffBtn = slot.getByRole('button', { name: 'Запустить в Handoff' }) as HTMLButtonElement;
-    assert.equal(handoffBtn.disabled, false);
-    fireEvent.click(handoffBtn);
+    const handoffBtn = () => slot.getByRole('button', { name: 'Запустить в Handoff' }) as HTMLButtonElement;
+    assert.equal(handoffBtn().disabled, true);
+    currentThreadState = 'idle';
+    await slot.behavior.experimental_invalidateRpc(['thread:thr_idle_confirm']);
+    await waitFor(() => assert.equal(handoffBtn().disabled, false));
+    fireEvent.click(handoffBtn());
     await waitFor(() => assert.equal(handoffLaunchCalls.length, 1));
 
     // Once threadState is active (threadExecuting), Запустить в Handoff disables

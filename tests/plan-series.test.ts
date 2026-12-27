@@ -451,6 +451,24 @@ test('resolvePlanSeries recognizes SelfyStudio Part 1 -> Part 2 -> Part 3 and ig
   assert.equal(parsePlanPartDescriptor('.ai-factory/plans/рефактор-часть-1.md')?.partNumber, 1);
 });
 
+test('a series respects the RPC limit after skipping completed parts and identifies the next launch', () => {
+  const plans = Array.from({ length: 32 }, (_, i) => ({
+    path: `.ai-factory/plans/billing-part${i + 1}.md`, title: `Part ${i + 1}`, kind: 'full', closed: i === 1,
+  }));
+  const series = resolvePlanSeries(plans[0].path, plans);
+  assert.ok(series);
+  assert.equal(series.runnableParts.length, 30);
+  assert.equal(series.runnableParts.at(-1)?.partNumber, 31);
+  assert.deepEqual(series.deferredParts.map(p => p.partNumber), [32]);
+  const launch = (parts: typeof series.runnableParts) => rpcContract.handoffLaunchPlan.input.safeParse({
+    threadId: 'thr_local', planPath: plans[0].path, planKind: 'full',
+    queuePlans: parts.map(p => ({ planPath: p.path, planTitle: p.title, partNumber: p.partNumber })),
+  });
+  assert.ok(launch(series.runnableParts).success);
+  assert.equal(launch([...series.runnableParts, ...series.deferredParts]).success, false);
+  assert.deepEqual(resolvePlanSeries(plans[0].path, plans.slice(0, -1))?.deferredParts, []);
+});
+
 test('server handoffLaunchPlan locks queued parts, auto-advances Part 2 -> Part 3 on completion, and halts on stopHandoff', async () => {
   const ws = await createSeriesWorkspace();
   const part2Path = '.ai-factory/plans/ovh-clean-prod-part2-db-deploy.md';
@@ -757,7 +775,7 @@ test('UI renders positive GitHub push toggle, multi-part series launch split but
   // 2. WorkflowCard multi-part series launch button (series vs single)
   const part2 = '.ai-factory/plans/ovh-clean-prod-part2-db-deploy.md';
   const part3 = '.ai-factory/plans/ovh-clean-prod-part3-cutover-cleanup.md';
-  const seriesSnap = snapshot({
+  let seriesSnap = snapshot({
     target: {
       id: 'ovh-clean-prod-part2-db-deploy',
       path: part2,
@@ -840,6 +858,20 @@ test('UI renders positive GitHub push toggle, multi-part series launch split but
     fireEvent.click(singleItem);
     await waitFor(() => assert.equal(launchCalls.length, 2));
     assert.equal(launchCalls[1].queuePlans, undefined);
+
+    const extra = Array.from({ length: 29 }, (_, i) => ({
+      path: `.ai-factory/plans/ovh-clean-prod-part${i + 4}.md`, title: `Part ${i + 4}`, kind: 'full',
+    }));
+    seriesSnap = { ...seriesSnap, candidates: [...seriesSnap.candidates, ...extra] };
+    await cardSlot.behavior.experimental_invalidateRpc(['thread:thr_1']);
+    const batch = await cardSlot.findByRole('button', { name: 'Запустить 30 из 31 ч. в Handoff' });
+    fireEvent.click(cardSlot.getByRole('button', { name: 'Выбрать объём запуска Handoff' }));
+    await waitFor(() => assert.match(document.body.textContent ?? '', /Следующий запуск с части № 32/));
+    fireEvent.click(cardSlot.getByRole('button', { name: 'Выбрать объём запуска Handoff' }));
+    fireEvent.click(batch);
+    await waitFor(() => assert.equal(launchCalls.length, 3));
+    assert.equal(launchCalls[2].queuePlans.length, 30);
+    assert.equal(launchCalls[2].queuePlans.at(-1).partNumber, 31);
   } finally {
     cardSlot.lifecycle.unmount();
   }

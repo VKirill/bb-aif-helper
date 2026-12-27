@@ -54,7 +54,25 @@ test('invalidation during a scan prevents old completion overwriting newer data'
   old.resolve(snapshot()); await before;
   assert.equal(h.disk.get('key')!.value.fingerprint, newer.fingerprint); assert.equal(h.writes, 1); h.cache.dispose();
 });
-test('a refresh notifies only when the snapshot actually changed', async () => {
+test('a visible background refresh notifies on completion and recovery even with unchanged files', async t => {
+  const h = setup();
+  t.after(() => h.cache.dispose());
+  const load = async () => snapshot();
+  await h.cache.get('key', load);
+  for (const fail of [false, true, false]) {
+    h.tick(60001);
+    const changes = h.changes;
+    const refresh = fail ? async () => { throw new Error('offline'); } : load;
+    const stale = await h.cache.get('key', refresh);
+    assert.equal(stale.cache?.refreshing, true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.changes, changes + 1);
+    const cached = await h.cache.get('key', load);
+    assert.deepEqual(cached.cache, { source: 'memory', refreshing: false, refreshError: fail });
+  }
+});
+
+test('a forced refresh notifies only when the snapshot actually changed', async () => {
   const h = setup();
   await h.cache.get('key', async () => snapshot());
   const changes = h.changes;

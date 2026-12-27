@@ -97,7 +97,6 @@ export type ReadinessStep = z.infer<typeof readinessStepSchema>;
 export type Phase = z.infer<typeof phaseSchema>;
 export type CardRequest = z.infer<typeof requestSchema>;
 export const launchModeSchema = z.enum(['current', 'new-thread']);
-export type LaunchMode = z.infer<typeof launchModeSchema>;
 export const RESEARCH_TASK_MAX_LENGTH = 4000;
 export const runSchema = requestSchema.extend({ fingerprint: z.string().length(64), actionId: z.string().min(1).max(100), requestId: z.string().uuid(),
   researchTask: z.string().trim().min(1).max(RESEARCH_TASK_MAX_LENGTH).optional(),
@@ -340,7 +339,6 @@ export const handoffCheckoutBlockerSchema = z.object({
 export type HandoffCheckoutBlocker = z.infer<typeof handoffCheckoutBlockerSchema>;
 
 export const handoffCheckoutReleaseOutcomeSchema = z.enum(['released', 'stopping', 'still_blocked', 'already_clear']);
-export type HandoffCheckoutReleaseOutcome = z.infer<typeof handoffCheckoutReleaseOutcomeSchema>;
 
 export const handoffCheckoutReleaseResultSchema = z.object({
   outcome: handoffCheckoutReleaseOutcomeSchema,
@@ -430,7 +428,6 @@ export const handoffCommitStatusSchema = z.enum([
   'not_applicable',
   'failed',
 ]);
-export type HandoffCommitStatus = z.infer<typeof handoffCommitStatusSchema>;
 
 export const handoffCommitInfoSchema = z.object({
   status: handoffCommitStatusSchema,
@@ -438,7 +435,6 @@ export const handoffCommitInfoSchema = z.object({
   error: z.string().nullable(),
   defaultOnApprove: z.boolean(),
 });
-export type HandoffCommitInfo = z.infer<typeof handoffCommitInfoSchema>;
 
 export const handoffPermittedActionSchema = z.enum([
   'start_ai',

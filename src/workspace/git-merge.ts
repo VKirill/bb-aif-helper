@@ -757,11 +757,15 @@ export async function mergeBranchToBase(input: MergeToBaseInput): Promise<MergeT
     const baseSha = await tryGit(input.root, ['rev-parse', '--verify', `refs/heads/${baseBranch}^{commit}`]);
     let pushed = false;
     let pushError: string | null = null;
-    if (shouldPush && baseSha) {
+    if (shouldPush && !baseSha) {
+      pushError = `Не удалось определить коммит ${baseBranch}. Push не выполнен.`;
+    } else if (shouldPush && baseSha) {
       const remoteRefExists = Boolean(
         await tryGit(input.root, ['rev-parse', '--verify', `refs/remotes/origin/${baseBranch}`]),
       );
-      if (remoteRefExists) {
+      if (!remoteRefExists) {
+        pushError = `Нет локальной ссылки origin/${baseBranch}. Push не выполнен. Проверьте origin и выполните git fetch origin.`;
+      } else {
         try {
           const remoteAheadRaw = await runGit(input.root, ['rev-list', '--count', `refs/remotes/origin/${baseBranch}..${baseSha}`]);
           const remoteAhead = parseStrictNonNegativeInt(remoteAheadRaw);

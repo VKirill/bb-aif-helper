@@ -1,5 +1,6 @@
 import type { defineRpcContract as DefineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { MAX_PLAN_SERIES_PARTS } from './plans/plan-series.ts';
 import {
   aifProjectConfigDataSchema,
   aifProjectConfigHostResultSchema,
@@ -247,7 +248,6 @@ export const handoffDraftViewSchema = z.object({
   previous: selectionSchema.nullable(),
   selected: selectionSchema,
 });
-export const draftView = handoffDraftViewSchema;
 export type HandoffDraft = z.infer<typeof handoffDraftViewSchema>;
 
 // Exported separately so server.ts can wire all 13 handlers in Task 14 alongside `...handoffRpcContract` in `rpcContract`.
@@ -323,7 +323,7 @@ export const handoffRpcContract = defineRpcContract({
         planPath: z.string().min(1).max(1000),
         planTitle: z.string().max(300).optional(),
         partNumber: z.number().int().positive().optional(),
-      }).strict()).max(30).optional(),
+      }).strict()).max(MAX_PLAN_SERIES_PARTS).optional(),
     }).strict(),
     output: z.object({
       threadId: z.string(),

@@ -11,7 +11,7 @@ const sameContent = (value: Snapshot) => JSON.stringify({ ...value, collectedAt:
 /** Shared, bounded stale-while-revalidate cache. Forced reads never fall back. */
 export class SnapshotCache {
   private entries = new Map<string, Entry>();
-  private pending = new Map<string, { epoch: number; promise: Promise<Entry> }>();
+  private pending = new Map<string, { epoch: number; promise: Promise<Entry>; observed?: boolean }>();
   private epochs = new Map<string, number>();
   private disposed = false;
   constructor(private store: Store, private now = Date.now) {}
@@ -50,8 +50,10 @@ export class SnapshotCache {
       return value;
     }
     if ((entry.dirty || this.now() - entry.at >= TTL) && this.now() >= (entry.retryAt ?? 0)) void this.refresh(key, load).catch(() => {});
+    const pending = this.pending.get(key);
+    if (pending) pending.observed = true;
     const value = structuredClone(entry.value);
-    value.cache = { source: entry.saved ? 'saved' : 'memory', refreshing: this.pending.has(key), refreshError: !!entry.error };
+    value.cache = { source: entry.saved ? 'saved' : 'memory', refreshing: !!pending, refreshError: !!entry.error };
     return value;
   }
 
@@ -59,23 +61,30 @@ export class SnapshotCache {
     const epoch = this.epochs.get(key) ?? 0;
     const existing = this.pending.get(key);
     if (existing?.epoch === epoch) return existing.promise;
+    let notify = false;
     const promise = Promise.resolve().then(load).then(value => {
       const entry: Entry = { at: this.now(), value: structuredClone(value) };
       if (!this.disposed && epoch === (this.epochs.get(key) ?? 0)) {
         const previous = this.entries.get(key);
         this.remember(key, entry);
         try { this.store.write(key, { at: entry.at, value: entry.value }); } catch { /* Disk failures do not break a live status. */ }
-        if (!previous || sameContent(previous.value) !== sameContent(entry.value)) this.store.changed(key);
+        notify = !previous || !!previous.error || sameContent(previous.value) !== sameContent(entry.value);
       }
       return entry;
     }).catch(error => {
       const cached = this.entries.get(key);
       if (!this.disposed && epoch === (this.epochs.get(key) ?? 0) && cached) {
         cached.error = true; cached.retryAt = this.now() + 15000;
-        this.store.changed(key);
+        notify = true;
       }
       throw error;
-    }).finally(() => { if (this.pending.get(key)?.promise === promise) this.pending.delete(key); });
+    }).finally(() => {
+      const current = this.pending.get(key);
+      if (current?.promise !== promise) return;
+      this.pending.delete(key);
+      // Listeners that saw refreshing=true must be able to read the settled state immediately.
+      if ((notify || current.observed) && !this.disposed && epoch === (this.epochs.get(key) ?? 0)) this.store.changed(key);
+    });
     this.pending.set(key, { epoch, promise });
     return promise;
   }

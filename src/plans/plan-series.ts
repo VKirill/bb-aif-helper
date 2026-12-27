@@ -1,3 +1,5 @@
+export const MAX_PLAN_SERIES_PARTS = 30;
+
 export interface PlanSeriesCandidate {
   path: string;
   title: string;
@@ -30,6 +32,7 @@ export interface PlanSeriesMatch {
   seriesTotalCount: number;
   allParts: PlanSeriesItem[];
   runnableParts: PlanSeriesItem[];
+  deferredParts: PlanSeriesItem[];
 }
 
 interface ParsedPlanPart {
@@ -99,8 +102,8 @@ export function parsePlanPartDescriptor(planPath: string): ParsedPlanPart | null
 
 /**
  * Detects if `selectedPath` belongs to an ordered multi-part plan series (`part1 -> part2 -> part3`)
- * among `candidates`, returning all parts in the series plus the ordered slice from `selectedPath`
- * through the final remaining part. Fails closed (`null`) on duplicate part numbers or active conflicts.
+ * among `candidates`. Split the eligible suffix into one RPC queue and parts left for a later launch.
+ * Fails closed (`null`) on duplicate part numbers or a conflict on the selected part.
  */
 export function resolvePlanSeries(
   selectedPath: string,
@@ -169,6 +172,7 @@ export function resolvePlanSeries(
     selectedPartNumber: selectedDesc.partNumber,
     seriesTotalCount: allParts.length,
     allParts,
-    runnableParts,
+    runnableParts: runnableParts.slice(0, MAX_PLAN_SERIES_PARTS),
+    deferredParts: runnableParts.slice(MAX_PLAN_SERIES_PARTS),
   };
 }
