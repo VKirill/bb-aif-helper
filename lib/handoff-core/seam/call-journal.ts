@@ -1056,6 +1056,16 @@ export function parseIsoTimestampMs(raw: string | null | undefined): number | nu
   return Number.isFinite(ms) ? ms : null;
 }
 
+export function formatTimeoutDuration(ms: number): string {
+  if (ms >= 60_000) {
+    return `${Math.round(ms / 60_000)}m`;
+  }
+  if (ms >= 1_000) {
+    return `${Math.max(1, Math.round(ms / 1_000))}s`;
+  }
+  return `${Math.max(0, Math.round(ms))}ms`;
+}
+
 export function parseActiveItemsJson(
   raw: string | null | undefined,
 ): Record<string, ActiveCallItem> {

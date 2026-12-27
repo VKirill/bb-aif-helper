@@ -20,6 +20,7 @@ import {
   bindCallThreadId,
   createInitialCallReducerState,
   ensureRuntimeJournalTables,
+  formatTimeoutDuration,
   getRuntimeCallById,
   hasCompletedCallsForAttempt,
   hydrateCallReducerState,
@@ -118,6 +119,22 @@ export interface HandoffCoreHandle {
   sqlite: Database.Database;
 }
 
+function hasLiveOwnedQueuedRow(
+  queuedRows: Awaited<ReturnType<HandoffCoreSdk["threads"]["queuedMessages"]["list"]>>,
+  knownRequestIds: ReadonlySet<string>,
+  marker: string,
+): boolean {
+  return queuedRows.some((row) => {
+    if (row.state === "failed_exhausted" || row.waitingOn?.kind === "superseded") {
+      return false;
+    }
+    if (row.payload.kind === "retry") {
+      return knownRequestIds.has(row.payload.retryOfTurnRequestId);
+    }
+    return row.content.some((part) => part.type === "text" && part.text.includes(marker));
+  });
+}
+
 function isChildThreadAliveForBarrier(
   thread: Awaited<ReturnType<HandoffCoreSdk["threads"]["get"]>>,
   queuedRows: Awaited<ReturnType<HandoffCoreSdk["threads"]["queuedMessages"]["list"]>>,
@@ -143,25 +160,7 @@ function isChildThreadAliveForBarrier(
   if ((thread.activeBackgroundAgentCount ?? 0) > 0) {
     return true;
   }
-  return queuedRows.some((row) => {
-    if (row.state === "failed_exhausted" || row.waitingOn?.kind === "superseded") {
-      return false;
-    }
-    if (row.payload.kind === "retry") {
-      return knownRequestIds.has(row.payload.retryOfTurnRequestId);
-    }
-    return row.content.some((part) => part.type === "text" && part.text.includes(marker));
-  });
-}
-
-function formatTimeoutDuration(ms: number): string {
-  if (ms >= 60_000) {
-    return `${Math.round(ms / 60_000)}m`;
-  }
-  if (ms >= 1_000) {
-    return `${Math.max(1, Math.round(ms / 1_000))}s`;
-  }
-  return `${Math.max(0, Math.round(ms))}ms`;
+  return hasLiveOwnedQueuedRow(queuedRows, knownRequestIds, marker);
 }
 
 function readInternalTimeoutFailure(call: { errorJson: string | null }): BbFailure | null {
@@ -774,36 +773,106 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         let threadDeleted = false;
         let threadEnvironmentId: string | null = null;
         let threadActiveBackgroundAgentCount = 0;
+        let hasLiveOwnedQueue = false;
+        let threadGetComplete = false;
+        let queuedListComplete = false;
 
-        try {
-          const [thread, queuedRows] = await Promise.all([
-            sdk.threads.get({ threadId: bbThreadId }),
-            sdk.threads.queuedMessages.list({ threadId: bbThreadId }),
-          ]);
-          threadEnvironmentId = thread.environmentId ?? null;
+        const [threadResult, queuedResult] = await Promise.allSettled([
+          sdk.threads.get({ threadId: bbThreadId }),
+          sdk.threads.queuedMessages.list({ threadId: bbThreadId }),
+        ]);
+
+        let resolvedThread: Awaited<ReturnType<HandoffCoreSdk["threads"]["get"]>> | null = null;
+        let resolvedQueuedRows: Awaited<
+          ReturnType<HandoffCoreSdk["threads"]["queuedMessages"]["list"]>
+        > | null = null;
+
+        if (threadResult.status === "fulfilled") {
+          threadGetComplete = true;
+          resolvedThread = threadResult.value;
+          threadEnvironmentId = resolvedThread.environmentId ?? null;
           threadActiveBackgroundAgentCount =
-            typeof thread.activeBackgroundAgentCount === "number" &&
-            Number.isFinite(thread.activeBackgroundAgentCount) &&
-            thread.activeBackgroundAgentCount > 0
-              ? thread.activeBackgroundAgentCount
+            typeof resolvedThread.activeBackgroundAgentCount === "number" &&
+            Number.isFinite(resolvedThread.activeBackgroundAgentCount) &&
+            resolvedThread.activeBackgroundAgentCount > 0
+              ? resolvedThread.activeBackgroundAgentCount
               : 0;
-          if (thread.deletedAt != null) {
+          if (resolvedThread.deletedAt != null) {
             threadDeleted = true;
-          } else if (
-            isChildThreadAliveForBarrier(thread, queuedRows, knownRequestIds, call.marker)
-          ) {
-            threadAlive = true;
-          } else if (thread.runtime.failure === "provisioning") {
-            threadProvisioningFailed = true;
-          } else if (thread.status === "error") {
-            threadError = true;
           }
-        } catch (getErr) {
-          const details = readSdkErrorDetails(getErr);
+        } else {
+          const details = readSdkErrorDetails(threadResult.reason);
           if (details.httpStatus === 404) {
             threadDeleted = true;
           } else {
-            // Transient error: conservatively hold the barrier
+            writeHandoffLog(
+              "debug",
+              LOG_PREFIX,
+              "threads.get failed transiently during orphan reconcile; marking thread state incomplete",
+              {
+                callId: call.callId,
+                taskId: call.taskId,
+                bbThreadId,
+                error:
+                  threadResult.reason instanceof Error
+                    ? threadResult.reason.message
+                    : String(threadResult.reason),
+              },
+            );
+          }
+        }
+
+        if (queuedResult.status === "fulfilled") {
+          queuedListComplete = true;
+          resolvedQueuedRows = queuedResult.value;
+          hasLiveOwnedQueue = hasLiveOwnedQueuedRow(
+            resolvedQueuedRows,
+            knownRequestIds,
+            call.marker,
+          );
+        } else {
+          const details = readSdkErrorDetails(queuedResult.reason);
+          if (!threadGetComplete && details.httpStatus === 404) {
+            threadDeleted = true;
+          } else {
+            writeHandoffLog(
+              "debug",
+              LOG_PREFIX,
+              "queuedMessages.list failed transiently during orphan reconcile; marking thread state incomplete",
+              {
+                callId: call.callId,
+                taskId: call.taskId,
+                bbThreadId,
+                error:
+                  queuedResult.reason instanceof Error
+                    ? queuedResult.reason.message
+                    : String(queuedResult.reason),
+              },
+            );
+          }
+        }
+
+        const threadStateComplete = threadGetComplete && queuedListComplete;
+
+        if (!threadDeleted) {
+          if (threadStateComplete && resolvedThread && resolvedQueuedRows) {
+            if (
+              isChildThreadAliveForBarrier(
+                resolvedThread,
+                resolvedQueuedRows,
+                knownRequestIds,
+                call.marker,
+              )
+            ) {
+              threadAlive = true;
+            } else if (resolvedThread.runtime.failure === "provisioning") {
+              threadProvisioningFailed = true;
+            } else if (resolvedThread.status === "error") {
+              threadError = true;
+            }
+          } else {
+            // Transient error on threads.get or queuedMessages.list: conservatively hold the barrier
+            // while preserving whichever partial result succeeded.
             threadAlive = true;
           }
         }
@@ -871,12 +940,13 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           }
 
           const silentMs = Math.max(0, nowFn() - lastOwnedActivityMs);
-          if (silentMs >= inactivityTimeoutMs) {
+          if (!hasLiveOwnedQueue && silentMs >= inactivityTimeoutMs) {
             const activeEntries = Object.values(reducerState.activeItems);
             const hasActiveItems = activeEntries.length > 0;
             const hasBgAgents = threadActiveBackgroundAgentCount > 0;
             let activeBgCommandCount = 0;
             let listBgAgentCount = 0;
+            let bgActivityComplete = threadStateComplete;
 
             if (!hasActiveItems && !hasBgAgents && typeof sdk.threads.list === "function") {
               try {
@@ -913,13 +983,27 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                 ) {
                   listBgAgentCount = activity.activeBackgroundAgentCount;
                 }
-              } catch {
-                // Ignore optional threads.list probe errors
+              } catch (listErr) {
+                bgActivityComplete = false;
+                writeHandoffLog(
+                  "debug",
+                  LOG_PREFIX,
+                  "threads.list failed transiently during orphan reconcile; treating background activity as unknown",
+                  {
+                    callId: call.callId,
+                    taskId: call.taskId,
+                    bbThreadId,
+                    silentMs,
+                    commandSilenceTimeoutMs,
+                    error: listErr instanceof Error ? listErr.message : String(listErr),
+                  },
+                );
               }
             }
 
             const hasSilentCommandWork =
               hasActiveItems || hasBgAgents || activeBgCommandCount > 0 || listBgAgentCount > 0;
+            const probeIncomplete = !threadStateComplete || !bgActivityComplete;
             const activeCommandLabel =
               activeEntries.find((e) => e.type === "commandExecution")?.label ??
               activeEntries[0]?.label ??
@@ -929,11 +1013,13 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                   ? "background agent"
                   : null);
 
-            if (hasSilentCommandWork && silentMs < commandSilenceTimeoutMs) {
+            if ((hasSilentCommandWork || probeIncomplete) && silentMs < commandSilenceTimeoutMs) {
               writeHandoffLog(
                 "debug",
                 LOG_PREFIX,
-                "Deferring orphaned call inactivity stop while active command/tool runs",
+                probeIncomplete
+                  ? "Deferring orphaned call inactivity stop while thread or background activity state is incomplete"
+                  : "Deferring orphaned call inactivity stop while active command/tool runs",
                 {
                   callId: call.callId,
                   taskId: call.taskId,
@@ -941,17 +1027,96 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                   silentMs,
                   activeItems: activeEntries.length,
                   activeBackgroundCommandCount: activeBgCommandCount,
+                  threadStateComplete,
+                  bgActivityComplete,
                   commandSilenceTimeoutMs,
                 },
               );
             } else {
-              const thresholdMs = hasSilentCommandWork
-                ? commandSilenceTimeoutMs
-                : inactivityTimeoutMs;
+              // Re-drain trailing events right before stopping to avoid stopping an orphan
+              // that completed or emitted fresh activity while status probes were in flight.
+              let preStopDefer = false;
+              let effectiveSilentMs = silentMs;
+              try {
+                const prevActivityAtMs = lastOwnedActivityMs;
+                const prevRequestCount = Object.keys(reducerState.requestGraph).length;
+                let cursor = reducerState.cursorSeq;
+                for (let pageIdx = 0; pageIdx < RECONCILE_EVENT_PAGE_LIMIT; pageIdx += 1) {
+                  const page = await sdk.threads.events.list({
+                    threadId: bbThreadId,
+                    afterSeq: String(cursor),
+                    order: "asc",
+                    limit: String(RECONCILE_EVENT_PAGE_SIZE),
+                  });
+                  if (page.length === 0) break;
+                  const prevCursor = cursor;
+                  reducerState = reduceCallEvents(reducerState, page);
+                  cursor = reducerState.cursorSeq;
+                  if (page.length < RECONCILE_EVENT_PAGE_SIZE || cursor <= prevCursor) {
+                    break;
+                  }
+                  if (pageIdx === RECONCILE_EVENT_PAGE_LIMIT - 1) {
+                    preStopDefer = true;
+                  }
+                }
+                const refreshedReducerActivityMs =
+                  typeof reducerState.lastActivityAtMs === "number" &&
+                  Number.isFinite(reducerState.lastActivityAtMs) &&
+                  reducerState.lastActivityAtMs > 0
+                    ? reducerState.lastActivityAtMs
+                    : null;
+                const refreshedLastActivityMs =
+                  refreshedReducerActivityMs !== null
+                    ? Math.max(prevActivityAtMs, refreshedReducerActivityMs)
+                    : prevActivityAtMs;
+                effectiveSilentMs = Math.max(0, nowFn() - refreshedLastActivityMs);
+                if (
+                  reducerState.finalResultTurnId !== null ||
+                  reducerState.cycleDetected ||
+                  reducerState.ambiguousRoot ||
+                  reducerState.competingCompletedTurnIds.length > 0 ||
+                  refreshedLastActivityMs > prevActivityAtMs ||
+                  effectiveSilentMs < inactivityTimeoutMs ||
+                  Object.keys(reducerState.requestGraph).length > prevRequestCount ||
+                  (!hasSilentCommandWork &&
+                    Object.keys(reducerState.activeItems).length > 0 &&
+                    effectiveSilentMs < commandSilenceTimeoutMs)
+                ) {
+                  preStopDefer = true;
+                }
+              } catch (preStopErr) {
+                preStopDefer = true;
+                writeHandoffLog(
+                  "debug",
+                  LOG_PREFIX,
+                  "Deferring orphaned call inactivity stop because pre-stop event re-drain failed transiently",
+                  {
+                    callId: call.callId,
+                    taskId: call.taskId,
+                    bbThreadId,
+                    silentMs,
+                    error: preStopErr instanceof Error ? preStopErr.message : String(preStopErr),
+                  },
+                );
+              }
+
+              if (preStopDefer) {
+                if (holdTaskBarrier(call.taskId, call.stageAttemptId, false, inactivityTimeoutMs)) {
+                  summary.heldBarriers += 1;
+                }
+                continue;
+              }
+
+              const thresholdMs =
+                hasSilentCommandWork || probeIncomplete
+                  ? commandSilenceTimeoutMs
+                  : inactivityTimeoutMs;
               const hungCommand = hasSilentCommandWork ? (activeCommandLabel ?? "command") : null;
               const message = hungCommand
-                ? `Orphaned BB child thread "${bbThreadId}" was silent for ${formatTimeoutDuration(silentMs)} while "${hungCommand}" stayed active (limit ${formatTimeoutDuration(thresholdMs)}) and was stopped`
-                : `Orphaned BB child thread "${bbThreadId}" had no activity for ${formatTimeoutDuration(silentMs)} (inactivity limit ${formatTimeoutDuration(thresholdMs)}) and was stopped`;
+                ? `Orphaned BB child thread "${bbThreadId}" was silent for ${formatTimeoutDuration(effectiveSilentMs)} while "${hungCommand}" stayed active (limit ${formatTimeoutDuration(thresholdMs)}) and was stopped`
+                : probeIncomplete
+                  ? `Orphaned BB child thread "${bbThreadId}" had no activity for ${formatTimeoutDuration(effectiveSilentMs)} while thread/background status stayed unavailable (limit ${formatTimeoutDuration(thresholdMs)}) and was stopped`
+                  : `Orphaned BB child thread "${bbThreadId}" had no activity for ${formatTimeoutDuration(effectiveSilentMs)} (inactivity limit ${formatTimeoutDuration(thresholdMs)}) and was stopped`;
               const failure: BbFailure = {
                 op: "turn_completed",
                 providerCode: "inactivity_timeout",
@@ -970,10 +1135,11 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                   callId: call.callId,
                   taskId: call.taskId,
                   bbThreadId,
-                  silentMs,
+                  silentMs: effectiveSilentMs,
                   thresholdMs,
                   providerCode: "inactivity_timeout",
                   hungCommand,
+                  probeIncomplete,
                 },
               );
               let stopConfirmed = false;

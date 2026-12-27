@@ -5920,7 +5920,7 @@ test('round-20 regressions (Handoff): R20-01 turn.failed payload.threadId, R20-0
 
 test('buildHandoffBlockInfo and handoffBlockGuidance render inactivity timeout cards with and without hungCommand', async (t) => {
   const sqlite = new Database(':memory:');
-  const rootPath = '/tmp/inactivity-block';
+  const rootPath = path.join(os.tmpdir(), 'inactivity-block');
   initHandoffCoreDb(sqlite, 'ef2170dc22ed2b1714ea92132094e80b81b8d0a4');
   setHandoffHostClient({
     call: async (method, input) => {
@@ -6016,7 +6016,7 @@ test('buildHandoffBlockInfo and handoffBlockGuidance render inactivity timeout c
       }),
     ],
     effective,
-    projectRoot: '/tmp/inactivity-block',
+    projectRoot: rootPath,
     baseBranch: 'main',
   });
   assert.equal(plainBlock.errorCategory, 'timeout');
@@ -6043,7 +6043,7 @@ test('buildHandoffBlockInfo and handoffBlockGuidance render inactivity timeout c
       }),
     ],
     effective,
-    projectRoot: '/tmp/inactivity-block',
+    projectRoot: rootPath,
     baseBranch: 'main',
   });
   assert.equal(hungBlock.errorCategory, 'timeout');

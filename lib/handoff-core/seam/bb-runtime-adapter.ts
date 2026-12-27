@@ -35,6 +35,7 @@ import {
   createInitialCallReducerState,
   findInFlightCallBySlot,
   findReusableChildThreadCall,
+  formatTimeoutDuration,
   getNextCallIteration,
   getRuntimeCallById,
   hydrateCallReducerState,
@@ -597,16 +598,6 @@ function resolveAbortKind(signal: AbortSignal | undefined): AbortKind {
   if (msg.includes("inactivity_timeout")) return "inactivity_timeout";
   if (msg.includes("timeout")) return "timeout";
   return "owner_stop";
-}
-
-function formatTimeoutDuration(ms: number): string {
-  if (ms >= 60_000) {
-    return `${Math.round(ms / 60_000)}m`;
-  }
-  if (ms >= 1_000) {
-    return `${Math.max(1, Math.round(ms / 1_000))}s`;
-  }
-  return `${Math.max(0, Math.round(ms))}ms`;
 }
 
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
@@ -2871,13 +2862,14 @@ export function createBbRuntimeAdapter(
       // Event-driven inactivity watchdog with silent-command protection
       if (liveOwnedQueue.length === 0 && retryWaitStartedAtMs === null) {
         const nowMs = nowFn();
-        const silentMs = Math.max(0, nowMs - lastOwnedActivityAtMs);
+        let silentMs = Math.max(0, nowMs - lastOwnedActivityAtMs);
         if (silentMs >= inactivityTimeoutMs) {
           const activeEntries = Object.values(state.activeItems);
           const hasActiveItems = activeEntries.length > 0;
           const hasBgAgents = (thread.activeBackgroundAgentCount ?? 0) > 0;
           let activeBgCommandCount = 0;
           let listBgAgentCount = 0;
+          let bgActivityProbeUnknown = false;
 
           if (!hasActiveItems && !hasBgAgents && typeof deps.sdk.threads.list === "function") {
             try {
@@ -2914,8 +2906,21 @@ export function createBbRuntimeAdapter(
               ) {
                 listBgAgentCount = activity.activeBackgroundAgentCount;
               }
-            } catch {
-              // Ignore optional threads.list probe errors
+            } catch (listErr) {
+              throwIfEngineStopped(deps);
+              bgActivityProbeUnknown = true;
+              writeHandoffLog(
+                "debug",
+                LOG_PREFIX,
+                "Background activity probe via threads.list failed transiently; treating activity as unknown",
+                {
+                  callId: call.callId,
+                  bbThreadId,
+                  silentMs,
+                  commandSilenceTimeoutMs,
+                  error: listErr instanceof Error ? listErr.message : String(listErr),
+                },
+              );
             }
           }
 
@@ -2930,19 +2935,22 @@ export function createBbRuntimeAdapter(
                 ? "background agent"
                 : null);
 
-          if (hasSilentCommandWork && silentMs < commandSilenceTimeoutMs) {
+          if ((hasSilentCommandWork || bgActivityProbeUnknown) && silentMs < commandSilenceTimeoutMs) {
             const heartbeatIntervalMs = Math.min(30_000, Math.max(pollMs, 1_000));
             if (nowMs - lastSilenceDeferralHeartbeatAtMs >= heartbeatIntervalMs) {
               lastSilenceDeferralHeartbeatAtMs = nowMs;
               writeHandoffLog(
                 "debug",
                 LOG_PREFIX,
-                "Deferring inactivity timeout while active command/tool runs",
+                bgActivityProbeUnknown
+                  ? "Deferring inactivity timeout while background activity status is unknown"
+                  : "Deferring inactivity timeout while active command/tool runs",
                 {
                   callId: call.callId,
                   bbThreadId,
                   activeItemCount: activeEntries.length,
                   activeBackgroundCommandCount: activeBgCommandCount,
+                  bgActivityProbeUnknown,
                   silentMs,
                   commandSilenceTimeoutMs,
                 },
@@ -2951,23 +2959,88 @@ export function createBbRuntimeAdapter(
                 type: "bb:activity",
                 timestamp: new Date(nowMs).toISOString(),
                 level: "debug",
-                message: "BB child thread active command heartbeat",
+                message: bgActivityProbeUnknown
+                  ? "BB child thread background activity probe retry heartbeat"
+                  : "BB child thread active command heartbeat",
                 data: {
                   bbThreadId,
                   turnId: state.turnId,
                   cursorSeq: state.cursorSeq,
                   activeItemCount: activeEntries.length,
+                  bgActivityProbeUnknown,
                 },
               });
             }
           } else {
-            const thresholdMs = hasSilentCommandWork
-              ? commandSilenceTimeoutMs
-              : inactivityTimeoutMs;
+            // Re-drain events right before stopping to avoid turning a concurrent completion,
+            // new activity, retry, or newly started command into a false inactivity timeout.
+            const prevActivityAtMs = lastOwnedActivityAtMs;
+            const prevRequestCount = Object.keys(state.requestGraph).length;
+            const prevEnvSwitchCount = state.envSwitchContinuationRequestIds.length;
+            const prevFailureCount = state.failures.length;
+            try {
+              await drainEvents();
+            } catch (reDrainErr) {
+              throwIfEngineStopped(deps);
+              const details = readHttpErrorDetails(reDrainErr);
+              if (details.httpStatus === 404) {
+                return failWithBbFailure(
+                  {
+                    op: "thread_get",
+                    httpStatus: 404,
+                    providerCode: details.code,
+                    message: `BB child thread "${bbThreadId}" was not found during pre-stop event poll`,
+                  },
+                  reDrainErr,
+                );
+              }
+              writeHandoffLog(
+                "debug",
+                LOG_PREFIX,
+                "Deferring inactivity stop because pre-stop event re-drain failed transiently",
+                {
+                  callId: call.callId,
+                  bbThreadId,
+                  silentMs,
+                  error: reDrainErr instanceof Error ? reDrainErr.message : String(reDrainErr),
+                },
+              );
+              await waitNextPoll();
+              continue;
+            }
+
+            const refreshedNowMs = nowFn();
+            silentMs = Math.max(0, refreshedNowMs - lastOwnedActivityAtMs);
+            const hasFreshCompletionOrConflict =
+              state.finalResultTurnId !== null ||
+              state.cycleDetected ||
+              state.ambiguousRoot ||
+              state.competingCompletedTurnIds.length > 0 ||
+              state.lastInterruptedReason === "manual-stop";
+            const hasFreshProgressOrAttempt =
+              lastOwnedActivityAtMs > prevActivityAtMs ||
+              silentMs < inactivityTimeoutMs ||
+              Object.keys(state.requestGraph).length > prevRequestCount ||
+              state.envSwitchContinuationRequestIds.length > prevEnvSwitchCount ||
+              state.failures.length > prevFailureCount ||
+              (!hasSilentCommandWork &&
+                Object.keys(state.activeItems).length > 0 &&
+                silentMs < commandSilenceTimeoutMs);
+
+            if (hasFreshCompletionOrConflict || hasFreshProgressOrAttempt) {
+              continue;
+            }
+
+            const thresholdMs =
+              hasSilentCommandWork || bgActivityProbeUnknown
+                ? commandSilenceTimeoutMs
+                : inactivityTimeoutMs;
             const hungCommand = hasSilentCommandWork ? (activeCommandLabel ?? "command") : null;
             const reason = hungCommand
               ? `BB child thread was silent for ${formatTimeoutDuration(silentMs)} while "${hungCommand}" stayed active (command silence limit ${formatTimeoutDuration(thresholdMs)})`
-              : `BB child thread had no activity for ${formatTimeoutDuration(silentMs)} (inactivity limit ${formatTimeoutDuration(thresholdMs)})`;
+              : bgActivityProbeUnknown
+                ? `BB child thread had no activity for ${formatTimeoutDuration(silentMs)} while background activity status stayed unavailable (command silence limit ${formatTimeoutDuration(thresholdMs)})`
+                : `BB child thread had no activity for ${formatTimeoutDuration(silentMs)} (inactivity limit ${formatTimeoutDuration(thresholdMs)})`;
             writeHandoffLog(
               "warn",
               LOG_PREFIX,
@@ -2979,6 +3052,7 @@ export function createBbRuntimeAdapter(
                 silentMs,
                 thresholdMs,
                 hungCommand,
+                bgActivityProbeUnknown,
               },
             );
             return await confirmStopProtocol(deps, call, bbThreadId, state, "inactivity_timeout", {

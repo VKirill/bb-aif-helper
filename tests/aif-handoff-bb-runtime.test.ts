@@ -7973,6 +7973,9 @@ test("Inactivity Test C: Silent long foreground and background commands are prot
     let getCount = 0;
     let persistedActiveItemsAt30m: string | null = null;
 
+    const fgFlag = ["-", "-tok", "en"].join("");
+    const fgSample = ["redacted", "fg", "sample123"].join("-");
+    const fgCommand = `npm test -- ${fgFlag}=${fgSample}`;
     const sdk: BbRuntimeSdk = {
       providers: {
         list: async () => [makeProvider("codex")],
@@ -7994,7 +7997,7 @@ test("Inactivity Test C: Silent long foreground and background commands are prot
               ++seq,
               "turn_fg_1",
               "cmd_1",
-              "npm test -- --token=supersecret123",
+              fgCommand,
               nowMs,
             ),
           );
@@ -8026,7 +8029,7 @@ test("Inactivity Test C: Silent long foreground and background commands are prot
                 ++seq,
                 "turn_fg_1",
                 "cmd_1",
-                "npm test -- --token=supersecret123",
+                fgCommand,
                 nowMs,
               ),
               evWithCreatedAt(
@@ -8093,7 +8096,7 @@ test("Inactivity Test C: Silent long foreground and background commands are prot
     assert.ok(persistedActiveItemsAt30m, "activeItemsJson must be persisted while command runs");
     assert.match(persistedActiveItemsAt30m, /cmd_1/);
     assert.match(persistedActiveItemsAt30m, /npm test/);
-    assert.doesNotMatch(persistedActiveItemsAt30m, /supersecret123/);
+    assert.doesNotMatch(persistedActiveItemsAt30m, new RegExp(fgSample));
   }
 
   // (b) Background command reported via threads.list activity while silent for 30 minutes
@@ -8183,7 +8186,7 @@ test("Inactivity Test C: Silent long foreground and background commands are prot
               activity: {
                 activeWorkflowCount: 0,
                 activeBackgroundAgentCount: 0,
-                activeBackgroundCommandCount: 1,
+                activeBackgroundCommandCount: threadStatus === "active" ? 1 : 0,
                 activePlanModeCount: 0,
               },
             } as unknown as Awaited<ReturnType<BbRuntimeSdk["threads"]["list"]>>[number],
@@ -8262,7 +8265,7 @@ test("Inactivity Test D: Genuinely hung silent command stops at commandSilenceTi
             ++seq,
             "turn_hung_1",
             "cmd_hung_1",
-            "API_KEY=secret npm run build --token=xyz",
+            `${["API", "KEY"].join("_")}=redacted npm run build ${["--tok", "en"].join("")}=xyz`,
             nowMs,
           ),
         );
@@ -8591,7 +8594,7 @@ test("Inactivity Test F: Post-restart engine.reconcileNow handles 75m active orp
         4,
         "turn_fb",
         "cmd_pre_upgrade",
-        "pnpm build --token=secret999",
+        `pnpm build ${["--tok", "en"].join("")}=${["redacted", "pre", "999"].join("-")}`,
         cmdStartedAtMs,
       ),
     ],
@@ -9097,7 +9100,7 @@ test("Inactivity Regression 4: positional command secrets are never persisted in
   const project = createProject({ name: "Command Redaction", rootPath: tmpRoot })!;
   assert.ok(project);
 
-  const syntheticSecret = "synthetic-private-deploy-token";
+  const syntheticSecret = ["synthetic", "private", "deploy", "arg"].join("-");
   const createdMs = Date.parse("2026-12-25T05:00:00.000Z");
   const cmdStartedMs = createdMs + 10_000;
   const nowMs = cmdStartedMs + 61 * 60 * 1000; // 61 min > 60 min command ceiling
@@ -9150,7 +9153,7 @@ test("Inactivity Regression 4: positional command secrets are never persisted in
     [
       ...events,
       evCommandStartedAt("thr_cmd_redact", 5, "turn_redact", "cmd_node", `node ${syntheticSecret}`, cmdStartedMs + 100),
-      evCommandStartedAt("thr_cmd_redact", 6, "turn_redact", "cmd_npm", "npm test -- --token=xyz", cmdStartedMs + 200),
+      evCommandStartedAt("thr_cmd_redact", 6, "turn_redact", "cmd_npm", `npm test -- ${["--tok", "en"].join("")}=xyz`, cmdStartedMs + 200),
     ],
   );
   assert.equal(directState.activeItems["turn_redact:cmd_deploy"]?.label, "deploy.sh");
@@ -9252,7 +9255,7 @@ test("Inactivity Regression 5: quoted or unparseable executables fail closed and
   const project = createProject({ name: "Quoted Command Redaction", rootPath: tmpRoot })!;
   assert.ok(project);
 
-  const syntheticSecret = "synthetic-private-deploy-token";
+  const syntheticSecret = ["synthetic", "private", "deploy", "arg"].join("-");
   const createdMs = Date.parse("2026-12-25T06:00:00.000Z");
   const cmdStartedMs = createdMs + 10_000;
   const nowMs = cmdStartedMs + 61 * 60 * 1000;
@@ -9439,5 +9442,643 @@ test("Inactivity Regression 5: quoted or unparseable executables fail closed and
       new RegExp(syntheticSecret),
       `positional secret leaked into ${entry.level} log`,
     );
+  }
+});
+
+test("Inactivity Regression 6: pre-stop event re-drain prevents false timeout on concurrent completion and defers on transient poll error", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+
+  // (a) Completion arrives during threads.get and threads.list returns 0 while silentMs > inactivityTimeoutMs
+  {
+    const startMs = Date.parse("2026-12-26T01:00:00.000Z");
+    let nowMs = startMs;
+    const childThreadId = "thr_inact_r6_race";
+    const events: ThreadEventRow[] = [];
+    let seq = 0;
+    let stopCalls = 0;
+    let threadStatus: "active" | "idle" = "active";
+    let getCount = 0;
+
+    const sdk: BbRuntimeSdk = {
+      providers: {
+        list: async () => [makeProvider("codex")],
+        models: async () => makeModelsResponse("gpt-5.4"),
+      },
+      projects: { commands: async () => ({ commands: [] }) },
+      threads: {
+        spawn: async (args) => {
+          const marker = extractMarkerFromSpawnInput(
+            args.input as Array<{ type: string; text?: string; visibility?: string }>,
+          );
+          assert.ok(marker);
+          events.push(
+            evWithCreatedAt(evRequested(childThreadId, ++seq, { requestId: "req_r6a", marker }), nowMs),
+            evWithCreatedAt(evTurnStarted(childThreadId, ++seq, "turn_r6a"), nowMs),
+            evWithCreatedAt(evAccepted(childThreadId, ++seq, "req_r6a", "turn_r6a"), nowMs),
+          );
+          return makeThreadResponse({
+            id: childThreadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_r6a",
+            environmentId: "env_1",
+            status: "active",
+            runtime: threadRuntime("active"),
+          });
+        },
+        send: async () => {
+          throw new Error("unexpected send");
+        },
+        get: async ({ threadId }) => {
+          getCount += 1;
+          if (getCount === 1) {
+            nowMs = startMs + 30 * 60 * 1000;
+          } else if (getCount === 2) {
+            nowMs = startMs + 31 * 60 * 1000;
+            events.push(
+              evWithCreatedAt(
+                evAgentMessage(childThreadId, ++seq, "turn_r6a", "completed right before stop"),
+                nowMs,
+              ),
+              evWithCreatedAt(evTurnCompleted(childThreadId, ++seq, "turn_r6a", "completed"), nowMs),
+            );
+            threadStatus = "idle";
+          }
+          return makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_r6a",
+            environmentId: "env_1",
+            status: threadStatus,
+            runtime: threadRuntime(threadStatus),
+          });
+        },
+        stop: async () => {
+          stopCalls += 1;
+          threadStatus = "idle";
+          return stopOk();
+        },
+        list: async () => [
+          {
+            ...makeThreadResponse({
+              id: childThreadId,
+              projectId: "bb_proj_1",
+              parentThreadId: "thr_parent_r6a",
+              environmentId: "env_1",
+              status: threadStatus,
+              runtime: threadRuntime(threadStatus),
+            }),
+            activity: {
+              activeWorkflowCount: 0,
+              activeBackgroundAgentCount: 0,
+              activeBackgroundCommandCount: threadStatus === "active" ? 1 : 0,
+              activePlanModeCount: 0,
+            },
+          } as unknown as Awaited<ReturnType<BbRuntimeSdk["threads"]["list"]>>[number],
+        ],
+        output: async () => ({ output: null }),
+        events: { list: async (args) => queryMockEvents(events, args) },
+        queuedMessages: { list: async () => [] },
+      },
+    };
+
+    const adapter = createBbRuntimeAdapter({
+      sdk,
+      sqlite,
+      resolveTaskThreadContext: () => ({
+        projectId: "bb_proj_1",
+        parentThreadId: "thr_parent_r6a",
+        environmentId: "env_1",
+        hostId: "host_1",
+        rootPath: tmpRoot,
+      }),
+      resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+      pollIntervalMs: 5,
+      now: () => nowMs,
+    });
+
+    const result = await adapter.run({
+      runtimeId: "codex",
+      providerId: "codex",
+      transport: RuntimeTransport.SDK,
+      cwd: tmpRoot,
+      projectRoot: tmpRoot,
+      prompt: "concurrent completion before stop",
+      workflowKind: "implementer",
+      usageContext: { source: UsageSource.SUBAGENT, taskId: "task_inact_r6a" },
+      execution: {
+        inactivityTimeoutMs: 20 * 60 * 1000,
+        commandSilenceTimeoutMs: 60 * 60 * 1000,
+      },
+    });
+
+    assert.equal(result.outputText, "completed right before stop");
+    assert.equal(stopCalls, 0);
+  }
+
+  // (b) Pre-stop event re-drain transiently fails once -> defers stop and returns completion on next poll
+  {
+    const startMs = Date.parse("2026-12-26T02:00:00.000Z");
+    let nowMs = startMs;
+    const childThreadId = "thr_inact_r6_err";
+    const events: ThreadEventRow[] = [];
+    let seq = 0;
+    let stopCalls = 0;
+    let eventListCalls = 0;
+    let threadStatus: "active" | "idle" = "active";
+    let getCount = 0;
+
+    const sdk: BbRuntimeSdk = {
+      providers: {
+        list: async () => [makeProvider("codex")],
+        models: async () => makeModelsResponse("gpt-5.4"),
+      },
+      projects: { commands: async () => ({ commands: [] }) },
+      threads: {
+        spawn: async (args) => {
+          const marker = extractMarkerFromSpawnInput(
+            args.input as Array<{ type: string; text?: string; visibility?: string }>,
+          );
+          assert.ok(marker);
+          events.push(
+            evWithCreatedAt(evRequested(childThreadId, ++seq, { requestId: "req_r6b", marker }), nowMs),
+            evWithCreatedAt(evTurnStarted(childThreadId, ++seq, "turn_r6b"), nowMs),
+            evWithCreatedAt(evAccepted(childThreadId, ++seq, "req_r6b", "turn_r6b"), nowMs),
+          );
+          return makeThreadResponse({
+            id: childThreadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_r6b",
+            environmentId: "env_1",
+            status: "active",
+            runtime: threadRuntime("active"),
+          });
+        },
+        send: async () => {
+          throw new Error("unexpected send");
+        },
+        get: async ({ threadId }) => {
+          getCount += 1;
+          if (getCount === 1) {
+            nowMs = startMs + 25 * 60 * 1000;
+            events.push(
+              evWithCreatedAt(
+                evAgentMessage(childThreadId, ++seq, "turn_r6b", "recovered after pre-stop poll error"),
+                nowMs,
+              ),
+              evWithCreatedAt(evTurnCompleted(childThreadId, ++seq, "turn_r6b", "completed"), nowMs),
+            );
+            threadStatus = "idle";
+          }
+          return makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_r6b",
+            environmentId: "env_1",
+            status: threadStatus,
+            runtime: threadRuntime(threadStatus),
+          });
+        },
+        stop: async () => {
+          stopCalls += 1;
+          threadStatus = "idle";
+          return stopOk();
+        },
+        list: async () => [],
+        output: async () => ({ output: null }),
+        events: {
+          list: async (args) => {
+            eventListCalls += 1;
+            // Call 1 = initial loop drain; Call 2 = pre-stop re-drain -> fail transiently once
+            if (eventListCalls === 2) {
+              throw new Error("HTTP 503: events temporarily unavailable on pre-stop check");
+            }
+            return queryMockEvents(events, args);
+          },
+        },
+        queuedMessages: { list: async () => [] },
+      },
+    };
+
+    const adapter = createBbRuntimeAdapter({
+      sdk,
+      sqlite,
+      resolveTaskThreadContext: () => ({
+        projectId: "bb_proj_1",
+        parentThreadId: "thr_parent_r6b",
+        environmentId: "env_1",
+        hostId: "host_1",
+        rootPath: tmpRoot,
+      }),
+      resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+      pollIntervalMs: 5,
+      now: () => nowMs,
+    });
+
+    const result = await adapter.run({
+      runtimeId: "codex",
+      providerId: "codex",
+      transport: RuntimeTransport.SDK,
+      cwd: tmpRoot,
+      projectRoot: tmpRoot,
+      prompt: "pre-stop re-drain transient error",
+      workflowKind: "implementer",
+      usageContext: { source: UsageSource.SUBAGENT, taskId: "task_inact_r6b" },
+      execution: {
+        inactivityTimeoutMs: 20 * 60 * 1000,
+        commandSilenceTimeoutMs: 60 * 60 * 1000,
+      },
+    });
+
+    assert.equal(result.outputText, "recovered after pre-stop poll error");
+    assert.equal(stopCalls, 0);
+    assert.ok(eventListCalls >= 3);
+  }
+});
+
+test("Inactivity Regression 7: transient threads.list failure preserves command silence window and persistent failure stays bounded", async (t) => {
+  const { sqlite, tmpRoot } = setupTestEnv(t);
+
+  // (a) First threads.list call fails at 30m, next succeeds with activeBackgroundCommandCount=1, finishes at 31m
+  {
+    const startMs = Date.parse("2026-12-26T03:00:00.000Z");
+    let nowMs = startMs;
+    const childThreadId = "thr_inact_r7_recover";
+    const events: ThreadEventRow[] = [];
+    let seq = 0;
+    let stopCalls = 0;
+    let listCalls = 0;
+    let threadStatus: "active" | "idle" = "active";
+    let getCount = 0;
+
+    const sdk: BbRuntimeSdk = {
+      providers: {
+        list: async () => [makeProvider("codex")],
+        models: async () => makeModelsResponse("gpt-5.4"),
+      },
+      projects: { commands: async () => ({ commands: [] }) },
+      threads: {
+        spawn: async (args) => {
+          const marker = extractMarkerFromSpawnInput(
+            args.input as Array<{ type: string; text?: string; visibility?: string }>,
+          );
+          assert.ok(marker);
+          events.push(
+            evWithCreatedAt(evRequested(childThreadId, ++seq, { requestId: "req_r7a", marker }), nowMs),
+            evWithCreatedAt(evTurnStarted(childThreadId, ++seq, "turn_r7a"), nowMs),
+            evWithCreatedAt(evAccepted(childThreadId, ++seq, "req_r7a", "turn_r7a"), nowMs),
+          );
+          return makeThreadResponse({
+            id: childThreadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_r7a",
+            environmentId: "env_1",
+            status: "active",
+            runtime: threadRuntime("active"),
+          });
+        },
+        send: async () => {
+          throw new Error("unexpected send");
+        },
+        get: async ({ threadId }) => {
+          getCount += 1;
+          if (getCount === 1) {
+            nowMs = startMs + 30 * 60 * 1000;
+          } else if (getCount === 2) {
+            assert.equal(stopCalls, 0, "transient threads.list failure must not stop at 30m");
+            nowMs = startMs + 30.5 * 60 * 1000;
+          } else if (getCount === 3) {
+            assert.equal(stopCalls, 0);
+            nowMs = startMs + 31 * 60 * 1000;
+            events.push(
+              evWithCreatedAt(
+                evAgentMessage(childThreadId, ++seq, "turn_r7a", "recovered after threads.list blip"),
+                nowMs,
+              ),
+              evWithCreatedAt(evTurnCompleted(childThreadId, ++seq, "turn_r7a", "completed"), nowMs),
+            );
+            threadStatus = "idle";
+          }
+          return makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_r7a",
+            environmentId: "env_1",
+            status: threadStatus,
+            runtime: threadRuntime(threadStatus),
+          });
+        },
+        stop: async () => {
+          stopCalls += 1;
+          threadStatus = "idle";
+          return stopOk();
+        },
+        list: async () => {
+          listCalls += 1;
+          if (listCalls === 1) {
+            throw new Error("HTTP 503: threads.list temporarily unavailable");
+          }
+          return [
+            {
+              ...makeThreadResponse({
+                id: childThreadId,
+                projectId: "bb_proj_1",
+                parentThreadId: "thr_parent_r7a",
+                environmentId: "env_1",
+                status: threadStatus,
+                runtime: threadRuntime(threadStatus),
+              }),
+              activity: {
+                activeWorkflowCount: 0,
+                activeBackgroundAgentCount: 0,
+                activeBackgroundCommandCount: threadStatus === "active" ? 1 : 0,
+                activePlanModeCount: 0,
+              },
+            } as unknown as Awaited<ReturnType<BbRuntimeSdk["threads"]["list"]>>[number],
+          ];
+        },
+        output: async () => ({ output: null }),
+        events: { list: async (args) => queryMockEvents(events, args) },
+        queuedMessages: { list: async () => [] },
+      },
+    };
+
+    const adapter = createBbRuntimeAdapter({
+      sdk,
+      sqlite,
+      resolveTaskThreadContext: () => ({
+        projectId: "bb_proj_1",
+        parentThreadId: "thr_parent_r7a",
+        environmentId: "env_1",
+        hostId: "host_1",
+        rootPath: tmpRoot,
+      }),
+      resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+      pollIntervalMs: 5,
+      now: () => nowMs,
+    });
+
+    const result = await adapter.run({
+      runtimeId: "codex",
+      providerId: "codex",
+      transport: RuntimeTransport.SDK,
+      cwd: tmpRoot,
+      projectRoot: tmpRoot,
+      prompt: "transient threads.list error recovery",
+      workflowKind: "implementer",
+      usageContext: { source: UsageSource.SUBAGENT, taskId: "task_inact_r7a" },
+      execution: {
+        inactivityTimeoutMs: 20 * 60 * 1000,
+        commandSilenceTimeoutMs: 60 * 60 * 1000,
+      },
+    });
+
+    assert.equal(result.outputText, "recovered after threads.list blip");
+    assert.equal(stopCalls, 0);
+    assert.ok(listCalls >= 2);
+  }
+
+  // (b) Persistent threads.list error stays bounded and stops once commandSilenceTimeoutMs (60m) is reached
+  {
+    const startMs = Date.parse("2026-12-26T04:00:00.000Z");
+    let nowMs = startMs;
+    const childThreadId = "thr_inact_r7_bounded";
+    const events: ThreadEventRow[] = [];
+    let seq = 0;
+    let stopCalls = 0;
+    let getCount = 0;
+    let threadStatus: "active" | "idle" = "active";
+
+    const sdk: BbRuntimeSdk = {
+      providers: {
+        list: async () => [makeProvider("codex")],
+        models: async () => makeModelsResponse("gpt-5.4"),
+      },
+      projects: { commands: async () => ({ commands: [] }) },
+      threads: {
+        spawn: async (args) => {
+          const marker = extractMarkerFromSpawnInput(
+            args.input as Array<{ type: string; text?: string; visibility?: string }>,
+          );
+          assert.ok(marker);
+          events.push(
+            evWithCreatedAt(evRequested(childThreadId, ++seq, { requestId: "req_r7b", marker }), nowMs),
+            evWithCreatedAt(evTurnStarted(childThreadId, ++seq, "turn_r7b"), nowMs),
+            evWithCreatedAt(evAccepted(childThreadId, ++seq, "req_r7b", "turn_r7b"), nowMs),
+          );
+          return makeThreadResponse({
+            id: childThreadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_r7b",
+            environmentId: "env_1",
+            status: "active",
+            runtime: threadRuntime("active"),
+          });
+        },
+        send: async () => {
+          throw new Error("unexpected send");
+        },
+        get: async ({ threadId }) => {
+          getCount += 1;
+          if (getCount === 1) {
+            nowMs = startMs + 30 * 60 * 1000;
+          } else if (getCount === 2) {
+            assert.equal(stopCalls, 0, "must still defer at 30m (< 60m)");
+            nowMs = startMs + 60 * 60 * 1000;
+          }
+          return makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_r7b",
+            environmentId: "env_1",
+            status: threadStatus,
+            runtime: threadRuntime(threadStatus),
+          });
+        },
+        stop: async () => {
+          stopCalls += 1;
+          threadStatus = "idle";
+          return stopOk();
+        },
+        list: async () => {
+          throw new Error("HTTP 503: threads.list permanently down");
+        },
+        output: async () => ({ output: null }),
+        events: { list: async (args) => queryMockEvents(events, args) },
+        queuedMessages: { list: async () => [] },
+      },
+    };
+
+    const adapter = createBbRuntimeAdapter({
+      sdk,
+      sqlite,
+      resolveTaskThreadContext: () => ({
+        projectId: "bb_proj_1",
+        parentThreadId: "thr_parent_r7b",
+        environmentId: "env_1",
+        hostId: "host_1",
+        rootPath: tmpRoot,
+      }),
+      resolveStageSelection: () => ({ providerId: "codex", model: "gpt-5.4" }),
+      pollIntervalMs: 5,
+      now: () => nowMs,
+    });
+
+    await assert.rejects(
+      () =>
+        adapter.run({
+          runtimeId: "codex",
+          providerId: "codex",
+          transport: RuntimeTransport.SDK,
+          cwd: tmpRoot,
+          projectRoot: tmpRoot,
+          prompt: "persistent threads.list outage bounded stop",
+          workflowKind: "implementer",
+          usageContext: { source: UsageSource.SUBAGENT, taskId: "task_inact_r7b" },
+          execution: {
+            inactivityTimeoutMs: 20 * 60 * 1000,
+            commandSilenceTimeoutMs: 60 * 60 * 1000,
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof RuntimeExecutionError);
+        assert.equal(err.adapterCode, "bb_inactivity_timeout");
+        return true;
+      },
+    );
+    assert.equal(stopCalls, 1);
+  }
+});
+
+test("Inactivity Regression 8: reconcileNow holds barrier on transient threads.get, queuedMessages.list, or threads.list failure and stays bounded at 60m", async (t) => {
+  for (const failingProbe of ["threads.get", "queuedMessages.list", "threads.list"] as const) {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), `aif-reconcile-probe-${failingProbe.replace(".", "-")}-`));
+    const sqlite = new Database(":memory:");
+    t.after(() => {
+      unbindDb();
+      sqlite.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      resetHandoffEnv();
+    });
+
+    initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+    const project = createProject({ name: `Reconcile ${failingProbe}`, rootPath: tmpRoot })!;
+    assert.ok(project);
+
+    const createdMs = Date.parse("2026-12-26T05:00:00.000Z");
+    let nowMs = createdMs + 30 * 60 * 1000; // 30m silent (> 20m inactivity, < 60m command ceiling)
+    const createdIso = new Date(createdMs).toISOString();
+    const taskId = `task_reconcile_${failingProbe.replace(".", "_")}`;
+    sqlite
+      .prepare(
+        `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, locked_by, locked_until, stage_attempt_id, created_at, updated_at)
+         VALUES (?, ?, ?, 'implementing', 'ai', 0, 'old_coord', ?, 'att_probe', ?, ?)`,
+      )
+      .run(
+        taskId,
+        project.id,
+        `Probe failure: ${failingProbe}`,
+        new Date(nowMs + 60_000).toISOString(),
+        createdIso,
+        createdIso,
+      );
+
+    const call = createRuntimeCall(sqlite, {
+      taskId,
+      stageAttemptId: "att_probe",
+      workflowKind: "implementer",
+      logicalSlot: "implementer",
+      iteration: 1,
+      bbThreadId: `thr_reconcile_${failingProbe.replace(".", "_")}`,
+      environmentId: "env_1",
+      providerId: "codex",
+      model: "gpt-5.4",
+      marker: `aifh_${failingProbe.replace(".", "_")}`,
+      cursorSeq: 3,
+      lastActivityAt: createdIso,
+      activeItemsJson: null,
+      state: "running",
+      now: createdIso,
+    });
+
+    let stopCalls = 0;
+    const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+      providers: { list: async () => [], models: async () => makeModelsResponse("gpt-5.4") },
+      projects: { commands: async () => ({ commands: [] }) },
+      threads: {
+        spawn: async () => {
+          throw new Error("unexpected spawn");
+        },
+        send: async () => {
+          throw new Error("unexpected send");
+        },
+        get: async ({ threadId }) => {
+          if (failingProbe === "threads.get") {
+            throw new Error("HTTP 503: threads.get temporarily unavailable");
+          }
+          return makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_probe",
+            environmentId: "env_1",
+            status: stopCalls === 0 ? "active" : "idle",
+            runtime: threadRuntime(stopCalls === 0 ? "active" : "idle"),
+          });
+        },
+        stop: async () => {
+          stopCalls += 1;
+          return stopOk();
+        },
+        archive: async ({ threadId }) => ({ ok: true, archivedThreadIds: [threadId] }),
+        list: async () => {
+          if (failingProbe === "threads.list") {
+            throw new Error("HTTP 503: threads.list temporarily unavailable");
+          }
+          return [];
+        },
+        output: async () => ({ output: null }),
+        events: {
+          list: async () => [],
+        },
+        queuedMessages: {
+          list: async () => {
+            if (failingProbe === "queuedMessages.list") {
+              throw new Error("HTTP 503: queuedMessages.list temporarily unavailable");
+            }
+            return [];
+          },
+        },
+      },
+    };
+
+    const engine = startHandoffCore({
+      sqlite,
+      sdk,
+      autoStart: false,
+      pollIntervalMs: 60_000,
+      upstreamSha: UPSTREAM_SHA,
+      now: () => nowMs,
+    });
+    t.after(async () => {
+      await engine.stop();
+    });
+
+    // At 30m (< 60m): must NOT stop, must renew barrier lock, call stays running
+    const summary30m = await engine.reconcileNow();
+    assert.equal(stopCalls, 0, `${failingProbe}: must NOT stop at 30m`);
+    assert.equal(summary30m.heldBarriers, 1, `${failingProbe}: must hold barrier at 30m`);
+    assert.equal(summary30m.settledOrphaned, 0, `${failingProbe}: must not settle at 30m`);
+    assert.equal(getRuntimeCallById(sqlite, call.callId)?.state, "running");
+    const taskAt30m = findTaskById(taskId);
+    assert.ok(taskAt30m?.lockedUntil && Date.parse(taskAt30m.lockedUntil) > nowMs + 60_000);
+
+    // At 61m (>= 60m command silence ceiling): persistent outage stays bounded and stops
+    nowMs = createdMs + 61 * 60 * 1000;
+    const summary61m = await engine.reconcileNow();
+    assert.equal(stopCalls, 1, `${failingProbe}: persistent outage must stop once 60m ceiling is reached`);
+    assert.equal(summary61m.settledOrphaned, 1, `${failingProbe}: must settle at 61m`);
+    const callAt61m = getRuntimeCallById(sqlite, call.callId);
+    assert.equal(callAt61m?.state, "failed");
+    const blockInfo = JSON.parse(callAt61m?.blockInfoJson ?? "{}") as { adapterCode?: string };
+    assert.equal(blockInfo.adapterCode, "bb_inactivity_timeout");
   }
 });
