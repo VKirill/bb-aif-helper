@@ -915,6 +915,16 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                 cursorSeq: reducerState.cursorSeq,
               },
             );
+            const freshBeforeIncompleteBarrier = isCallStillReconcilable(
+              call.callId,
+              ["running"],
+              call.taskId,
+              call.stageAttemptId,
+            );
+            if (!freshBeforeIncompleteBarrier || isLocalLiveStageActive(call.taskId)) {
+              continue;
+            }
+            call = freshBeforeIncompleteBarrier;
             if (holdTaskBarrier(call.taskId, call.stageAttemptId, false, inactivityTimeoutMs)) {
               summary.heldBarriers += 1;
             }
@@ -1100,6 +1110,23 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                 );
               }
 
+              const freshBeforeStop = isCallStillReconcilable(
+                call.callId,
+                ["running"],
+                call.taskId,
+                call.stageAttemptId,
+              );
+              if (
+                !freshBeforeStop ||
+                freshBeforeStop.stopRequested ||
+                isLocalLiveStageActive(call.taskId) ||
+                freshBeforeStop.cursorSeq !== call.cursorSeq ||
+                freshBeforeStop.lastActivityAt !== call.lastActivityAt
+              ) {
+                continue;
+              }
+              call = freshBeforeStop;
+
               if (preStopDefer) {
                 if (holdTaskBarrier(call.taskId, call.stageAttemptId, false, inactivityTimeoutMs)) {
                   summary.heldBarriers += 1;
@@ -1211,6 +1238,16 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
             }
           }
 
+          const freshBeforeRenew = isCallStillReconcilable(
+            call.callId,
+            ["running"],
+            call.taskId,
+            call.stageAttemptId,
+          );
+          if (!freshBeforeRenew || isLocalLiveStageActive(call.taskId)) {
+            continue;
+          }
+          call = freshBeforeRenew;
           writeHandoffLog(
             "debug",
             LOG_PREFIX,

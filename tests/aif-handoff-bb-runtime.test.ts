@@ -7121,6 +7121,201 @@ test("reconcileNow fences task barrier against newer stageAttemptId across delay
   assert.equal(getRuntimeCallById(sqlite, "call_attempt_A")?.state, "completed");
 });
 
+test("reconcileNow fences pre-stop inactivity timeout against concurrent completion, attempt switch, local live stage, and cursor/activity updates", async (t) => {
+  type RaceMode =
+    | "completed"
+    | "attempt_switch"
+    | "local_abort_controller"
+    | "cursor_advance"
+    | "activity_advance"
+    | "control_stalled";
+
+  const modes: RaceMode[] = [
+    "completed",
+    "attempt_switch",
+    "local_abort_controller",
+    "cursor_advance",
+    "activity_advance",
+    "control_stalled",
+  ];
+
+  for (const mode of modes) {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), `aif-reconcile-prestop-${mode}-`));
+    const sqlite = new Database(":memory:");
+    let taskIdToClean: string | null = null;
+    t.after(() => {
+      if (taskIdToClean) setActiveStageAbortController(taskIdToClean, null);
+      unbindDb();
+      sqlite.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      resetHandoffEnv();
+    });
+
+    initHandoffCoreDb(sqlite, UPSTREAM_SHA);
+    const project = createProject({ name: `PreStop Race ${mode}`, rootPath: tmpRoot })!;
+    assert.ok(project);
+
+    const createdMs = Date.parse("2026-12-27T08:00:00.000Z");
+    const nowMs = createdMs + 75 * 60 * 1000; // 75m silent (> 60m ceiling)
+    const createdIso = new Date(createdMs).toISOString();
+    const nowIso = new Date(nowMs).toISOString();
+    const taskId = `task_prestop_${mode}`;
+    taskIdToClean = taskId;
+
+    sqlite
+      .prepare(
+        `INSERT INTO tasks (id, project_id, title, status, execution_owner, paused, locked_by, locked_until, stage_attempt_id, created_at, updated_at)
+         VALUES (?, ?, ?, 'implementing', 'ai', 0, 'old_coord', ?, 'attempt_A', ?, ?)`,
+      )
+      .run(
+        taskId,
+        project.id,
+        `Pre-stop race: ${mode}`,
+        new Date(nowMs + 60_000).toISOString(),
+        createdIso,
+        createdIso,
+      );
+
+    const call = createRuntimeCall(sqlite, {
+      taskId,
+      stageAttemptId: "attempt_A",
+      workflowKind: "implementer",
+      logicalSlot: "implementer",
+      iteration: 1,
+      bbThreadId: `thr_prestop_${mode}`,
+      environmentId: "env_1",
+      providerId: "codex",
+      model: "gpt-5.4",
+      marker: `aifh_prestop_${mode}`,
+      cursorSeq: 3,
+      lastActivityAt: createdIso,
+      activeItemsJson: null,
+      state: "running",
+      now: createdIso,
+    });
+
+    let eventsListCalls = 0;
+    let stopCalls = 0;
+    const advancedActivityIso = new Date(nowMs - 1_000).toISOString();
+
+    const sdk: BbRuntimeSdk & ChildArchiverSdk & ThreadBridgeSdk = {
+      providers: { list: async () => [], models: async () => makeModelsResponse("gpt-5.4") },
+      projects: { commands: async () => ({ commands: [] }) },
+      threads: {
+        spawn: async () => {
+          throw new Error("unexpected spawn");
+        },
+        send: async () => {
+          throw new Error("unexpected send");
+        },
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "bb_proj_1",
+            parentThreadId: "thr_parent_prestop",
+            environmentId: "env_1",
+            status: stopCalls === 0 ? "active" : "idle",
+            runtime: threadRuntime(stopCalls === 0 ? "active" : "idle"),
+          }),
+        stop: async () => {
+          stopCalls += 1;
+          return stopOk();
+        },
+        archive: async ({ threadId }) => ({ ok: true, archivedThreadIds: [threadId] }),
+        list: async () => [],
+        output: async () => ({ output: null }),
+        events: {
+          list: async () => {
+            eventsListCalls += 1;
+            if (eventsListCalls === 2) {
+              if (mode === "completed") {
+                updateRuntimeCall(sqlite, call.callId, {
+                  state: "completed",
+                  resultText: "Attempt A completed concurrently",
+                  now: nowIso,
+                });
+              } else if (mode === "attempt_switch") {
+                getDb()
+                  .update(tasks)
+                  .set({
+                    lockedBy: COORDINATOR_ID,
+                    lockedUntil: new Date(nowMs + 120_000).toISOString(),
+                    stageAttemptId: "attempt_B",
+                  })
+                  .where(eq(tasks.id, taskId))
+                  .run();
+              } else if (mode === "local_abort_controller") {
+                setActiveStageAbortController(taskId, new AbortController());
+              } else if (mode === "cursor_advance") {
+                updateRuntimeCall(sqlite, call.callId, {
+                  cursorSeq: 4,
+                  now: nowIso,
+                });
+              } else if (mode === "activity_advance") {
+                updateRuntimeCall(sqlite, call.callId, {
+                  lastActivityAt: advancedActivityIso,
+                  now: nowIso,
+                });
+              }
+            }
+            return [];
+          },
+        },
+        queuedMessages: { list: async () => [] },
+      },
+    };
+
+    const engine = startHandoffCore({
+      sqlite,
+      sdk,
+      autoStart: false,
+      pollIntervalMs: 60_000,
+      upstreamSha: UPSTREAM_SHA,
+      now: () => nowMs,
+    });
+    t.after(async () => {
+      await engine.stop();
+    });
+
+    const summary = await engine.reconcileNow();
+    assert.equal(eventsListCalls, 2, `${mode}: expected both initial and pre-stop events.list calls`);
+
+    const callAfter = getRuntimeCallById(sqlite, call.callId)!;
+    const taskAfter = findTaskById(taskId)!;
+
+    if (mode === "control_stalled") {
+      assert.equal(stopCalls, 1, "control_stalled: genuinely silent orphan must still be stopped");
+      assert.equal(summary.settledOrphaned, 1);
+      assert.equal(callAfter.state, "failed");
+      const blockInfo = JSON.parse(callAfter.blockInfoJson ?? "{}") as { adapterCode?: string };
+      assert.equal(blockInfo.adapterCode, "bb_inactivity_timeout");
+    } else {
+      assert.equal(stopCalls, 0, `${mode}: stale reconcile pass must NOT call threads.stop`);
+      assert.equal(summary.settledOrphaned, 0, `${mode}: must not settle stale call`);
+      assert.equal(summary.heldBarriers, 0, `${mode}: must skip stale pass without renewing barrier`);
+      assert.equal(callAfter.errorJson, null, `${mode}: must not write inactivity errorJson`);
+      assert.equal(callAfter.blockInfoJson, null, `${mode}: must not write blockInfoJson`);
+
+      if (mode === "completed") {
+        assert.equal(callAfter.state, "completed");
+        assert.equal(callAfter.resultText, "Attempt A completed concurrently");
+      } else if (mode === "attempt_switch") {
+        assert.equal(callAfter.state, "running");
+        assert.equal(taskAfter.stageAttemptId, "attempt_B");
+      } else if (mode === "local_abort_controller") {
+        assert.equal(callAfter.state, "running");
+        setActiveStageAbortController(taskId, null);
+      } else if (mode === "cursor_advance") {
+        assert.equal(callAfter.state, "running");
+        assert.equal(callAfter.cursorSeq, 4);
+      } else if (mode === "activity_advance") {
+        assert.equal(callAfter.state, "running");
+        assert.equal(callAfter.lastActivityAt, advancedActivityIso);
+      }
+    }
+  }
+});
+
 test("pollOnce does not deadlock when AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED is false", async (t) => {
   const { sqlite } = setupTestEnv(t);
   configureHandoffEnv({ AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED: false });
